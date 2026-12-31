@@ -57,7 +57,7 @@ impl Default for Matrix {
 }
 
 impl Inputs {
-    fn for_work(work: &TileWork, batches: u32, rows: u32, span: usize) -> Self {
+    fn for_work(work: &TileWork, batches: u32, rows: u32, span: u64) -> Self {
         // Cancel the common visits [1, B, H, BH] before pricing:
         // the two schedules have [1, BH, H, BH] and [1, B, BH, BH].
         let (b, h) = (u64::from(batches), u64::from(rows));
@@ -65,7 +65,7 @@ impl Inputs {
             repeated_x: work.price(Frequencies([0, b * (h - 1), 0, 0])),
             repeated_y: work.price(Frequencies([0, 0, h * (b - 1), 0])),
             mixed_work: work.price(Frequencies([0, 0, 0, b * h])),
-            mixed_path: (span as u128)
+            mixed_path: u128::from(span)
                 .checked_mul(u128::from(b * h))
                 .expect("sweep latency exceeds u128"),
             stores: u128::from(b * h),

@@ -191,7 +191,7 @@ pub struct CompiledSlot<'a> {
     pub digest: u64,
 }
 
-/// Build-time linked `v1alpha2` kernel unit descriptor: `.pixelflow` metadata
+/// Build-time linked `v1alpha4` kernel unit descriptor: `.pixelflow` metadata
 /// paired with its static native tiers (`__static_tiers!`).
 ///
 /// Portable across native CPU and WebAssembly targets: on `wasm32`,
@@ -201,17 +201,17 @@ pub struct CompiledSlot<'a> {
 pub struct StaticUnitDesc {
     /// The tile shape `[width, height]` the code's loops run over.
     pub extent: [u32; 2],
-    /// Stable 64-bit `v1alpha2` [`PortableKey`] digest.
+    /// Stable 64-bit `v1alpha4` [`PortableKey`] digest.
     pub portable_key: u64,
     /// The compile cache's key digest for that unit at `extent`.
     pub cache_digest: u64,
-    /// `v1alpha2` [`ExternalKernelDesc::flags`] bitmask.
+    /// `v1alpha4` [`ExternalKernelDesc::flags`] bitmask.
     pub flags: u32,
     /// Declared buffer/table slot count.
     pub tables: u32,
     /// Declared uniform slot count.
     pub uniforms: u32,
-    /// Serialized `v1alpha2` `.pixelflow` metadata (`Contract` + `WireIr`).
+    /// Serialized `v1alpha4` `.pixelflow` metadata (`Contract` + `WireIr`).
     pub metadata: &'static [u8],
     /// Build-time linked native tiers for the current target (`__static_tiers!`).
     pub tiers: &'static [crate::aot::LinkedTier],

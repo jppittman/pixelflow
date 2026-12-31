@@ -8,7 +8,8 @@ use super::decision::{
 use super::grouped::ReadScope;
 use super::{
     Candidate, CostFunction, ENode, Edit, Live, LiveTable, OpKind, Priced, Settlement, Settling,
-    SharedPricer, StageRecorder, TieBreak, Work, incremental::Frontier,
+    SharedPricer, StageRecorder, TieBreak, Work,
+    incremental::{Frontier, Projection, Trial, TrialPrice},
 };
 use alloc::vec::Vec;
 
@@ -323,7 +324,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
         let mut stack = Vec::new();
         let mut readers = Vec::new();
         let mut outside = Vec::new();
-        let mut history = None;
+        let mut projection: Option<Projection<W>> = None;
         let mut first = true;
         let mut check_families = true;
         let mut cursor = 0;
@@ -382,23 +383,35 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                     continue;
                 }
             }
-            let mut changed = false;
-            let mut frontier = Frontier::new(self, &todo, history);
-            let sites: Vec<_> = self
-                .visits(&eligible, Sweep::Root)
-                .into_iter()
-                .filter_map(|live| {
-                    let alternatives = frontier.remaining(self, live);
-                    (!alternatives.is_empty()).then_some((live, alternatives))
-                })
-                .collect();
+            let sites = self.visits(&eligible, Sweep::Root);
+            let mut any_changed = false;
             if !sites.is_empty() {
-                let mut projection = frontier.schedule(self, &sites);
-                'sweep: for batch in sites.chunks(projection.batch_size()) {
+                let proj = match &mut projection {
+                    Some(proj) => {
+                        proj.frontier.rebuild(self, &todo);
+                        proj.reconfigure(self, &sites);
+                        proj
+                    }
+                    None => {
+                        let frontier = Frontier::new(self, &todo, None);
+                        projection.insert(frontier.schedule(self, &sites))
+                    }
+                };
+                let mut site_idx = 0;
+                'batches: while site_idx < sites.len() {
+                    let batch_end = (site_idx + proj.batch_size()).min(sites.len());
+                    let batch = &sites[site_idx..batch_end];
                     // Debit the logical projection once per sweep. An equivalent
                     // physical tile width must not alter the program we select.
-                    projection.project(self, batch);
-                    for (lane, &(live, ref alternatives)) in batch.iter().enumerate() {
+                    proj.project(self, batch);
+                    for (lane, &live) in batch.iter().enumerate() {
+                        if !active[live] {
+                            continue;
+                        }
+                        let alternatives = proj.frontier.remaining(self, live);
+                        if alternatives.is_empty() {
+                            continue;
+                        }
                         // Reverse postorder of chosen use edges. Include off-root
                         // readers for cycle detection, but refresh their cached facts
                         // only if the edit wins.
@@ -422,14 +435,15 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                         }
                         readers.reverse();
                         debug_assert_eq!(readers.last(), Some(&root));
-                        for &candidate in alternatives {
+                        let mut changed = false;
+                        for &candidate in &alternatives {
                             if graph.children(candidate).iter().any(|c| affected[c.live]) {
                                 continue;
                             }
                             // Recording an already proved rejection must not take
                             // budget from the next distinct comparison.
                             let replay = (R::READERS || !self.pricer.policy().evaluator.reusable())
-                                && projection.frontier.replays(graph, candidate);
+                                && proj.frontier.replays(graph, candidate);
                             if replay && changed {
                                 // The observer can no longer replay the original
                                 // comparison after a preceding edit changed its inputs.
@@ -447,18 +461,44 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                             let state = self.pricer.progress();
                             state.trials.set(state.trials.get() + 1);
                             let node = self.problem.egraph().node(graph.node_id(candidate));
-                            let price = self.pricer.price(candidate, node);
-                            // After one win the other lanes describe the old projection.
-                            // Finish this class in its original order and rebuild on the next sweep.
-                            let edit = Edit {
-                                choice: candidate,
-                                price,
-                                readers: &readers,
-                            };
-                            let prediction = if changed {
-                                None
+                            // For non-scoped candidates, `trial` only needs local
+                            // (own, critical_path, var) — defer the full reach-set
+                            // union in `price` until an edit passes the trial check.
+                            let (prediction, full_price) = if !changed
+                                && !R::READERS
+                                && !self.pricer.is_scoped(candidate, node)
+                            {
+                                let local = self.pricer.trial_price(candidate, node);
+                                let pred = self.trial(
+                                    proj,
+                                    lane,
+                                    Trial {
+                                        choice: candidate,
+                                        price: local,
+                                        readers: &readers,
+                                    },
+                                );
+                                (pred, None)
                             } else {
-                                self.trial(&mut projection, lane, edit)
+                                let price = self.pricer.price(candidate, node);
+                                let pred = if changed {
+                                    None
+                                } else {
+                                    self.trial(
+                                        proj,
+                                        lane,
+                                        Trial {
+                                            choice: candidate,
+                                            price: TrialPrice {
+                                                own: price.own,
+                                                critical_path: price.critical_path,
+                                                var: price.var,
+                                            },
+                                            readers: &readers,
+                                        },
+                                    )
+                                };
+                                (pred, Some(price))
                             };
                             if prediction.is_some() {
                                 let state = self.pricer.progress();
@@ -467,6 +507,13 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                             if prediction == Some(false) {
                                 continue;
                             }
+                            let price =
+                                full_price.unwrap_or_else(|| self.pricer.price(candidate, node));
+                            let edit = Edit {
+                                choice: candidate,
+                                price,
+                                readers: &readers,
+                            };
                             let won = self.reprice(edit, Goal::Root(root))?;
                             assert!(!replay || !won, "stale guard rejection");
                             assert!(
@@ -491,9 +538,10 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                                 }
                                 self.best[id] = Some((price, chosen.idx()));
                             }
-                        }
-                        if changed && let Some(history) = &mut projection.frontier.history {
-                            history.invalidate(readers.iter().chain(&outside).copied());
+                            if let Some(history) = &mut proj.frontier.history {
+                                history.invalidate(readers.iter().chain(&outside).copied());
+                            }
+                            proj.invalidate_readers(readers.iter().chain(&outside).copied());
                         }
                         for id in readers.drain(..).chain(outside.drain(..)) {
                             affected[id] = false;
@@ -502,20 +550,41 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
                             return Some(());
                         }
                         if changed {
-                            // Exactly one outgoing edge list changed. Discovery and
-                            // order through its queue insertion are still valid.
+                            // Exactly one outgoing edge list changed. Update active
+                            // classes, Frontier, and Projection incrementally and
+                            // continue the sweep over remaining sites.
                             cursor = positions[live];
                             for id in todo.drain(prefix[cursor]..) {
                                 active[id] = false;
                             }
                             prefix.truncate(cursor);
-                            break 'sweep;
+                            let state = self.pricer.progress();
+                            state.reused.set(state.reused.get() + cursor);
+                            while cursor < todo.len() {
+                                prefix.push(todo.len());
+                                positions[todo[cursor]] = cursor;
+                                state.projected.set(state.projected.get() + 1);
+                                for child in graph.children(self.chosen(todo[cursor])) {
+                                    if !active[child.live] {
+                                        active[child.live] = true;
+                                        todo.push(child.live);
+                                    }
+                                }
+                                cursor += 1;
+                            }
+                            any_changed = true;
+                            first = false;
+                            site_idx += lane + 1;
+                            if site_idx < sites.len() {
+                                proj.frontier.rebuild(self, &todo);
+                                proj.reconfigure(self, &sites[site_idx..]);
+                            }
+                            continue 'batches;
                         }
                     }
+                    site_idx = batch_end;
                 }
-                if changed {
-                    first = false;
-                    history = projection.frontier.history;
+                if any_changed {
                     continue;
                 }
             }
@@ -532,7 +601,12 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             active[root] = true;
             todo.push(root);
             prefix.clear();
-            history = None;
+            if let Some(proj) = &mut projection {
+                proj.clear_scopes();
+                if let Some(history) = &mut proj.frontier.history {
+                    history.clear();
+                }
+            }
             cursor = 0;
             first = false;
         }

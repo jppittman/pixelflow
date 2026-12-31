@@ -1112,6 +1112,182 @@ fn ordered_probe_changes_the_committed_expression_with_equal_op_counts() {
 }
 
 #[test]
+fn node_token_encodes_every_enode_variant_and_matches_ir_tokens() {
+    use crate::egraph::{Operands, ShiftDirection};
+    use pixelflow_ir::{
+        Binder, Bound, Fold, KernelStore, Lit, Monoid, ShiftCount,
+        arena::{Axis, BufferDecl, BufferIdentity, UniformDecl, UniformIdentity},
+    };
+
+    let c0 = EClassId::from_index(0);
+    let c1 = EClassId::from_index(1);
+    let binder = Binder::from_slot(0).expect("binder");
+    let fold = Fold::new(Monoid::SUM, binder);
+    let count = ShiftCount::from_literal(3.0).expect("shift count");
+    let uniform_decl = UniformDecl {
+        id: UniformIdentity::mint(),
+        default: Some(1.0),
+    };
+    let buffer_decl = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 4,
+        height: 4,
+    };
+    let kernel_ref = KernelStore::intern(&Kernel::x());
+    let kernel_key = kernel_ref.key();
+
+    let op_byte = |op: OpKind| u64::from(op.marshal().to_bytes()[0]);
+
+    // Exhaustive check of all ENode variants (including all 3 Lit arms and both shift directions).
+    let cases: &[(ENode, u64)] = &[
+        (
+            ENode::apply(OpKind::Add, &[c0, c1]),
+            0x100 + op_byte(OpKind::Add),
+        ),
+        (
+            ENode::Shift {
+                direction: ShiftDirection::Left,
+                count,
+                operand: c0,
+            },
+            0x100 + op_byte(OpKind::Shl),
+        ),
+        (
+            ENode::Shift {
+                direction: ShiftDirection::Right,
+                count,
+                operand: c0,
+            },
+            0x100 + op_byte(OpKind::Shr),
+        ),
+        (
+            ENode::Derivative {
+                axis: Axis::X,
+                operand: c0,
+            },
+            0x100 + op_byte(OpKind::Dwrt),
+        ),
+        (
+            ENode::reduce(fold, Bound::Lit(0), Bound::Lit(4), c0),
+            0x200 + op_byte(OpKind::Add),
+        ),
+        (ENode::Var(0), 0x300),
+        (ENode::Var(5), 0x305),
+        (ENode::Const(Lit::Real(1.5)), 1),
+        (ENode::Const(Lit::Int(7)), 2),
+        (ENode::Const(Lit::Mask(true)), 3),
+        (ENode::Uniform(uniform_decl), 4),
+        (ENode::Buffer(buffer_decl), 5),
+        (ENode::Ref { key: kernel_key }, 6),
+        (ENode::Param(2), 8),
+        (
+            ENode::Partition {
+                width: 8,
+                demand: 4,
+                radix: 2,
+                inner: None,
+            },
+            9,
+        ),
+        (ENode::Extent(0), 10),
+        (
+            ENode::Collect {
+                axis: 0,
+                block: 4,
+                children: [c0, c1],
+            },
+            11,
+        ),
+        (
+            ENode::At {
+                offset: 1,
+                body: c0,
+            },
+            12,
+        ),
+        (ENode::Pair([c0, c1]), 13),
+        (
+            ENode::Lift {
+                op: OpKind::Mul,
+                children: Operands::new(OpKind::Mul, &[c0, c1]),
+            },
+            0x400 + op_byte(OpKind::Mul),
+        ),
+    ];
+    for (node, expected) in cases {
+        assert_eq!(focus::node_token(node), *expected, "{node:?}");
+    }
+
+    // Parity between focus::node_token and focus::token on all shared ExprData variants.
+    let mut arena = ExprArena::new();
+    let ax = arena.push_var(0);
+    let ay = arena.push_var(1);
+    let a_add = arena.push_binary(OpKind::Add, ax, ay);
+    let a_three = arena.push_lit(Lit::Real(3.0));
+    let a_shl = arena.push_binary(OpKind::Shl, ax, a_three);
+    let a_shr = arena.push_binary(OpKind::Shr, ax, a_three);
+    let a_axis = arena.push_lit(Lit::Real(0.0));
+    let a_dwrt = arena.push_binary(OpKind::Dwrt, ax, a_axis);
+    let a_reduce = arena.push_reduce(fold, Bound::Lit(0), Bound::Lit(4), ax);
+    let a_var = arena.push_var(5);
+    let a_real = arena.push_lit(Lit::Real(1.5));
+    let a_int = arena.push_lit(Lit::Int(7));
+    let a_mask = arena.push_lit(Lit::Mask(true));
+    let u_id = arena.declare_uniform(uniform_decl);
+    let a_uniform = arena.push_uniform(u_id);
+    let b_id = arena.declare_buffer(buffer_decl);
+    let a_buffer = arena.push_buffer(b_id);
+    let a_ref = arena.push_ref(kernel_ref);
+    let a_param = arena.push_param(2);
+
+    let shared_pairs: &[(ENode, pixelflow_ir::ExprId)] = &[
+        (ENode::apply(OpKind::Add, &[c0, c1]), a_add),
+        (
+            ENode::Shift {
+                direction: ShiftDirection::Left,
+                count,
+                operand: c0,
+            },
+            a_shl,
+        ),
+        (
+            ENode::Shift {
+                direction: ShiftDirection::Right,
+                count,
+                operand: c0,
+            },
+            a_shr,
+        ),
+        (
+            ENode::Derivative {
+                axis: Axis::X,
+                operand: c0,
+            },
+            a_dwrt,
+        ),
+        (
+            ENode::reduce(fold, Bound::Lit(0), Bound::Lit(4), c0),
+            a_reduce,
+        ),
+        (ENode::Var(5), a_var),
+        (ENode::Const(Lit::Real(1.5)), a_real),
+        (ENode::Const(Lit::Int(7)), a_int),
+        (ENode::Const(Lit::Mask(true)), a_mask),
+        (ENode::Uniform(uniform_decl), a_uniform),
+        (ENode::Buffer(buffer_decl), a_buffer),
+        (ENode::Ref { key: kernel_key }, a_ref),
+        (ENode::Param(2), a_param),
+    ];
+    for (node, expr_id) in shared_pairs {
+        assert_eq!(
+            Some(focus::node_token(node)),
+            focus::token(arena.term(*expr_id), &[]),
+            "parity mismatch for {node:?}"
+        );
+    }
+}
+
+#[test]
 #[should_panic(expected = "cannot alter fixed budget row")]
 fn direct_attention_may_observe_but_never_change_the_application_budget() {
     let model =

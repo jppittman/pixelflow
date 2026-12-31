@@ -6,7 +6,8 @@ callbacks and WASI workers sharing one memory.
 ## Owns
 - [WebOps, WebWaker and WebWorkers](mod.rs) connect the main driver to
   callback dispatch and worker creation. [Session](session.rs) exports the
-  Rust side of dispatch, refresh, Tab interest and audio initialization.
+  Rust side of dispatch, refresh, Tab interest and the
+  audio sinks waiting for a context.
   [Launch](../../engine_troupe/launch/browser.rs) starts the run queue’s workers.
 - [openRuntime](runtime.js) owns page resources, canvas presentation and
   animation callbacks. [Shared memory](shared.js), [thread startup](thread.js),
@@ -16,7 +17,7 @@ callbacks and WASI workers sharing one memory.
 - [PlatformMemory](mod.rs) carries CPU pixels and a WebGPU surface, and knows which
   holds the picture. The driver uses one frame and returns it after
   presentation. [The audio worklet](worklet.js) pulls an independent
-  [prepared mixer](../../audio/backend/intent.md) at the context’s rate.
+  [prepared scene](../../audio/backend/intent.md) at the context’s rate.
 
 ## Never
 - Never wait for a worker handshake on the browser principal. Prepare
@@ -27,9 +28,11 @@ callbacks and WASI workers sharing one memory.
   arithmetic lowering and program semantics. Keep browser APIs in the host.
 
 ## Contract
-[RenderTarget](mod.rs) calls a bound `WebGpu` program on the surface. That
-waits for the principal, so the [renderer](../../../../pixelflow-graphics/src/render/renderer/intent.md)
-does it on a thread of its own. Other scenes are drawn on the run queue.
+[RenderTarget](mod.rs) draws a `WebGpu` program on the surface, and gives a linked
+`Scene::Packed` a chance to [present directly](../../../../pixelflow-graphics/src/render/contract/archive/surface/intent.md).
+Both wait for the principal, so the [renderer](../../../../pixelflow-graphics/src/render/renderer/intent.md)
+does them on a thread of its own. If the page has no device, that thread draws the first linked
+frame with its SIMD program. Later ones, like all other scenes, are drawn on the run queue.
 When the main driver finishes, [the host](shared.js) reports the exit and stops the
 remaining workers without waiting, since the run queue’s never return.
 [Display](../../display/intent.md) owns request credit and
@@ -47,8 +50,8 @@ exercise distinct host boundaries. [Build packaging](build.sh) targets threaded 
 ## Behind
 As of 2026-12-22 surface geometry is fixed at launch. `createWebGpuBridge`
 in [the host](runtime.js) decodes commands from [the compiler](../../../../pixelflow-codegen/src/webgpu/mod.rs).
-Keep both ends of that ABI synchronized. The `PresentAudio` display message
-currently returns without submitting a block. Browser audio uses the worklet.
+Keep both ends of that ABI synchronized. An audio
+sink reports no `SinkCreated`, because its context has no rate before a gesture.
 
 ## Decided in
 [Browser guide](README.md) ·

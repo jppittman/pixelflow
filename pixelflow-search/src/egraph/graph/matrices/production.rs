@@ -44,6 +44,12 @@ impl Compiled {
                         | "factor-fold"
                         | "known-bound"
                         | "unique-fiber"
+                        | "prune-proven-compare"
+                        | "prune-constant-if"
+                        | "factor-decomposition"
+                        // A guard on a constant's value (`c >= 0`), which a
+                        // declaration cannot state.
+                        | "abs-bound-fusion"
                 ),
                 "missing paired declaration for {}",
                 declaration.instance_name()
@@ -124,16 +130,22 @@ impl Rewrite for Dispatch {
 struct Programs {
     math_count: usize,
     rules: Vec<Arc<Compiled>>,
+    /// The fusions only the runtime tier offers.
+    runtime_fusions: Vec<Arc<Compiled>>,
 }
 
 static PROGRAMS: LazyLock<Programs> = LazyLock::new(|| {
+    let compile = |rules: Vec<Box<dyn Rewrite>>| {
+        rules
+            .into_iter()
+            .map(|r| Arc::new(Compiled::new(r)))
+            .collect()
+    };
     let (math_count, rules) = crate::math::declarations();
     Programs {
         math_count,
-        rules: rules
-            .into_iter()
-            .map(|r| Arc::new(Compiled::new(r)))
-            .collect(),
+        rules: compile(rules),
+        runtime_fusions: compile(crate::math::fusion::absolute_fusion_rules()),
     }
 });
 
@@ -144,6 +156,10 @@ impl RuleSet {
 
     pub(crate) fn compiled_rules() -> Vec<Box<dyn Rewrite>> {
         Self::dispatch(&PROGRAMS.rules)
+    }
+
+    pub(crate) fn compiled_runtime_fusions() -> Vec<Box<dyn Rewrite>> {
+        Self::dispatch(&PROGRAMS.runtime_fusions)
     }
 
     fn dispatch(rules: &[Arc<Compiled>]) -> Vec<Box<dyn Rewrite>> {
@@ -161,6 +177,7 @@ impl RuleSet {
     #[cfg(test)]
     pub(crate) fn reference_runtime() -> Self {
         let (_, mut rules) = crate::math::declarations();
+        rules.extend(crate::math::fusion::absolute_fusion_rules());
         rules.extend(crate::egraph::fold_rules::fold_rules());
         Self::new(rules)
     }
@@ -174,7 +191,8 @@ impl RuleSet {
         let folds = crate::egraph::fold_rules::fold_rules()
             .into_iter()
             .map(|r| Arc::new(Compiled::new(r)));
-        for compiled in PROGRAMS.rules.iter().cloned().chain(folds) {
+        let programs = PROGRAMS.rules.iter().chain(&PROGRAMS.runtime_fusions);
+        for compiled in programs.cloned().chain(folds) {
             let c = Arc::new(Counters::default());
             let rule = crate::egraph::native::rules::rule_label(compiled.declaration.as_ref());
             rows.push((rule, compiled.program.is_some(), Arc::clone(&c)));

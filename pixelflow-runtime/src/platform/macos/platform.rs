@@ -2,6 +2,7 @@ use crate::api::private::WindowId;
 use crate::display::messages::{DisplayControl, DisplayData, DisplayEvent, DisplayMgmt, Surface};
 use crate::display::ops::{DriverOut, PlatformOps};
 use crate::error::RuntimeError;
+use crate::geometry::LogicalSize;
 use crate::input::Selection;
 use crate::platform::macos::cocoa::{self, NSApplication, NSPasteboard, event_type};
 use crate::platform::macos::events;
@@ -94,22 +95,17 @@ impl PlatformOps for MetalOps {
             .unwrap_or_else(|| panic!("allocate for window {:?}, which is not open", surface.id))
             .color_space();
         let (memory, pitch) =
-            PlatformMemory::new(surface.frame_width, surface.frame_height, color_space);
-        PlatformFrame::from_memory(memory, surface.frame_width, surface.frame_height, pitch)
+            PlatformMemory::new(surface.physical.width, surface.physical.height, color_space);
+        PlatformFrame::from_memory(
+            memory,
+            surface.physical.width,
+            surface.physical.height,
+            pitch,
+        )
     }
 
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-        let window = match msg {
-            DisplayData::Present { window } => window,
-            DisplayData::PresentAudio { sink } => {
-                if let Some(audio) = self.sinks.get_mut(&sink.id) {
-                    audio.submit(sink);
-                } else {
-                    log::warn!("MetalOps: PresentAudio for unknown sink {:?}", sink.id);
-                }
-                return Ok(());
-            }
-        };
+        let DisplayData::Present { window } = msg;
         log::trace!("MetalOps: Presenting frame for window {:?}", window.id);
         let Some(win) = self.windows.get_mut(&window.id) else {
             // The window is gone; the frame was never shown, so it is free at once.
@@ -136,9 +132,9 @@ impl PlatformOps for MetalOps {
                     win.set_title(&title);
                 }
             }
-            DisplayControl::SetSize { id, width, height } => {
+            DisplayControl::SetSize { id, size } => {
                 if let Some(win) = self.windows.get_mut(&id) {
-                    win.set_size(width, height);
+                    win.set_size(size);
                 }
             }
             DisplayControl::SetCursor { id, cursor } => {
@@ -199,12 +195,11 @@ impl PlatformOps for MetalOps {
                             win.observe_refresh();
                         }
                         let ptr = win.window.0;
-                        let width = win.current_width;
-                        let height = win.current_height;
+                        let logical = LogicalSize::new(win.current_width, win.current_height);
                         let scale = win.scale_factor();
                         // Frame is device-pixel sized (the sample lattice);
-                        // width_px/height_px stay in points for layout/input.
-                        let (px_w, px_h) = win.pixel_size();
+                        // logical stays in points for layout/input.
+                        let physical = win.pixel_size();
 
                         // Generate window ID from pointer (like Linux does)
                         let id = WindowId(ptr as u64);
@@ -217,10 +212,8 @@ impl PlatformOps for MetalOps {
                         out.event(DisplayEvent::WindowCreated {
                             surface: Surface {
                                 id,
-                                width_px: width,
-                                height_px: height,
-                                frame_width: px_w,
-                                frame_height: px_h,
+                                logical,
+                                physical,
                                 scale,
                             },
                         });
@@ -236,19 +229,35 @@ impl PlatformOps for MetalOps {
                 if let Some(mut win) = self.windows.remove(&id) {
                     win.hide();
                     self.window_map.remove(&(win.window.0 as usize));
+                } else if self.sinks.remove(&id).is_none() {
+                    return Err(HandlerError::new(format!("macOS: {id:?} is not open")));
                 }
-                self.sinks.remove(&id);
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}
-            DisplayMgmt::CreateSink { surface } => {
-                let audio = super::audio::MacAudioSink::open_blocks(surface)
-                    .map_err(|e| HandlerError::new(format!("CoreAudio: CreateSink failed: {e}")))?;
-                let actual = audio.surface();
-                self.sinks.insert(actual.id, audio);
-                out.event(DisplayEvent::SinkCreated { surface: actual });
+            DisplayMgmt::RequestAudioDevices => {
+                // Every request is answered, so an application never waits.
+                let devices = super::audio::devices().unwrap_or_else(|e| {
+                    log::error!("CoreAudio could not list its devices: {e}");
+                    Vec::new()
+                });
+                out.event(DisplayEvent::AudioDevices { devices });
             }
-            DisplayMgmt::RequestSink => {}
+            DisplayMgmt::CreateSink { settings } => {
+                let id = settings.id;
+                if id == WindowId::PRIMARY || self.sinks.contains_key(&id) {
+                    return Err(HandlerError::new(format!(
+                        "CoreAudio: {id:?} is already open"
+                    )));
+                }
+                let audio = super::audio::MacAudioSink::open(settings)
+                    .map_err(|e| HandlerError::new(format!("CoreAudio: CreateSink failed: {e}")))?;
+                out.event(DisplayEvent::SinkCreated {
+                    id,
+                    format: audio.format(),
+                });
+                self.sinks.insert(id, audio);
+            }
         }
         Ok(())
     }
@@ -288,15 +297,13 @@ impl PlatformOps for MetalOps {
 
             // Poll for window resize
             for (id, mac_window) in self.windows.iter_mut() {
-                if let Some((width, height)) = mac_window.poll_resize() {
-                    let (px_w, px_h) = mac_window.pixel_size();
+                if let Some(logical) = mac_window.poll_resize() {
+                    let physical = mac_window.pixel_size();
                     out.event(DisplayEvent::Resized {
                         surface: Surface {
                             id: *id,
-                            width_px: width,
-                            height_px: height,
-                            frame_width: px_w,
-                            frame_height: px_h,
+                            logical,
+                            physical,
                             scale: mac_window.scale_factor(),
                         },
                     });
@@ -335,7 +342,7 @@ impl PlatformOps for MetalOps {
                             // We have the window ID.
                             // Get window height from self.windows if needed for coordinate flip.
                             let height = if let Some(w) = self.windows.get(wid) {
-                                w.size().1 as f64
+                                f64::from(w.size().height)
                             } else {
                                 0.0
                             };
@@ -386,15 +393,13 @@ impl PlatformOps for MetalOps {
                         .windows
                         .get(&id)
                         .expect("window_map entry without a matching window");
-                    let (px_w, px_h) = win.pixel_size();
+                    let physical = win.pixel_size();
                     processed_any = true;
                     out.event(DisplayEvent::Resized {
                         surface: Surface {
                             id,
-                            width_px: win.current_width,
-                            height_px: win.current_height,
-                            frame_width: px_w,
-                            frame_height: px_h,
+                            logical: LogicalSize::new(win.current_width, win.current_height),
+                            physical,
                             scale,
                         },
                     });

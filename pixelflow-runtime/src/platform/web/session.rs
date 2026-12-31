@@ -1,16 +1,19 @@
-//! Browser event-loop session driven by `EngineTroupe::play` / `play_with_audio`.
+//! Browser event-loop session driven by `EngineTroupe::play`, and the audio
+//! sinks that wait on it for a context.
 use super::{WebOps, WebWorkers};
 use crate::{
     EngineTroupe,
+    api::public::{SinkDescriptor, WindowId},
     audio::{AudioScene, AudioTarget, backend::worklet::Device},
     engine_troupe::Run,
 };
 use actor_scheduler::{
-    WakeHandler, WorkerSpawner,
+    HandlerError, WakeHandler, WorkerSpawner,
     spsc::{SpscReceiver, TryRecvError, spsc_channel},
 };
 use std::{
     cell::RefCell,
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -18,22 +21,79 @@ use std::{
     time::Duration,
 };
 
-enum Audio {
-    Inactive,
-    Configured(AudioScene),
-    Preparing(SpscReceiver<AudioTarget>),
+#[link(wasm_import_module = "kernel")]
+unsafe extern "C" {
+    /// Open a context for `sink` once the page may make sound. An empty device
+    /// name is the system default.
+    fn open_sink(sink: u64, device: *const u8, len: usize);
+    safe fn close_sink(sink: u64);
 }
 
-impl Audio {
-    fn publish(&mut self) {
-        let Self::Preparing(rx) = self else { return };
-        match rx.try_recv() {
-            Ok(target) => {
-                *self = Self::Inactive;
-                Device::publish(target);
+/// An audio sink on its way to a context.
+enum Opening {
+    /// The context sets the sample rate, so nothing is compiled before it.
+    Waiting(Arc<AudioScene>),
+    Preparing(SpscReceiver<AudioTarget>),
+    /// The context has the device.
+    Open,
+}
+
+/// The audio sinks of the page, which outlive no message that names them.
+#[derive(Default)]
+pub(super) struct Sinks(HashMap<WindowId, Opening>);
+
+thread_local! {
+    static SINKS: RefCell<Sinks> = RefCell::default();
+}
+
+impl Sinks {
+    pub(super) fn open(settings: SinkDescriptor) -> Result<(), HandlerError> {
+        let SinkDescriptor { id, device, scene } = settings;
+        SINKS.with_borrow_mut(|Sinks(sinks)| {
+            if id == WindowId::PRIMARY || sinks.contains_key(&id) {
+                return Err(HandlerError::new(format!("Web: {id:?} is already open")));
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => panic!("audio preparation worker disconnected"),
+            sinks.insert(id, Opening::Waiting(scene));
+            Ok(())
+        })?;
+        // The page lists no device without a name, so an empty one is free to
+        // mean the default.
+        let device = device.as_ref().map_or("", |device| &device.name);
+        // SAFETY: the page copies the name before returning.
+        unsafe { open_sink(id.0, device.as_ptr(), device.len()) };
+        Ok(())
+    }
+
+    pub(super) fn close(id: WindowId) -> Result<(), HandlerError> {
+        SINKS
+            .with_borrow_mut(|Sinks(sinks)| sinks.remove(&id))
+            .ok_or_else(|| HandlerError::new(format!("Web: {id:?} is not open")))?;
+        close_sink(id.0);
+        Ok(())
+    }
+
+    /// Hand every scene that has finished compiling to its context.
+    fn publish() {
+        let mut ready = Vec::new();
+        SINKS.with_borrow_mut(|Sinks(sinks)| {
+            for (&id, sink) in sinks {
+                let Opening::Preparing(rx) = sink else {
+                    continue;
+                };
+                match rx.try_recv() {
+                    Ok(target) => {
+                        *sink = Opening::Open;
+                        ready.push((id, target));
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        panic!("audio preparation worker disconnected")
+                    }
+                }
+            }
+        });
+        for (id, target) in ready {
+            Device::publish(id, target);
         }
     }
 }
@@ -41,7 +101,6 @@ impl Audio {
 struct Session {
     run: Run<WebOps>,
     playing: bool,
-    audio: Audio,
     tab_navigation: Arc<AtomicBool>,
 }
 
@@ -53,7 +112,7 @@ fn session<R>(f: impl FnOnce(&mut Session) -> R) -> R {
     SESSION.with_borrow_mut(|slot| f(slot.as_mut().expect("browser session not started")))
 }
 
-pub(crate) fn start_session(engine: EngineTroupe, audio: AudioScene) {
+pub(crate) fn start_session(engine: EngineTroupe) {
     let tab_navigation = Arc::clone(&engine.tab_navigation);
     let run = engine.raise(WebOps);
     SESSION.with_borrow_mut(|slot| {
@@ -62,11 +121,6 @@ pub(crate) fn start_session(engine: EngineTroupe, audio: AudioScene) {
                 run,
                 playing: true,
                 tab_navigation,
-                audio: if audio.has_sources() {
-                    Audio::Configured(audio)
-                } else {
-                    Audio::Inactive
-                },
             })
             .is_none(),
             "duplicate browser session"
@@ -86,7 +140,7 @@ extern "C" fn dispatch() -> bool {
             return false;
         }
         s.playing = super::dispatch(&mut s.run.inbox, &mut s.run.driver);
-        s.audio.publish();
+        Sinks::publish();
         if !s.playing {
             s.run.finish().expect("the engine quit on purpose");
         }
@@ -103,25 +157,22 @@ extern "C" fn refresh(period_ms: f64) {
     }
 }
 
+/// The context for `sink` exists and runs at `rate`.
 #[unsafe(no_mangle)]
-extern "C" fn has_audio() -> bool {
-    session(|s| matches!(s.audio, Audio::Configured(_)))
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn audio_open(rate: u32) {
+extern "C" fn audio_open(sink: u64, rate: u32) {
     let rate = rate.try_into().expect("zero sample rate");
     let (tx, rx) = spsc_channel(1);
-    let scene = session(|s| {
-        let Audio::Configured(scene) = std::mem::replace(&mut s.audio, Audio::Preparing(rx)) else {
-            panic!("audio is absent or already open");
+    let scene = SINKS.with_borrow_mut(|Sinks(sinks)| {
+        let sink = sinks.get_mut(&WindowId(sink)).expect("audio sink closed");
+        let Opening::Waiting(scene) = std::mem::replace(sink, Opening::Preparing(rx)) else {
+            panic!("audio sink already has a context");
         };
         scene
     });
     let waker = super::waker();
     WebWorkers.spawn(move || {
-        let target = scene.prepare(rate);
-        assert!(tx.try_send(target).is_ok(), "cannot deliver prepared audio");
+        // A sink closed meanwhile has dropped the receiver and wants nothing.
+        drop(tx.try_send(scene.prepare(rate)));
         waker.wake();
     });
 }

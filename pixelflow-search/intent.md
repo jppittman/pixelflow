@@ -2,10 +2,11 @@
 
 **Is.** The optimizer that explores equivalent kernel expressions and prices a selected computation for its evaluation domain.
 
-[Module map](../docs/MODULES.md) · [Crate API](src/lib.rs)
-· [IR](../pixelflow-ir/intent.md) · [Codegen](../pixelflow-codegen/intent.md)
+[Module map](../docs/MODULES.md) · [Crate API](src/lib.rs) · [IR](../pixelflow-ir/intent.md) · [Codegen](../pixelflow-codegen/intent.md)
 
 ## Owns
+
+- [Axis support](../docs/compiler/2026-12-28-axis-support.md) determines which reusable factors fit a frame table and what they cost.
 
 - [Certify scalar representations](src/representation.rs) against the declared
   output error before pricing. [Bit projections](src/representation/projection.rs)

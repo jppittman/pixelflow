@@ -2,6 +2,7 @@ use crate::api::private::EngineActorHandle;
 use crate::engine_core::{EngineCore, EngineOut};
 use crate::engine_node::{EngineInput, EngineMailbox, EngineWiring, Hosted, NoApp, Patient};
 use crate::error::RuntimeError;
+pub use crate::geometry::{LogicalPoint, LogicalSize, PhysicalSize};
 use crate::input::{KeySymbol, Modifiers, MouseButton, Selection};
 use actor_scheduler::mealy::{PortTarget, Transducer};
 use actor_scheduler::{ActorHandle, Message, TrySendError};
@@ -63,15 +64,13 @@ pub enum EngineEventControl {
     /// # Arguments
     ///
     /// - `id`: Window identifier for future references
-    /// - `width_px`: Logical width in points — what the app lays out and hit-tests in
-    /// - `height_px`: Logical height in points
-    /// - `frame_extent`: Actual [width, height] in device pixels for scene compilation
+    /// - `logical`: Logical layout size in density-independent points
+    /// - `physical`: Authoritative framebuffer extent in device pixels for scene compilation
     /// - `scale`: DPI scale factor
     WindowCreated {
         id: WindowId,
-        width_px: u32,
-        height_px: u32,
-        frame_extent: [u32; 2],
+        logical: LogicalSize,
+        physical: PhysicalSize,
         scale: f64,
     },
 
@@ -87,14 +86,12 @@ pub enum EngineEventControl {
     /// # Arguments
     ///
     /// - `id`: Window identifier
-    /// - `width_px`: Logical width in points — what the app lays out and hit-tests in
-    /// - `height_px`: Logical height in points
-    /// - `frame_extent`: Actual [width, height] in device pixels for scene compilation
+    /// - `logical`: Logical layout size in density-independent points
+    /// - `physical`: Authoritative framebuffer extent in device pixels for scene compilation
     Resized {
         id: WindowId,
-        width_px: u32,
-        height_px: u32,
-        frame_extent: [u32; 2],
+        logical: LogicalSize,
+        physical: PhysicalSize,
     },
 
     /// User requested to close the window.
@@ -161,9 +158,12 @@ pub enum EngineEventManagement {
     ///
     /// # Arguments
     ///
-    /// - `x`, `y`: Click position in logical pixels
+    /// - `position`: Click position in logical points
     /// - `button`: Platform-independent identity of the button pressed
-    MouseClick { x: u32, y: u32, button: MouseButton },
+    MouseClick {
+        position: LogicalPoint,
+        button: MouseButton,
+    },
 
     /// Mouse button released.
     ///
@@ -175,9 +175,12 @@ pub enum EngineEventManagement {
     ///
     /// # Arguments
     ///
-    /// - `x`, `y`: Release position in logical pixels
+    /// - `position`: Release position in logical points
     /// - `button`: Platform-independent identity of the button released
-    MouseRelease { x: u32, y: u32, button: MouseButton },
+    MouseRelease {
+        position: LogicalPoint,
+        button: MouseButton,
+    },
 
     /// Mouse moved.
     ///
@@ -190,9 +193,12 @@ pub enum EngineEventManagement {
     ///
     /// # Arguments
     ///
-    /// - `x`, `y`: New position in logical pixels
+    /// - `position`: New position in logical points
     /// - `mods`: Current modifier key state
-    MouseMove { x: u32, y: u32, mods: Modifiers },
+    MouseMove {
+        position: LogicalPoint,
+        mods: Modifiers,
+    },
 
     /// Mouse wheel or trackpad scrolled.
     ///
@@ -205,12 +211,11 @@ pub enum EngineEventManagement {
     ///
     /// # Arguments
     ///
-    /// - `x`, `y`: Cursor position at time of scroll (logical pixels)
+    /// - `position`: Cursor position at time of scroll (logical points)
     /// - `dx`, `dy`: Scroll delta (touchpad may report fine-grained values)
     /// - `mods`: Modifier key state (Shift, Ctrl for alternate scroll behavior)
     MouseScroll {
-        x: u32,
-        y: u32,
+        position: LogicalPoint,
         dx: f32,
         dy: f32,
         mods: Modifiers,
@@ -245,6 +250,19 @@ pub enum EngineEventManagement {
     ///
     /// **Application**: Decides what the text is for — typically a paste.
     Paste { selection: Selection, text: String },
+
+    /// The devices a sink may be opened on now, answering
+    /// `AppManagement::RequestAudioDevices`.
+    ///
+    /// # Contract
+    ///
+    /// **Engine**: Sends exactly one per request. The list is empty where the
+    /// platform cannot offer a choice. The system default is not in it.
+    ///
+    /// **Application**: Shows each label and puts the chosen device in a
+    /// [`SinkDescriptor`]. A device may be unplugged at any time, so ask again
+    /// rather than keep the list.
+    AudioDevices(Vec<AudioDevice>),
 }
 
 /// Data events from the Engine (frame synchronization).
@@ -407,6 +425,15 @@ pub enum AppManagement {
     /// **Receiver** (Engine): Relays the request to the driver. Driver will create the window,
     /// assign an ID, and respond with WindowCreated event containing the assigned ID.
     CreateWindow(WindowDescriptor),
+    /// Open an audio sink. The engine relays it to the driver as
+    /// [`DisplayMgmt::CreateSink`](crate::display::messages::DisplayMgmt::CreateSink).
+    CreateSink(SinkDescriptor),
+    /// Ask which devices a sink may be opened on. They arrive as
+    /// `EngineEventManagement::AudioDevices`.
+    RequestAudioDevices,
+    /// Close the audio sink with this id. Its scene carries on elsewhere.
+    /// Closing one that is not open is an error, which stops the engine.
+    DestroySink(WindowId),
     SetTitle(String),
     ResizeRequest(u32, u32),
     /// Put text in a selection, for other applications to paste.
@@ -468,6 +495,43 @@ impl Default for WindowDescriptor {
             color_space: ColorSpace::Srgb,
         }
     }
+}
+
+/// Speakers or headphones that the platform offered.
+///
+/// Get one from `EngineEventManagement::AudioDevices`. How the platform names
+/// it stays in the runtime.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct AudioDevice {
+    /// What this platform's own adapter opens the device by.
+    pub(crate) name: String,
+    pub(crate) label: String,
+}
+
+impl AudioDevice {
+    /// What to call it when asking someone to choose.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+impl std::fmt::Debug for AudioDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AudioDevice").field(&self.label).finish()
+    }
+}
+
+/// Descriptor for opening an audio sink: speakers or headphones.
+#[derive(Debug, Clone)]
+pub struct SinkDescriptor {
+    /// Names this sink in later messages. Windows and sinks share one set of
+    /// ids, and [`WindowId::PRIMARY`] is the window's.
+    pub id: WindowId,
+    /// One of the devices the runtime listed, or `None` for the system default.
+    pub device: Option<AudioDevice>,
+    /// What to play. Give the same scene to several sinks to play it on each.
+    pub scene: std::sync::Arc<crate::audio::AudioScene>,
 }
 
 /// Unregistered engine handle - can ONLY register an application.

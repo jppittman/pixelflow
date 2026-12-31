@@ -21,8 +21,11 @@
   [Differential tests](tests/induction.rs) check exact bits for both choices.
 - [AVX2](avx2.rs) and [AVX-512](avx512.rs) share [x86 encoding](x86_64.rs).
   [AArch64](aarch64.rs) supplies NEON. Its single-pass `Selection` lane representation defers pure constant
-  leaves and `UseKind::SingleLocal` `Abs`/`Sub` definitions to emit 4-scalar `ConstPack` indexed-element
-  `FMUL`/`FMLA`/`FMLS`, `#0.0` immediate compares, `FABD`, and `FACGT`/`FACGE` without a second pass. `IsaBackend::NATIVE` names the optional word
+  leaves to emit 4-scalar `ConstPack` indexed-element `FMUL`/`FMLA`/`FMLS` and `#0.0` immediate compares
+  without a second pass. Both change how an operand is encoded, never which op is emitted: selection
+  emits the op it is given. `FABD` is `OpKind::AbsDiff` and `FACGT`/`FACGE` are the magnitude comparisons
+  (`AbsGt`, `AbsGe`, and `AbsLt`, `AbsLe` with operands swapped), which the e-graph chooses by price; a
+  tier without those instructions emits each op's meaning. `IsaBackend::NATIVE` names the optional word
   operations a tier has instructions for: `Lookup` and `BitMatOr` (as two `vpshufb` on x86 and two `tbl` on NEON
   over the ors of its columns) on every tier, plus `Popcount` and `UAddSat` on NEON. `native_ops(target)` adds what `feature_ops` gives each of the target's
   optional features: `BitMatXor` for GFNI (`vgf2p8affineqb`) and `Popcount` for VPOPCNTDQ (`vpopcntd`, AVX-512 only). [Executable storage](executable.rs) owns native page lifetimes.
@@ -34,10 +37,10 @@
   An encoder borrows `In`, `Out` or `InOut`. A fixed field in an instruction word creates no extra operand.
 
 ## Contract
-- `machine` supplies the lane count and `native_ops` to the front. [Legalization](../../../pixelflow-ir/src/passes/words.rs)
+- The target supplies lane count and `native_ops` to the shared scheduler. [Legalization](../../../pixelflow-ir/src/passes/words.rs)
   writes an optional operation outside that set, or a lookup or `BitMatOr` whose table varies by lane, as word
   arithmetic. A fold's step is no node, so [selection](../selection.rs) expands a saturating one itself.
-  Every other word operation reaches the encoder as itself. `machine` then runs `Select<Native<B>> → LinearScan → Assemble`.
+  Every other word operation reaches the encoder as itself. `Link::machine` checks the schedule width and runs `Select<Native<B>> → LinearScan → Assemble`.
   `Function` carries typed operands. `Selected` and `Bound` distinguish the two instruction stages.
 - The low-level `compile` returns a `CompileResult` with traffic observations.
   `CompiledKernel::call` takes context, output address and pitch for the entire extent.

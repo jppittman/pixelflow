@@ -8,12 +8,28 @@ use crate::{
 };
 use alloc::{sync::Arc, vec, vec::Vec};
 
-fn storage([width, height]: [u32; 2]) -> Arc<Vec<f32>> {
-    assert!(width > 0 && height > 0, "empty table grid");
-    let count = (width as usize)
-        .checked_mul(height as usize)
-        .expect("table grid overflow");
-    Arc::new(vec![0.; count])
+// A schedule can be archived or handed to a device without ever sampling
+// these tables. Keep the validated size on the plan and allocate on demand.
+#[derive(Clone)]
+struct Storage {
+    len: usize,
+    words: Option<Arc<Vec<f32>>>,
+}
+
+impl Storage {
+    fn new([width, height]: [u32; 2]) -> Self {
+        assert!(width > 0 && height > 0, "empty table grid");
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .expect("table grid overflow");
+        core::alloc::Layout::array::<f32>(len).expect("table storage overflow");
+        Self { len, words: None }
+    }
+
+    fn buffer(&mut self) -> &mut Arc<Vec<f32>> {
+        self.words
+            .get_or_insert_with(|| Arc::new(vec![0.; self.len]))
+    }
 }
 
 // Profiling reads this switch once per process, outside the table loop.
@@ -96,7 +112,7 @@ struct Producer {
     args: Vec<(usize, Uniform)>,
     input: DiscreteParam,
     gates: Vec<domain::Gate>,
-    samples: Arc<Vec<f32>>,
+    samples: Storage,
     ready: bool,
 }
 
@@ -318,7 +334,7 @@ impl Decisions {
                     gates: reader.gates,
                     ready: false,
                     shared: None,
-                    samples: storage(grid),
+                    samples: Storage::new(grid),
                 }
             })
             .collect();
@@ -327,6 +343,11 @@ impl Decisions {
 }
 
 impl Tables {
+    #[cfg(test)]
+    pub(crate) fn producer_programs(&self) -> impl Iterator<Item = &Manifold> {
+        self.0.iter().map(|p| &p.code)
+    }
+
     /// All prepared producer entries in table order.
     pub fn resident_entries(
         &self,
@@ -362,7 +383,7 @@ impl Tables {
     /// Counts of entries and scalar elements across all producers.
     #[must_use]
     pub fn size(&self) -> (usize, usize) {
-        (self.0.len(), self.0.iter().map(|p| p.samples.len()).sum())
+        (self.0.len(), self.0.iter().map(|p| p.samples.len).sum())
     }
 
     /// Keep the last value of each ordinary table across bindings and
@@ -374,8 +395,23 @@ impl Tables {
             }
         }
     }
-    pub(crate) fn inputs(&self) -> Vec<DiscreteParam> {
-        self.0.iter().map(|p| p.input).collect()
+
+    /// Supply the residual's live arguments alongside its projected tables.
+    /// A variant may discard an argument used by another variant.
+    ///
+    /// # Panics
+    /// Fails if a producer rejects its arguments. The residual checks for
+    /// missing or duplicate snapshots when applying the returned bindings.
+    #[must_use]
+    pub fn bind_with_inputs(
+        &mut self,
+        values: &[f32],
+        residual: &Manifold,
+        inputs: &[DiscreteArgument],
+    ) -> Vec<DiscreteArgument> {
+        let mut bound = self.bind(values);
+        bound.extend(residual.project_inputs(inputs));
+        bound
     }
 
     /// Fill each demanded table once. Earlier frames keep their snapshots.
@@ -384,6 +420,16 @@ impl Tables {
     /// Fails if a producer rejects one of its declared frame arguments.
     #[must_use]
     pub fn bind(&mut self, values: &[f32]) -> Vec<DiscreteArgument> {
+        self.bind_at(values, PlaneRegion::ordinal)
+    }
+
+    /// The first axis of a projected table always samples integer ordinals.
+    /// Only the second axis inherits the consumer's spatial sampling origin.
+    pub(crate) fn bind_at(
+        &mut self,
+        values: &[f32],
+        region: fn(usize, usize) -> PlaneRegion,
+    ) -> Vec<DiscreteArgument> {
         if self.0.is_empty() {
             return Vec::new();
         }
@@ -395,7 +441,7 @@ impl Tables {
         if trace {
             std::eprintln!("TABLE_BIND {}", self.0.len());
         }
-        let mut history = resident::History::before(self);
+        let mut history = resident::History::before(self, region);
         self.0
             .iter_mut()
             .enumerate()
@@ -408,7 +454,7 @@ impl Tables {
                         if trace {
                             std::eprintln!("UPDATE_HIT {:?}", p.input.declaration().id);
                         }
-                        return p.input.snapshot(p.samples.clone());
+                        return p.input.snapshot(p.samples.buffer().clone());
                     }
                     let share = p.shared.clone();
                     let mut guard = share.as_ref().map(|s| s.lock().expect("poisoned producer"));
@@ -433,7 +479,7 @@ impl Tables {
                     let refreshed = if let Some(u) = &mut p.update {
                         u.fill(
                             &p.code.with_uniforms(&p.block),
-                            &mut p.samples,
+                            p.samples.buffer(),
                             p.args.iter().map(|&(slot, _)| values[slot].to_bits()),
                         );
                         if trace {
@@ -462,11 +508,11 @@ impl Tables {
                         cached
                             .key
                             .extend(p.args.iter().map(|&(i, _)| values[i].to_bits()));
-                        cached.words = Some(p.samples.clone());
+                        cached.words = Some(p.samples.buffer().clone());
                     }
                     p.ready = true;
                 }
-                p.input.snapshot(p.samples.clone())
+                p.input.snapshot(p.samples.buffer().clone())
             })
             .collect()
     }
@@ -566,6 +612,30 @@ mod tests {
         assert_eq!(original, layout(3., 0.));
         assert_ne!(original, layout(2., 0.));
         assert_ne!(original, layout(3., 1.));
+    }
+
+    #[test]
+    fn defer_table_storage_until_binding_a_cloned_schedule() {
+        let slot = DiscreteParam::new([7, 3]);
+        let gain = Uniform::new(0.);
+        let active = gain.kernel().gt(&Kernel::constant(0.));
+        let field = active.select(slot.nearest(), 0.);
+        let choices = Decisions {
+            indices: vec![(slot.declaration(), Kernel::x().add(&gain.kernel()))],
+            ..Decisions::default()
+        };
+        let plan = Tables::compile_with_search(&field, &choices, &[gain]);
+        let mut raster = plan.clone();
+        assert_eq!(plan.size(), (1, 21));
+        assert!(raster.0[0].samples.words.is_none());
+        let gated = raster.bind(&[-1.]);
+        let first = raster.bind(&[1.]);
+        let next = raster.bind(&[2.]);
+        assert!(plan.0[0].samples.words.is_none());
+        assert_eq!(raster.size(), plan.size());
+        assert_eq!(gated[0].binding().1, &[0.; 21]);
+        assert_eq!(first[0].binding().1[20], 7.);
+        assert_eq!(next[0].binding().1[20], 8.);
     }
 
     #[test]
@@ -803,16 +873,76 @@ mod tests {
         }
     }
     #[test]
-    fn matrix_controls_the_index_cut_and_preserves_spatial_inputs() {
+    fn bind_both_pixel_index_factors_of_a_sum_on_the_original_frame_path() {
+        let arg = Uniform::new(0.);
+        let shape = [64, 32];
+        let field = Kernel::over_values(
+            pixelflow_ir::Monoid::SUM,
+            &Kernel::constant(3.),
+            &Kernel::constant(11.),
+            |i| {
+                let u = Kernel::x().add(i).add(&arg.kernel()).sin().sin().sin();
+                let v = Kernel::y().sub(i).sin().sin().sin();
+                u.mul(&v)
+            },
+        );
+        let direct = Manifold::compile_output(&field, shape, "reference");
+        let mut model = SearchModel::default();
+        for expected in [2, 1] {
+            let (residual, choices) = schedule(&field, shape, &[arg], &model);
+            let mut tables = Tables::compile_with_search(&residual, &choices, &[arg]);
+            assert_eq!(tables.size().0, expected);
+            if expected == 2 {
+                assert_eq!(tables.size().1, 8 * (64 + 32));
+            }
+            let code = Manifold::compile_pixel_bands(&residual, shape, 8);
+            for value in [0., 0.25] {
+                let inputs = tables.bind(&[value]);
+                let actual = code.with_inputs(&inputs);
+                let mut block = actual.block();
+                if actual.uniforms().contains(&arg.decl()) {
+                    block.set(arg, value).unwrap();
+                }
+                let actual = actual.with_uniforms(&block);
+                let mut block = direct.block();
+                block.set(arg, value).unwrap();
+                let reference = direct.with_uniforms(&block);
+                let mut expected = [0.; 64 * 32];
+                let mut observed = expected;
+                reference.collapse_rows(PlaneRegion::rows(64, 0, 32), &mut expected, 64);
+                for y in [24, 0, 16, 8] {
+                    actual.collapse_rows(
+                        PlaneRegion::rows(64, y, 8),
+                        &mut observed[64 * y..][..64 * 8],
+                        64,
+                    );
+                }
+                for (got, want) in observed.into_iter().zip(expected) {
+                    assert!((got - want).abs() < 1e-4, "{got} != {want}");
+                }
+            }
+            model.calls.materialize.read = 1_000_000;
+        }
+    }
+
+    #[test]
+    fn a_small_fold_lifts_even_when_table_reads_are_expensive() {
         let field = Kernel::min_over(5, |i| distance(i, &Kernel::y()));
-        assert_eq!(plan_for(&field, [32, 4], &[]).0.size(), (0, 0));
+        let (mut tables, _) = plan_for(&field, [32, 4], &[]);
+        assert_eq!(tables.size(), (1, 20));
+        let samples = tables.bind(&[]);
+        for (cell, &value) in samples[0].binding().1.iter().enumerate() {
+            let a = (cell % 5) as f32 + (cell / 5) as f32 + 0.5;
+            let b = a * a + a;
+            assert_eq!(value, b * b);
+        }
         let t = Uniform::new(0.);
         let moving = Kernel::min_over(8, |i| distance(i, &t.kernel()));
         let mut model = SearchModel::default();
         let selected = |m: &SearchModel| schedule(&moving, [64, 32], &[t], m).1.indices.len();
         assert_eq!(selected(&model), 1);
         model.calls.materialize.read = 1_000_000;
-        assert_eq!(selected(&model), 0);
+        assert_eq!(selected(&model), 1);
     }
 
     #[test]

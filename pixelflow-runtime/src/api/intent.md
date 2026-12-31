@@ -43,8 +43,7 @@ reject stale scenes even on same-size replacement.
 
 ## Behind
 As of 2026-12-22 `private` is public and the [terminal](../../../core-term/src/terminal_app.rs)
-uses its types. `DriverCommand` persists in [the legacy driver trait](../display/driver.rs).
-The `Skipped` comment suggests a blank presentation that the core never requests.
+uses its types. The `Skipped` comment suggests a blank presentation that the core never requests.
 
 ## Decided in
 [Engine mesh](../../../docs/runtime/pixelflow-runtime-engine-mesh-migration.md) ·

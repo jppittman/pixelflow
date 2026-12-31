@@ -66,6 +66,7 @@ mod metal {
             sampling: Option<impl Into<super::Sampling>>,
         ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
             let field = crate::render::packed::surface_kernel(color);
+            crate::render::contract::check_inputs(&field, &[])?;
             let schedule = crate::render::packed::Schedule::compile(
                 &field,
                 crate::render::packed::FrameRequest {
@@ -90,11 +91,11 @@ mod metal {
     impl<const N: usize> super::SceneProgram<N> for MetalScene<N> {
         /// Snapshot every changing input before submitting the scene.
         fn bind(&mut self, values: [f32; N]) -> Scene {
-            let (program, args) = self.schedule.select(self.params, values);
+            let (program, args) = self.schedule.select(&self.params, &values);
             Scene::Metal(MetalFrame {
                 extent: self.extent,
                 program: program.clone(),
-                args: args.collect(),
+                args: args.iter().collect(),
             })
         }
     }
@@ -148,6 +149,7 @@ mod webgpu {
             sampling: Option<impl Into<super::Sampling>>,
         ) -> Result<Self::Program<N>, Box<dyn std::error::Error>> {
             let field = crate::render::packed::packed_kernel(color, [0, 8, 16, 24]);
+            crate::render::contract::check_inputs(&field, &[])?;
             let schedule = crate::render::packed::Schedule::compile(
                 &field,
                 crate::render::packed::FrameRequest {
@@ -173,11 +175,11 @@ mod webgpu {
     impl<const N: usize> super::SceneProgram<N> for WebGpuScene<N> {
         /// Snapshot every changing input before submitting the scene.
         fn bind(&mut self, values: [f32; N]) -> Scene {
-            let (program, args) = self.schedule.select(self.params, values);
+            let (program, args) = self.schedule.select(&self.params, &values);
             Scene::WebGpu(WebGpuFrame {
                 extent: self.extent,
                 program: program.clone(),
-                args: args.collect(),
+                args: args.iter().collect(),
             })
         }
     }
@@ -326,6 +328,12 @@ impl core::fmt::Debug for Scene {
     }
 }
 
+/// A scene that worker threads can draw.
+enum OnCpu<'a> {
+    Packed(&'a PackedFrame),
+    CellGrid(&'a CellGridPackedFrame),
+}
+
 impl Scene {
     /// Render this scene into `frame` on the calling thread. Finished pixels land
     /// straight in the frame's memory, `frame.pitch()` apart row to row. The padding
@@ -340,18 +348,25 @@ impl Scene {
         }
     }
 
-    /// The bands of a frame of `P` that a CPU scene is drawn in.
-    pub(crate) fn bands<P: Pixel>(&self, plane: PitchedPlane) -> Bands {
-        let (shifts, bands) = match self {
+    fn on_cpu(&self) -> OnCpu<'_> {
+        match self {
             #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal guard
             Self::Metal(_) => panic!("Metal scenes require a Metal surface target"),
             #[cfg(target_arch = "wasm32")] // cfg-encapsulation: WebGPU guard
             Self::WebGpu(_) => panic!("WebGPU scenes require a WebGPU surface target"),
-            Self::Packed(packed) => (
+            Self::Packed(packed) => OnCpu::Packed(packed),
+            Self::CellGrid(grid) => OnCpu::CellGrid(grid),
+        }
+    }
+
+    /// The bands of a frame of `P` that a CPU scene is drawn in.
+    pub(crate) fn bands<P: Pixel>(&self, plane: PitchedPlane) -> Bands {
+        let (shifts, bands) = match self.on_cpu() {
+            OnCpu::Packed(packed) => (
                 packed.shifts(),
                 Raster::new(packed.manifold(), plane).bands(),
             ),
-            Self::CellGrid(grid) => (grid.shifts(), Bands::of_rows(plane, grid.band_rows())),
+            OnCpu::CellGrid(grid) => (grid.shifts(), Bands::of_rows(plane, grid.band_rows())),
         };
         // The kernel packed its word for the shifts it was compiled with, and a band moves
         // those bits. Stored as a format of another byte order, every pixel would swap R and B.
@@ -365,13 +380,9 @@ impl Scene {
 
     /// Draw one of [`bands`](Self::bands): the words from `start` on.
     pub(crate) fn draw(&self, plane: PitchedPlane, start: usize, out: &mut [u32]) {
-        match self {
-            #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: Metal guard
-            Self::Metal(_) => unreachable!("a Metal scene has no bands"),
-            #[cfg(target_arch = "wasm32")] // cfg-encapsulation: WebGPU guard
-            Self::WebGpu(_) => unreachable!("a WebGPU scene has no bands"),
-            Self::Packed(packed) => Raster::new(packed.manifold(), plane).pixels(start, out),
-            Self::CellGrid(grid) => {
+        match self.on_cpu() {
+            OnCpu::Packed(packed) => Raster::new(packed.manifold(), plane).pixels(start, out),
+            OnCpu::CellGrid(grid) => {
                 // SAFETY: restores the thread's mode when the band is done.
                 let _guard = unsafe { pixelflow_core::FastMathGuard::new() };
                 let PitchedPlane { width, pitch, .. } = plane;

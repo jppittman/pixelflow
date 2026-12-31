@@ -28,7 +28,7 @@
 use super::build::Builder;
 use super::x86_64;
 use super::x86_64::{
-    Alu, Imm8, Lanewise, Mem, NoDisp, Pred, RegField, Sign, Vex, VexPrefix, X86, emit,
+    Alu, Imm8, Lanewise, Mem, NoDisp, Pred, Sign, Vex, VexPrefix, WriteField, X86, emit,
 };
 use super::{
     Bound, Edges, EncodedInst, Integer, LaneOp, Pointer, Rebind, Selected, Stage, Store, Test,
@@ -154,8 +154,8 @@ impl X86 for Avx2 {
     const VECTOR_BYTES: u64 = 32;
 
     /// `vpcmpeqd dst, dst, dst`
-    fn ones(dst: impl RegField) -> EncodedInst {
-        Vex::m0f_66(0x76).rrr(dst, dst, dst)
+    fn ones(dst: impl WriteField) -> EncodedInst {
+        Vex::m0f_66(0x76).idiom(dst)
     }
 
     /// The constant, from the pool.
@@ -279,21 +279,19 @@ impl X86 for Avx2 {
             // A comparison is an ordinary all-ones/all-zeros vector directly
             // (no k-register step, unlike AVX-512).
             LaneOp::Binary(op, a, c) => {
-                let v = x86_64::arithmetic(b, op, a.value(), c.value());
+                let v = x86_64::arithmetic(b, op, a.value(), c.value())?;
                 if op.on_masks(a.mask(), c.mask()).is_some() {
                     Lane::Mask(v)
                 } else {
                     Lane::Vector(v)
                 }
             }
-            LaneOp::Compare(op, a, c) => Lane::Mask(emit(b, |dst| {
-                Inst::Extra(Extra::Cmp {
-                    pred: op.into(),
-                    dst,
-                    a: a.value(),
-                    b: c.value(),
-                })
-            })),
+            LaneOp::Compare(op, a, c) => {
+                let (pred, [a, c]) = x86_64::comparison(b, op, [a.value(), c.value()])?;
+                Lane::Mask(emit(b, |dst| {
+                    Inst::Extra(Extra::Cmp { pred, dst, a, b: c })
+                }))
+            }
             LaneOp::MulAdd(x, y, addend) => {
                 Lane::Vector(x86_64::mul_add(b, x.value(), y.value(), addend.value()))
             }
@@ -404,6 +402,7 @@ impl X86 for Avx2 {
             }
             LaneOp::Popcount(_) => crate::selection::not_native("a bit count"),
             LaneOp::SaturatingAdd(..) => crate::selection::not_native("a saturating add"),
+            LaneOp::Dot(..) => crate::selection::not_native("a byte dot product"),
             LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
                 crate::selection::not_native("a native transcendental")
             }
@@ -521,17 +520,21 @@ pub(super) const COST_VECTOR: pixelflow_ir::PlatformCostVector = x86_64::with_re
         .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
         .with_op(pixelflow_ir::OpKind::Popcount, 12)
         .with_op(pixelflow_ir::OpKind::UAddSat, 3)
+        // No instruction for a magnitude difference or comparison: each is
+        // `vsubps`/`vandps`/`vcmpps` as its meaning says.
+        .with_absolute_fusions_as_steps()
         .with_branch_cycles(16)
         .with_guard_edge_min_work(0),
 );
 
 #[cfg(test)]
 mod tests {
+    use super::x86_64::{ReadField, RegField};
     use super::*;
     use crate::emit::IsaBackend;
     use crate::isa::Isa;
+    use crate::pass::Pass;
     use crate::program::{BinaryOp, CompareOp};
-    use crate::schedule::schedule;
     use pixelflow_ir::{ExprArena, LatticeShape, OpKind};
 
     #[derive(Copy, Clone)]
@@ -542,6 +545,9 @@ mod tests {
             self.0
         }
     }
+
+    impl ReadField for Numbered {}
+    impl WriteField for Numbered {}
 
     /// `vblendvps ymm_dst, ymm_false, ymm_true, ymm_cond`
     /// (`VEX.256.66.0F3A.W0 4A /r /is4`) across low, high (`REX.R`/`REX.B`,
@@ -571,6 +577,52 @@ mod tests {
                 "vblendvps ymm{dst}, ymm{if_false}, ymm{if_true}, ymm{cond}"
             );
         }
+    }
+
+    /// x86 has no instruction for an absolute difference or a comparison of
+    /// magnitudes, so each op selects its meaning: `vsubps` then the
+    /// magnitude's `vandps`, and two `vandps` then the `vcmpps` predicate the
+    /// relation has on plain values (so `AbsGt` is unordered, as `Gt` is).
+    #[test]
+    fn the_absolute_fusions_select_their_meaning() {
+        use crate::emit::x86_64::Pred;
+        let (mut b, _) = Builder::<Avx2>::new();
+        <Avx2 as IsaBackend>::enter(&mut b);
+        let a = <Avx2 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(1.0))).expect("a");
+        let c = <Avx2 as X86>::lane(&mut b, LaneOp::Const(Lit::Real(-2.0))).expect("c");
+        let distance =
+            <Avx2 as X86>::lane(&mut b, LaneOp::Binary(BinaryOp::AbsDiff, a, c)).expect("abd");
+        assert!(matches!(distance, Lane::Vector(_)));
+        let relations = [
+            (CompareOp::AbsLt, Pred::Lt),
+            (CompareOp::AbsLe, Pred::Le),
+            (CompareOp::AbsGt, Pred::Nle),
+            (CompareOp::AbsGe, Pred::Ge),
+        ];
+        for (op, _) in relations {
+            let mask = <Avx2 as X86>::lane(&mut b, LaneOp::Compare(op, a, c)).expect("compare");
+            assert!(matches!(mask, Lane::Mask(_)), "{op:?} answers a mask");
+        }
+        <Avx2 as IsaBackend>::ret(&mut b);
+        let f = b.finish();
+        let insts = &f.blocks[0].insts;
+        let count = |alu| {
+            insts
+                .iter()
+                .filter(|p| matches!(p.inst, Op::Vector(Inst::Alu { op, .. }) if op == alu))
+                .count()
+        };
+        assert_eq!(count(Alu::Sub), 1, "one difference");
+        // One magnitude for the difference, two for each comparison.
+        assert_eq!(count(Alu::And), 1 + 2 * relations.len());
+        let predicates: Vec<Pred> = insts
+            .iter()
+            .filter_map(|p| match p.inst {
+                Op::Vector(Inst::Extra(Extra::Cmp { pred, .. })) => Some(pred),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(predicates, relations.map(|(_, pred)| pred));
     }
 
     fn count_blend_ops(b: Builder<Avx2>) -> (usize, usize, usize, usize) {
@@ -753,13 +805,17 @@ mod tests {
         let (x, y) = (a.push_var(0), a.push_var(1));
         let cond = a.push_binary(OpKind::Lt, x, y);
         let root = a.push_ternary(OpKind::If, cond, x, y);
-        let compiled = super::super::machine(
-            target,
-            |lanes, native| schedule(shape, lanes, native),
-            a.term(root),
+        let schedule = crate::schedule::schedule_for_batches(
+            shape,
+            8,
+            super::super::native_schedule(target),
             target.search_model(),
         )
-        .expect("avx2 compile");
+        .run(a.term(root))
+        .expect("schedule");
+        let compiled = super::super::Link::Entry(Default::default())
+            .machine(target, schedule, target.search_model())
+            .expect("avx2 compile");
         assert!(
             has_vblendvps(&compiled.code),
             "Compare+If on AVX2 should emit vblendvps"
@@ -774,13 +830,17 @@ mod tests {
         let (x, y) = (b.push_var(0), b.push_var(1));
         let word_cond = b.push_unary(OpKind::TruncToInt, x);
         let root = b.push_ternary(OpKind::If, word_cond, x, y);
-        let compiled = super::super::machine(
-            target,
-            |lanes, native| schedule(shape, lanes, native),
-            b.term(root),
+        let schedule = crate::schedule::schedule_for_batches(
+            shape,
+            8,
+            super::super::native_schedule(target),
             target.search_model(),
         )
-        .expect("avx2 compile");
+        .run(b.term(root))
+        .expect("schedule");
+        let compiled = super::super::Link::Entry(Default::default())
+            .machine(target, schedule, target.search_model())
+            .expect("avx2 compile");
         assert!(
             !has_vblendvps(&compiled.code),
             "non-mask word If on AVX2 must not emit vblendvps"

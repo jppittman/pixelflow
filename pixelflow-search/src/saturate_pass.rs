@@ -165,3 +165,109 @@ impl<B: Backend, C: CostFunction> Optimize for Saturate<B, C> {
         Rewritten::Changed(ordered, new_root)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egraph::CostModel;
+    use pixelflow_ir::OpKind;
+
+    struct DecliningBackend {
+        calls: usize,
+    }
+
+    impl Backend for DecliningBackend {
+        fn explore(
+            &mut self,
+            _term: Term<'_>,
+            _vocabulary: Vocabulary,
+        ) -> Result<Alternatives, Declined> {
+            self.calls += 1;
+            Err(Declined::Op(OpKind::Add))
+        }
+    }
+
+    #[test]
+    fn foreign_backend_is_never_bypassed_and_can_decline_reducible_input() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let diff = a.push_binary(OpKind::Sub, y, y);
+        let root = a.push_binary(OpKind::Add, x, diff);
+
+        let mut pass = Saturate::using(
+            DecliningBackend { calls: 0 },
+            Domain {
+                vocab: Vocabulary::Runtime,
+                shape: LatticeShape::new([16, 16]),
+            },
+            CostModel::latency_prior(),
+        );
+        let res = pass.optimize(&a, root);
+        assert!(matches!(res, Rewritten::Declined));
+        assert_eq!(pass.backend.calls, 1);
+    }
+
+    struct WeightedOps {
+        mul_add: u64,
+        mul: u64,
+        add: u64,
+    }
+
+    impl CostFunction for WeightedOps {
+        fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> u64 {
+            match node.0 {
+                crate::egraph::ENode::Op {
+                    op: OpKind::MulAdd, ..
+                } => self.mul_add,
+                crate::egraph::ENode::Op {
+                    op: OpKind::Mul, ..
+                } => self.mul,
+                crate::egraph::ENode::Op {
+                    op: OpKind::Add, ..
+                } => self.add,
+                _ => 1,
+            }
+        }
+    }
+
+    #[test]
+    fn with_cost_reverses_extraction_without_changing_explored_alternatives() {
+        // `X * Y + X` vs `MulAdd(X, Y, X)`: flipping MulAdd vs Mul+Add reverses the choice.
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let prod = a.push_binary(OpKind::Mul, x, y);
+        let root = a.push_binary(OpKind::Add, prod, x);
+
+        let shape = LatticeShape::POINT;
+        let mut pass = Saturate::runtime(shape);
+        let alts = pass.explore(a.term(root)).expect("explore");
+
+        let cheap_fma = WeightedOps {
+            mul_add: 1,
+            mul: 50,
+            add: 50,
+        };
+        let expensive_fma = WeightedOps {
+            mul_add: 500,
+            mul: 1,
+            add: 1,
+        };
+
+        let c1 = alts.extract(&cheap_fma, shape);
+        let c2 = alts.extract(&expensive_fma, shape);
+        assert!(
+            c1.arena
+                .at(c1.root)
+                .descendants()
+                .any(|n| n.kind() == OpKind::MulAdd)
+        );
+        assert!(
+            !c2.arena
+                .at(c2.root)
+                .descendants()
+                .any(|n| n.kind() == OpKind::MulAdd)
+        );
+    }
+}

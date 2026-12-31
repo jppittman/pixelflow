@@ -292,6 +292,7 @@ impl Sort {
             (O::BitMatXor | O::BitMatOr, [Word, Word, Word]) => Word,
             (O::If, [Mask, a, b]) if a == b => *a,
             (O::Lt | O::Le | O::Gt | O::Ge | O::Eq | O::Ne, [Real, Real]) => Mask,
+            (O::AbsLt | O::AbsLe | O::AbsGt | O::AbsGe, [Real, Real]) => Mask,
             (op, [Real, Real, Real])
                 if op
                     .meaning()
@@ -300,7 +301,15 @@ impl Sort {
                 Real
             }
             (
-                O::Add | O::Sub | O::Mul | O::Div | O::Min | O::Max | O::Pow | O::Atan2,
+                O::Add
+                | O::Sub
+                | O::Mul
+                | O::Div
+                | O::Min
+                | O::Max
+                | O::Pow
+                | O::Atan2
+                | O::AbsDiff,
                 [Real, Real],
             ) => Real,
             (
@@ -350,9 +359,11 @@ struct Fact {
 fn linear(op: O, inputs: &[Fact]) -> Option<Linear> {
     match (op, inputs) {
         (O::Add | O::Sub | O::Mul, [a, b]) => a.form?.binary(op, b.form?),
-        (op, args) if op.meaning().is_some() => op
-            .meaning()?
-            .eval(|i| args.get(i)?.form, |prim, l, r| l.binary(prim, r)),
+        (op, args) if op.meaning().is_some() => op.meaning()?.eval(
+            |i| args.get(i)?.form,
+            |_, _| None,
+            |prim, l, r| l.binary(prim, r),
+        ),
         (O::Neg, [a]) => a.form?.binary(O::Mul, Linear::literal(-1.)?),
         (O::TruncToInt | O::IntToFloat, [a]) => a.form?.integral(),
         (O::IAdd | O::ISub | O::IMul, [a, b]) => {

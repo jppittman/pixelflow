@@ -20,6 +20,9 @@
   DOM layout, canvas policy and frame cadence stay outside codegen.
 
 ## Contract
+- The [browser host](../../../pixelflow-runtime/src/platform/web/runtime.js) returns 0 from
+  `pf_wg_caps` only when the adapter is absent, 1 with the capability words on success
+  and 2 with a diagnostic on failure. Only absence permits a linked surface to choose SIMD.
 - `Program::compile` computes real values at lattice indices. `pixels` computes packed words at centers.
   `collapse` borrows the host result and `into_plane` detaches a real output.
   `rgba` renders to a `Surface`. Readback is opt-in via `Surface::with_readback`.
@@ -32,6 +35,11 @@
   (`16_384` floats) and fall back to `var<storage,read>` via `KIND_ARGS_STORAGE` beyond that ceiling.
   Captured buffers match declared sample counts. `set` uses uniform identity and
   [Bindings](../../../pixelflow-ir/src/bindings.rs) checks open arguments.
+- Linked surfaces resolve open table declarations to frame argument positions at export.
+  The fragment program reads immutable captures followed by the used frame tables in one
+  storage binding. A draw writes only changed snapshots into the latter region. The
+  [surface](../../../pixelflow-graphics/src/render/contract/archive/surface/browser.rs)
+  retains the last submitted snapshots so restoring an older frame restores its tables.
 - `Batch::push` borrows a staged program exclusively and orders inputs by declaration. A sample slice must
   match the declared length. An `Input::Output` must name an earlier dispatch with the declared extent.
   `Batch::collapse` reads back only the final plane. Failed link, render or submission returns a diagnostic.

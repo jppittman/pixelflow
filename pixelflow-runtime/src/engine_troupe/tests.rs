@@ -9,6 +9,7 @@ use crate::api::public::{
 };
 use crate::display::messages::{DisplayEvent, Surface};
 use crate::display::ops::DriverOut;
+use crate::geometry::LogicalSize;
 use crate::pixel::PlatformFrame;
 use crate::testing::black_scene;
 use crate::vsync_actor::Refresh;
@@ -38,16 +39,15 @@ impl PlatformOps for Screen {
     const FRAMES: usize = 2;
 
     fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-        crate::testing::frame(surface.frame_width, surface.frame_height)
+        crate::testing::frame(surface.physical.width, surface.physical.height)
     }
 
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-        if let DisplayData::Present { window } = msg {
-            if self.shown.fetch_add(1, Ordering::Relaxed) + 1 == self.close_after {
-                out.event(DisplayEvent::CloseRequested { id: window.id });
-            }
-            out.blitted(window);
+        let DisplayData::Present { window } = msg;
+        if self.shown.fetch_add(1, Ordering::Relaxed) + 1 == self.close_after {
+            out.event(DisplayEvent::CloseRequested { id: window.id });
         }
+        out.blitted(window);
         Ok(())
     }
 
@@ -58,14 +58,11 @@ impl PlatformOps for Screen {
     fn handle_management(&mut self, msg: DisplayMgmt, out: &mut DriverOut) -> HandlerResult {
         if let DisplayMgmt::Create { settings } = msg {
             out.event(DisplayEvent::WindowCreated {
-                surface: Surface {
-                    id: WindowId::PRIMARY,
-                    width_px: settings.width,
-                    height_px: settings.height,
-                    frame_width: settings.width,
-                    frame_height: settings.height,
-                    scale: 1.0,
-                },
+                surface: Surface::from_logical(
+                    WindowId::PRIMARY,
+                    LogicalSize::new(settings.width, settings.height),
+                    1.0,
+                ),
             });
             for event in self.input.drain(..) {
                 out.event(event);
@@ -286,8 +283,7 @@ fn a_coordinator_that_dies_ends_the_run() {
     let loan = || {
         let meta = WindowMeta {
             id: WindowId::PRIMARY,
-            width_px: SIDE,
-            height_px: SIDE,
+            logical: LogicalSize::new(SIDE, SIDE),
             scale: 1.0,
             generation: Generation::NONE,
         };
@@ -417,8 +413,7 @@ fn the_run_lasts_until_the_renderer_has_finished_its_frame_and_left() {
     );
     let meta = WindowMeta {
         id: WindowId(1),
-        width_px: LARGE,
-        height_px: LARGE,
+        logical: LogicalSize::new(LARGE, LARGE),
         scale: 1.0,
         generation: Generation::NONE,
     };
@@ -436,7 +431,7 @@ fn the_run_lasts_until_the_renderer_has_finished_its_frame_and_left() {
         Err(RecvTimeoutError::Disconnected)
     );
     let response = drawn.try_recv().expect("the frame came home first");
-    assert_eq!(response.meta.width_px, LARGE);
+    assert_eq!(response.meta.logical.width, LARGE);
     assert!(response.render_time.is_some());
     assert!(matches!(drawn.try_recv(), Err(TryRecvError::Disconnected)));
 }

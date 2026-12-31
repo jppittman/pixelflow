@@ -9,7 +9,7 @@
 //! and return types unchanged — telemetry is never threaded through what
 //! either function hands back. Each production call site calls
 //! [`record`] itself, immediately after its own
-//! [`crate::egraph::saturate_with_full_budget`] + extract, only when this
+//! [`crate::egraph::Optimizer::run`] + extract, only when this
 //! feature is compiled in. With the feature off,
 //! this module does not exist (see the `#[cfg]` on its declaration in
 //! `lib.rs`) and there is nothing left in the binary to call.
@@ -17,14 +17,14 @@
 //! # Sink
 //!
 //! One JSON object per line, appended to the path named by the
-//! `PIXELFLOW_SATURATION_TELEMETRY` environment variable if set, otherwise
-//! written to stderr. Opening or writing the sink is a hard failure
+//! `PIXELFLOW_SATURATION_TELEMETRY` environment variable. Set it to `-` for stderr.
+//! Without a sink, no records are computed or emitted. Opening or writing the sink is a hard failure
 //! (`panic!`) — a telemetry record that silently fails to land is
 //! indistinguishable from "nothing happened", which is exactly the failure
 //! mode this instrument exists to catch (see this workspace's no-silent-
 //! failures rule).
 //!
-//! The macro tier's stderr fallback is a special case: it runs inside
+//! The macro tier's stderr output is a special case: it runs inside
 //! rustc's own process at macro-expansion time, so that stderr IS rustc's
 //! diagnostic stream, and a bare JSON object dropped onto it is valid
 //! enough to be mistaken for a real compiler message under `cargo ...
@@ -38,7 +38,7 @@
 //! # Usage
 //!
 //! ```text
-//! cargo run -p core-term --features saturation-telemetry
+//! PIXELFLOW_SATURATION_TELEMETRY=- cargo run -p core-term --features saturation-telemetry
 //! PIXELFLOW_SATURATION_TELEMETRY=/tmp/sat.jsonl cargo run -p core-term --features saturation-telemetry
 //! ```
 
@@ -61,7 +61,7 @@ impl Tier {
 }
 
 /// Everything one production optimizer invocation — one
-/// [`crate::egraph::saturate_with_full_budget`] call plus the extraction that
+/// [`crate::egraph::Optimizer::run`] call plus the extraction that
 /// followed it — knows about itself, for [`record`] to serialize.
 pub struct SaturationInvocation<'a> {
     /// Which tier invoked saturation.
@@ -120,6 +120,9 @@ pub fn record(inv: SaturationInvocation<'_>) {
 /// Count distinct definition roots in the same search, excluding the caller.
 /// Each search still contributes exactly one set of timing and budget fields.
 pub(crate) fn record_with_definitions(inv: SaturationInvocation<'_>, definition_roots: usize) {
+    let Some(sink) = std::env::var_os("PIXELFLOW_SATURATION_TELEMETRY") else {
+        return;
+    };
     let cost = latency_prior_cost(inv.extracted_arena, inv.extracted_root);
     let line = format!(
         "{{\"tier\":\"{tier}\",\"inserted_classes\":{inserted_classes},\
@@ -148,7 +151,7 @@ pub(crate) fn record_with_definitions(inv: SaturationInvocation<'_>, definition_
         wall_clock_us = inv.wall_clock.as_micros(),
         kernel_label = json_opt_str(inv.kernel_label),
     );
-    write_line(inv.tier, &line);
+    write_line(&sink, inv.tier, &line);
 }
 
 /// Emit one JSONL record for a term the e-graph **declined**, saying why.
@@ -162,12 +165,15 @@ pub(crate) fn record_with_definitions(inv: SaturationInvocation<'_>, definition_
 /// no budget, no stop and no extraction — and the `declined` field is what
 /// tells the two apart.
 pub(crate) fn record_decline(tier: Tier, declined: Declined) {
+    let Some(sink) = std::env::var_os("PIXELFLOW_SATURATION_TELEMETRY") else {
+        return;
+    };
     let line = format!(
         "{{\"tier\":\"{tier}\",\"declined\":\"{reason}\"}}",
         tier = tier.as_json_str(),
         reason = escape_json(&format!("{declined:?}")),
     );
-    write_line(tier, &line);
+    write_line(&sink, tier, &line);
 }
 
 fn stop_str(stop: SaturationStop) -> &'static str {
@@ -175,7 +181,6 @@ fn stop_str(stop: SaturationStop) -> &'static str {
         SaturationStop::Quiesced => "quiesced",
         SaturationStop::MintedCap => "class_cap",
         SaturationStop::IterationCeiling => "iteration_ceiling",
-        SaturationStop::Timeout => "timeout",
         SaturationStop::ApplicationBudget => "application_budget",
     }
 }
@@ -285,11 +290,7 @@ fn latency_prior_cost(arena: &ExprArena, root: ExprId) -> usize {
     total
 }
 
-/// Append one line to the sink named by `PIXELFLOW_SATURATION_TELEMETRY`, or
-/// stderr when unset — plain, for the runtime tier; prefixed with plain
-/// text for the macro tier so cargo can't mistake it for a diagnostic (see
-/// the `match tier` below). Open/write failures panic.
-///
+/// Append to the requested file or write to stderr for `-`.
 /// Emits the newline-terminated record with a single `write_all` rather than
 /// `writeln!`, which is free to issue the line and the trailing newline as
 /// two separate `write(2)` calls. Append mode (`O_APPEND`) only makes each
@@ -298,33 +299,77 @@ fn latency_prior_cost(arena: &ExprArena, root: ExprId) -> usize {
 /// their line and newline writes, corrupting the JSONL corpus with
 /// concatenated objects or stray blank lines even though every process
 /// respected append mode.
-fn write_line(tier: Tier, line: &str) {
+fn write_line(path: &std::ffi::OsStr, tier: Tier, line: &str) {
     let mut record = String::with_capacity(line.len() + 1);
     record.push_str(line);
     record.push('\n');
 
-    match std::env::var_os("PIXELFLOW_SATURATION_TELEMETRY") {
-        Some(path) => {
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .unwrap_or_else(|e| {
-                    panic!("saturation-telemetry: failed to open {path:?} for append: {e}")
-                });
-            file.write_all(record.as_bytes()).unwrap_or_else(|e| {
-                panic!("saturation-telemetry: failed to write to {path:?}: {e}")
+    if path != "-" {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap_or_else(|e| {
+                panic!("saturation-telemetry: failed to open {path:?} for append: {e}")
             });
+        file.write_all(record.as_bytes())
+            .unwrap_or_else(|e| panic!("saturation-telemetry: failed to write to {path:?}: {e}"));
+    } else {
+        let stderr = std::io::stderr();
+        let mut lock = stderr.lock();
+        // The prefix, and why it is not decoration, is on
+        // `Tier::stderr_prefix`. Empty for the runtime tier, so this one
+        // write serves both.
+        let write_result = write!(lock, "{}{record}", tier.stderr_prefix());
+        write_result
+            .unwrap_or_else(|e| panic!("saturation-telemetry: failed to write stderr: {e}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_an_explicit_sink_for_macro_records() {
+        const CHILD: &str = "PF_TEST_TELEMETRY_CHILD";
+        const SINK: &str = "PIXELFLOW_SATURATION_TELEMETRY";
+        if std::env::var_os(CHILD).is_some() {
+            record_decline(Tier::Macro, Declined::Op(pixelflow_ir::OpKind::Dwrt));
+            return;
         }
-        None => {
-            let stderr = std::io::stderr();
-            let mut lock = stderr.lock();
-            // The prefix, and why it is not decoration, is on
-            // `Tier::stderr_prefix`. Empty for the runtime tier, so this one
-            // write serves both.
-            let write_result = write!(lock, "{}{record}", tier.stderr_prefix());
-            write_result
-                .unwrap_or_else(|e| panic!("saturation-telemetry: failed to write stderr: {e}"));
-        }
+        // Give each case a fresh environment without mutating other tests.
+        let run = |sink: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "telemetry::tests::require_an_explicit_sink_for_macro_records",
+            ])
+            .env(CHILD, "1")
+            .env_remove(SINK);
+            if let Some(value) = sink {
+                cmd.env(SINK, value);
+            }
+            cmd.output().expect("run telemetry probe")
+        };
+        let quiet = run(None);
+        assert!(
+            quiet.status.success() && quiet.stderr.is_empty(),
+            "{quiet:?}"
+        );
+        let verbose = run(Some("-"));
+        assert!(verbose.status.success(), "{verbose:?}");
+        assert!(
+            verbose
+                .stderr
+                .starts_with(Tier::Macro.stderr_prefix().as_bytes())
+        );
+        let invalid = run(Some(""));
+        assert!(!invalid.status.success());
+        assert!(
+            String::from_utf8(invalid.stdout)
+                .unwrap()
+                .contains("failed to open")
+        );
     }
 }

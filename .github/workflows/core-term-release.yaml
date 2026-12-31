@@ -54,6 +54,8 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(uname -m)" = arm64
           app=CoreTerm.app/Contents
+          mkdir -p "$app/MacOS" "$app/Resources"
+          install -m644 core-term/Info.plist "$app/Info.plist"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/unsigned-target"
           cargo rustc --locked --release -p core-term --bin core-term -- -C link-arg=-Wl,-no_adhoc_codesign
           install -m755 "$CARGO_TARGET_DIR/release/core-term" "$app/MacOS/CoreTerm"
@@ -92,7 +94,7 @@ jobs:
           sparse-checkout: |
             /.gitattributes
             /.github/
-            /core-term/build.rs
+            /core-term/Info.plist
             /assets/icons/icon.icns
             /pixelflow-graphics/assets/NotoSansMono-Regular.ttf
           sparse-checkout-cone-mode: false

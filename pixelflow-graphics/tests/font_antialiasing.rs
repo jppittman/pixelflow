@@ -1,7 +1,7 @@
 //! Tests for antialiasing in the font path.
 //!
 //! Antialiasing is intrinsic to the glyph coverage `Kernel`: coverage is the
-//! area of the pixel under ink (`fonts/loop_blinn.rs`), so across a straight
+//! area of the pixel under ink (`vector/loop_blinn.rs`), so across a straight
 //! edge it rises linearly over exactly one pixel of the frame the glyph is
 //! built in — the screen, for `Font::glyph_kernel_scaled` at any size. There
 //! is no separate hard/AA mode — the old Field-domain "hard step" was a

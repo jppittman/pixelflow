@@ -5,16 +5,18 @@
 //! outermost scope that binds what it depends on. [`Nest`] is the one way in;
 //! nothing here names a register or a byte.
 
+use alloc::collections::{BTreeSet, BinaryHeap};
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
-use pixelflow_ir::fold::{Binder, Bound};
+use pixelflow_ir::fold::{Binder, Bound, FoldHeader};
 use pixelflow_ir::variance::Variance;
 
 use super::lattice::{SweepOrder, Traversal};
-use super::ownership::Positions;
+use super::ownership::{FoldReads, Ownership, Positions, reads};
 use super::{
-    Def, Looping, Lowered, ScheduledOp, Scope, ScopeFold, ScopeRegion, ScopedSchedule, ValueId,
-    all_operands, structural_children,
+    Def, FoldOutput, Looping, Lowered, ScheduledOp, Scope, ScopeFold, ScopeRegion, ScopedSchedule,
+    ValueId, all_operands, structural_children,
 };
 use crate::error::CompileError;
 use crate::pass::Pass;
@@ -36,6 +38,7 @@ use crate::pass::Pass;
 /// The factorization is the first thing `Nest` does: the lattice's row, column
 /// and lane loops are written around the kernel's value
 /// ([`write_traversal`]), so the carving below sees them as it sees any fold.
+#[derive(Copy, Clone, Debug, Default)]
 pub(crate) struct Nest;
 
 impl Pass for Nest {
@@ -105,6 +108,26 @@ impl<A> ScopedSchedule<A> {
                     defined.get(read).is_some() || read_from_outside(read),
                     "{:?} reads {read:?}, which {scope:?} neither defines nor reads from outside",
                     def.value
+                );
+            }
+        }
+
+        for fold in &self.folds {
+            if fold.parent != scope {
+                continue;
+            }
+            let anchor = defined
+                .get(fold.reduce)
+                .unwrap_or_else(|| panic!("anchor {:?} missing from {scope:?}", fold.reduce));
+            for output in &fold.extra {
+                let pos = defined
+                    .get(output.reduce)
+                    .unwrap_or_else(|| panic!("fused {:?} missing from {scope:?}", output.reduce));
+                assert!(
+                    anchor < pos,
+                    "fused reduction {:?} at {pos} precedes anchor {:?} at {anchor} in {scope:?}",
+                    output.reduce,
+                    fold.reduce,
                 );
             }
         }
@@ -211,14 +234,15 @@ fn lane_binders(schedule: &[Def]) -> pixelflow_ir::variance::Variance {
 
 /// A fold `extract_folds` carved out of a flat schedule, still looking for
 /// its position: everything the body's closure computed, in topological
-/// order, ending at the value the `Reduce` combines each iteration.
+/// order, ending at the value(s) the `Reduce`(s) combine each iteration.
 struct PendingFold {
-    /// The `Reduce` def's own `ValueId` — a schedule permutation (LICM) may
-    /// move it, but never renames it, so this is what
-    /// `attach_folds` searches the post-partition schedule for.
-    reduce_vid: ValueId,
+    /// The primary `Reduce` def in the parent schedule that opens this loop.
+    reduce: ValueId,
+    /// Additional co-ranging sibling `Reduce` defs fused into this loop, in
+    /// schedule order. Empty for sweeps and unfused reductions.
+    extra: Vec<FoldOutput>,
     /// The fold's own per-iteration computation, in topological order,
-    /// ending at the body's root unless the root is read from `outer`.
+    /// ending at each body's root unless that root is read from `outer`.
     schedule: Vec<Def>,
     /// What the body reads that its parent computes: the closure's hoisted
     /// boundary, in schedule order.
@@ -226,6 +250,52 @@ struct PendingFold {
     /// The folds whose `Reduce` def sits in `schedule`: a fold inside this
     /// one's body. The nest is a tree, and this is the recursion.
     children: Vec<PendingFold>,
+}
+
+/// Loop domain key shared by fusible sibling reductions.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct FoldKey {
+    binder: Binder,
+    lo: Bound<ValueId>,
+    hi: Bound<ValueId>,
+    stride: u64,
+}
+
+fn fold_key(looping: Looping, lo: Bound<ValueId>, hi: Bound<ValueId>) -> Option<FoldKey> {
+    let Looping::Fold(fold) = looping else {
+        return None;
+    };
+    let stride = FoldHeader::new(fold, lo.map(|_| ()), hi.map(|_| ()))
+        .index_domain()
+        .stride();
+    Some(FoldKey {
+        binder: fold.binder(),
+        lo,
+        hi,
+        stride,
+    })
+}
+
+/// A pre-recursion fold closure in the current scope, before sibling fusion.
+struct CandidateFold {
+    reduce: ValueId,
+    body: ValueId,
+    looping: Looping,
+    extra: Vec<FoldOutput>,
+    key: Option<FoldKey>,
+    mark: Vec<bool>,
+    placeholder_here: Vec<bool>,
+    outer: Vec<ValueId>,
+}
+
+impl CandidateFold {
+    fn output_count(&self) -> usize {
+        1 + self.extra.len()
+    }
+
+    fn reduces(&self) -> impl Iterator<Item = ValueId> + '_ {
+        core::iter::once(self.reduce).chain(self.extra.iter().map(|output| output.reduce))
+    }
 }
 
 /// Carve every surviving `Reduce`'s body out of `schedule`.
@@ -299,7 +369,7 @@ fn extract_folds_bound_by(
     let hoisted =
         |v: ValueId| placeholder[v.0 as usize] || variance[v.0 as usize].bits() & deeper == 0;
 
-    let mut pending: Vec<PendingFold> = Vec::new();
+    let mut candidates: Vec<CandidateFold> = Vec::new();
     // A `Reduce` inside another's closure is that one's child, not this
     // scope's own fold. The schedule is topological, so an outer fold's def
     // comes after everything its body reaches; walking it backwards meets
@@ -310,8 +380,9 @@ fn extract_folds_bound_by(
     for def in schedule.iter().rev() {
         let ScheduledOp::Reduce {
             looping,
+            lo,
+            hi,
             body: body_vid,
-            ..
         } = def.op
         else {
             continue;
@@ -379,43 +450,320 @@ fn extract_folds_bound_by(
                 stack.push(operand);
             }
         }
+        let outer: Vec<ValueId> = schedule
+            .iter()
+            .filter(|d| mark[d.value.0 as usize] && hoisted(d.value))
+            .map(|d| d.value)
+            .collect();
+        candidates.push(CandidateFold {
+            reduce: def.value,
+            body: body_vid,
+            looping,
+            extra: Vec::new(),
+            key: fold_key(looping, lo, hi),
+            mark,
+            placeholder_here,
+            outer,
+        });
+    }
+    // Schedule order, so fold indices are stable whichever way this walked.
+    candidates.reverse();
+
+    if candidates.is_empty() {
+        return (schedule, Vec::new());
+    }
+
+    let mut remaining: Vec<Def> = schedule
+        .iter()
+        .filter(|def| def.variance.bits() & deeper == 0)
+        .cloned()
+        .collect();
+
+    if candidates.len() >= 2 {
+        SiblingFusion {
+            schedule: &schedule,
+            hoisted: &hoisted,
+        }
+        .run(&mut remaining, &mut candidates);
+    }
+
+    let mut pending = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
         let fold_schedule: Vec<Def> = schedule
             .iter()
-            .filter(|d| mark[d.value.0 as usize])
+            .filter(|d| candidate.mark[d.value.0 as usize])
             .cloned()
             .collect();
-        let inside = bound.union(Variance::from_var(looping.binder().var()));
+        let inside = bound.union(Variance::from_var(candidate.looping.binder().var()));
         let (fold_schedule, children) =
-            extract_folds_bound_by(fold_schedule, variance, inside, &placeholder_here);
+            extract_folds_bound_by(fold_schedule, variance, inside, &candidate.placeholder_here);
         // What the parent computes is read, not recomputed: the closure's
         // hoisted values leave the fold's schedule and become its `outer`.
         let (outer, fold_schedule): (Vec<Def>, Vec<Def>) =
             fold_schedule.into_iter().partition(|d| hoisted(d.value));
         pending.push(PendingFold {
-            reduce_vid: def.value,
+            reduce: candidate.reduce,
+            extra: candidate.extra,
             schedule: fold_schedule,
             outer: outer.into_iter().map(|d| d.value).collect(),
             children,
         });
     }
-    // Schedule order, so fold indices are stable whichever way this walked.
-    pending.reverse();
 
-    if pending.is_empty() {
-        return (schedule, pending);
+    (remaining, pending)
+}
+
+/// Fuses co-ranging, independent sibling reductions in one parent scope when
+/// they live in identical guard regions.
+struct SiblingFusion<'a, F> {
+    schedule: &'a [Def],
+    hoisted: &'a F,
+}
+
+impl<F: Fn(ValueId) -> bool> SiblingFusion<'_, F> {
+    fn run(&self, remaining: &mut Vec<Def>, candidates: &mut Vec<CandidateFold>) {
+        loop {
+            let folds = build_fold_reads(candidates);
+            let own = Ownership::of(remaining, &folds);
+            let state = FusionState {
+                remaining,
+                folds: &folds,
+                own: &own,
+                positions: Positions::of(remaining),
+            };
+            let Some((i, j)) = self.find_pair(&state, candidates) else {
+                break;
+            };
+            let absorbed = candidates.remove(j);
+            let Looping::Fold(absorbed_fold) = absorbed.looping else {
+                unreachable!("only Looping::Fold candidates fuse");
+            };
+            let target = &mut candidates[i];
+            target.extra.push(FoldOutput {
+                reduce: absorbed.reduce,
+                body: absorbed.body,
+                fold: absorbed_fold,
+            });
+            target.extra.extend(absorbed.extra);
+            for (dst, src) in target.mark.iter_mut().zip(absorbed.mark) {
+                *dst |= src;
+            }
+            for (dst, src) in target
+                .placeholder_here
+                .iter_mut()
+                .zip(absorbed.placeholder_here)
+            {
+                *dst |= src;
+            }
+            target.outer = self
+                .schedule
+                .iter()
+                .filter(|d| target.mark[d.value.0 as usize] && (self.hoisted)(d.value))
+                .map(|d| d.value)
+                .collect();
+            let updated_folds = build_fold_reads(candidates);
+            reorder_grouped(remaining, candidates, &updated_folds);
+        }
     }
 
-    let remaining: Vec<Def> = schedule
-        .into_iter()
-        .filter(|def| def.variance.bits() & deeper == 0)
-        .collect();
-    (remaining, pending)
+    fn find_pair(
+        &self,
+        state: &FusionState<'_>,
+        candidates: &[CandidateFold],
+    ) -> Option<(usize, usize)> {
+        for i in 0..candidates.len() {
+            if candidates[i].key.is_none() {
+                continue;
+            }
+            for j in (i + 1)..candidates.len() {
+                if self.is_legal_pair(state, &candidates[i], &candidates[j]) {
+                    return Some((i, j));
+                }
+            }
+        }
+        None
+    }
+
+    /// Fusion legality: identical loop domain, identical guard region and
+    /// demand union, and mutual independence in the parent schedule DAG.
+    fn is_legal_pair(&self, state: &FusionState<'_>, a: &CandidateFold, b: &CandidateFold) -> bool {
+        let Some(key_a) = a.key else {
+            return false;
+        };
+        if b.key != Some(key_a) {
+            return false;
+        }
+        let pos_a = state
+            .own
+            .position(a.reduce)
+            .expect("candidate fold in parent schedule");
+        let pos_b = state
+            .own
+            .position(b.reduce)
+            .expect("candidate fold in parent schedule");
+        if state.own.region_of(pos_a) != state.own.region_of(pos_b)
+            || state.own.unions.guards.get(&pos_a) != state.own.unions.guards.get(&pos_b)
+        {
+            return false;
+        }
+        state.are_independent(a, b)
+    }
+}
+
+fn build_fold_reads(candidates: &[CandidateFold]) -> FoldReads {
+    let mut folds = FoldReads::new();
+    for c in candidates {
+        for vid in c.reduces() {
+            folds.insert(vid, c.outer.clone());
+        }
+    }
+    folds
+}
+
+struct FusionState<'a> {
+    remaining: &'a [Def],
+    folds: &'a FoldReads,
+    own: &'a Ownership,
+    positions: Positions,
+}
+
+impl FusionState<'_> {
+    /// Whether no member of `group_a` reaches `group_b` and no member of
+    /// `group_b` reaches `group_a` in `remaining`.
+    fn are_independent(&self, group_a: &CandidateFold, group_b: &CandidateFold) -> bool {
+        !self.reaches(group_a, group_b) && !self.reaches(group_b, group_a)
+    }
+
+    /// Whether any value in `sources` reaches any value in `targets` in `remaining`.
+    fn reaches(&self, sources: &CandidateFold, targets: &CandidateFold) -> bool {
+        let mut is_source = alloc::vec![false; self.remaining.len()];
+        for src in sources.reduces() {
+            if let Some(pos) = self.positions.get(src) {
+                is_source[pos] = true;
+            }
+        }
+        let mut visited = alloc::vec![false; self.remaining.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for dst in targets.reduces() {
+            if let Some(pos) = self.positions.get(dst)
+                && !visited[pos]
+            {
+                visited[pos] = true;
+                stack.push(pos);
+            }
+        }
+        while let Some(pos) = stack.pop() {
+            for dep in reads(self.folds, &self.remaining[pos]) {
+                let Some(dep_pos) = self.positions.get(dep) else {
+                    continue;
+                };
+                if is_source[dep_pos] {
+                    return true;
+                }
+                if !visited[dep_pos] {
+                    visited[dep_pos] = true;
+                    stack.push(dep_pos);
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Topologically reorder `remaining` so every fused group's `Reduce` defs sit
+/// contiguously after all of the group's ancestors and before all descendants.
+fn reorder_grouped(remaining: &mut Vec<Def>, candidates: &mut [CandidateFold], folds: &FoldReads) {
+    let m = remaining.len();
+    let positions = Positions::of(remaining);
+    let mut group: Vec<usize> = (0..m).collect();
+    for c in candidates.iter_mut() {
+        if c.extra.is_empty() {
+            continue;
+        }
+        let Looping::Fold(anchor_fold) = c.looping else {
+            unreachable!("only Looping::Fold candidates have extra outputs");
+        };
+        let mut member_positions: Vec<(usize, FoldOutput)> = Vec::with_capacity(c.output_count());
+        member_positions.push((
+            positions.get(c.reduce).expect("fused reduce in parent"),
+            FoldOutput {
+                reduce: c.reduce,
+                body: c.body,
+                fold: anchor_fold,
+            },
+        ));
+        for output in c.extra.drain(..) {
+            member_positions.push((
+                positions
+                    .get(output.reduce)
+                    .expect("fused reduce in parent"),
+                output,
+            ));
+        }
+        member_positions.sort_unstable_by_key(|&(pos, _)| pos);
+        let leader = member_positions[0].0;
+        for &(pos, _) in &member_positions {
+            group[pos] = leader;
+        }
+        let mut ordered_members = member_positions.into_iter().map(|(_, output)| output);
+        let anchor = ordered_members.next().expect("non-empty fused group");
+        c.reduce = anchor.reduce;
+        c.body = anchor.body;
+        c.looping = Looping::Fold(anchor.fold);
+        c.extra = ordered_members.collect();
+    }
+
+    let mut members: Vec<Vec<usize>> = alloc::vec![Vec::new(); m];
+    for (pos, &leader) in group.iter().enumerate() {
+        members[leader].push(pos);
+    }
+
+    let mut adj: Vec<BTreeSet<usize>> = alloc::vec![BTreeSet::new(); m];
+    let mut in_deg: Vec<usize> = alloc::vec![0; m];
+    for pos in 0..m {
+        let u = group[pos];
+        for dep in reads(folds, &remaining[pos]) {
+            let Some(dep_pos) = positions.get(dep) else {
+                continue;
+            };
+            let v = group[dep_pos];
+            if v != u && adj[v].insert(u) {
+                in_deg[u] += 1;
+            }
+        }
+    }
+
+    let mut ready = BinaryHeap::new();
+    for g in 0..m {
+        if !members[g].is_empty() && in_deg[g] == 0 {
+            ready.push(Reverse(g));
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(m);
+    while let Some(Reverse(g)) = ready.pop() {
+        for &pos in &members[g] {
+            ordered.push(remaining[pos].clone());
+        }
+        for &next in &adj[g] {
+            in_deg[next] -= 1;
+            if in_deg[next] == 0 {
+                ready.push(Reverse(next));
+            }
+        }
+    }
+    assert_eq!(
+        ordered.len(),
+        m,
+        "fusing independent sibling reductions must preserve acyclicity"
+    );
+    *remaining = ordered;
 }
 
 /// Record each [`PendingFold`] of the body as a [`ScopeFold`], and its
 /// children inside it.
 ///
-/// A fold names the `Reduce` def it opens at by value, not by position: a
+/// A fold names the `Reduce` def(s) it opens at by value, not by position: a
 /// schedule permutation moves a `Def` without renaming the `ValueId` it
 /// defines.
 fn attach_folds(scoped: &mut ScopedSchedule<()>, pending: Vec<PendingFold>) {
@@ -430,7 +778,8 @@ fn attach_folds(scoped: &mut ScopedSchedule<()>, pending: Vec<PendingFold>) {
 /// the frame layout both walk the tree in.
 fn attach_fold(scoped: &mut ScopedSchedule<()>, fold: PendingFold, parent: Scope) {
     let PendingFold {
-        reduce_vid,
+        reduce,
+        extra,
         schedule,
         outer,
         children,
@@ -438,12 +787,665 @@ fn attach_fold(scoped: &mut ScopedSchedule<()>, fold: PendingFold, parent: Scope
     let index = scoped.folds.len();
     scoped.folds.push(ScopeFold {
         parent,
-        reduce: reduce_vid,
+        reduce,
+        extra,
         outer,
         schedule,
         analysis: (),
     });
     for child in children {
         attach_fold(scoped, child, Scope::Fold(index));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::{BinaryOp, CompareOp, Own};
+    use pixelflow_ir::Lit;
+    use pixelflow_ir::fold::{Fold, Monoid};
+
+    fn def(id: u64, op: ScheduledOp, variance: Variance) -> Def {
+        Def {
+            value: ValueId(id),
+            op,
+            variance,
+        }
+    }
+
+    fn run_extract(schedule: Vec<Def>) -> ScopedSchedule<()> {
+        let mut variance = alloc::vec![Variance::ALL; schedule.len()];
+        for d in &schedule {
+            variance[d.value.0 as usize] = d.variance;
+        }
+        let (body, pending) = extract_folds(schedule, &variance);
+        let mut scoped = ScopedSchedule {
+            product: None,
+            body: ScopeRegion {
+                schedule: body,
+                analysis: (),
+            },
+            folds: Vec::new(),
+        };
+        attach_folds(&mut scoped, pending);
+        // Every carved/fused scope must pass closure and ownership invariants.
+        let _ = Own
+            .run(ScopedSchedule {
+                product: None,
+                body: ScopeRegion {
+                    schedule: scoped.body.schedule.clone(),
+                    analysis: (),
+                },
+                folds: scoped
+                    .folds
+                    .iter()
+                    .map(|f| ScopeFold {
+                        parent: f.parent,
+                        reduce: f.reduce,
+                        extra: f.extra.clone(),
+                        outer: f.outer.clone(),
+                        schedule: f.schedule.clone(),
+                        analysis: (),
+                    })
+                    .collect(),
+            })
+            .expect("ownership succeeds");
+        scoped
+    }
+
+    #[test]
+    fn coranging_independent_sum_siblings_fuse() {
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let schedule = alloc::vec![
+            def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
+            def(1, ScheduledOp::Const(Lit::Real(3.0)), Variance::CONST),
+            def(2, ScheduledOp::Var(b), bv),
+            // Shared binder-dependent computation: b * 2.0
+            def(
+                3,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(2), ValueId(0)),
+                bv,
+            ),
+            // Body 1: (b * 2.0) + 2.0
+            def(
+                4,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(3), ValueId(0)),
+                bv,
+            ),
+            def(
+                5,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(4),
+                },
+                Variance::CONST,
+            ),
+            // Body 2: (b * 2.0) + 3.0
+            def(
+                6,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(3), ValueId(1)),
+                bv,
+            ),
+            def(
+                7,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(6),
+                },
+                Variance::CONST,
+            ),
+            def(
+                8,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(5), ValueId(7)),
+                Variance::CONST,
+            ),
+        ];
+
+        let scoped = run_extract(schedule);
+        assert_eq!(scoped.folds.len(), 1, "siblings must fuse into 1 loop");
+        assert_eq!(scoped.folds[0].reduce, ValueId(5));
+        assert_eq!(
+            scoped.folds[0].extra,
+            [FoldOutput {
+                reduce: ValueId(7),
+                body: ValueId(6),
+                fold: Fold::new(Monoid::SUM, b),
+            }]
+        );
+        // Shared def ValueId(3) must appear exactly once in the fused body.
+        assert_eq!(
+            scoped.folds[0]
+                .schedule
+                .iter()
+                .filter(|d| d.value == ValueId(3))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn coranging_different_monoid_siblings_fuse() {
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let max = Looping::Fold(Fold::new(Monoid::MAX, b));
+        let schedule = alloc::vec![
+            def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
+            def(1, ScheduledOp::Var(b), bv),
+            def(
+                2,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(1), ValueId(0)),
+                bv,
+            ),
+            def(
+                3,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(2),
+                },
+                Variance::CONST,
+            ),
+            def(
+                4,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(2), ValueId(0)),
+                bv,
+            ),
+            def(
+                5,
+                ScheduledOp::Reduce {
+                    looping: max,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(4),
+                },
+                Variance::CONST,
+            ),
+            def(
+                6,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(3), ValueId(5)),
+                Variance::CONST,
+            ),
+        ];
+
+        let scoped = run_extract(schedule);
+        assert_eq!(scoped.folds.len(), 1);
+        assert_eq!(scoped.folds[0].reduce, ValueId(3));
+        assert_eq!(
+            scoped.folds[0].extra,
+            [FoldOutput {
+                reduce: ValueId(5),
+                body: ValueId(4),
+                fold: Fold::new(Monoid::MAX, b),
+            }]
+        );
+    }
+
+    #[test]
+    fn dependent_siblings_do_not_fuse() {
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let schedule = alloc::vec![
+            def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
+            def(1, ScheduledOp::Var(b), bv),
+            def(
+                2,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(1), ValueId(0)),
+                bv,
+            ),
+            def(
+                3,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(2),
+                },
+                Variance::CONST,
+            ),
+            // Second sibling reads the first sibling's result (ValueId(3)) as an outer value!
+            def(
+                4,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(2), ValueId(3)),
+                bv,
+            ),
+            def(
+                5,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(4),
+                },
+                Variance::CONST,
+            ),
+        ];
+
+        let scoped = run_extract(schedule);
+        assert_eq!(scoped.folds.len(), 2, "dependent siblings must not fuse");
+    }
+
+    #[test]
+    fn mismatched_bound_siblings_do_not_fuse() {
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let schedule = alloc::vec![
+            def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
+            def(1, ScheduledOp::Var(b), bv),
+            def(
+                2,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(1), ValueId(0)),
+                bv,
+            ),
+            def(
+                3,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(2),
+                },
+                Variance::CONST,
+            ),
+            def(
+                4,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(6),
+                    body: ValueId(2),
+                },
+                Variance::CONST,
+            ),
+            def(
+                5,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(3), ValueId(4)),
+                Variance::CONST,
+            ),
+        ];
+
+        let scoped = run_extract(schedule);
+        assert_eq!(
+            scoped.folds.len(),
+            2,
+            "mismatched-bound siblings must not fuse"
+        );
+    }
+
+    #[test]
+    fn siblings_under_incompatible_if_guards_do_not_fuse() {
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let schedule = alloc::vec![
+            def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
+            def(1, ScheduledOp::Const(Lit::Real(0.0)), Variance::CONST),
+            def(
+                2,
+                ScheduledOp::Compare(CompareOp::Gt, ValueId(0), ValueId(1)),
+                Variance::CONST,
+            ),
+            def(3, ScheduledOp::Var(b), bv),
+            def(
+                4,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(3), ValueId(0)),
+                bv,
+            ),
+            def(
+                5,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(4),
+                },
+                Variance::CONST,
+            ),
+            def(
+                6,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(4), ValueId(0)),
+                bv,
+            ),
+            def(
+                7,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(6),
+                },
+                Variance::CONST,
+            ),
+            // ValueId(5) is in the true arm, ValueId(7) is in the false arm: incompatible!
+            def(
+                8,
+                ScheduledOp::If(ValueId(2), ValueId(5), ValueId(7)),
+                Variance::CONST,
+            ),
+        ];
+
+        let scoped = run_extract(schedule);
+        assert_eq!(
+            scoped.folds.len(),
+            2,
+            "siblings in opposite If arms must not fuse"
+        );
+    }
+
+    #[test]
+    fn siblings_under_same_if_guard_fuse() {
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let schedule = alloc::vec![
+            def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
+            def(1, ScheduledOp::Const(Lit::Real(0.0)), Variance::CONST),
+            def(
+                2,
+                ScheduledOp::Compare(CompareOp::Gt, ValueId(0), ValueId(1)),
+                Variance::CONST,
+            ),
+            def(3, ScheduledOp::Var(b), bv),
+            def(
+                4,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(3), ValueId(0)),
+                bv,
+            ),
+            def(
+                5,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(4),
+                },
+                Variance::CONST,
+            ),
+            def(
+                6,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(4), ValueId(0)),
+                bv,
+            ),
+            def(
+                7,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(6),
+                },
+                Variance::CONST,
+            ),
+            // Both ValueId(5) and ValueId(7) are guarded by the exact same true arm of ValueId(2).
+            def(
+                8,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(5), ValueId(7)),
+                Variance::CONST,
+            ),
+            def(
+                9,
+                ScheduledOp::If(ValueId(2), ValueId(8), ValueId(1)),
+                Variance::CONST,
+            ),
+        ];
+
+        let scoped = run_extract(schedule);
+        assert_eq!(
+            scoped.folds.len(),
+            1,
+            "siblings in the same If arm should fuse"
+        );
+        assert_eq!(
+            scoped.folds[0].reduces().collect::<Vec<_>>(),
+            [ValueId(5), ValueId(7)]
+        );
+    }
+
+    #[test]
+    fn six_coranging_siblings_fuse_into_single_loop() {
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let mut schedule = alloc::vec![
+            def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
+            def(1, ScheduledOp::Var(b), bv),
+            def(
+                2,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(1), ValueId(0)),
+                bv,
+            ),
+        ];
+        let mut next = 3u64;
+        let mut reduces = Vec::new();
+        for _ in 0..6 {
+            let body = ValueId(next);
+            schedule.push(def(
+                next,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(2), ValueId(0)),
+                bv,
+            ));
+            next += 1;
+            let red = ValueId(next);
+            schedule.push(def(
+                next,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body,
+                },
+                Variance::CONST,
+            ));
+            reduces.push(red);
+            next += 1;
+        }
+        let mut acc = reduces[0];
+        for &r in &reduces[1..] {
+            schedule.push(def(
+                next,
+                ScheduledOp::Binary(BinaryOp::Add, acc, r),
+                Variance::CONST,
+            ));
+            acc = ValueId(next);
+            next += 1;
+        }
+
+        let scoped = run_extract(schedule);
+        assert_eq!(
+            scoped.folds.len(),
+            1,
+            "all 6 legal siblings fuse into 1 loop"
+        );
+        assert_eq!(scoped.folds[0].reduces().count(), 6);
+    }
+
+    #[test]
+    fn fusion_reorders_intervening_outer_def_before_anchor() {
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        let schedule = alloc::vec![
+            def(0, ScheduledOp::Const(Lit::Real(2.0)), Variance::CONST),
+            def(1, ScheduledOp::Var(b), bv),
+            def(
+                2,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(1), ValueId(0)),
+                bv,
+            ),
+            // First sibling: Reduce(b * 2.0)
+            def(
+                3,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(2),
+                },
+                Variance::CONST,
+            ),
+            // Intervening parent-scope def used as outer input of the second sibling!
+            def(
+                4,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(0), ValueId(0)),
+                Variance::CONST,
+            ),
+            // Second sibling: Reduce((b * 2.0) + outer(4))
+            def(
+                5,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(2), ValueId(4)),
+                bv,
+            ),
+            def(
+                6,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(5),
+                    body: ValueId(5),
+                },
+                Variance::CONST,
+            ),
+            def(
+                7,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(3), ValueId(6)),
+                Variance::CONST,
+            ),
+        ];
+
+        let scoped = run_extract(schedule);
+        assert_eq!(scoped.folds.len(), 1);
+        let pos_outer = scoped
+            .body
+            .schedule
+            .iter()
+            .position(|d| d.value == ValueId(4))
+            .unwrap();
+        let pos_anchor = scoped
+            .body
+            .schedule
+            .iter()
+            .position(|d| d.value == ValueId(3))
+            .unwrap();
+        assert!(
+            pos_outer < pos_anchor,
+            "intervening outer def must be reordered ahead of the fused anchor"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "precedes anchor")]
+    fn assert_closed_rejects_extra_before_anchor() {
+        let b = Binder::from_slot(0).unwrap();
+        let sum = Fold::new(Monoid::SUM, b);
+        let looping = Looping::Fold(sum);
+
+        let scoped = ScopedSchedule {
+            product: None,
+            body: ScopeRegion {
+                schedule: vec![
+                    def(
+                        1,
+                        ScheduledOp::Reduce {
+                            looping,
+                            lo: Bound::Lit(0),
+                            hi: Bound::Lit(5),
+                            body: ValueId(0),
+                        },
+                        Variance::CONST,
+                    ),
+                    def(
+                        2,
+                        ScheduledOp::Reduce {
+                            looping,
+                            lo: Bound::Lit(0),
+                            hi: Bound::Lit(5),
+                            body: ValueId(0),
+                        },
+                        Variance::CONST,
+                    ),
+                ],
+                analysis: (),
+            },
+            folds: vec![ScopeFold {
+                parent: Scope::Body,
+                reduce: ValueId(2),
+                extra: vec![FoldOutput {
+                    reduce: ValueId(1),
+                    body: ValueId(0),
+                    fold: sum,
+                }],
+                outer: Vec::new(),
+                schedule: vec![def(0, ScheduledOp::Var(b), Variance::from_var(b.var()))],
+                analysis: (),
+            }],
+        };
+
+        scoped.assert_closed(Scope::Body);
+    }
+
+    #[test]
+    fn disjoint_body_siblings_fuse_into_single_loop() {
+        let b = Binder::from_slot(0).unwrap();
+        let bv = Variance::from_var(b.var());
+        let sum = Looping::Fold(Fold::new(Monoid::SUM, b));
+        // Two co-ranging reductions whose bodies share zero computed
+        // binder-dependent definitions (only the loop binder `Var(b)`).
+        let schedule = alloc::vec![
+            def(0, ScheduledOp::Var(b), bv),
+            def(1, ScheduledOp::Argument(0), Variance::CONST),
+            def(2, ScheduledOp::Argument(1), Variance::CONST),
+            def(
+                3,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(0), ValueId(1)),
+                bv,
+            ),
+            def(
+                4,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(8),
+                    body: ValueId(3),
+                },
+                Variance::CONST,
+            ),
+            def(
+                5,
+                ScheduledOp::Binary(BinaryOp::Mul, ValueId(0), ValueId(2)),
+                bv,
+            ),
+            def(
+                6,
+                ScheduledOp::Reduce {
+                    looping: sum,
+                    lo: Bound::Lit(0),
+                    hi: Bound::Lit(8),
+                    body: ValueId(5),
+                },
+                Variance::CONST,
+            ),
+            def(
+                7,
+                ScheduledOp::Binary(BinaryOp::Add, ValueId(4), ValueId(6)),
+                Variance::CONST,
+            ),
+        ];
+
+        let scoped = run_extract(schedule);
+        assert_eq!(
+            scoped.folds.len(),
+            1,
+            "independent co-ranging siblings with disjoint bodies must fuse into 1 loop"
+        );
+        assert_eq!(scoped.folds[0].reduces().count(), 2);
     }
 }

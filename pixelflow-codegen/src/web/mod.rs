@@ -1242,6 +1242,104 @@ mod tests {
         );
     }
 
+    /// Wasm has no instruction for an absolute difference or a comparison of
+    /// magnitudes: each is its meaning, `f32x4.sub` then `f32x4.abs`, and two
+    /// `f32x4.abs` then the relation. Both profiles price them as those steps.
+    #[test]
+    fn the_absolute_fusions_emit_their_meaning_and_are_priced_as_it() {
+        use pixelflow_ir::OpKind;
+
+        // SIMD opcodes after the `0xFD` prefix, as LEB128.
+        const F32X4_ABS: [u8; 3] = [0xFD, 0xE0, 0x01];
+        const F32X4_SUB: [u8; 3] = [0xFD, 0xE5, 0x01];
+        let count =
+            |module: &[u8], op: &[u8]| module.windows(op.len()).filter(|w| w == &op).count();
+        let relations = [
+            (OpKind::AbsLt, [0xFD, 0x43]),
+            (OpKind::AbsGt, [0xFD, 0x44]),
+            (OpKind::AbsLe, [0xFD, 0x45]),
+            (OpKind::AbsGe, [0xFD, 0x46]),
+        ];
+        for profile in SimdProfile::ALL {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let root = a.push_binary(OpKind::AbsDiff, x, y);
+            let module = profile
+                .executable(&a, root, LatticeShape::new([4, 1]))
+                .expect("wasm");
+            assert!(count(&module, &F32X4_SUB) >= 1 && count(&module, &F32X4_ABS) >= 1);
+
+            for (op, relation) in relations {
+                let mut a = ExprArena::new();
+                let x = a.push_var(0);
+                let y = a.push_var(1);
+                let mask = a.push_binary(op, x, y);
+                let [seven, nine] = [7.0, 9.0].map(|v| a.push_const(v));
+                let root = a.push_ternary(OpKind::If, mask, seven, nine);
+                let module = profile
+                    .executable(&a, root, LatticeShape::new([4, 1]))
+                    .expect("wasm");
+                assert!(count(&module, &F32X4_ABS) >= 2, "{op:?}: two magnitudes");
+                assert!(count(&module, &relation) >= 1, "{op:?}: its relation");
+            }
+
+            let costs = profile.cost_vector();
+            for op in [
+                OpKind::AbsDiff,
+                OpKind::AbsLt,
+                OpKind::AbsLe,
+                OpKind::AbsGt,
+                OpKind::AbsGe,
+            ] {
+                assert_eq!(
+                    costs.op_cost(op),
+                    costs.with_meaning_price(op).op_cost(op),
+                    "{profile:?}: {op:?} has no instruction"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn the_absolute_fusions_match_their_meaning_under_both_wasm_profiles() {
+        use pixelflow_ir::OpKind;
+
+        // `|x - y|` where `|x| >= |y|`, else -1: x = -2.5 + col, y = 1.5 - row.
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let mask = a.push_binary(OpKind::AbsGe, x, y);
+        let distance = a.push_binary(OpKind::AbsDiff, x, y);
+        let otherwise = a.push_const(-1.0);
+        let root = a.push_ternary(OpKind::If, mask, distance, otherwise);
+
+        for profile in SimdProfile::ALL {
+            let module = profile
+                .executable(&a, root, LatticeShape::new([4, 2]))
+                .expect("wasm");
+            let script = r#"
+                const assert = require("node:assert/strict");
+                const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+                const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+                const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+                new Float32Array(memory.buffer, 0, 2).set([-2.5, -1.5]);
+                const out = new Float32Array(memory.buffer, 512, 8);
+                collapse(0, 4, 8, 0, 512);
+                for (let r = 0; r < 2; r++) {
+                    for (let col = 0; col < 4; col++) {
+                        const x = -2.5 + col;
+                        const y = -1.5 + r;
+                        const want = Math.abs(x) >= Math.abs(y) ? Math.abs(x - y) : -1.0;
+                        assert.equal(out[r * 4 + col], want, `r=${r} col=${col}`);
+                    }
+                }
+            "#;
+            run_simd(&module, script);
+        }
+    }
+
     #[test]
     #[ignore = "requires Node.js with Wasm SIMD"]
     fn neg_mul_add_matches_oracle_under_both_wasm_profiles() {

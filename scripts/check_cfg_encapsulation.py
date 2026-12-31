@@ -34,16 +34,28 @@ for a documented, reviewed exception.
 This check is baselined: `cfg_encapsulation_baseline.txt` (next to this
 script) lists every violation that predates the rule. Those are grandfathered
 -- they still print, but don't fail the build -- while anything NOT in the
-baseline fails it. That is deliberate: it turns the rule into a backstop
-against new violations today, without demanding an audit-and-fix of ~200
-files as the price of adding it. Run `--update-baseline` to accept the
-current violation set (e.g. after fixing some, or knowingly adding one with
-justification already reviewed in the PR) as the new baseline; don't run it
-to silence a violation you haven't actually looked at.
+baseline fails it. That turns the rule into a backstop against new violations
+today, without demanding an audit-and-fix of every old one as the price of
+adding it.
+
+The baseline only shrinks, and three failures hold it to that:
+
+  new     a violation the baseline does not list (counted: a second copy of a
+          listed one is new).
+  dead    a baseline line that matches nothing in the tree any more. It would
+          pre-approve the next violation spelled the same way, so it has to
+          go: `--update-baseline` drops dead lines and never adds one.
+  grown   a baseline line the merge base does not have (baseline_ratchet.py).
+          When git reports the whole file as renamed, its lines are edited
+          by hand to the new path; a violation moved into another file is
+          fixed instead.
 """
 import re
 import sys
+from collections import Counter
 from pathlib import Path
+
+import baseline_ratchet as ratchet
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BASELINE_PATH = Path(__file__).resolve().parent / "cfg_encapsulation_baseline.txt"
@@ -306,49 +318,46 @@ def baseline_key(path, cfg_line, item):
 
 def load_baseline():
     if not BASELINE_PATH.exists():
-        return set()
-    return {
-        line
-        for line in BASELINE_PATH.read_text(encoding="utf-8").splitlines()
-        if line and not line.startswith("#")
-    }
+        return Counter()
+    return ratchet.entries(BASELINE_PATH.read_text(encoding="utf-8"))
 
 
 def write_baseline(keys):
     header = (
         "# Grandfathered platform-cfg-encapsulation violations -- see\n"
-        "# check_cfg_encapsulation.py's module docstring. Regenerate with\n"
+        "# check_cfg_encapsulation.py's module docstring. This list only shrinks:\n"
+        "# fix one, then drop its line with\n"
         "# `python3 scripts/check_cfg_encapsulation.py --update-baseline`.\n"
         "# Format: <path>\\t<cfg line>\\t<item line>\n"
     )
-    BASELINE_PATH.write_text(header + "\n".join(sorted(keys)) + "\n", encoding="utf-8")
+    BASELINE_PATH.write_text(header + "".join(f"{key}\n" for key in sorted(keys)), encoding="utf-8")
 
 
 def main():
     argv = sys.argv[1:]
-    update = "--update-baseline" in argv
 
     all_violations = []
     for path in sorted(iter_rust_files()):
         all_violations.extend(check_file(path))
 
-    if update:
-        write_baseline(baseline_key(p, c, i) for p, _, c, i in all_violations)
-        print(f"Wrote {len(all_violations)} violation(s) to {BASELINE_PATH.relative_to(REPO_ROOT)}")
-        return 0
-
-    if not all_violations:
-        print("OK: every platform #[cfg(...)] gates a whole file/mod, or is a single-line dispatch item in mod.rs")
-        return 0
-
+    now = Counter(baseline_key(p, c, i) for p, _, c, i in all_violations)
     baseline = load_baseline()
+
+    if "--update-baseline" in argv:
+        kept = list((now & baseline).elements())
+        write_baseline(kept)
+        print(f"baseline: {sum(baseline.values())} -> {len(kept)}")
+        baseline = Counter(kept)
+
     rel = lambda p: p.relative_to(REPO_ROOT)
+    allowance = Counter(baseline)
     new_violations = []
     grandfathered = 0
 
     for path, lineno, cfg_line, item in all_violations:
         key = baseline_key(path, cfg_line, item)
-        if key in baseline:
+        if allowance[key] > 0:
+            allowance[key] -= 1
             grandfathered += 1
             continue
         new_violations.append((path, lineno, cfg_line, item))
@@ -362,15 +371,27 @@ def main():
             file=sys.stderr,
         )
 
+    dead = sorted((baseline - now).elements())
+    for key in dead:
+        print(f"FAIL [dead] {key}")
+    if dead:
+        print(
+            f"\n{len(dead)} line(s) of {BASELINE_PATH.name} match nothing in the tree. "
+            f"Drop them: python3 scripts/check_cfg_encapsulation.py --update-baseline"
+        )
+
+    grown = ratchet.report_growth(REPO_ROOT, BASELINE_PATH, "\t")
+
     if grandfathered:
         print(f"({grandfathered} pre-existing violation(s) grandfathered by {BASELINE_PATH.name} -- not fixed, not failing)")
 
-    if not new_violations:
-        print(f"OK: no new platform cfg encapsulation violations ({grandfathered} pre-existing, grandfathered)")
-        return 0
+    if new_violations:
+        print(f"\nFAIL: {len(new_violations)} new platform cfg encapsulation violation(s)", file=sys.stderr)
+    if new_violations or dead or grown:
+        return 1
 
-    print(f"\nFAIL: {len(new_violations)} new platform cfg encapsulation violation(s)", file=sys.stderr)
-    return 1
+    print(f"OK: no new platform cfg encapsulation violations ({grandfathered} pre-existing, grandfathered)")
+    return 0
 
 
 if __name__ == "__main__":

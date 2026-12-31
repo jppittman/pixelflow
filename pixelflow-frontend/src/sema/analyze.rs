@@ -233,6 +233,12 @@ impl AnalyzedKernel {
             let last = self.def.enumeration(id).variants.len() - 1;
             return Admits::Whole(u32::try_from(last).expect("the parser bounds an enum"));
         }
+        if let Some(id) = self.def.refinement_named(ty) {
+            return match self.def.refinement(id).domain {
+                pixelflow_ir::requirement::Domain::Count(ends) => Admits::Count(ends),
+                pixelflow_ir::requirement::Domain::Real(ends) => Admits::Within(ends),
+            };
+        }
         let range = self
             .def
             .number_named(ty)
@@ -251,17 +257,27 @@ impl AnalyzedKernel {
         params
             .iter()
             .filter(|param| !param.is_kernel())
-            .map(
-                |param| match (Ty::from_syn(&param.ty), self.def.record_named(&param.ty)) {
-                    (Some(Ty::Usize), _) => Parameter::Count(&param.name),
-                    (_, None) => Parameter::Scalar(&param.name, self.admits(&param.ty)),
-                    (_, Some(id)) => Parameter::Record {
+            .map(|param| {
+                let is_count_refinement = self.def.refinement_named(&param.ty).is_some_and(|id| {
+                    matches!(
+                        self.def.refinement(id).domain,
+                        pixelflow_ir::requirement::Domain::Count(_)
+                    )
+                });
+                match (
+                    Ty::from_syn(&param.ty),
+                    is_count_refinement,
+                    self.def.record_named(&param.ty),
+                ) {
+                    (Some(Ty::Usize), _, _) | (_, true, _) => Parameter::Count(&param.name),
+                    (_, false, None) => Parameter::Scalar(&param.name, self.admits(&param.ty)),
+                    (_, false, Some(id)) => Parameter::Record {
                         name: &param.name,
                         id,
                         fields: self.def.record(id).fields.as_slice(),
                     },
-                },
-            )
+                }
+            })
             .collect()
     }
 }
@@ -490,6 +506,7 @@ impl<'a> Items<'a> {
             seen.push(&field.name);
             if Ty::from_syn(&field.ty) == Some(Ty::F32)
                 || self.def.number_named(&field.ty).is_some()
+                || self.def.refinement_named(&field.ty).is_some()
                 || self.def.enum_named(&field.ty).is_some()
             {
                 continue;
@@ -554,6 +571,7 @@ impl<'a> Items<'a> {
             .record_named(ty)
             .map(Ty::Record)
             .or_else(|| self.def.number_named(ty).map(Ty::Number))
+            .or_else(|| self.def.refinement_named(ty).map(|_| Ty::F32))
             .or_else(|| self.def.enum_named(ty).map(Ty::Enum))
             .or_else(|| Ty::from_syn(ty))
             .or_else(|| {
@@ -680,6 +698,12 @@ impl<'a> Items<'a> {
     }
 
     pub(super) fn param_type(&self, param: &Param, role: Role) -> syn::Result<Ty> {
+        if let Some(id) = self.def.refinement_named(&param.ty) {
+            return Ok(match self.def.refinement(id).domain {
+                pixelflow_ir::requirement::Domain::Count(_) => Ty::Usize,
+                pixelflow_ir::requirement::Domain::Real(_) => Ty::F32,
+            });
+        }
         if let Some(ty @ (Ty::Field(_) | Ty::Number(_) | Ty::Enum(_))) = self.declared(&param.ty) {
             return Ok(ty);
         }

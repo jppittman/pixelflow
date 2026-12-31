@@ -123,7 +123,10 @@ impl Transducer for AnimatedSphereApp {
             return Ok(None);
         };
         let t = timestamp.duration_since(self.start).as_secs_f32();
-        let (width, height) = (target.surface.frame_width, target.surface.frame_height);
+        let (width, height) = (
+            target.surface.physical.width,
+            target.surface.physical.height,
+        );
         Ok(Some(self.scene.at(width, height, t)))
     }
 }

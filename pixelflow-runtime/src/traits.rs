@@ -1,10 +1,4 @@
 //! Engine/app event and action vocabulary.
-//!
-//! The `Application<P>` trait that used to live here — one `render` method
-//! returning `Option<Box<dyn Manifold<Output = Discrete>>>` — had no
-//! implementor in the tree and was shadowed by [`api::public::Application`]
-//! (`crate::api::public`), which is the one the engine actually calls. It went
-//! with the per-batch lane in S4a.
 
 use crate::input::{CursorIcon, KeySymbol, Modifiers, MouseButton};
 

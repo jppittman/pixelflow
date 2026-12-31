@@ -97,7 +97,6 @@ pub struct Raster<'a> {
     program: &'a Manifold,
     plane: PitchedPlane,
     origin: [usize; 2],
-    period: Option<usize>,
 }
 
 impl<'a> Raster<'a> {
@@ -109,13 +108,14 @@ impl<'a> Raster<'a> {
             program,
             plane,
             origin: [0, 0],
-            period: None,
         }
     }
 
-    /// The bands this program is drawn in.
+    /// The bands this program is drawn in. The tables they share are full when
+    /// this returns, so no band waits for another.
     #[must_use]
     pub fn bands(&self) -> Bands {
+        self.program.tabulate_pixels();
         let PitchedPlane {
             width,
             height,
@@ -162,9 +162,7 @@ impl<'a> Raster<'a> {
         while !out.is_empty() {
             let x = start % self.plane.pitch;
             let y = start / self.plane.pitch;
-            // Periodic demands may span the end of the plane. Keep their
-            // claims within a single row for resident row specializations.
-            let complete = if self.period.is_none() && x == 0 {
+            let complete = if x == 0 {
                 out.len() / self.plane.pitch
             } else {
                 0
@@ -191,27 +189,21 @@ impl<'a> Raster<'a> {
                 region,
                 self.plane.pitch,
             );
-            // A periodic claim ends no later than its row. Reduce at the
-            // seam before the next claim, even when the period is usize::MAX.
             start += count;
-            if self.period == Some(start) {
-                start = 0;
-            }
             out = rest;
         }
     }
 }
 
-pub(crate) fn periodic(program: &Manifold, range: IndexRange, offset: u64, out: &mut [f32]) {
-    let raster = Raster::dense(program, range);
-    let len = raster.plane.width.checked_mul(raster.plane.height);
-    let len = len.expect("periodic raster overflow");
-    assert!(len > 0, "empty periodic raster");
-    Raster {
-        period: Some(len),
-        ..raster
-    }
-    .fill((offset % len as u64) as usize, out);
+/// Collapse one row from X = `start`.
+pub(crate) fn row(program: &Manifold, start: usize, out: &mut [f32]) {
+    let width = start.checked_add(out.len()).expect("raster X overflow");
+    let plane = PitchedPlane {
+        width,
+        height: 1,
+        pitch: width,
+    };
+    Raster::new(program, plane).fill(start, out);
 }
 
 pub(crate) fn rasterize(program: &Manifold, range: IndexRange, out: &mut [f32]) {

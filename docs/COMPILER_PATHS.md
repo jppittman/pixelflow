@@ -29,12 +29,54 @@ reachable actions can compete.
 
 ## Defaults and deployment
 
-For CPU playback use [linked scenes](compiler/2026-12-24-linked-cpu-scenes.md).
-Bake a field once with `CpuField::bake` and an explicit viewport. Use
+[CPU bake](../pixelflow-core/src/lattice/backend/cpu.rs) on a nonempty field
+is compile followed by collapse. The [compiled schedule](../pixelflow-core/src/lattice/manifold/schedule.rs)
+owns product selection and asks the same frame extractor for fold tables.
+[Origin and binding rules](compiler/2026-12-28-axis-support.md#compilation-and-collapse)
+determine when those tables are valid.
+
+The [application rule](../BAZEL.md#native-and-web-applications) gives native
+and web builds the same list of [linked programs](compiler/2026-12-24-linked-cpu-scenes.md).
+The [exporter](../pixelflow-graphics/src/render/contract/archive/export.rs)
+packs the color once for the target. A fixed plan uses that kernel directly.
+For an adaptive plan, [viewport projection](../pixelflow-graphics/src/render/contract/archive/resize.rs)
+substitutes the coordinates once and appends the camera parameters in order.
+The raster compiler and [surface compiler](../pixelflow-graphics/src/render/contract/archive/surface/intent.md)
+receive the same projected kernel and ordered inputs. Fixed and adaptive
+scenes share [one linker](../pixelflow-codegen/src/linker/resident/mod.rs).
+SIMD and WebGPU reference one immutable capture dictionary.
+
+[Binding](../pixelflow-graphics/src/render/contract.rs) selects a variant
+and snapshots the frame inputs. A linked browser surface can present those
+inputs directly. A memory target or a missing device uses the same raster
+binder as native playback. The first CPU binding supplies storage for the
+[table producers](../pixelflow-core/src/lattice/materialize/indices.rs).
+Subsequent frames can reuse the results while older submissions retain
+their own snapshots. Neither destination needs the source expression.
+
+A native row carries its KernelRef contract. The surrounding scene layout retains
+producer bindings and the symbolic prices used by the scheduler. The
+[emitter](../pixelflow-codegen/src/emit/executable/static_text.rs) owns text
+placement. The generated application calls only `link`, `schedule` and `bind`.
+For a manual adaptive build, bake a field once with `CpuField::bake` and an explicit viewport. Use
 `bake_with_search` to supply a model. Link the
 artifact and call `lattice.scene(&library)` at setup and resize. This path
 has no compiler fallback. Calling `compile_scene` on a raw field still
 requests compilation. An application must supply a built scene to avoid it.
+
+The [application rule](../BAZEL.md#native-and-web-applications) also builds
+input and sound programs. For pixel-centered scalar planes, record the same
+coordinates as `bake_pixels` and the worker shapes used by the rasterizer.
+Pointer projections reuse the record split and bind the current coordinate
+tables. The [row loader](../pixelflow-core/src/lattice/manifold/archive.rs)
+checks the expanded expression, input layout and each requested shape
+before binding executable code. It retains the caller's captures.
+
+The [audio library](../pixelflow-runtime/src/audio/library.rs) records one
+extraction of the whole signal and its resident row shapes. The sink binds
+the device rate and its rounded reciprocal once. The same signal covers every
+supported clock and partial pull without further emission. An explicit
+`with_image` request supplies only the extraction and still compiles rows.
 
 - The native compiler uses the target costs, a single search model and the ordinary saturation limits. The packed proposal table and fitted wire and frame policies require explicit selection. Changing their scores cannot legalize a rewrite.
 - [Bounded extraction](compiler/2026-12-25-incremental-settlement.md) runs by default. Tree and shared refinement spend one allowance per root. An installed local attention checkpoint can reuse its compiled GF(2) evaluator across graphs. Each extraction computes its own answers.
@@ -44,6 +86,15 @@ requests compilation. An application must supply a built scene to avoid it.
 - A model with external callbacks bypasses model-blind caches. Frozen model data must match the schema, vocabulary, price mode and target that consume it. Missing inputs and incompatible checkpoints are errors.
 
 ## Choosing the compilation entry
+
+AOT and JIT use the same [row selection](../pixelflow-codegen/src/schedule/rows.rs)
+and [scheduler](../pixelflow-codegen/src/schedule.rs). Target capabilities
+determine which representations are legal and how operations lower. For
+each selected term, the scheduler binds arguments, nests loops, assigns
+ownership, lays out guards, validates products, joins guards and prices
+loop counters. This includes each retained callee. Only that chain constructs
+`Ready`, the input to [instruction selection](../pixelflow-codegen/src/selection.rs)
+for native code, Wasm SIMD, WGSL and Metal.
 
 For an arena of source expressions, use `pixelflow_codegen::lattice::compile`,
 `compile_term` or `compile_term_with_schedule`. These replace the old
@@ -81,8 +132,9 @@ that execution reused prepared code.
 
 | Entry points | Common work | Why a distinction remains |
 | --- | --- | --- |
-| [Closed CPU scenes](compiler/2026-12-24-linked-cpu-scenes.md) and [live preparation](../pixelflow-graphics/src/render/contract.rs) | The build runs ordinary placement, image pricing, row search and emission. The [layout](../pixelflow-core/src/lattice/manifold/cache/layout/archive.rs) restores the same slot order, guard programs, plane ownership and cache inputs. | Resize schedules precompiled spans and reuses eligible cache pages for a parametric scene. Fixed libraries select a declared extent. Missing coverage is an error. |
-| [Native JIT](../pixelflow-codegen/src/jit_cache.rs) and [AOT](../pixelflow-codegen/src/aot.rs) | [rows_machine](../pixelflow-codegen/src/pipeline.rs) uses [RowSearch](../pixelflow-search/src/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. Machine code still depends on ISA and shape. |
+| [Linked scenes](compiler/2026-12-24-linked-cpu-scenes.md) and [live preparation](../pixelflow-graphics/src/render/contract.rs) | The build runs ordinary placement, image pricing, row search and emission. The [layout](../pixelflow-core/src/lattice/manifold/cache/layout/archive.rs) restores captures and producer slots. Open frame tables retain their declared shapes and bind by position across fresh identities. | Resize schedules precompiled spans and reuses eligible cache pages. Fixed libraries select a declared extent. CPU and WebGPU frames retain snapshots of the same inputs. A new table value requires no new shader. Missing coverage is an error. |
+| [Scalar sample libraries](../pixelflow-core/src/lattice/manifold/archive/samples.rs) and [lattice schedules](../pixelflow-core/src/lattice/manifold/schedule.rs) | Scalar passes use the ordinary lattice compiler. The archive preserves selected index producers and the residual alongside direct rows. | Each linked producer reuses its result while its own input bits and sampling origin match. A completed pass belongs to its caller. Open discrete inputs still use direct rows. |
+| [Native JIT](../pixelflow-codegen/src/jit_cache.rs) and [AOT](../pixelflow-codegen/src/aot.rs) | The [native driver](../pixelflow-codegen/src/pipeline.rs) uses [RowSearch](../pixelflow-search/src/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. Machine code still depends on ISA and shape. |
 | [Certified choices before frame placement](../pixelflow-core/src/lattice/materialize.rs) | Frame and row selection lower open derivatives before choosing a representation. Frame placement prices [direct and sampled implementations](compiler/2026-12-25-bounded-transfer-tables.md) per shared site at the actual extent, then plans storage for the winner. [Transfer coordinates](compiler/2026-12-25-bounded-transfer-tables.md#discovering-coordinates-from-the-dag) from the source and derivative DAGs enter that same comparison. Selected splicing skips rejected subgraphs within each trial. [Static discovery](../pixelflow-search/src/runtime/tiles/frontier.rs) has no extent and uses a single sample. | Keep unrelated names available for placement. A linked copy serves only to price the candidate. Resolve any new choices introduced by a lookup before quoting it. Product discovery leaves unresolved fields to row selection. |
 | [Bounded nonlinear coordinates](compiler/2026-12-26-bounded-labels.md) | The default CPU frame extractor can share one closed table across different moving maps. [Grouped read trials](../pixelflow-search/src/egraph/extract/grouped.rs) price simultaneous substitutions through the whole root. |
 | [Joint coordinate classes](compiler/2026-12-25-joint-coordinate-classes.md) | A closed grid can emit one immutable row over a joint integer key. The [CPU frame extractor](../pixelflow-search/src/egraph/extract/storage.rs) also prices closed subexpressions under [moving overlays](../pixelflow-graphics/src/render/contract/archive.rs) against direct work and spatial planes. | Prove every variable path, including intermediate values on the extended producer. Compare pitched output and change just the read price in [coverage tests](../pixelflow-graphics/tests/coverage_contract.rs). |
@@ -119,15 +171,12 @@ or mode requires rebuilding the linked image.
 ## Frame storage
 
 The CPU scene binder offers the [index domain](../pixelflow-search/src/runtime/tiles/indices.rs)
-alongside spatial planes through `Plan::frame_on`. Each closed, spatial
-zero-based unit-stride reduction with a known count can offer an additional
-implementation in the **same reduction class**. Project real-valued
-subexpressions that vary only with that binder. A frame argument can also
-vary between binds. The inverse substitution must restore the original
-specialized reduction and binder. Only arguments fixed by the binding
-contract can close a variable bound. The multi-root rebuild closes bound
-edges before insertion, so the direct member and the projected member
-pay for the same trip count. A mask with identical Boolean
+alongside spatial planes through `Plan::frame`. A closed fold with a known
+range can project real-valued expressions that depend on its ordinal and
+at most one spatial axis. Only arguments fixed by the binding contract
+can close a variable bound. A frame argument can still change the values
+in a table. Inverse substitution must restore the specialized reduction
+and its binder, including the lower bound and stride. A mask with identical Boolean
 cofactors cannot add a spurious spatial dependency. The projection never
 moves work across an inner binder or uses an unrepresentable address.
 A backend with only static images advertises spatial domains.
@@ -159,6 +208,11 @@ and table bytes. A proposal owns a group of outputs. Sharing across selected
 reductions is by expression and exact index domain. Each proposal pays for
 its own producers in the estimate. This can overestimate setup cost when
 several reductions ultimately share one table. Only the selected, still-reachable inputs are allocated.
+
+[Axis support](compiler/2026-12-28-axis-support.md) lets the frame planner project a fold factor onto its ordinal and a pixel axis together. Once a fold has a proved projection, [frame extraction](../pixelflow-search/src/egraph/extract/storage.rs)
+excludes its inline implementation from the local graph. Costs still rank
+ordinal tables, mixed tables and enclosing storage choices. A fold with no
+legal projection keeps its inline implementation.
 
 [Producer binding](../pixelflow-core/src/lattice/materialize/indices.rs)
 emits the proved arithmetic through the extracted-row entry, samples integer

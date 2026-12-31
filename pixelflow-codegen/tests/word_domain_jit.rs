@@ -73,6 +73,23 @@ fn imul_is_the_low_word_of_the_product() {
 }
 
 #[test]
+fn wrapping_identities_preserve_every_bit_of_a_live_read() {
+    check(
+        "1 * word + 0",
+        1,
+        |arena, ops| {
+            let word = arena.push_unary(OpKind::Bits, ops[0]);
+            let one = arena.push_lit(Lit::Int(1));
+            let zero = arena.push_lit(Lit::Int(0));
+            let product = arena.push_binary(OpKind::IMul, one, word);
+            arena.push_binary(OpKind::IAdd, product, zero)
+        },
+        &word_pairs(),
+        |x, _| x,
+    );
+}
+
+#[test]
 fn imin_and_imax_compare_signed() {
     check_words("imin", OpKind::IMin, i32::min);
     check_words("imax", OpKind::IMax, i32::max);

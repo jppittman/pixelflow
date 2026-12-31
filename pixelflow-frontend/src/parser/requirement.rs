@@ -6,6 +6,7 @@ use pixelflow_ir::{
 };
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::quote;
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use syn::{Ident, LitInt, Token, braced, parenthesized, parse::ParseStream};
 
@@ -15,7 +16,34 @@ mod kw {
     syn::custom_keyword!(Real);
 }
 
-pub(super) fn starts(s: ParseStream) -> syn::Result<bool> {
+/// Whether `s` starts a named numeric refinement alias:
+/// `type Name = {v in Count | 0 <= v and v <= 255};`
+pub(super) fn starts_type(s: ParseStream) -> syn::Result<bool> {
+    s.call(syn::Attribute::parse_outer)?;
+    s.parse::<syn::Visibility>()?;
+    Ok(s.peek(Token![type]))
+}
+
+/// Parse `VIS? type Name = {v in (Count | Real) | ...};`.
+pub(super) fn parse_type(s: ParseStream) -> syn::Result<crate::ast::RefinementItem> {
+    let attrs = s.call(syn::Attribute::parse_outer)?;
+    let vis: syn::Visibility = s.parse()?;
+    s.parse::<Token![type]>()?;
+    let name: Ident = s.parse()?;
+    s.parse::<Token![=]>()?;
+    let d;
+    braced!(d in s);
+    let dom = domain(&d)?;
+    s.parse::<Token![;]>()?;
+    Ok(crate::ast::RefinementItem {
+        attrs,
+        vis,
+        name,
+        domain: dom,
+    })
+}
+
+pub(super) fn starts(s: ParseStream, refinements: &BTreeMap<String, Domain>) -> syn::Result<bool> {
     s.call(syn::Attribute::parse_outer)?;
     s.parse::<syn::Visibility>()?;
     if !s.peek(Token![fn]) {
@@ -41,14 +69,23 @@ pub(super) fn starts(s: ParseStream) -> syn::Result<bool> {
         s.parse::<kw::Real>()?;
         return Ok(s.peek(Token![where]));
     }
-    Ok(s.peek(syn::token::Paren)
-        || args
-            .parse::<TokenStream>()?
-            .into_iter()
-            .any(|t| matches!(t,TokenTree::Group(g) if g.delimiter()==Delimiter::Brace)))
+    if s.peek(syn::token::Paren) {
+        return Ok(true);
+    }
+    let tokens: Vec<TokenTree> = args.parse::<TokenStream>()?.into_iter().collect();
+    if tokens
+        .iter()
+        .any(|t| matches!(t, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace))
+    {
+        return Ok(true);
+    }
+    Ok(tokens.windows(2).any(|pair| {
+        matches!(&pair[0], TokenTree::Punct(p) if p.as_char() == ':')
+            && matches!(&pair[1], TokenTree::Ident(id) if refinements.contains_key(&id.to_string()))
+    }))
 }
 
-pub(super) fn parse(s: ParseStream) -> syn::Result<FnItem> {
+pub(super) fn parse(s: ParseStream, refinements: &BTreeMap<String, Domain>) -> syn::Result<FnItem> {
     let attrs = s.call(syn::Attribute::parse_outer)?;
     let vis: syn::Visibility = s.parse()?;
     if matches!(vis, syn::Visibility::Inherited) {
@@ -64,12 +101,21 @@ pub(super) fn parse(s: ParseStream) -> syn::Result<FnItem> {
         while !args.is_empty() {
             let arg: Ident = args.parse()?;
             args.parse::<Token![:]>()?;
-            let d;
-            braced!(d in args);
-            let domain = domain(&d)?;
-            let ty = match domain {
-                Domain::Count(_) => quote!(usize),
-                Domain::Real(_) => quote!(f32),
+            let (domain, ty) = if args.peek(syn::token::Brace) {
+                let d;
+                braced!(d in args);
+                let dom = domain(&d)?;
+                let ty = match dom {
+                    Domain::Count(_) => quote!(usize),
+                    Domain::Real(_) => quote!(f32),
+                };
+                (dom, ty)
+            } else {
+                let alias: Ident = args.parse()?;
+                let dom = *refinements.get(&alias.to_string()).ok_or_else(|| {
+                    syn::Error::new(alias.span(), format!("unknown refinement type `{alias}`"))
+                })?;
+                (dom, quote!(#alias))
             };
             params.push(quote!(#arg:#ty));
             inputs.push(domain);

@@ -80,3 +80,44 @@ impl<App: PortTarget<AppMessage>> Drop for ParserWiring<App> {
         drop(self.reader.try_deliver(Message::Control(ParserGone)));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actor_scheduler::{ActorScheduler, TrySendError};
+
+    /// An app that has crashed.
+    struct GoneApp;
+
+    impl PortTarget<AppMessage> for GoneApp {
+        fn try_deliver(&self, message: AppMessage) -> Result<(), TrySendError<AppMessage>> {
+            Err(TrySendError::Disconnected(message))
+        }
+    }
+
+    fn parse(text: &[u8]) -> Parsed {
+        let filled = FilledBuf {
+            data: text.to_vec(),
+            len: text.len(),
+        };
+        let (_, parsed) = PtyParser
+            .handle_data((AnsiProcessor::new(), filled))
+            .expect("parsed");
+        parsed
+    }
+
+    #[test]
+    fn output_the_app_never_got_stops_the_parser() {
+        let (reader, _recycled) = ActorScheduler::new(8, 8);
+        let mut wiring = ParserWiring {
+            reader,
+            app: GoneApp,
+        };
+        assert_eq!(wiring.flush(&mut parse(b"printed")), Flush::Disconnected);
+    }
+
+    #[test]
+    fn an_empty_read_asks_nothing_of_the_app() {
+        assert!(parse(b"").batch.is_none());
+    }
+}

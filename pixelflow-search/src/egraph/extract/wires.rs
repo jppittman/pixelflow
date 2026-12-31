@@ -1,5 +1,5 @@
 //! A work estimate can carry one signed correction beside the physical
-//! prior. The stock instantiation stores only usize. Both use identical
+//! prior. The stock instantiation stores only u64. Both use identical
 //! dependency, sharing, scope and fixed-point logic.
 use super::*;
 use crate::runtime::interactions::encode;
@@ -7,7 +7,7 @@ use crate::runtime::interactions::encode;
 /// Local operation as written and with resolved literal operands.
 /// It carries the physical price before any operand adjustment.
 pub(crate) struct Charge<'a> {
-    pub prior: usize,
+    pub prior: u64,
     pub node: &'a ENode,
     pub form: &'a ENode,
     pub visits: u64,
@@ -15,14 +15,14 @@ pub(crate) struct Charge<'a> {
 
 pub(crate) trait Work: Copy + Default {
     const SIGNED: bool;
-    fn prior(self) -> usize;
+    fn prior(self) -> u64;
     fn adjustment(self) -> i128 {
         0
     }
     fn add(self, rhs: Self) -> Self;
     /// Remove a known subset of an unsaturated sum.
     fn remove(self, subset: Self) -> Self;
-    fn with_retained(self, held: (usize, i128)) -> Self;
+    fn with_retained(self, held: (u64, i128)) -> Self;
     fn repeat(self, trips: u64) -> Self;
     fn arms(prices: &decision::Extraction, a: Self, b: Self) -> Self;
     fn charge(
@@ -41,8 +41,8 @@ pub(crate) trait Work: Copy + Default {
     }
 }
 
-impl Work for usize {
-    fn with_retained(self, held: (usize, i128)) -> Self {
+impl Work for u64 {
+    fn with_retained(self, held: (u64, i128)) -> Self {
         assert_eq!(held.1, 0, "unsigned retained price");
         self.saturating_add(held.0)
     }
@@ -51,7 +51,7 @@ impl Work for usize {
         self.checked_sub(subset)
             .expect("removed work must be present")
     }
-    fn prior(self) -> usize {
+    fn prior(self) -> u64 {
         self
     }
     fn add(self, rhs: Self) -> Self {
@@ -74,21 +74,21 @@ impl Work for usize {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Signed {
-    pub prior: usize,
+    pub prior: u64,
     pub adjustment: i128,
 }
 
 impl Signed {
-    fn new(prior: usize, adjustment: i128) -> Self {
+    fn new(prior: u64, adjustment: i128) -> Self {
         Self {
             prior,
-            adjustment: if prior == usize::MAX { 0 } else { adjustment },
+            adjustment: if prior == u64::MAX { 0 } else { adjustment },
         }
     }
 }
 
 impl Work for Signed {
-    fn with_retained(self, held: (usize, i128)) -> Self {
+    fn with_retained(self, held: (u64, i128)) -> Self {
         self.add(Self::new(held.0, held.1))
     }
     const SIGNED: bool = true;
@@ -100,7 +100,7 @@ impl Work for Signed {
                 .expect("wire difference overflow"),
         )
     }
-    fn prior(self) -> usize {
+    fn prior(self) -> u64 {
         self.prior
     }
     fn adjustment(self) -> i128 {
@@ -109,9 +109,7 @@ impl Work for Signed {
     fn add(self, rhs: Self) -> Self {
         Self::new(
             self.prior.saturating_add(rhs.prior),
-            self.adjustment
-                .checked_add(rhs.adjustment)
-                .expect("wire sum overflow"),
+            self.adjustment.saturating_add(rhs.adjustment),
         )
     }
     fn repeat(self, trips: u64) -> Self {
@@ -133,7 +131,7 @@ impl Work for Signed {
         )
     }
     fn rank(self, base: u128) -> u128 {
-        if self.prior == usize::MAX {
+        if self.prior == u64::MAX {
             return u128::MAX;
         }
         let signed = i128::try_from(base)
@@ -202,6 +200,19 @@ mod tests {
     use super::*;
     use crate::egraph::decision::SearchModel;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn frame_work_crosses_the_wasm_word_boundary_and_saturates() {
+        let limit = u64::from(u32::MAX);
+        assert_eq!(Work::add(limit, 1), 1 << 32);
+        assert_eq!(Work::add(u64::MAX - 1, 2), u64::MAX);
+        let total = Signed::new(limit, 6).with_retained((limit, -4));
+        assert_eq!((total.prior, total.adjustment), (2 * limit, 2));
+        let saturated = total.add(Signed::new(u64::MAX - 1, -3));
+        assert_eq!(saturated.prior, u64::MAX);
+        assert_eq!(saturated.rank(0), u128::MAX);
+        assert_eq!(total.repeat(u64::MAX).prior, u64::MAX);
+    }
 
     #[test]
     fn directed_prices_change_both_passes_on_one_frozen_graph() {
@@ -302,7 +313,7 @@ mod tests {
         assert_eq!(tree.adjustment, (-14 + 5) * 32 * 8);
         assert_eq!(dag.adjustment, (-7 + 5) * 32 * 8);
         assert!(Signed::new(2, -20).rank(2) < Signed::new(1, 0).rank(1));
-        assert_eq!(Signed::new(usize::MAX, -20).rank(0), u128::MAX);
+        assert_eq!(Signed::new(u64::MAX, -20).rank(0), u128::MAX);
     }
 
     #[test]

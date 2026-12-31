@@ -30,12 +30,8 @@ pub(crate) trait Backend {
         shape: LatticeShape,
         model: &pixelflow_search::egraph::decision::SearchModel,
     ) -> Result<Self::Program, Self::Error> {
-        let optimized = pixelflow_search::runtime::RowPricing {
-            lanes: self.row_lanes(),
-            model,
-        }
-        .optimize(kernel.term(), shape)
-        .map_err(CompileError::Optimization)?;
+        let optimized =
+            crate::schedule::Rows::independent(self.row_lanes(), model).extract(kernel, shape)?;
         let term = linked(&optimized, &kernel.link_signature().expanded);
         self.emit(&term.0, term.1, shape)
     }

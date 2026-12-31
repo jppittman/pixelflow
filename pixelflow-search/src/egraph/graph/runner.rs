@@ -18,7 +18,6 @@
 
 use core::ops::{Deref, DerefMut};
 use rustc_hash::FxHashMap as HashMap;
-use std::time::{Duration, Instant};
 
 use super::{EGraph, clock};
 use crate::egraph::decision::{
@@ -187,21 +186,15 @@ pub(crate) enum ScanStop {
     /// The minted-id budget stopped the scan: the ids the graph has minted
     /// (plus the ones the pending actions would mint) reached the cap.
     MintedCap,
-    /// The wall-clock deadline elapsed before the scan finished — either it
-    /// cut the walk short, or it passed while a rule's `apply` (or the
-    /// commit that follows) was running. Both mean the same thing: this
-    /// scan did not finish inside the ceiling.
-    Deadline,
     /// The rule-application budget was reached mid-scan.
     ApplicationBudget,
 }
 
-/// Why a [`Saturation::saturate_with_limits`] call stopped — an explicit stop
-/// reason instead of the `SaturationStats` proxy game every measurement
-/// harness had to play (`iterations < max_iters && classes <= cap` ≈
-/// "probably quiesced"; `pixelflow-pipeline/src/bin/guide_headroom.rs` names
-/// it as the one ambiguity that proxy can't resolve). Read off the loop that
-/// decides when to stop, never inferred from the counts afterwards.
+/// Why a [`Saturation::saturate_budgeted`] call stopped. Read off the loop
+/// that decides when to stop, never inferred from the counts afterwards:
+/// `iterations < max_iters && classes <= cap` does not imply quiescence,
+/// because a sweep can end with zero unions when the minted-id cap discarded
+/// every remaining action.
 /// Budget-only framing: none of these certify a fixpoint;
 /// [`SaturationStop::Quiesced`] is a diagnostic condition (one full rule
 /// sweep ran to completion and produced zero unions), never a closure claim.
@@ -217,21 +210,16 @@ pub enum SaturationStop {
     MintedCap,
     /// `max_iters` sweeps completed without any other condition firing.
     IterationCeiling,
-    /// The wall-clock safety ceiling elapsed. Offline measurement callers
-    /// should treat this as a hard error (fail loud), never as data.
-    ///
-    /// [`Saturation::saturate_budgeted`] can never report this: it takes no
-    /// clock, which is what makes it deterministic.
-    Timeout,
     /// The rule-application budget ran out. The one budget dimension that
     /// means the same thing to every ordering policy, and so the one a
     /// research arm can hold two policies to.
     ApplicationBudget,
 }
 
-/// Result of one [`Saturation::saturate_with_limits`] run: how many rounds it
+/// Result of one [`Saturation::saturate_budgeted`] run: how many rounds it
 /// took and how many rule applications fired in total, whichever limit
-/// (iteration count, minted ids, timeout, or convergence) ended the run.
+/// (iteration count, minted ids, application budget, or convergence) ended the
+/// run.
 ///
 /// Deliberately not `Default`: a defaulted `stop` would be an invented
 /// stop reason, and nothing constructs an empty stats value.
@@ -243,7 +231,7 @@ pub struct SaturationStats {
     pub total_unions: usize,
     /// Which condition ended the run — READ from the loop that stopped, so a
     /// caller never has to infer "quiesced" from `iterations < max_iters`
-    /// (which conflates a timeout or the minted cap with quiescence).
+    /// (which conflates the minted cap with quiescence).
     pub stop: SaturationStop,
 }
 
@@ -290,7 +278,6 @@ struct Ceilings {
     minted: usize,
     /// The cumulative application count at which the run stops.
     applications: Option<u64>,
-    deadline: Option<Instant>,
     refresh: Option<core::num::NonZeroU64>,
 }
 
@@ -301,14 +288,8 @@ impl Ceilings {
         Self {
             minted: minted.min(HARD_MINTED_LIMIT),
             applications: None,
-            deadline: None,
             refresh: None,
         }
-    }
-
-    fn expired(&self) -> bool {
-        self.deadline
-            .is_some_and(|deadline| Instant::now() > deadline)
     }
 }
 
@@ -322,7 +303,7 @@ struct Round<'a> {
     ranks: Option<clock::Checked<'a>>,
 }
 
-/// All scans in a batch share a polling counter, including short rules.
+/// Evaluation counter shared across scans in a batch.
 struct Scan<'a> {
     round: Round<'a>,
     evals: usize,
@@ -807,7 +788,7 @@ impl Saturation {
             "apply_single_rule: e-graph is at the hard minted-id limit \
              ({} ids, limit {HARD_MINTED_LIMIT}) — this entry point applies \
              one action per call and carries no budget, so the caller's \
-             rewrite loop must impose one (see `saturate_with_limits`)",
+             rewrite loop must impose one (see `saturate_budgeted`)",
             self.graph.num_classes(),
         );
 
@@ -833,7 +814,7 @@ impl Saturation {
 
         // Guided search calls this once per discrete rewrite decision — the
         // step's granularity here is "one apply_single_rule call", mirroring
-        // "one saturate_with_limits iteration" for the batched path.
+        // "one saturate_budgeted iteration" for the batched path.
         self.graph.begin_step();
 
         // The batched path already knows how to execute every action; reuse
@@ -853,78 +834,17 @@ impl Saturation {
         changed
     }
 
-    /// The one rewrite-until-budget-exhausted loop, under a wall-clock
-    /// deadline.
-    ///
-    /// Every saturation in the workspace bottoms out in the private `saturate`,
-    /// and nothing else re-decides when a run stops. Callers reach it through
-    /// one of two entry points:
-    ///
-    /// - [`Optimizer::run`](super::super::optimizer::Optimizer::run) — the
-    ///   production path, through [`Self::saturate_budgeted`]. It picks its
-    ///   limits from a [`Budget`](super::super::optimizer::Budget), so the
-    ///   budget scales with the input and carries no clock. All three
-    ///   production tiers use it.
-    /// - This method, called directly only where a budget must be pinned
-    ///   rather than inherited — tests, the hindsight labeler, and
-    ///   measurement harnesses, which spell it
-    ///   [`SaturationConfig::compatibility`](super::super::saturate::SaturationConfig::compatibility).
-    ///
-    /// The arguments are independent stopping conditions, checked between
-    /// rewrite rounds; the run returns as soon as any one of them — or
-    /// saturation itself — is reached, whichever comes first:
-    ///
-    /// - `max_iters` — how many rewrite rounds may run. One round applies
-    ///   every rule once and rebuilds once.
-    /// - `max_minted` — e-class id ceiling. Bounds memory against e-graph
-    ///   blowup, and is the only limit also checked *between rules within* a
-    ///   round.
-    /// - `timeout` — wall-clock ceiling measured from entry. It is the only
-    ///   limit pushed down into a single rule's matching, as a deadline, so
-    ///   it is what bounds a round that would otherwise run long.
-    ///
-    /// Returns the [`SaturationStats`] the run actually achieved;
-    /// `stats.iterations < max_iters` is how a caller tells convergence from
-    /// an exhausted round budget.
-    pub fn saturate_with_limits(
-        &mut self,
-        max_iters: usize,
-        max_minted: usize,
-        timeout: Duration,
-    ) -> SaturationStats {
-        let limits = Limits {
-            iterations: max_iters,
-            minted: max_minted,
-            applications: None,
-        };
-        self.saturate(
-            limits,
-            Some(timeout),
-            crate::egraph::decision::ExplorationOrder {
-                policy: &Exploration::DEFAULT,
-                evaluator: &Evaluator::LINEAR,
-            },
-        )
-    }
-
     /// Saturate under deterministic limits only — rounds, minted ids, and
     /// optionally rule applications — with no clock.
     ///
-    /// This is what [`super::super::optimizer::Optimizer`] drives, and the
-    /// difference from [`Self::saturate_with_limits`] is the whole point:
-    /// every limit here is a property of the input and the configuration, so
+    /// Every limit here is a property of the input and the configuration, so
     /// the same term under the same limits produces the same graph on any
-    /// machine at any load. `saturate_with_limits`'s `timeout` is not — it
-    /// stops the run at a wall-clock boundary and the result then depends on
-    /// what else the machine was doing. A wall-clock ceiling is still
-    /// available, on the optimizer, where exceeding it panics instead of
-    /// quietly changing the answer.
-    ///
-    /// `SaturationStop::Timeout` is unreachable from here.
+    /// machine at any load. A wall-clock ceiling is still available on
+    /// [`super::super::optimizer::Optimizer`], where exceeding it panics
+    /// instead of quietly changing the answer.
     pub fn saturate_budgeted(&mut self, limits: Limits) -> SaturationStats {
         self.saturate(
             limits,
-            None,
             crate::egraph::decision::ExplorationOrder {
                 policy: &Exploration::DEFAULT,
                 evaluator: &Evaluator::LINEAR,
@@ -941,7 +861,6 @@ impl Saturation {
         self.set_binding_order(policy, evaluator);
         self.saturate(
             limits,
-            None,
             crate::egraph::decision::ExplorationOrder { policy, evaluator },
         )
     }
@@ -952,7 +871,6 @@ impl Saturation {
     fn saturate(
         &mut self,
         limits: Limits,
-        timeout: Option<Duration>,
         decisions: crate::egraph::decision::ExplorationOrder<'_>,
     ) -> SaturationStats {
         crate::egraph::SEARCHES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -960,12 +878,8 @@ impl Saturation {
         // Growth is decided here and in `sweep_batch`, so the ceiling is
         // applied here: a caller asking for `usize::MAX` ids gets
         // `HARD_MINTED_LIMIT` and a truthful `MintedCap` stop, not a graph
-        // that grows until `add` starts refusing to insert. Applied in the
-        // shared loop rather than in `saturate_with_limits`, so
-        // `saturate_budgeted` — and therefore every production tier — is held
-        // to it too.
+        // that grows until `add` starts refusing to insert.
         let max_minted = limits.minted.min(HARD_MINTED_LIMIT);
-        let start = Instant::now();
         // The cap is enforced deep inside the scan, where an application is
         // about to commit — the only place that can stop mid-round without
         // letting the round decide how far past the budget to go.
@@ -974,9 +888,6 @@ impl Saturation {
             applications: limits
                 .applications
                 .map(|n| self.applications.saturating_add(n)),
-            // `Instant + Duration::MAX` panics, so the deadline is optional
-            // rather than "infinitely far away".
-            deadline: timeout.map(|t| start + t),
             refresh: None,
         };
         let ranks = evaluator.rewrite_ranks.as_deref().map(|table| {
@@ -996,12 +907,6 @@ impl Saturation {
         let mut stop = SaturationStop::IterationCeiling;
 
         for _ in 0..limits.iterations {
-            if let Some(t) = timeout
-                && start.elapsed() >= t
-            {
-                stop = SaturationStop::Timeout;
-                break;
-            }
             if self.graph.num_classes() > max_minted {
                 stop = SaturationStop::MintedCap;
                 break;
@@ -1054,10 +959,6 @@ impl Saturation {
             match sweep {
                 ScanStop::MintedCap => {
                     stop = SaturationStop::MintedCap;
-                    break;
-                }
-                ScanStop::Deadline => {
-                    stop = SaturationStop::Timeout;
                     break;
                 }
                 ScanStop::ApplicationBudget => {
@@ -1190,12 +1091,6 @@ impl Saturation {
                 // fit inside the cap, so the sweep goes on — but it is no
                 // longer a full sweep, and can never read as quiescence.
                 ScanStop::MintedCap => sweep = ScanStop::MintedCap,
-                // The wall-clock ceiling is hard: do not start another
-                // rule's scan on the far side of it.
-                ScanStop::Deadline => {
-                    sweep = ScanStop::Deadline;
-                    break;
-                }
                 // The application budget is spent for the whole run, not
                 // just this rule: no later rule can commit anything either.
                 ScanStop::ApplicationBudget => {
@@ -1242,25 +1137,8 @@ impl Saturation {
         state: &mut Scan<'_>,
         mut visit: impl FnMut(RewriteTarget, Proposal) -> ScanStop,
     ) -> ScanStop {
-        // `Instant::now()` costs tens of nanoseconds — the same order as the
-        // cheapest rule's `apply` — so polling it once per node would be a
-        // measurable tax on every scan. It is polled instead at the three
-        // places that make the ceiling hard without that tax: once per
-        // visited e-class (a clock read is lost in a class's worth of rule
-        // evaluations), every `DEADLINE_POLL_NODES` nodes
-        // within a class (so one enormous e-class cannot run unbounded), and
-        // once after the scan and its commit (so a deadline that elapsed
-        // inside an opaque `apply` is still seen). The bound that buys is an
-        // overrun of at most `DEADLINE_POLL_NODES` rule evaluations plus one
-        // `apply`; the timeout is a fail-loud safety ceiling, not a
-        // scheduling knob, so shrinking that bound further buys nothing worth
-        // a clock read per node.
-        const DEADLINE_POLL_NODES: usize = 256;
         let Round {
-            ceilings,
-            policy,
-            evaluator,
-            ..
+            policy, evaluator, ..
         } = state.round;
         let evals = &mut state.evals;
 
@@ -1295,8 +1173,7 @@ impl Saturation {
         // Only a class that has held a node in the rule's root shapes is
         // visited at all (`candidate_classes`). The id-budget and allowance
         // checks run once at entry (`scan_entry_stop`) and after each action
-        // below, the only places their inputs change; the deadline can elapse
-        // anywhere, so it is checked per visited class.
+        // below, the only places their inputs change.
         let id = self.rules.id(rule_idx);
         let dirty = self
             .graph
@@ -1314,9 +1191,6 @@ impl Saturation {
             },
         );
         for canonical in classes {
-            if ceilings.expired() {
-                return ScanStop::Deadline;
-            }
             // The kind index is a superset. Filter once before pricing or
             // applying a member. All writes wait for the commit below.
             let members = self
@@ -1343,9 +1217,6 @@ impl Saturation {
             for (_, tag) in members {
                 let node = self.graph.as_frozen().node(tag);
                 *evals += 1;
-                if evals.is_multiple_of(DEADLINE_POLL_NODES) && ceilings.expired() {
-                    return ScanStop::Deadline;
-                }
                 let target = RewriteTarget {
                     rule_idx,
                     class_id: canonical,
@@ -1457,10 +1328,6 @@ impl Saturation {
         if self.batch_edits() && scan == ScanStop::Completed {
             ordered.sort_by_key(|entry| entry.0);
             for (_, target, proposal) in ordered {
-                if ceilings.expired() {
-                    scan = ScanStop::Deadline;
-                    break;
-                }
                 scan = admit(&mut updates, target, proposal);
                 if scan != ScanStop::Completed {
                     break;
@@ -1476,10 +1343,6 @@ impl Saturation {
             // proposal at most once for each distinct query in this batch.
             let mut queues = HashMap::<usize, [Vec<u32>; 16]>::default();
             for _ in 0..candidates.len() {
-                if ceilings.expired() {
-                    scan = ScanStop::Deadline;
-                    break;
-                }
                 // Skipping an infeasible proposal spends no application.
                 let step = self.applications + updates.len() as u64;
                 let q = table.project(
@@ -1499,10 +1362,6 @@ impl Saturation {
                     }
                     buckets
                 });
-                if ceilings.expired() {
-                    scan = ScanStop::Deadline;
-                    break;
-                }
                 let i = buckets
                     .iter_mut()
                     .find_map(|bucket| {
@@ -1584,13 +1443,6 @@ impl Saturation {
                 );
                 self.graph.rebuild_budgeted(items);
             }
-        }
-
-        // A deadline that elapsed inside a rule's `apply` or inside the commit
-        // above reached none of the checks in the walk. Left as `Completed`,
-        // a sweep that blew the hard ceiling would be recorded as quiescence.
-        if matches!(scan, ScanStop::Completed | ScanStop::Refresh) && ceilings.expired() {
-            scan = ScanStop::Deadline;
         }
 
         self.total_evals += state.evals;

@@ -1,6 +1,6 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 //! End-to-end LTO integration tests verifying:
-//! 1. `v1alpha2` `Contract::cost_matrix` round-trips losslessly with
+//! 1. `v1alpha4` `Contract::cost_matrix` round-trips losslessly with
 //!    `pixelflow_ir::operations::OperationMatrix` (including fold trip counts)
 //!    across `.o` -> `.dylib`/`.so` -> `dlopen`.
 //! 2. `LinkRegistry` implements `pixelflow_search`'s `LinkOracle` seam so:
@@ -120,7 +120,7 @@ fn dylib_cost_matrix_round_trips_identically_with_operation_matrix_including_fol
     assert_eq!(
         decoded_cm.to_operation_matrix(),
         expected_matrix,
-        "v1alpha2 CostMatrix must round-trip losslessly with OperationMatrix including fold trips"
+        "v1alpha4 CostMatrix must round-trip losslessly with OperationMatrix including fold trips"
     );
 
     let kref = unit
@@ -268,7 +268,7 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
     );
 
     let expected_unit_cost = oracle_contract.unit_price(&model);
-    assert!(expected_unit_cost > 8 * model.cost(OpKind::Sin));
+    assert!(expected_unit_cost > 8 * model.cost(OpKind::Sin) as u64);
     assert_eq!(
         model.with_oracle(&oracle).ref_cost(opaque_key),
         expected_unit_cost,

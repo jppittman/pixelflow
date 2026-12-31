@@ -147,6 +147,7 @@ impl Polynomial {
                     let computed = op.meaning().and_then(|meaning| {
                         meaning.eval(
                             |i| args.get(i).map(|&kid| table[kid].clone()),
+                            |_, _| None,
                             |prim, mut lhs, rhs| {
                                 let res = match prim {
                                     OpKind::Add | OpKind::Sub => {

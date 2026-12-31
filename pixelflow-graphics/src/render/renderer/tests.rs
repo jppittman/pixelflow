@@ -607,7 +607,7 @@ fn unbound(extent: [u32; 2]) -> Scene {
     let words = color.packed_for::<Rgba8>();
     let program = Manifold::compile_pixel_bands(&words, extent, 8);
     let shifts = Rgba8::packed_shifts().expect("a packed format");
-    Scene::Packed(PackedFrame::from_bound(program, shifts))
+    Scene::Packed(PackedFrame::from_bound(program.into(), shifts))
 }
 
 #[test]

@@ -17,11 +17,8 @@
 - **Lives:** `actor_scheduler::Message<D, C, M>`, `ActorHandle::send`,
   `ActorScheduler` (`actor-scheduler/src/lib.rs`), `SendError::Timeout`
   (`actor-scheduler/src/error.rs`), `doorbell.rs`, `spsc.rs`; AGENTS.md
-  "Actor Model"; `docs/runtime/actor-scheduler-mealy-transducer.md`;
-  `desloppify/rules/actor-lane-choice.json`. Today
-  `.claude/agents/actor-scheduler.md` says Control "Never" blocks and has an
-  "Unbounded buffer", which contradicts AGENTS.md and the crate's
-  `SendError::Timeout`. The crate's own `Message` doc table says Control and
+  "Actor Model"; `docs/runtime/actor-scheduler-mealy-transducer.md`. The
+  crate's own `Message` doc table says Control and
   Management blocking is "Unlimited" and Data "may drop if buffer
   overflows", and `ActorHandle::send`'s doc says it "Returns `Err` only if
   the receiver has been dropped"; all three contradict the timeout.
@@ -33,8 +30,8 @@
   a group of actors with a shared directory and two-phase initialization,
   declared with `troupe!`.
 - **Is not:** a loop around `actor.park(hint)` with `ActorStatus` returned
-  from park. That is the stale description in
-  `.claude/agents/actor-scheduler.md`.
+  from park. That description is stale; the persona file that carried it
+  is deleted.
 - **Follows:** input is separated from rendering. An idle receiver parks on
   its doorbell (the actor sense of "park").
 - **Lives:** `Actor`, `TroupeActor` (`actor-scheduler/src/lib.rs`), `troupe!`

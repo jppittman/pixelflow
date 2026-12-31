@@ -80,6 +80,7 @@ A live document is one that still decides something. Its status is one of the te
 
 - [`runtime/2026-09-03-wayland-driver.md`](runtime/2026-09-03-wayland-driver.md) — `Proposed`. Proposes a Wayland display driver on wayland-client with a staged DriverOut; phase 1 spike done, phases 2-5 unbuilt and undecided.
 - [`runtime/2026-12-11-zero-copy-presentation.md`](runtime/2026-12-11-zero-copy-presentation.md) — `Proposed`. The original presentation proposal. See the [Linux](../pixelflow-runtime/src/platform/linux/intent.md) and [macOS](../pixelflow-runtime/src/platform/macos/intent.md) drivers for current MIT-SHM and IOSurface support.
+- [`runtime/2026-12-24-a-scene-plays-on-many-sinks.md`](runtime/2026-12-24-a-scene-plays-on-many-sinks.md) — `Proposed`. One model for picture and sound: a scene is a kernel that reads the time since things started, and any number of sinks (windows, speakers, headphones) sample it.
 - [`docs/runtime/2026-12-24-one-run-queue.md`](runtime/2026-12-24-one-run-queue.md) — `Current`. One queue for every actor that does not block, and the rules for living on it.
 - [`docs/runtime/actor-scheduler-mealy-transducer.md`](runtime/actor-scheduler-mealy-transducer.md) — `Plan of record`. The original design for returning effects from Mealy transducers. The [scheduler guide](../actor-scheduler/README.md) covers the current separation between composition and priority lanes.
 - [`docs/runtime/pixelflow-runtime-engine-mesh-migration.md`](runtime/pixelflow-runtime-engine-mesh-migration.md) — `Plan of record`. Engine-to-mesh runtime plan: rollout steps 1-3 and most of 5 are in the tree, but EngineHandler, the driver/PlatformOps conversion and the Known-unsettled items remain open.
@@ -89,7 +90,7 @@ A live document is one that still decides something. Its status is one of the te
 *tests, intent, style, CI, the design template.*
 
 - [`process/2026-10-13-tests-check-the-as-if-contract.md`](process/2026-10-13-tests-check-the-as-if-contract.md) — `Plan of record`. Standing test-policy contract: tests check the as-if promise (values within tolerance, refusals, no crash), not optimizer mechanism; still cited by CLAUDE.md and code, so keep in place.
-- [`process/2026-10-15-intent-lives-with-the-module.md`](process/2026-10-15-intent-lives-with-the-module.md) — `Plan of record`. one intent.md per module directory; the personas fold in; the check and the desloppify hook
+- [`process/2026-10-15-intent-lives-with-the-module.md`](process/2026-10-15-intent-lives-with-the-module.md) — `Plan of record`. one intent.md per module directory; the personas fold in; the CI check that reads the notes
 - [`process/DESIGN_DOC.md`](process/DESIGN_DOC.md). the design template and the status vocabulary
 - [`process/POSTSUBMIT.md`](process/POSTSUBMIT.md). what runs after merge and why
 - [`process/STYLE.md`](process/STYLE.md). coding and review conventions

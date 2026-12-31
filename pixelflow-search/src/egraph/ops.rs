@@ -60,6 +60,11 @@ pub fn template_may_name(kind: OpKind) -> bool {
         | OpKind::Max
         | OpKind::MulAdd
         | OpKind::NegMulAdd
+        | OpKind::AbsDiff
+        | OpKind::AbsLt
+        | OpKind::AbsLe
+        | OpKind::AbsGt
+        | OpKind::AbsGe
         | OpKind::Floor
         | OpKind::Ceil
         | OpKind::Round
@@ -114,7 +119,10 @@ pub fn template_may_name(kind: OpKind) -> bool {
         | OpKind::UAddSat
         | OpKind::UMin
         | OpKind::BitMatXor
-        | OpKind::BitMatOr => false,
+        | OpKind::BitMatOr
+        | OpKind::IDot
+        | OpKind::UDot
+        | OpKind::UIDot => false,
     }
 }
 
@@ -198,6 +206,9 @@ impl Vocabulary {
                     | OpKind::UMin
                     | OpKind::BitMatXor
                     | OpKind::BitMatOr
+                    | OpKind::IDot
+                    | OpKind::UDot
+                    | OpKind::UIDot
             );
         // Opaque in both: representable as structure (two gathers hash-cons
         // into one e-class iff buffer identity and all three operands match),
@@ -215,7 +226,12 @@ mod tests {
     /// `template_may_name` or `Vocabulary::admits` fails here and has to be
     /// decided. `OpKind::Tuple` is absent by design, since a node holds a
     /// fixed arity.
-    const NAMEABLE: [OpKind; 36] = [
+    const NAMEABLE: [OpKind; 41] = [
+        OpKind::AbsDiff,
+        OpKind::AbsLt,
+        OpKind::AbsLe,
+        OpKind::AbsGt,
+        OpKind::AbsGe,
         OpKind::Add,
         OpKind::Sub,
         OpKind::Mul,
@@ -254,7 +270,7 @@ mod tests {
         OpKind::If,
     ];
 
-    const RUNTIME_ONLY: [OpKind; 21] = [
+    const RUNTIME_ONLY: [OpKind; 24] = [
         OpKind::TruncToInt,
         OpKind::IntToFloat,
         OpKind::IAdd,
@@ -276,6 +292,9 @@ mod tests {
         OpKind::UMin,
         OpKind::BitMatXor,
         OpKind::BitMatOr,
+        OpKind::IDot,
+        OpKind::UDot,
+        OpKind::UIDot,
     ];
 
     fn frozen(vocabulary: Vocabulary) -> Vec<OpKind> {

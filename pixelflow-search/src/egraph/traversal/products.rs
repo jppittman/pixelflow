@@ -141,13 +141,13 @@ pub trait ProductCost {
     fn factor(&self, width: u32, demand: u32, radix: u32) -> u64;
 }
 
-const LIMIT: usize = usize::MAX / 2;
+const LIMIT: u64 = u64::MAX / 2;
 struct Price<'a, P: ?Sized> {
     policy: &'a P,
     shift: u32,
 }
 impl<P: ProductCost + ?Sized> CostFunction for Price<'_, P> {
-    fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> usize {
+    fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> u64 {
         let cost = match *node.0 {
             N::Extent(0) => self.policy.direct(),
             N::Partition { radix: 0, .. } => None,
@@ -161,7 +161,7 @@ impl<P: ProductCost + ?Sized> CostFunction for Price<'_, P> {
             // only the differences in traversal, never a second copy.
             _ => Some(0),
         };
-        cost.map_or(LIMIT, |v| (v >> self.shift).min(LIMIT as u64) as usize)
+        cost.map_or(LIMIT, |v| (v >> self.shift).min(LIMIT))
     }
 }
 

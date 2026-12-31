@@ -8,6 +8,7 @@ use crate::api::public::{ColorSpace, WindowDescriptor};
 use crate::display::messages::{Window, WindowMeta};
 use crate::display::ops::{DriverOut, PlatformOps};
 use crate::error::RuntimeError;
+use crate::geometry::{LogicalSize, PhysicalSize};
 use crate::platform::PlatformFrame;
 use crate::platform::macos::cocoa::{self, NSPoint, NSRect, NSSize, NSView, NSWindow};
 use crate::platform::macos::display_link::DisplayLink;
@@ -252,10 +253,10 @@ impl MacWindow {
         self.window.set_title(title);
     }
 
-    pub fn set_size(&mut self, width: u32, height: u32) {
+    pub fn set_size(&mut self, size: LogicalSize) {
         let size = sys::CGSize {
-            width: width as f64,
-            height: height as f64,
+            width: size.width as f64,
+            height: size.height as f64,
         };
         unsafe {
             // Need to get current origin to keep it in place, or just set size?
@@ -264,8 +265,8 @@ impl MacWindow {
         }
     }
 
-    pub fn size(&self) -> (u32, u32) {
-        (self.current_width, self.current_height)
+    pub fn size(&self) -> LogicalSize {
+        LogicalSize::new(self.current_width, self.current_height)
     }
 
     /// What this window's color values mean.
@@ -282,16 +283,9 @@ impl MacWindow {
 
     /// Frame-buffer size in device pixels: content bounds (points) × backing
     /// scale. This is the sample lattice the scene is rasterized onto; the
-    /// `Window`'s `width_px`/`height_px` stay in points for layout and input.
-    pub fn pixel_size(&self) -> (u32, u32) {
-        let scale = self.scale_factor();
-        assert!(
-            scale.is_finite() && scale > 0.0,
-            "invalid backingScaleFactor: {scale}"
-        );
-        let w = (self.current_width as f64 * scale).round() as u32;
-        let h = (self.current_height as f64 * scale).round() as u32;
-        (w, h)
+    /// `Surface`'s `logical` size stays in points for layout and input.
+    pub fn pixel_size(&self) -> PhysicalSize {
+        self.size().to_physical(self.scale_factor())
     }
 
     pub fn set_cursor(&mut self, icon: crate::api::public::CursorIcon) {
@@ -413,7 +407,7 @@ impl MacWindow {
         }
     }
 
-    pub fn poll_resize(&mut self) -> Option<(u32, u32)> {
+    pub fn poll_resize(&mut self) -> Option<LogicalSize> {
         unsafe {
             // View frame relative to window content rect
             // frame includes title bar, so we use contentView bounds for accuracy.
@@ -428,7 +422,7 @@ impl MacWindow {
             if width != self.current_width || height != self.current_height {
                 self.current_width = width;
                 self.current_height = height;
-                return Some((width, height));
+                return Some(LogicalSize::new(width, height));
             }
         }
         None
@@ -460,7 +454,7 @@ mod tests {
         assert!(!window.view.0.is_null());
 
         // Verify initial size
-        assert_eq!(window.size(), (800, 600));
+        assert_eq!(window.size(), LogicalSize::new(800, 600));
     }
 
     #[test]
@@ -475,7 +469,7 @@ mod tests {
         let mut window = MacWindow::new(desc).expect("Failed to create window");
 
         // Simulate resize by calling set_size (which calls setContentSize:)
-        window.set_size(400, 300);
+        window.set_size(LogicalSize::new(400, 300));
 
         // Check internal state
         // Note: poll_resize relies on the actual window reporting a new size.

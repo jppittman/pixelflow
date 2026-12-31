@@ -21,10 +21,11 @@
 //! nothing about colour. This is where byte lanes and pixel formats begin.
 
 use pixelflow_core::lattice::materialize::SearchModel;
-use pixelflow_core::{Lattice, Manifold, PlaneRegion, UniformBlock};
+use pixelflow_core::{Lattice, Manifold, PlaneRegion, Uniform, UniformBlock};
 use pixelflow_ir::Kernel;
 use pixelflow_ir::arena::UniformDecl;
 
+use super::contract::surface::Submission;
 use crate::colors::Rgba;
 pub use crate::colors::{ColorCube, color_cube_for};
 #[cfg(test)]
@@ -83,6 +84,20 @@ pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
 pub(super) struct Variant<P> {
     pub(super) program: P,
     pub(super) slots: Vec<usize>,
+}
+
+// The selected residual can read a subset of the arguments its producers need.
+// Keep that mapping separate from each frame's values.
+pub(super) struct Bindings<'a> {
+    pub params: &'a [Uniform],
+    pub slots: &'a [usize],
+    pub values: &'a [f32],
+}
+
+impl Bindings<'_> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = (Uniform, f32)> + '_ {
+        self.slots.iter().map(|&i| (self.params[i], self.values[i]))
+    }
 }
 
 /// At most two compiled programs. Choose the schedule before binding, once
@@ -200,26 +215,27 @@ impl<P> Schedule<P> {
     ///
     /// Panics on a value its input does not take, naming it: here, at the
     /// caller's `bind`, before a frame is queued or a program locked.
-    pub(super) fn select<const N: usize>(
-        &mut self,
-        params: [pixelflow_core::Uniform; N],
-        values: [f32; N],
-    ) -> (
-        &mut P,
-        impl Iterator<Item = (pixelflow_core::Uniform, f32)> + '_,
-    ) {
-        for (param, value) in params.iter().zip(values) {
+    pub(super) fn select<'a, const N: usize>(
+        &'a mut self,
+        params: &'a [Uniform; N],
+        values: &'a [f32; N],
+    ) -> (&'a mut P, Bindings<'a>) {
+        for (param, &value) in params.iter().zip(values) {
             if let Err(refused) = param.identity().admit(value) {
                 panic!("{refused}");
             }
         }
         let variant = match &mut self.temporal {
-            Some((guard, variant)) if guard.matches(&values) => variant,
+            Some((guard, variant)) if guard.matches(values) => variant,
             _ => &mut self.general,
         };
         (
             &mut variant.program,
-            variant.slots.iter().map(move |&i| (params[i], values[i])),
+            Bindings {
+                params,
+                slots: &variant.slots,
+                values,
+            },
         )
     }
 }
@@ -336,10 +352,6 @@ impl PackedManifold {
         }
     }
 
-    pub(super) fn program(&self) -> &Manifold {
-        &self.program
-    }
-
     /// The byte lanes this program's kernel packs into.
     #[must_use]
     pub fn shifts(&self) -> [u32; 4] {
@@ -381,7 +393,7 @@ impl PackedManifold {
         );
         PackedFrame {
             shifts: self.shifts,
-            frame: self.program.with_inputs(inputs),
+            frame: self.program.with_inputs(inputs).into(),
         }
     }
 
@@ -400,7 +412,7 @@ impl PackedManifold {
     ) -> PackedFrame {
         PackedFrame {
             shifts: self.shifts,
-            frame: self.program.with_inputs(inputs).with_uniforms(block),
+            frame: self.program.with_inputs(inputs).with_uniforms(block).into(),
         }
     }
 }
@@ -409,18 +421,18 @@ impl PackedManifold {
 /// and the values of the arguments it was bound with. Cheap to clone.
 #[derive(Clone)]
 pub struct PackedFrame {
+    pub(crate) frame: Submission,
     shifts: [u32; 4],
-    frame: Manifold,
 }
 
 impl PackedFrame {
-    pub(super) fn from_bound(frame: Manifold, shifts: [u32; 4]) -> Self {
+    pub(super) fn from_bound(frame: Submission, shifts: [u32; 4]) -> Self {
         Self { frame, shifts }
     }
     /// The bound pixel program.
     #[must_use]
     pub fn manifold(&self) -> &Manifold {
-        &self.frame
+        self.frame.as_ref()
     }
 
     /// The byte lanes these words are packed into.
@@ -440,7 +452,7 @@ impl PackedFrame {
     /// Panics if `block` was laid out for a different program.
     #[must_use]
     pub fn with_uniforms(mut self, block: &UniformBlock) -> Self {
-        self.frame = self.frame.with_uniforms(block);
+        self.frame = self.manifold().with_uniforms(block).into();
         self
     }
 
@@ -459,7 +471,7 @@ impl PackedFrame {
     /// Panics if the region's width or row count is zero, `stride` is less
     /// than the width, or `out` cannot hold the band.
     pub fn collapse_rows(&self, region: PlaneRegion, out: &mut [u32], stride: usize) {
-        self.frame.collapse_int_rows(region, out, stride);
+        self.manifold().collapse_int_rows(region, out, stride);
     }
 }
 
@@ -660,9 +672,10 @@ mod tests {
             )
             .unwrap();
             for offset in [0., 0.25, -0., -1., 0.] {
-                let (arity, args) = schedule.select(params, [7., offset]);
+                let frame = [7., offset];
+                let (arity, args) = schedule.select(&params, &frame);
                 let repeated = offset.to_bits() == default.to_bits();
-                let values: Vec<_> = args.map(|(_, v)| v.to_bits()).collect();
+                let values: Vec<_> = args.iter().map(|(_, v)| v.to_bits()).collect();
                 assert_eq!(*arity, values.len());
                 assert_eq!(
                     values,
@@ -792,6 +805,20 @@ mod tests {
                             .any(|n| n.kind() == pixelflow_ir::OpKind::NegMulAdd),
                         "chrome scene should fuse subtract-product into NegMulAdd"
                     );
+                    // Only what the root reaches: the arena holds more than the program.
+                    let (mut pending, mut seen) = (vec![*out_root], Vec::new());
+                    while let Some(id) = pending.pop() {
+                        if seen.contains(&id) {
+                            continue;
+                        }
+                        seen.push(id);
+                        pending.extend(out.at(id).children().map(|child| out.id_of(child)));
+                    }
+                    assert!(
+                        seen.iter()
+                            .any(|&id| out.at(id).kind() == pixelflow_ir::OpKind::AbsDiff),
+                        "chrome scene should fuse the magnitude of a difference into AbsDiff"
+                    );
                 }
                 (which, shifts, program_digest(out, *out_root))
             })
@@ -823,14 +850,14 @@ mod tests {
     /// `(colour, shifts, digest)` in [`pinned_colours`] order, each under
     /// `RGBA` then `BGRA`: the selection the production optimizer makes for
     /// these programs.
-    // See docs/results/2026-12-26-neg-mul-add-fusion.md for the program comparison.
+    // See docs/results/2026-12-27-absolute-fusions.md for the program comparison.
     const SELECTED_PACKED_DIGESTS: [(usize, [u32; 4], u64); 6] = [
         (0, RGBA, 0x1d81_d146_6fb1_7245),
         (0, BGRA, 0x6c1a_f343_6e85_cc43),
         (1, RGBA, 0xe5e3_11b4_6c97_35ac),
         (1, BGRA, 0x83ea_109e_93ce_a90c),
-        (2, RGBA, 0x197e_49a5_8314_f083),
-        (2, BGRA, 0x04b0_0cf3_ce5a_ef9d),
+        (2, RGBA, 0xb7c3_00db_1c6f_5c81),
+        (2, BGRA, 0x5494_6eef_65aa_6243),
     ];
 
     /// A scene whose clock is an argument at its default draws a plausible
@@ -1108,7 +1135,7 @@ mod cpu_comparison {
                 let start = Instant::now();
                 if count == 1 {
                     bound
-                        .frame
+                        .manifold()
                         .collapse_int_rows(PlaneRegion::rows(W, 0, H), &mut plane, W);
                 } else {
                     frame = studio.draw(Scene::Packed(bound), frame);
@@ -1193,7 +1220,7 @@ mod comparison {
             let bound = cpu.frame_with(&args);
             let start = Instant::now();
             bound
-                .frame
+                .manifold()
                 .collapse_int_rows(PlaneRegion::rows(W, 0, H), &mut plane, W);
             let serial = start.elapsed();
             let scene = Scene::Packed(bound);

@@ -34,18 +34,21 @@
 //!
 //! # Production-units context (integration audit, PR #1079)
 //!
-//! Production saturates with `config_for_node_count` (classical: 100 rounds /
-//! 5,000 classes / 200 ms) and has no application counter or cap, so the
-//! registered application budget is a proxy for a machine production does not
-//! literally run. For every evaluated expression this binary ALSO runs the
-//! exact production saturation step
-//! ([`pixelflow_search::runtime::production_saturation_probe`] — the same
-//! function body `optimize_runtime` runs, not a copy) and records its
-//! stop reason (read, not inferred), provenance application count at stop, and
+//! `Budget::Production` picks a tier from the class count the input inserts
+//! to (`config_for_input`) and holds the run to that tier's three counts:
+//! rewrite rounds (20, 50 or 100), minted e-class ids, and rule applications.
+//! The registered application budget is a different number from the tier's
+//! own application cap, so for every evaluated expression this binary ALSO
+//! runs `production_probe`: `Optimizer::production()` (that budget with
+//! `RuleSet::production()`, priced at a point) over the term inserted with
+//! `Vocabulary::Templates`. It records the three limits, the stop reason
+//! (read, not inferred), the application count at stop, and the
 //! latency-prior cost, then locates that cost on the unguided anytime curve.
-//! Wall-clock is a stop condition of that call only; `Timeout` stops are
-//! flagged machine-dependent and the host load average is recorded as
-//! context, never as a metric.
+//! The runtime tier (`optimize_runtime`) is a different configuration: it
+//! adds the compiled fusions and the fold rules and prices at the lattice's
+//! shape, so the probe's numbers are not that tier's. Every stop is a
+//! deterministic count; the host load average is recorded as context, never
+//! as a metric.
 //!
 //! # Corpus discipline
 //!
@@ -617,7 +620,7 @@ fn is_structural(name: &str) -> bool {
 struct ArmCurve {
     grid: Vec<usize>,
     app_actual: Vec<usize>,
-    cost: Vec<usize>,
+    cost: Vec<u64>,
     rounds: Vec<usize>,
     classes: Vec<usize>,
     clamped: Vec<bool>,
@@ -635,7 +638,7 @@ impl ArmCurve {
             .position(|&g| g == b)
             .unwrap_or_else(|| panic!("budget {b} is not on this arm's grid {:?}", self.grid))
     }
-    fn cost_at(&self, b: usize) -> usize {
+    fn cost_at(&self, b: usize) -> u64 {
         self.cost[self.idx(b)]
     }
     fn apps_at(&self, b: usize) -> usize {
@@ -644,7 +647,7 @@ impl ArmCurve {
     fn rounds_at(&self, b: usize) -> usize {
         self.rounds[self.idx(b)]
     }
-    fn best_cost(&self) -> usize {
+    fn best_cost(&self) -> u64 {
         *self.cost.iter().min().expect("non-empty curve")
     }
     /// Best cost reached at any checkpoint whose grid TARGET is `<= limit`.
@@ -655,7 +658,7 @@ impl ArmCurve {
     /// registered quantity (4B of the secondary tier). Comparing a guided
     /// arm's regret against a reference only the unguided arm was given the
     /// budget to reach measures the grid, not the guide.
-    fn best_cost_up_to(&self, limit: usize) -> usize {
+    fn best_cost_up_to(&self, limit: usize) -> u64 {
         self.grid
             .iter()
             .zip(&self.cost)
@@ -673,7 +676,7 @@ impl ArmCurve {
     /// therefore hands the unguided arm more work than the guided one — for
     /// the committed classical baseline, a median 113 applications against
     /// 100. This reads an arm at a common actual-application count instead.
-    fn cost_at_apps(&self, apps: usize) -> usize {
+    fn cost_at_apps(&self, apps: usize) -> u64 {
         for (i, &a) in self.app_actual.iter().enumerate() {
             if a >= apps {
                 return self.cost[i];
@@ -737,7 +740,7 @@ struct ProductionRow {
     total_unions: usize,
     applications: usize,
     classes_after: usize,
-    cost: usize,
+    cost: u64,
 }
 
 /// Enabler-starvation measurement (task 2): did the guided arms ever build the
@@ -1278,12 +1281,14 @@ fn run_guided(
     (out, seen)
 }
 
-/// Run the production saturation step offline for one expression and report
-/// what it did.
+/// Run `Optimizer::production()` offline for one expression and report what
+/// it did.
 ///
-/// `Optimizer::production()` **is** the production configuration — there is
-/// no second copy of it to drift (#1108 removed the one there was), so this
-/// adds only the reporting: production discards its stats, this keeps them.
+/// That is `Budget::Production` with `RuleSet::production()`, priced at a
+/// point with `costs`, over the term inserted with `Vocabulary::Templates`.
+/// The runtime tier (`optimize_runtime`) has a larger rule set (the compiled
+/// fusions and the fold rules) and prices at the lattice's shape, so this
+/// row describes the production budget and not that tier's run.
 fn production_probe(arena: &ExprArena, root: ExprId, costs: &CostModel) -> ProductionRow {
     let node_count = arena.len();
     let mut optimizer = Optimizer::production().cost(costs.clone());
@@ -1439,7 +1444,7 @@ fn dist(values: &[f64]) -> Dist {
 }
 
 /// `a / b` with the zero-reference convention.
-fn ratio(a: usize, b: usize) -> f64 {
+fn ratio(a: u64, b: u64) -> f64 {
     if b == 0 {
         if a == 0 { 1.0 } else { f64::INFINITY }
     } else {
@@ -1448,7 +1453,7 @@ fn ratio(a: usize, b: usize) -> f64 {
 }
 
 /// `(a - r) / r * 100` with the zero-reference convention.
-fn pct_over(a: usize, r: usize) -> f64 {
+fn pct_over(a: u64, r: u64) -> f64 {
     if r == 0 {
         if a == 0 { 0.0 } else { f64::INFINITY }
     } else {
@@ -2522,10 +2527,8 @@ Strict-oracle arm: not run (see the harness module doc — no cheap provenance r
         md.push('\n');
     }
 
-    md.push_str(
-        "## Production-units context (exact production saturation call per expression)\n\n",
-    );
-    md.push_str("`production_saturation_probe` = the same function body `optimize_runtime` runs (`config_for_node_count` → `saturate_with_full_budget`), stop reason READ from the loop. Wall-clock is a stop condition of that call only; `timeout` stops are machine-dependent.\n\n");
+    md.push_str("## Production-units context (`Optimizer::production()` per expression)\n\n");
+    md.push_str("`production_probe` = `Optimizer::production().cost(..)` over the term inserted with `Vocabulary::Templates`: the production budget with `RuleSet::production()`, priced at a point, stop reason READ from the loop. The runtime tier (`optimize_runtime`) adds the compiled fusions and the fold rules and prices at the lattice's shape, so its stops and costs can differ. Every stop is a deterministic count; wall clock is a panicking safety ceiling and never a stop.\n\n");
     for p in &report.production {
         md.push_str(&format!(
             "### {} (n = {}, probe returned None for {})\n\n",

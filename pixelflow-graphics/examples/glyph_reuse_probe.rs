@@ -9,12 +9,14 @@
 //! every tile ready, and a ready frame whose atlas has a tile nobody drew.
 //! Compare the first frame with a process that warms the atlas instead.
 
+use actor_scheduler::{Message, RunQueue};
 use pixelflow_core::{CELL_STRIDE, CellGridMetrics, CellGridShape};
 use pixelflow_graphics::fonts::{Font, GlyphAtlas};
 use pixelflow_graphics::render::color::PlatformPixel;
 use pixelflow_graphics::render::frame::Frame;
+use pixelflow_graphics::render::renderer::{self, RenderRequest};
 use pixelflow_graphics::render::scene::{Scene, compile_platform_cell_grid};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const COLS: u32 = 200;
@@ -88,11 +90,22 @@ fn first_frame(font: &Font, density: f32, threads: usize) {
         }
         Scene::from(program.frame(&params, Arc::new(cells), atlas.table()))
     };
-    let mut out = Frame::<PlatformPixel>::new(shape.frame_w, shape.frame_h);
+    let (reply, drawn) = mpsc::channel();
+    let (renderer, _seat) = renderer::start(RunQueue::shared(), threads, reply);
+    let mut spare = Some(Frame::<PlatformPixel>::new(shape.frame_w, shape.frame_h));
+    let mut draw = |scene: &Scene| {
+        let request = RenderRequest {
+            scene: scene.clone(),
+            frame: spare.take().expect("the last frame came back"),
+            meta: (),
+        };
+        renderer.send(Message::Data(request)).expect("a renderer");
+        spare = Some(drawn.recv().expect("a frame").frame);
+    };
     let blank = atlas.blank_uv();
     let empty = scene(&atlas, Box::new(|_| blank));
     for _ in 0..3 {
-        empty.render(&mut out, threads);
+        draw(&empty);
     }
 
     let t = Instant::now();
@@ -100,13 +113,13 @@ fn first_frame(font: &Font, density: f32, threads: usize) {
     let assign = t.elapsed();
     let text = scene(&atlas, Box::new(|i| origins[i % origins.len()]));
     let t = Instant::now();
-    text.render(&mut out, threads);
+    draw(&text);
     let first = t.elapsed();
     let mut ready = || {
         let mut times: Vec<_> = (0..READY_FRAMES)
             .map(|_| {
                 let t = Instant::now();
-                text.render(&mut out, threads);
+                draw(&text);
                 t.elapsed()
             })
             .collect();

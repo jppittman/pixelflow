@@ -67,14 +67,23 @@ mod device {
         capture: OnceLock<Arc<[f32]>>,
     }
 
-    impl core::ops::Deref for Evaluated {
-        type Target = Plane;
-        fn deref(&self) -> &Plane {
+    impl Evaluated {
+        /// The requested lattice dimensions, even when one axis is empty.
+        #[must_use]
+        pub fn extent(&self) -> [u32; 2] {
+            self.extent
+        }
+
+        /// Borrow the samples in row-major order. May synchronize with the device.
+        #[must_use]
+        pub fn buffer(&self) -> &[f32] {
+            self.plane().buffer()
+        }
+
+        pub(super) fn plane(&self) -> &Plane {
             &self.plane
         }
-    }
 
-    impl Evaluated {
         pub(super) fn new(plane: Plane, extent: [u32; 2]) -> Self {
             Self {
                 plane: Arc::new(plane),
@@ -138,20 +147,6 @@ mod host {
 }
 #[cfg(not(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32")))]
 pub(super) use host::Buffer;
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
-use metal::tabulate_shared;
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-mod fallback {
-    pub(super) fn tabulate_shared(
-        _: crate::IndexRange,
-        _: &crate::Manifold,
-    ) -> Option<crate::DiscreteManifold> {
-        None
-    }
-}
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-use fallback::tabulate_shared;
 
 /// Specialize a field once at the requested extent. Implementations retain
 /// their own binding and error types and defer execution until collapse.
@@ -225,8 +220,14 @@ impl<B: LatticeBackend> Lattice<B> {
     /// The underlying index lattice and ordinary `bake` stay integer-valued.
     #[must_use]
     pub fn bake_pixels(&self, field: &Kernel) -> B::Baked {
-        let center = Kernel::constant(super::PIXEL_CENTER);
-        self.bake(&field.at(Kernel::x().add(&center), Kernel::y().add(&center)))
+        self.bake(&sample_centers(field))
+    }
+
+    /// Prepare a scalar field with the same coordinates as [Self::bake_pixels].
+    /// Discrete arguments can be supplied before each collapse.
+    #[must_use]
+    pub fn compile_samples(&self, field: &Kernel) -> B::Real {
+        self.compile(&sample_centers(field))
     }
 
     /// Specialize the entire field without sampling it.
@@ -238,6 +239,11 @@ impl<B: LatticeBackend> Lattice<B> {
     pub fn compile_pixels(&self, kernel: &Kernel) -> B::Pixels {
         self.backend.compile_pixels(kernel, self.extent)
     }
+}
+
+pub(super) fn sample_centers(field: &Kernel) -> Kernel {
+    let center = Kernel::constant(super::PIXEL_CENTER);
+    field.at(Kernel::x().add(&center), Kernel::y().add(&center))
 }
 
 mod cpu;

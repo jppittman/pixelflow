@@ -1146,13 +1146,13 @@ impl ConstantFold {
         // executes on the TARGET, so folding here bakes the build machine's
         // arithmetic into code that may run somewhere that computes
         // differently. `fold_is_platform_specific` owns the classification (NaN
-        // and signed-zero Min/Max, NaN Gt/Ge, Round at a tie, the reciprocal
+        // and signed-zero Min/Max, NaN Gt/Ge, the reciprocal
         // estimates, invalid TruncToInt) so it lives in one place next to the
         // semantics rather than as conditions here. `MulAdd` is deliberately
         // not on the list: one rounding versus two is precision, which the
         // language puts on the table, not a different value.
         //
-        // Complete for `Round`/`Recip`/`Rsqrt`/`TruncToInt` (unary — no rewrite
+        // Complete for `Recip`/`Rsqrt`/`TruncToInt` (unary — no rewrite
         // can reintroduce the fold). Partial for `Min`/`Max`: the e-graph
         // installs commutativity for them, so a commuted form can still be
         // folded. That is permitted, since the result is unspecified, but this
@@ -1588,28 +1588,29 @@ mod platform_specific_fold_tests {
     /// the TARGET. For ops whose answer differs between targets it must decline,
     /// or a cross-compile silently ships the build machine's arithmetic.
     #[test]
-    fn declines_platform_specific_rounding_ties() {
-        // x86 nearest-even says 2, aarch64 FRINTA says 3 — so neither.
-        assert_eq!(folds(OpKind::Round, &[2.5]), None);
-        assert_eq!(folds(OpKind::Round, &[-1.5]), None);
-        assert_eq!(folds(OpKind::Round, &[0.5]), None);
-        // Away from a tie every target agrees, so folding is still allowed.
+    fn folds_rounding_ties_to_even() {
+        // Every target rounds a tie to even (`vroundps` imm 0x00, `FRINTN`),
+        // so the build host's answer is the target's.
+        assert_eq!(folds(OpKind::Round, &[2.5]), Some(2.0));
+        assert_eq!(folds(OpKind::Round, &[-1.5]), Some(-2.0));
+        assert_eq!(folds(OpKind::Round, &[0.5]), Some(0.0));
         assert_eq!(folds(OpKind::Round, &[2.4]), Some(2.0));
         assert_eq!(folds(OpKind::Round, &[2.6]), Some(3.0));
     }
 
-    /// Non-tie inputs in `[-0.5, -0.0]` round to `-0.0` in both JIT tiers but
-    /// to `+0.0` through the combinator tier's `(x + 0.5).floor()`, so the
-    /// folder must decline there too — `1.0 / x` makes the difference `-inf`
-    /// versus `+inf`.
+    /// Inputs in `[-0.5, -0.0]` round to `-0.0` on every target, so the fold
+    /// keeps the sign: `1.0 / x` would make a lost one `+inf` for `-inf`.
     #[test]
-    fn declines_round_folds_that_lose_the_sign_of_zero() {
-        assert_eq!(folds(OpKind::Round, &[-0.2]), None);
-        assert_eq!(folds(OpKind::Round, &[-0.4]), None);
-        assert_eq!(folds(OpKind::Round, &[-0.0]), None);
-        // Past -0.5 the result is -1.0 in every tier, so folding is fine again.
+    fn round_folds_keep_the_sign_of_zero() {
+        let negative_zero = Some((-0.0f32).to_bits());
+        for x in [-0.2f32, -0.4, -0.0, -0.5] {
+            assert_eq!(
+                folds(OpKind::Round, &[x]).map(f32::to_bits),
+                negative_zero,
+                "round({x})"
+            );
+        }
         assert_eq!(folds(OpKind::Round, &[-0.6]), Some(-1.0));
-        // And positive inputs never had the ambiguity.
         assert_eq!(
             folds(OpKind::Round, &[0.2]).map(f32::to_bits),
             Some(0.0f32.to_bits())

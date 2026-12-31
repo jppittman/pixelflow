@@ -1,7 +1,8 @@
 # `kernel!` Language Reference
 
-Verified against `pixelflow-compiler` (`src/parser/`, `src/sema/`, `src/ast/name.rs`)
-and `pixelflow-ir` (`src/kind.rs`).
+Verified against `pixelflow-frontend` (`src/parser/`, `src/sema/`, `src/ast/name.rs`),
+which the `pixelflow-compiler` proc-macro crate delegates to, and `pixelflow-ir`
+(`src/kind.rs`).
 
 ## Two Forms
 
@@ -64,13 +65,13 @@ let unit = disc(1.0);                                      // -> Kernel
 | Type | Meaning | Allowed In |
 |---|---|---|
 | `f32` | Continuous real scalar field | Params, locals, records, returns |
-| `bool` | Lane mask (all-ones / all-zeros; **not** a number) | Helper params, locals, helper returns, `if`/`.select` conditions |
+| `bool` | Lane mask (all-ones / all-zeros; **not** a number) | Helper params, locals, helper **and entry** returns (`pub fn inside() -> bool` gives the host a mask `Kernel`: pass it to `select` only, never to arithmetic. It is a bit pattern, not `0.0`/`1.0`, and the host does not yet refuse the misuse), `if`/`.select` conditions |
 | `u32` | 32-bit lane word (exact 32-bit literals, shifts, bitwise ops) | Word entry (`pub fn Pack(...) -> u32`) helpers/bodies |
 | `usize` | Count: fold index, `usize` const, or entry count param (`pub fn f(n: usize)`) | Range bounds, `i as f32` cast only (no `usize` arithmetic on variables) |
 | Number type | Block-declared `struct P(f32 in lo..=hi);`. Reads as `f32`; made from one by `P::clamp(e)`, or `H(e)` when it has no range. Literals and `f32` consts are checked at expansion | Params, locals, records, returns |
 | `Record` | Block-declared `struct` of `f32` or number-type fields | Entry/helper params, locals, returns (`RecordKernel<R>`), `.at`, `if`/`.select`, `.field` |
-| `impl Fn(f32, f32) -> f32` | Higher-order kernel parameter passed by host (`impl Into<Kernel>`) | Entry/helper params; applied as `k(u, v)` or forwarded to a helper |
-| `LibraryField` | Imported PascalCase Rust type (`Rgba`, `Surface`, etc.) | Entry/helper params, locals, returns; literals lift via `From<u32>`/`From<f32>`; requires `.select` and `.at` |
+| `impl Fn(f32, f32) -> f32` | Higher-order kernel parameter passed by host (`impl Into<Kernel>`): another kernel, a table, or a `Uniform`'s `.kernel()` | Params of helpers and of entries returning `f32`, a record or `bool` (refused on an entry returning a library field: use `f32` there); applied as `k(u, v)` or forwarded to a helper |
+| `LibraryField` | Imported PascalCase Rust type (`Rgba`, `Surface`, etc.) | Entry/helper params, locals, returns; literals lift via `From<u32>`/`From<f32>`; requires `.select` and `.at`. Those two and literals are **all** the block can do with one: no channel access, no `mix`/`tint`, no constructor. Blend on the host |
 
 ---
 
@@ -104,9 +105,9 @@ Every method advertised by `pixelflow-compiler`:
 | **Unary Math** | `.neg()` | 0 | Same as `-x` |
 | | `.abs()` | 0 | |
 | | `.sqrt()` | 0 | |
-| | `.rsqrt()` | 0 | Fast reciprocal square root estimate (`1 / sqrt(x)`) |
-| | `.recip()` | 0 | Fast reciprocal estimate (~12–14 bits; never constant-folded) |
-| | `.floor()`, `.ceil()`, `.round()` | 0 | `round` tie mode is hardware-native (see numeric contract) |
+| | `.rsqrt()` | 0 | `1 / sqrt(x)`: a square root and a division on x86-64 and Wasm, an estimate with one refinement step on NEON (never constant-folded) |
+| | `.recip()` | 0 | `1 / x`: a hardware division on x86-64 and Wasm, an estimate with one refinement step on NEON (never constant-folded) |
+| | `.floor()`, `.ceil()`, `.round()` | 0 | `round` is nearest, ties to even, on every target (see numeric contract) |
 | | `.fract()` | 0 | Library composition: `x - x.floor()` |
 | **Trig** | `.sin()`, `.cos()`, `.tan()` | 0 | Defined for `\|x\| < 2²⁰`; NaN outside |
 | | `.asin()`, `.acos()`, `.atan()` | 0 | `asin`/`acos` guard `\|x\| <= 1` (NaN outside) |
@@ -124,6 +125,39 @@ Every method advertised by `pixelflow-compiler`:
 | **Contramap** | `expr.at(u, v)` | 2 | Simultaneous substitution `X := u, Y := v` on `f32`, `bool`, records, or library fields |
 | **Word Pack** | `.trunc_to_int()` | 0 | `f32 -> u32` signed truncation (`cvttps2dq` / `fcvtzs`) |
 | **Identity** | `.clone()` | 0 | No-op identity |
+
+### Lexical Placement: `with`
+
+```rust
+kernel! {
+    pub fn ring(r: f32) -> f32 { X.hypot(Y) - r }
+
+    pub fn two_rings(cx: f32, cy: f32) -> f32 {
+        let fade = X / 320.0;                 // screen X: bound outside the block
+        let a = with (X - cx, Y - cy) {       // inside: X, Y are the local frame
+            ring(20.0)                        // an entry called here sees the new X, Y
+        };
+        let b = with (X + cx, Y - cy) { ring(12.0) };
+        fade * a.min(b)
+    }
+}
+```
+
+- `with (u, v) { body }` is an expression. Inside `body`, `X` and `Y` read as
+  `u` and `v`, and so does every `pub fn` entry called there. `u` and `v` are
+  written in the enclosing frame. `with rec { .. }` takes a two-`f32` record.
+- It is lexical: a `let` bound outside the block keeps its outer meaning when
+  named inside. So does a **parameter**: an `Rgba` parameter named inside
+  `with` is not moved; place it with `.at(u, v)`. A kernel (`impl Fn`)
+  parameter is applied where you say, so `f(X, Y)` inside the block reads it
+  at the block's coordinates.
+- `.at(u, v)` is the other tool: it substitutes into the whole expression it
+  is called on, outer `let`s included. Use `with` to draw a local-frame piece
+  inside a screen-frame entry; use `.at` to move a finished value.
+- Legal in `pub fn` entries and closures, in any expression position,
+  including a fold body (each index gets its own frame). Not legal in private
+  `fn` helpers, which have no `X`/`Y`.
+- `DX`/`DY` inside `with` differentiate with respect to screen `X`/`Y`.
 
 ### Derivative Projections
 
@@ -248,6 +282,26 @@ kernel! {
 - Choices call `.select(&mask, &other)` and placements call `.at(&x, &y)` on the
   library type, moving both paint and masks/replies together.
 
+**Field functions.** An entry that returns a library field is a field function,
+and its parameters differ from a scalar entry's:
+
+```rust
+kernel! {
+    pub fn progress(u: f32, current: f32, fill: Rgba, track: Rgba) -> Rgba {
+        (u <= current).select(fill, track)
+    }
+}
+// Host: every `f32` parameter takes a field (`impl Into<Kernel>`).
+let bar = progress(Kernel::x(), level.kernel(), 0x40c0ff, 0x202020);
+```
+
+- Its `f32` parameters are **fields**, not uniforms: pass a number, a kernel,
+  or a `Uniform`'s `.kernel()`. It mints no uniform slots and has no `Args`.
+- Its other parameters are library fields. `impl Fn`, records and `usize` are
+  refused (`field functions accept scalar and library fields`).
+- This is how a per-frame value reaches a colour scene; see
+  [recipes.md](./recipes.md) recipe 1.
+
 ### Higher-Order Kernel Parameters (`impl Fn(f32, f32) -> f32`)
 ```rust
 kernel! {
@@ -259,7 +313,11 @@ kernel! {
 - Host passes `&Kernel` or any `impl Into<Kernel>` (including `f32` literals!).
 - Inside the block, `f` can only be applied `f(u, v)` or forwarded once per
   control path to a helper's kernel parameter (cannot be `let`-bound, returned,
-  stored in a record, or moved inside a fold body).
+  or stored in a record). Applying it inside a fold body, as above, is fine;
+  forwarding it to a helper from inside a fold body is not.
+- A block cannot call an entry of another block or of a library
+  (`lighting::radial_falloff()` inside `kernel!` is refused). Build that
+  kernel on the host and pass it in as an `impl Fn` parameter.
 - The passed `Kernel` must be closed (no free fold index) and cannot read a
   discrete table through this interface.
 
@@ -267,7 +325,8 @@ kernel! {
 
 ## Binding Times & `<Entry>Args`
 
-- Every `f32`, record, and `usize` parameter of a `pub fn` entry becomes a
+- Every `f32`, record, and `usize` parameter of a `pub fn` entry **that returns
+  `f32`, a record or `bool`** becomes a
   **uniform** in declaration order (record fields expanded in struct declaration
   order). Even unread parameters keep their declared slot position.
 - Calling `entry(defaults...)` returns a `Kernel` whose uniforms default to
@@ -279,6 +338,12 @@ kernel! {
 - Entries taking `impl Fn(...)` parameters do **not** generate an `Args` struct
   (their uniform list concatenates the entry's own uniforms followed by each
   kernel argument's uniforms in parameter order).
+- `Args` and a block exist on the scalar path (`Lattice::compile`) and on
+  the packed compiles. `write_into` refuses a block whose program declares
+  any uniform other than the entry's own. `SceneLattice::compile_scene` binds by `Uniform`
+  handle instead and cannot see an entry's own uniforms: one left unlisted
+  keeps its default on every frame, silently. For a colour scene pass host
+  `Uniform`s in as `impl Fn` or field-function parameters.
 
 ---
 

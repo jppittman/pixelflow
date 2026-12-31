@@ -26,8 +26,7 @@
 [EngineTroupe](../../engine_troupe.rs) starts every mailbox the same way everywhere.
 Native `play` waits until all of them and the renderer’s have left. The browser may not wait, so its
 session evicts them when the driver stops.
-Native `play_with_audio` lives in [the device adapter](../../audio/device.rs).
-Browser `play_with_audio` starts the same session with an [audio scene](../../audio/backend/intent.md).
+Audio is not part of launch. An application opens it with a message.
 
 ## Enforced by
 [Whole runs](../tests.rs) cover quitting, dying actors and full rings on a fake

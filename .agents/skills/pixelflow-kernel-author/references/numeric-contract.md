@@ -23,7 +23,8 @@ finite domain, out-of-domain inputs yield `NaN` — never a silent clamp.
 | `exp`, `exp2` | Saturate smoothly past ±126 exponents instead of overflowing to `inf` |
 | `sin`, `cos`, `tan` | Defined for `\|x\| < 2²⁰` (`TRIG_DOMAIN`); **`NaN` outside** |
 | `asin`, `acos` | Defined for `\|x\| <= 1`; **`NaN` outside** |
-| `MulAdd` (`mul_add`) | Single rounding (`vfmadd231ps` on x86-64 FMA3, `FMLA` on AArch64 NEON) |
+| `round` | Nearest, ties to **even**, the sign of a zero kept: `round(2.5) == 2`, `round(-0.25) == -0.0` |
+| `MulAdd` (`mul_add`) | Single rounding on the native tiers (`vfmadd231ps` on x86-64 FMA3, `FMLA` on AArch64 NEON). On WebAssembly it may round twice (`f32x4.mul` + `f32x4.add`), within tolerance. |
 | Fold bounds (counts) | Exact integers in `0..=2²⁴` (`16_777_216`). Host `usize` entry & `Args` panic past `2²⁴`; raw out-of-domain uniform bounds yield `NaN` on Real monoids (`SUM`/`PRODUCT`/`MIN`/`MAX`) and never hang. |
 
 ---
@@ -37,8 +38,7 @@ Portable kernels must not rely on any single row's answer:
 | `min`, `max` with `NaN` | Returns **second** operand | Propagates `NaN` | Sanitize or guard `NaN` inputs before `min`/`max`; optimizer also commutes `min`/`max`. |
 | `min`, `max` on `-0.0` vs `+0.0` | Returns **second** operand | `FMIN → -0.0`, `FMAX → +0.0` | Don't divide by `min(x, 0.0)` expecting a specific zero sign. |
 | `Gt`, `Ge` (`>`, `>=`) with `NaN` | Unordered (**true** for `NaN`) | Ordered (**false** for `NaN`) | If a value could be `NaN`, test with `<` / `<=` (ordered everywhere) or keep inputs finite. |
-| `round` at exact `.5` tie | Nearest-**even** (`round(2.5) == 2`) | Ties-**away** (`round(2.5) == 3`) | Don't depend on half-integer tie breaking across architectures. |
-| `recip`, `rsqrt` | `rcpps` (~12 bit) / `vrcp14ps` (~14 bit) | `FRECPE` + 1 `FRECPS` step | Estimates only! Use `/` when full precision matters, or accept ~`2⁻¹¹` relative tolerance (note: optimizer may also lower divisions via `Recip`). |
+| `recip`, `rsqrt` | Hardware division: `vdivps` with numerator one (after `vsqrtps` for `rsqrt`) | Estimate: `FRECPE` + 1 `FRECPS` step | Close on every target, equal on none: never assert bit equality, and compare with a relative tolerance (the optimizer may also lower a `/` through `Recip`). The table of record is `AGENTS.md`, "Floating point at the edges". |
 | `trunc_to_int` on `NaN` or `>= 2³¹` | `i32::MIN` (`0x8000_0000`) | Saturates (`0` for `NaN`, `i32::MAX` for overflow) | Always `.clamp(0.0, 255.0)` (or valid `i32` bounds) before `.trunc_to_int()`. |
 | `<<` shift count | Count must be literal in `0..32` | Enforced by `kernel!` parser | Always use integer literals in `0..32`. |
 
@@ -63,7 +63,7 @@ true, some false):
 - Do not manually write FMA chains unless benchmarking with `kernel_raw!` —
   `kernel!`'s e-graph fuses `a * b + c` automatically.
 - Keep trig arguments bounded: for continuous time or scrolling coordinates,
-  wrap the phase with `periodic_x` (for audio) or `(phase - phase.floor()) * TAU`
+  wrap the phase with `start.time() % period` (for audio) or `(phase - phase.floor()) * TAU`
   before calling `.sin()` / `.cos()` so long sessions never cross `|x| = 2²⁰`.
 
 ---

@@ -5,6 +5,12 @@ supersedes the assumption that resizing recompiles the program. Retain
 the visit expressions until setup or resize and price the legal schedules
 then.
 
+**Amended 2026-12-29.** Three of the seams §4 lists as kept are deleted, each
+with no caller left: the `Reranker` trait (2026-12-24), the variance
+classification on `Extraction`, and the typed edge stream with its depth table
+(#1712). `OpEmbeddings` remains, used by the Guide. The denotation stands; the
+code for it starts from nothing when it is built.
+
 # The schedule cost model: denotation first, code when there is something to learn
 
 **Date:** 2026-09-01
@@ -241,7 +247,7 @@ as the reranking primitive, and the harness.
 
 ## 4. What #1093 keeps, and why; what it deletes, and why
 
-### Kept (the seam)
+### Kept (the seam) — as of #1093; see the 2026-12-29 amendment
 
 | item | where | role in the denotation |
 |---|---|---|

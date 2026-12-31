@@ -15,7 +15,8 @@ control path for resize.
   [ANSI processor](../../ansi/intent.md). It returns the drained buffer for
   the reader and a nonempty batch for the app.
 - [Writer](writer.rs) has a thread. It owns the primary PTY, queues writes in
-  order and resumes partial writes from a byte cursor.
+  order and resumes partial writes from a byte cursor. A hangup (`EIO`) drops
+  what is queued. Any other write or resize failure is a handler error.
 - Dropping `PtyTroupeHandle` stops the writer and the reader, wakes blocked
   polls, joins both threads, then evicts the parser.
 
@@ -39,12 +40,11 @@ app, in that order. Each is a `PortTarget` for an [`AppMessage`](../../messages.
 round-trip data, early resize and writes, blocked-reader shutdown, a crashed
 app, and the parser leaving the queue.
 [Actor probes](../../../tests/actor_roundtrip_tests.rs) assert resize
-priority and multi-producer delivery. See the [lane rule](../../../../desloppify/rules/actor-lane-choice.json).
+priority and multi-producer delivery.
 
 ## Behind
 December 2026. Shutdown is immediate and can leave writes undelivered.
-A fatal write logs once, clears pending bytes and latches `broken`.
-Later writes return success without informing the app. Writes the shell does
+The reader still treats any read error as child exit. Writes the shell does
 not read wait in memory without a bound.
 
 ## Decided in

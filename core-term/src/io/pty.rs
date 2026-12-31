@@ -6,28 +6,16 @@ use std::os::unix::io::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
-use nix::pty::openpty;
+use nix::pty::{grantpt, unlockpt};
 use nix::sys::signal::{Signal, kill};
+use nix::sys::stat::Mode;
 use nix::sys::termios;
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 
-use super::held_child::HeldChild;
+use super::held_child::{HeldChild, Slave};
+use super::spawn;
 use std::io::{Error as IoError, ErrorKind as IoErrorKind};
-
-/// Upholds [`NixPty::spawn_with_config`]'s single-threaded contract inside
-/// the test binary, where libtest runs the crate's PTY-spawning tests as
-/// parallel threads.
-///
-/// Test-only on purpose. Production honours the contract structurally —
-/// one PTY, spawned on the main thread — so shipping a lock for it would
-/// be machinery for a race that cannot occur. Every in-crate spawn site
-/// (`io::pty_tests`, `io::event_monitor_actor`, `terminal_app`) funnels
-/// through `spawn_with_config`, so gating it here covers them all; no
-/// integration test spawns a PTY, which is what makes `cfg(test)` a
-/// sufficient boundary.
-#[cfg(test)]
-static OPENPTY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Configuration for spawning a PTY.
 #[derive(Debug, Clone)]
@@ -105,16 +93,17 @@ impl NixPty {
     ///
     /// # Threading
     ///
-    /// **Call this from one thread.** It is not safe to call concurrently:
-    /// `openpty(3)` is not thread-safe on macOS, and racing calls fail
-    /// intermittently with a corrupted (negative) errno that surfaces as
-    /// `Errno::UnknownErrno` — 107 failures in 57,600 calls at 48 threads
-    /// on 12 cores, versus 0 when serialized.
+    /// Safe to call from several threads, and while other processes open
+    /// and close PTYs of their own. Past the master's own open, which is
+    /// made again if it collides (`spawn::open_master`), the PTY is set up
+    /// by calls on its master fd, which no other PTY can disturb. `openpty(3)`
+    /// and `ttyname(3)` are not used because another PTY can: racing `openpty`
+    /// calls failed with a corrupted (negative) errno on macOS, 107 times in
+    /// 57,600 calls at 48 threads, and `ttyname` on a slave failed with
+    /// `ERANGE` in 2,183 of 3,600 calls with twelve processes opening PTYs.
     ///
-    /// The terminal satisfies this structurally rather than by locking:
-    /// `main` spawns the single PTY before the PTY actors exist and
-    /// hands it to `PtyTroupe::new`. If a second PTY is ever needed (tabs, splits), give
-    /// spawning a single owner rather than making this function reentrant.
+    /// The terminal still spawns its one PTY in `main`, before the PTY
+    /// actors exist, and hands it to `PtyTroupe::new`.
     ///
     /// # Parameters
     /// * `config` - Configuration for the PTY and command.
@@ -130,41 +119,50 @@ impl NixPty {
         })
     }
 
+    /// Opens a PTY: its master, and its slave under the name the kernel gives.
+    ///
+    /// Every step after the master's open is a call on the master's own fd,
+    /// so none depends on what any other PTY on the machine is doing.
+    /// `openpty(3)` and `ttyname(3)` do: see `spawn::slave_path`.
+    fn open_pair() -> Result<(OwnedFd, Slave)> {
+        let terminal = OFlag::O_RDWR | OFlag::O_NOCTTY;
+        let master = spawn::open_master(terminal).context("Failed to open a PTY master")?;
+        grantpt(&master).context("Failed to grant access to the PTY slave")?;
+        unlockpt(&master).context("Failed to unlock the PTY slave")?;
+        let path = spawn::slave_path(master.as_fd()).context("Failed to name the PTY slave")?;
+        let fd = nix::fcntl::open(path.as_c_str(), terminal, Mode::empty())
+            .with_context(|| format!("Failed to open the PTY slave {path:?}"))?;
+        Ok((OwnedFd::from(master), Slave { fd, path }))
+    }
+
     /// Opens the PTY, configures it, and spawns the child on its slave side.
     ///
     /// The slave fd goes *into* the [`HeldChild`] and does not come back: the
     /// child's pid is obtainable only from [`HeldChild::release`], which closes
     /// that fd first. See [`HeldChild`] for what the ordering protects.
     fn open_held(config: &PtyConfig) -> Result<(OwnedFd, HeldChild)> {
-        let pty_results = {
-            #[cfg(test)]
-            let _guard = OPENPTY_TEST_LOCK.lock().expect(
-                "OPENPTY_TEST_LOCK poisoned: a prior openpty call panicked while holding it",
-            );
-            openpty(None, None).with_context(|| "Failed to open PTY (nix::pty::openpty call)")?
-        };
-        let master_fd = pty_results.master;
-        let slave_fd = pty_results.slave;
+        let (master_fd, slave) = Self::open_pair()?;
+        let slave_fd = &slave.fd;
 
         // Neither parent fd may leak into the child: it re-opens the slave by
         // path, and an inherited master would keep the PTY alive after we
         // close ours.
         Self::set_cloexec(&master_fd)?;
-        Self::set_cloexec(&slave_fd)?;
+        Self::set_cloexec(slave_fd)?;
 
         // Configure slave PTY attributes (in the parent, operating on the slave FD).
         // This is safe because slave_fd refers to the same underlying PTY.
         let mut termios_attrs =
-            termios::tcgetattr(&slave_fd).with_context(|| "Failed to get terminal attributes")?;
+            termios::tcgetattr(slave_fd).with_context(|| "Failed to get terminal attributes")?;
         termios::cfmakeraw(&mut termios_attrs);
         termios_attrs.local_flags |= termios::LocalFlags::ISIG;
         termios_attrs.input_flags |= termios::InputFlags::ICRNL;
-        termios::tcsetattr(&slave_fd, termios::SetArg::TCSANOW, &termios_attrs)
+        termios::tcsetattr(slave_fd, termios::SetArg::TCSANOW, &termios_attrs)
             .with_context(|| "Failed to set terminal attributes to raw mode")?;
 
         // Size the PTY before the child starts so the shell's first size
         // query already sees the real dimensions.
-        Self::set_pty_size_internal(&slave_fd, config.initial_cols, config.initial_rows)
+        Self::set_pty_size_internal(slave_fd, config.initial_cols, config.initial_rows)
             .with_context(|| "Failed to set initial PTY size")?;
 
         // Everything fallible on the parent's side happens before the spawn:
@@ -178,12 +176,22 @@ impl NixPty {
             config.args
         );
 
-        let held = HeldChild::spawn(config, slave_fd)?;
+        let held = HeldChild::spawn(config, slave)?;
         log::debug!(
             "Parent: Spawned held child, PTY master FD {}",
             master_fd.as_raw_fd()
         );
         Ok((master_fd, held))
+    }
+
+    /// Wraps an fd a test controls as a master with no child behind it.
+    #[cfg(test)]
+    pub(super) fn from_master(master_fd: OwnedFd) -> Result<Self> {
+        Self::set_fd_nonblocking(&master_fd)?;
+        Ok(Self {
+            master_fd: Arc::new(master_fd),
+            child_pid: None,
+        })
     }
 
     /// Creates a clone of the PTY handle for reading.
@@ -356,12 +364,9 @@ impl Write for NixPty {
                     );
                     Err(IoError::new(IoErrorKind::WouldBlock, nix_err))
                 } else {
-                    log::warn!(
-                        "NixPty::write on fd {}: Got unhandled nix::Error {}, mapping to Other",
-                        master_raw_fd,
-                        nix_err
-                    );
-                    Err(IoError::other(nix_err))
+                    // Keeps the errno, so a caller can tell a hangup (`EIO`)
+                    // from a failure of its own.
+                    Err(IoError::from(nix_err))
                 }
             }
         }
@@ -444,6 +449,30 @@ mod tests {
                 }
                 Err(e) => panic!("PTY read failed: {e}"),
             }
+        }
+    }
+
+    /// Threads opening and closing PTYs at once, and how many each opens.
+    const OPENERS: usize = 12;
+    const OPENS_EACH: usize = 200;
+
+    #[test]
+    fn a_pty_opened_while_others_open_and_close_names_its_own_slave() {
+        let openers: Vec<_> = (0..OPENERS)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..OPENS_EACH {
+                        let (_master, slave) = NixPty::open_pair().expect("open a PTY pair");
+                        let named = nix::sys::stat::stat(slave.path.as_c_str())
+                            .expect("stat the slave by its path");
+                        let held = nix::sys::stat::fstat(&slave.fd).expect("stat the slave fd");
+                        assert_eq!(named.st_rdev, held.st_rdev);
+                    }
+                })
+            })
+            .collect();
+        for opener in openers {
+            opener.join().expect("an opener panicked");
         }
     }
 

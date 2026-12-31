@@ -3,6 +3,7 @@
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[path = "../../pixelflow-core/tests/support/allocations.rs"]
 mod allocations;
+use actor_scheduler::{Message, RunQueue};
 use allocations::allocations_during;
 use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell, IndexRange, Lattice, TileTable};
 use pixelflow_graphics::fonts::{Font, GlyphAtlas};
@@ -11,8 +12,9 @@ use pixelflow_graphics::render::cell_grid::{
 };
 use pixelflow_graphics::render::color::PlatformPixel;
 use pixelflow_graphics::render::frame::Frame;
+use pixelflow_graphics::render::renderer::{self, RenderRequest};
 use pixelflow_graphics::render::scene::{Scene, compile_platform_cell_grid};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, mpsc};
 
 const FONT: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 const BORDER: [f32; 4] = [0.1, 0.2, 0.3, 1.];
@@ -154,8 +156,16 @@ impl Drawable {
 
     fn scene(self, threads: usize) -> Vec<u32> {
         let [w, h] = self.extent.map(|n| n as u32);
-        let mut out = Frame::<PlatformPixel>::new(w, h);
-        Scene::from(self.frame).render(&mut out, threads);
+        let (reply, drawn) = mpsc::channel();
+        let (renderer, _seat) = renderer::start(RunQueue::shared(), threads, reply);
+        renderer
+            .send(Message::Data(RenderRequest {
+                scene: Scene::from(self.frame),
+                frame: Frame::<PlatformPixel>::new(w, h),
+                meta: (),
+            }))
+            .expect("a renderer");
+        let mut out = drawn.recv().expect("a frame").frame;
         out.as_u32_slice_mut().to_vec()
     }
 }

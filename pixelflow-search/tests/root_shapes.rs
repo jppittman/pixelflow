@@ -12,17 +12,15 @@
 //! scan would.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use pixelflow_ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
 use pixelflow_ir::{Binder, Bound, Fold, Monoid, OpKind};
 use pixelflow_search::egraph::native::{
-    Rewrite, RuleIdx, RuleSet, Saturation, Vocabulary, all_rules, derivative_rules, fold_rules,
-    insert, saturate_with_full_budget,
+    Limits, Rewrite, RuleIdx, RuleSet, Saturation, Vocabulary, all_rules, derivative_rules,
+    fold_rules, insert,
 };
 use pixelflow_search::math::round2_rules::experimental_rules;
 
-const GENEROUS: Duration = Duration::from_secs(120);
 const CLASS_CAP: usize = 6_000;
 const ITERATIONS: usize = 5;
 
@@ -65,6 +63,12 @@ fn terms(a: &mut ExprArena) -> Vec<ExprId> {
     let yx = bin(a, OpKind::Mul, y, x);
     let xz = bin(a, OpKind::Mul, x, z);
     let mut roots = Vec::new();
+
+    // A comparison of two magnitudes, once per predicate.
+    let [abs_x, abs_y] = [x, y].map(|operand| un(a, OpKind::Abs, operand));
+    for compare in [OpKind::Lt, OpKind::Le, OpKind::Gt, OpKind::Ge] {
+        roots.push(bin(a, compare, abs_x, abs_y));
+    }
 
     // Algebra: distribution, factoring, commutation, association.
     let lhs = bin(a, OpKind::Mul, sq, diff);
@@ -189,6 +193,18 @@ fn terms(a: &mut ExprArena) -> Vec<ExprId> {
     roots.push(a.push_ternary(OpKind::If, lt, x, y));
     roots.push(a.push_ternary(OpKind::If, lt, y, x));
     roots.push(a.push_ternary(OpKind::If, lt, z, z));
+
+    // Enclosure-proven comparison and constant-mask select pruning.
+    let bounded_slot = a.declare_uniform(pixelflow_ir::arena::UniformDecl {
+        id: pixelflow_ir::arena::UniformIdentity::mint_admitting(
+            pixelflow_ir::arena::Admits::Count([0, 255]),
+        ),
+        default: None,
+    });
+    let bounded = a.push_uniform(bounded_slot);
+    let c300 = a.push_const(300.0);
+    let proven_lt = bin(a, OpKind::Lt, bounded, c300);
+    roots.push(a.push_ternary(OpKind::If, proven_lt, x, y));
     let neg_y2 = un(a, OpKind::Neg, y);
     let neg_z = un(a, OpKind::Neg, z);
     roots.push(a.push_ternary(OpKind::If, lt, neg_y2, neg_z));
@@ -291,7 +307,11 @@ fn no_rule_matches_a_node_outside_its_root_shapes() {
 
     let mut fired: BTreeSet<RuleIdx> = BTreeSet::new();
     for iteration in 0..ITERATIONS {
-        saturate_with_full_budget(&mut eg, 1, CLASS_CAP, GENEROUS);
+        eg.saturate_budgeted(Limits {
+            iterations: 1,
+            minted: CLASS_CAP,
+            applications: None,
+        });
         let mut nodes_checked = 0usize;
         for class in eg.class_ids().collect::<Vec<_>>() {
             for node in eg.nodes(class) {

@@ -23,7 +23,7 @@ impl CostFunction for One {
         &POLICY
     }
 
-    fn node_cost(&self, _: CostNode<'_>) -> usize {
+    fn node_cost(&self, _: CostNode<'_>) -> u64 {
         1
     }
 }
@@ -119,7 +119,7 @@ fn main() {
             unit.report.objective,
             unit.cost.dag
         );
-        if prod != live || prod != facade || count != unit.cost.dag {
+        if prod != live || prod != facade || count as u64 != unit.cost.dag {
             eprintln!(
                 "Unmatched fixture {name} live={live:x}, prod={prod:x}, facade={facade:x}, count={count}, claim={}",
                 unit.cost.dag

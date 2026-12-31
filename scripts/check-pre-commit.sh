@@ -55,7 +55,11 @@ run_cfg_encapsulation=0
 run_intent=0
 run_emit_boundary=0
 run_doc_paths=0
+run_author_docs=0
 run_signatures=0
+run_platform_seams=0
+run_script_portability=0
+run_charter_jobs=0
 
 if [[ "$run_all" -eq 1 ]]; then
   run_fmt=1
@@ -65,7 +69,11 @@ if [[ "$run_all" -eq 1 ]]; then
   run_intent=1
   run_emit_boundary=1
   run_doc_paths=1
+  run_author_docs=1
   run_signatures=1
+  run_platform_seams=1
+  run_script_portability=1
+  run_charter_jobs=1
 else
   has_staged=0
 
@@ -92,14 +100,33 @@ else
     esac
 
     case "$path" in
-      *.rs|scripts/check-cfg-encapsulation.sh|scripts/check_cfg_encapsulation.py|scripts/cfg_encapsulation_baseline.txt)
+      *.rs|scripts/check-cfg-encapsulation.sh|scripts/check_cfg_encapsulation.py|scripts/cfg_encapsulation_baseline.txt|scripts/baseline_ratchet.py|scripts/test_baseline_ratchet.py)
         run_cfg_encapsulation=1
         ;;
     esac
 
     case "$path" in
-      *.rs|scripts/check-signatures.sh|scripts/check_signatures.py|scripts/test_check_signatures.py|scripts/signature_baseline.txt)
+      *.rs|scripts/check-signatures.sh|scripts/check_signatures.py|scripts/test_check_signatures.py|scripts/signature_baseline.txt|scripts/baseline_ratchet.py|scripts/test_baseline_ratchet.py)
         run_signatures=1
+        ;;
+    esac
+
+    # check_platform_seams.py reads the cfg with check_cfg_encapsulation.py's parser.
+    case "$path" in
+      *.rs|scripts/check-platform-seams.sh|scripts/check_platform_seams.py|scripts/test_check_platform_seams.py|scripts/platform_seam_allowlist.txt|scripts/check_cfg_encapsulation.py|scripts/baseline_ratchet.py|scripts/test_baseline_ratchet.py)
+        run_platform_seams=1
+        ;;
+    esac
+
+    case "$path" in
+      scripts/*.sh|.githooks/*|scripts/bash4_constructs.txt)
+        run_script_portability=1
+        ;;
+    esac
+
+    case "$path" in
+      .github/workflows/rust.yaml|scripts/check-charter-jobs.sh|scripts/check_charter_jobs.py|scripts/test_check_charter_jobs.py)
+        run_charter_jobs=1
         ;;
     esac
 
@@ -120,6 +147,17 @@ else
         run_doc_paths=1
         ;;
     esac
+
+    # The documents an author learns from, and the sources whose public names
+    # they cite: renaming an item is as able to break them as editing the prose.
+    case "$path" in
+      AGENTS.md|CLAUDE.md|GEMINI.md|docs/MODULES.md|pixelflow-graphics/README.md|.agents/skills/*|.claude/skills/*|scripts/check_author_docs.py|scripts/author_docs_baseline.txt|scripts/baseline_ratchet.py)
+        run_author_docs=1
+        ;;
+      pixelflow-graphics/src/*.rs|pixelflow-core/src/*.rs|pixelflow-runtime/src/*.rs|pixelflow-ir/src/*.rs|pixelflow-svg/src/*.rs)
+        run_author_docs=1
+        ;;
+    esac
   done < <(git diff --cached --name-only --diff-filter=ACMR)
 
   # Deletions and renames (old path) can break path references in docs and
@@ -131,11 +169,16 @@ else
     case "$path" in
       *.rs)
         run_doc_paths=1
+        run_author_docs=1
         run_intent=1
         run_signatures=1
+        # A deleted file takes its baseline and allow-list lines with it.
+        run_cfg_encapsulation=1
+        run_platform_seams=1
         ;;
       *.sh|*.py|*.json|*.md|*.yaml|*.yml|*.toml|*.txt)
         run_intent=1
+        run_author_docs=1
         ;;
     esac
 
@@ -165,7 +208,8 @@ else
 
   if [[ "$run_fmt" -eq 0 && "$run_bin_declarations" -eq 0 && "$run_driver_cfg_coverage" -eq 0 && \
         "$run_cfg_encapsulation" -eq 0 && "$run_intent" -eq 0 && "$run_emit_boundary" -eq 0 && \
-        "$run_doc_paths" -eq 0 && "$run_signatures" -eq 0 ]]; then
+        "$run_doc_paths" -eq 0 && "$run_author_docs" -eq 0 && "$run_signatures" -eq 0 && \
+        "$run_platform_seams" -eq 0 && "$run_script_portability" -eq 0 && "$run_charter_jobs" -eq 0 ]]; then
     echo "pre-commit: no fast checks triggered for staged files."
     exit 0
   fi
@@ -223,7 +267,28 @@ if [[ "$run_doc_paths" -eq 1 ]]; then
   bash scripts/check-doc-paths.sh
 fi
 
+if [[ "$run_author_docs" -eq 1 ]]; then
+  echo "pre-commit: running scripts/check_author_docs.py"
+  python3 scripts/check_author_docs.py
+fi
+
 if [[ "$run_signatures" -eq 1 ]]; then
   echo "pre-commit: running scripts/check-signatures.sh"
   bash scripts/check-signatures.sh
+fi
+
+if [[ "$run_platform_seams" -eq 1 ]]; then
+  echo "pre-commit: running scripts/check-platform-seams.sh"
+  bash scripts/check-platform-seams.sh
+fi
+
+if [[ "$run_script_portability" -eq 1 ]]; then
+  echo "pre-commit: running scripts/check-script-portability.sh"
+  bash scripts/check-script-portability.sh
+fi
+
+if [[ "$run_charter_jobs" -eq 1 ]]; then
+  echo "pre-commit: running scripts/check-charter-jobs.sh"
+  # NEEDS is CI's: here only the workflow's wiring is read.
+  env -u NEEDS bash scripts/check-charter-jobs.sh
 fi

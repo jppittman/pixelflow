@@ -22,7 +22,8 @@ interrupting blocked descriptor polls.
 ## Never
 - Keep platform spawn flags and poll syscalls inside the selected files.
   No `fork`, `forkpty` or arbitrary child-side setup after a fork.
-  Serialize PTY creation. The macOS `openpty` call requires it.
+  No `openpty` or `ttyname`: both fail while another PTY on the machine
+  opens or closes. Open through the master and ask the kernel its name.
 - No blocking poll unless `arm` succeeds. A pending wake makes it fail,
   so return `Busy`. On return from a poll, `disarm` drains the pipe and
   the scheduler must get another chance to process messages.
@@ -44,9 +45,9 @@ size and pid operations. [Traits](traits.rs) defines `EventSource`. The [PTY act
   exceptions in its [baseline](../../../scripts/cfg_encapsulation_baseline.txt).
 
 ## Behind
-December 2026. The [entry point](../main.rs) serializes startup by
-construction. `spawn_with_config` itself permits concurrent callers.
-`FdWaker::drain` treats any read error as the end of pending bytes.
+December 2026. On macOS an open of a PTY master can collide with another
+PTY's open or close in any process. [The open](spawn_macos.rs) is made
+again; nothing orders the other processes.
 
 ## Decided in
 [PTY troupe design](../../../docs/archive/designs/pty-actor-troupe.md) ·

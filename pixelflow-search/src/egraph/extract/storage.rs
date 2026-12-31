@@ -16,7 +16,7 @@ use crate::runtime::tiles::invocation::LinkOracle;
 
 pub(crate) struct Prices<'o> {
     pub(crate) base: CostModel,
-    pub(crate) calls: BTreeMap<KernelKey, usize>,
+    pub(crate) calls: BTreeMap<KernelKey, u64>,
     pub(crate) oracle: Option<&'o dyn LinkOracle>,
 }
 impl CostFunction for Prices<'_> {
@@ -28,7 +28,7 @@ impl CostFunction for Prices<'_> {
         self.base.extraction()
     }
 
-    fn node_cost(&self, node: CostNode<'_>) -> usize {
+    fn node_cost(&self, node: CostNode<'_>) -> u64 {
         match node.0 {
             ENode::Ref { key } => {
                 if let Some(&price) = self.calls.get(key) {
@@ -334,8 +334,8 @@ impl Applications<'_> {
                 // by using already integrated lattice prices, even for one unit.
                 let common = body.min(read);
                 let residual = |v: i128| {
-                    usize::try_from(v.checked_sub(common).expect("storage delta overflow"))
-                        .expect("storage price exceeds usize")
+                    u64::try_from(v.checked_sub(common).expect("storage delta overflow"))
+                        .expect("storage price exceeds u64")
                 };
                 *charges.calls.get_mut(&s.key).expect("missing direct price") = residual(body);
                 assert!(
@@ -409,7 +409,7 @@ impl Applications<'_> {
 // floor, bounds and a linear address. Ask the ordinary IR lowering for
 // that work. Stop at operands already priced by the shared extractor.
 // Keep RawGather on the backend side of the vocabulary boundary.
-fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> usize {
+fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> u64 {
     let mut a = ExprArena::new();
     let id = a.splice_term(read);
     let root = pixelflow_ir::passes::expand_gather(&mut a, id);
@@ -424,7 +424,16 @@ fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> us
     let address = load.kids()[1]
         .descendants()
         .filter(|&n| !visible[n])
-        .try_fold(0u128, |sum, n| sum.checked_add(work.price(n)))
+        .try_fold(0u128, |sum, n| {
+            // An index read is quoted before reattaching its fold. The
+            // enclosing quote multiplies this per-read price by the trips.
+            let cost = if work.scope(n).depends_on_binder() {
+                visits.checked_mul(model.costs.cost(n.kind()) as u128)?
+            } else {
+                work.price(n)
+            };
+            sum.checked_add(cost)
+        })
         .expect("coordinate address cost overflow");
     let unit = model.materialization_cost(Inputs {
         read: model.costs.cost(load.kind()) as u128,
@@ -433,7 +442,7 @@ fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> us
     let price = unit
         .checked_add(model.direct_residual_cost(address / visits))
         .expect("coordinate read price overflow");
-    usize::try_from(price).expect("coordinate read cost exceeds usize")
+    u64::try_from(price).expect("coordinate read cost exceeds u64")
 }
 
 /// Per-frame work and latency of a physical read. Work already includes
@@ -442,12 +451,12 @@ fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> us
 struct Physical<'a> {
     shape: LatticeShape,
     model: &'a SearchModel,
-    reads: BTreeMap<KernelKey, (usize, i128, usize)>,
-    pinned: BTreeMap<KernelKey, (usize, i128)>,
+    reads: BTreeMap<KernelKey, (u64, i128, u64)>,
+    pinned: BTreeMap<KernelKey, (u64, i128)>,
     // Each buffer is one shared setup. A gather owns only its local read,
     // leaving all its operand work visible to the ordinary DAG extractor.
-    tables: BTreeMap<BufferDecl, (usize, i128)>,
-    gathers: BTreeMap<ENode, usize>,
+    tables: BTreeMap<BufferDecl, (u64, i128)>,
+    gathers: BTreeMap<ENode, u64>,
 }
 impl<'a> Physical<'a> {
     fn new(model: &'a SearchModel, shape: LatticeShape) -> Self {
@@ -511,7 +520,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
                     ..Inputs::default()
                 });
                 (
-                    usize::try_from(setup.div_ceil(u128::from(frames.get())))
+                    u64::try_from(setup.div_ceil(u128::from(frames.get())))
                         .expect("precision table price overflow"),
                     0,
                 )
@@ -540,27 +549,27 @@ impl crate::runtime::tiles::FramePrices<'_> {
 }
 
 impl CostFunction for Physical<'_> {
-    fn node_cost(&self, node: CostNode<'_>) -> usize {
+    fn node_cost(&self, node: CostNode<'_>) -> u64 {
         match node.0 {
             ENode::Ref { key } => self.reads[key].2,
             ENode::Buffer(decl) if self.tables.contains_key(decl) => 0,
             ENode::Op {
                 op: OpKind::Gather, ..
             } if self.gathers.contains_key(node.0) => self.gathers[node.0],
-            _ => usize::try_from(
+            _ => u64::try_from(
                 self.model
-                    .direct_residual_cost(self.model.costs.node_cost(node) as u128),
+                    .direct_residual_cost(u128::from(self.model.costs.node_cost(node))),
             )
-            .expect("direct physical price exceeds usize"),
+            .expect("direct physical price exceeds u64"),
         }
     }
-    fn retained(&self, node: CostNode<'_>) -> (usize, i128) {
+    fn retained(&self, node: CostNode<'_>) -> (u64, i128) {
         match node.0 {
             ENode::Ref { key } => self.pinned[key],
             _ => (0, 0),
         }
     }
-    fn integrated(&self, node: CostNode<'_>) -> Option<(usize, i128)> {
+    fn integrated(&self, node: CostNode<'_>) -> Option<(u64, i128)> {
         match node.0 {
             ENode::Ref { key } => {
                 let (work, correction, _) = self.reads[key];
@@ -587,7 +596,7 @@ impl CostFunction for Physical<'_> {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Storage {
     Plane(ExprId),
-    Index(ExprId),
+    Index(ExprId, usize),
     Cells(ExprId),
     Persistent(ExprId),
     Baked(usize),
@@ -602,7 +611,7 @@ pub(crate) struct LinkedFrame<'a> {
 
 pub(crate) struct FrameOffers<'a> {
     pub offers: &'a BTreeMap<ExprId, Option<Bake>>,
-    pub projections: &'a BTreeMap<ExprId, Projection>,
+    pub projections: &'a BTreeMap<(ExprId, usize), Projection>,
     pub cells: &'a BTreeMap<ExprId, Projection>,
     pub persistent: &'a BTreeMap<ExprId, Projection>,
     // Distinct proofs can offer competing captures at the same source site.
@@ -653,7 +662,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
     // A guarded read is shared by the test and the value. Refresh only
     // the proved support. Assume every binding changes until a fitted
     // model prices reuse. Static captures are charged once per producer.
-    fn update_price(&self, offer: &crate::runtime::tiles::UpdateOffer) -> (usize, i128) {
+    fn update_price(&self, offer: &crate::runtime::tiles::UpdateOffer) -> (u64, i128) {
         let model = self.model.focused("cell.update", offer.producer.term());
         let frames = self.frames.get();
         let horizon = u128::from(frames);
@@ -683,10 +692,10 @@ impl crate::runtime::tiles::FramePrices<'_> {
             .checked_mul(i128::from(model.calls.materialize.producer))
             .and_then(|e| e.checked_sub(correction / i128::from(frames)))
             .expect("update edge price overflow");
-        let mut units = usize::try_from(prior).expect("update price exceeds usize");
+        let mut units = u64::try_from(prior).expect("update price exceeds u64");
         for c in &offer.update.captures {
             let (p, e) = self.baked_price(c.decl, &c.producer, c.samples());
-            units = units.checked_add(p).expect("capture price overflow");
+            units = units.saturating_add(p);
             edges = edges.checked_add(e).expect("capture edge overflow");
         }
         if std::env::var_os("PF_COORDINATE_TRACE").is_some() {
@@ -708,7 +717,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
         decl: BufferDecl,
         producer: &pixelflow_ir::Kernel,
         samples: u32,
-    ) -> (usize, i128) {
+    ) -> (u64, i128) {
         assert!(
             producer.uniforms().is_empty() && producer.buffers().is_empty(),
             "open AOT cell producer"
@@ -737,7 +746,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
             .and_then(|v| v.checked_sub(rounding))
             .expect("AOT edge price overflow");
         (
-            usize::try_from(prior).expect("AOT table price exceeds usize"),
+            u64::try_from(prior).expect("AOT table price exceeds u64"),
             edges / i128::from(self.frames.get()),
         )
     }
@@ -752,7 +761,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
         decl: BufferDecl,
         producer: &pixelflow_ir::Kernel,
         retention: Option<(&Persistent, usize)>,
-    ) -> (usize, i128) {
+    ) -> (u64, i128) {
         use crate::egraph::decision::Site;
         let model = self.model.focused("cell.producer", producer.term());
         let grid = [decl.width, decl.height];
@@ -827,7 +836,7 @@ impl crate::runtime::tiles::FramePrices<'_> {
             .checked_sub(rounding)
             .expect("coordinate correction overflow");
         (
-            usize::try_from(prior).expect("coordinate table exceeds usize"),
+            u64::try_from(prior).expect("coordinate table exceeds u64"),
             correction / i128::from(self.frames.get()),
         )
     }
@@ -872,7 +881,9 @@ pub(crate) fn frame(
     let mut filtered = 0usize;
     let mut sampled = 0usize;
     let spatial = offers.iter().map(|(&id, b)| (id, b.as_ref(), None));
-    let indexed = projections.iter().map(|(&id, p)| (id, None, Some(p)));
+    let indexed = projections
+        .iter()
+        .map(|(&(id, choice), p)| (id, None, Some((choice, p))));
     for (id, recipe, projection) in spatial.chain(indexed) {
         let n = arena.at(id);
         let scope = match (projection, recipe) {
@@ -885,8 +896,15 @@ pub(crate) fn frame(
         let class = classes[n].expect("a storage site has no source class");
         let scope = work.scope(n);
         let visits = u128::from(shape.evals(scope));
-        let (prior, correction) = if let Some(p) = projection {
-            p.price(shape, model)
+        let (prior, correction) = if let Some((_, p)) = projection {
+            p.price(
+                crate::runtime::tiles::FramePrices {
+                    extent,
+                    frames,
+                    model,
+                },
+                |read| physical_read(read, shape, model),
+            )
         } else if let Some(bake) = recipe {
             filtered += 1;
             let mut a = ExprArena::new();
@@ -944,12 +962,12 @@ pub(crate) fn frame(
                     / i128::from(frames.get()),
             )
         };
-        let integrated = usize::try_from(prior).expect("frame cost exceeds usize");
-        let local = usize::try_from(prior.div_ceil(visits)).expect("local latency exceeds usize");
+        let integrated = u64::try_from(prior).expect("frame cost exceeds u64");
+        let local = u64::try_from(prior.div_ceil(visits)).expect("local latency exceeds u64");
         // Canonical includes binding identities. This graph is local to
         // extraction and never resolves a scheduled name via KernelStore.
         let (key, choice) = match projection {
-            Some(p) => {
+            Some((choice, p)) => {
                 // Different source folds can specialize to one residual.
                 // Give each site its own opaque choice while retaining
                 // shared buffer identities in the actual lowering recipe.
@@ -957,7 +975,7 @@ pub(crate) fn frame(
                 while sites.contains_key(&name.term().key()) {
                     name = name.by_ref();
                 }
-                (name.term().key(), Storage::Index(id))
+                (name.term().key(), Storage::Index(id, choice))
             }
             None => (arena.term(id).key(), Storage::Plane(id)),
         };
@@ -995,7 +1013,7 @@ pub(crate) fn frame(
                 .insert(
                     key,
                     (
-                        held.try_into().expect("pinned work exceeds usize"),
+                        held.try_into().expect("pinned work exceeds u64"),
                         adjustment
                     )
                 )
@@ -1146,8 +1164,16 @@ pub(crate) fn frame(
         }
         sites.push(choice);
     }
+    // A proved projection replaces the inline fold in this frame only.
+    // Keep all layouts and enclosing cuts in the same extraction, with
+    // their real prices. A fold without a legal projection is untouched.
+    let lifted = projections
+        .keys()
+        .map(|&(site, _)| graph.find(classes[arena.at(site)].expect("missing fold class")))
+        .collect::<BTreeSet<_>>();
     let root = graph.find(entry);
-    let frozen = Frozen::new(graph.freeze(), root);
+    let graph = graph.freeze_restricting(lifted, |node| !matches!(node, ENode::Reduce { .. }));
+    let frozen = Frozen::new(graph, root);
     let problem = frozen.problem();
     let picked = extract_dag_over(
         problem,
@@ -1184,7 +1210,7 @@ pub(crate) fn frame(
             projections.len(),
             chosen
                 .iter()
-                .filter(|s| matches!(s, Storage::Index(_)))
+                .filter(|s| matches!(s, Storage::Index(..)))
                 .count()
         );
         eprintln!(
@@ -1232,6 +1258,35 @@ mod coordinate_storage_tests {
         let load = m.costs.cost(OpKind::RawGather);
         m.costs.set_cost(OpKind::RawGather, load + 11);
         assert_eq!(price(&m), base + 18, "one physical load per sample");
+    }
+
+    /// A stored read whose floor and load each cost 2³¹ is priced past 2³²,
+    /// exactly. Each op's price fits a 32-bit pointer and their sum does not,
+    /// so the price is held in 64 bits whatever the target's pointer is.
+    /// The `u64` annotations are the check a 64-bit host can make: a price
+    /// narrowed to `usize` again does not compile here.
+    #[test]
+    fn a_stored_reads_price_past_two_to_the_32_is_exact() {
+        const HALF: usize = 1 << 31;
+        let mut a = ExprArena::new();
+        let buf = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 190,
+            height: 1,
+        });
+        let x = a.push_var(0);
+        let zero = a.push_const(0.);
+        let g = a.push_gather(buf, x, zero);
+        let shape = LatticeShape::new([64, 64]);
+        let mut m = SearchModel::default();
+        let base: u64 = physical_read(a.term(g), shape, &m);
+        for op in [OpKind::Floor, OpKind::RawGather] {
+            let price = m.costs.cost(op);
+            m.costs.set_cost(op, price + HALF);
+        }
+        let dear: u64 = physical_read(a.term(g), shape, &m);
+        assert_eq!(dear, base + (1 << 32));
+        assert!(dear > u64::from(u32::MAX));
     }
 
     /// Two consumers use different axes of the same 8-entry function.

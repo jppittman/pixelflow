@@ -1,13 +1,13 @@
 # pixelflow-codegen/src/linker
 
-**Is.** The unified static and dynamic linking boundary inside [pixelflow-codegen](../intent.md): it owns the `v1alpha2` KernelRef ABI, canonical wire IR codec, contract registry, ELF/Mach-O object emitter, and POSIX shared-object loader.
+**Is.** The unified static and dynamic linking boundary inside [pixelflow-codegen](../intent.md): it owns the `v1alpha4` KernelRef ABI, canonical wire IR codec, contract registry, ELF/Mach-O object emitter, and POSIX shared-object loader.
 
 [Module map](../../../docs/MODULES.md) · [Module root](mod.rs) · [Target selection](../intent.md)
 · [KernelRef ABI specification](../../../docs/compiler/2026-12-26-kernel-ref-abi.md)
 
 ## Owns
 
-- [v1alpha1.rs](v1alpha1.rs): pre-release versioned ABI (`ABI_MAGIC`, `ABI_VERSION = v1alpha2`,
+- [v1alpha1.rs](v1alpha1.rs): pre-release versioned ABI (`ABI_MAGIC`, `ABI_VERSION = v1alpha4`,
   `AbiStage::{Alpha, Stable}`), `KernelFn`, `PortableKey`, `ParamBinding`, `ExportBinding`,
   `Contract` (`KernelSignature`, `DependencySummary`, `CostMatrix` unified over
   `pixelflow_ir::operations::OperationMatrix`, `AlgebraicAssumptions`), `ImplTarget`,
@@ -25,6 +25,12 @@
   `register_static_units`, and
   `pixelflow_search::runtime::tiles::invocation::LinkOracle` for e-graph LTO), plus
   `validate_external_desc`.
+- [resident](resident/mod.rs) records ordered calls separately from the
+  interned text dictionary. Its [native adapter](resident/native.rs) sends
+  opaque row contracts through a scene-local `LinkRegistry`. The exact
+  scheduled entry survives contract merging. Tiles with an axis prefix
+  stay private to the layout. The [emitter](../emit/executable/static_text.rs)
+  places native bytes and supplies the target identity.
 - [object.rs](object.rs): ELF64 (with non-executable `.note.GNU-stack`) and Mach-O64 `.o` emission
   with 4 KiB-aligned code, `UnitMetadata` `.pixelflow` codec, and architecture-checked
   `link_shared_object`.

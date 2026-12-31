@@ -1,6 +1,5 @@
 use super::super::{EngineTroupe, Played, Run, judge};
 use crate::EngineConfig;
-use crate::audio::AudioScene;
 use crate::platform::web::{self, WebOps, WebWorkers};
 use actor_scheduler::RunQueue;
 
@@ -18,16 +17,8 @@ pub(crate) fn configure(config: &mut EngineConfig) {
 }
 
 pub(crate) fn play(engine: EngineTroupe) -> Played {
-    web::start_session(engine, AudioScene::default());
+    web::start_session(engine);
     Ok(())
-}
-
-impl EngineTroupe {
-    /// Run the engine with an independent browser AudioWorklet render target.
-    pub fn play_with_audio(self, scene: AudioScene) -> Played {
-        web::start_session(self, scene);
-        Ok(())
-    }
 }
 
 impl Run<WebOps> {

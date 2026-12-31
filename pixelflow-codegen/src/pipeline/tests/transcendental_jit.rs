@@ -220,23 +220,40 @@ fn a_folded_mask_blends_like_a_computed_one() {
 }
 
 #[test]
-fn round_agrees_between_tiers_away_from_ties() {
+fn round_ties_to_even_and_keeps_the_sign_of_zero_on_every_tier() {
     use pixelflow_ir::OpKind;
     let rounded = Kernel::x().round();
     let jit = jit_cache::compile(&rounded, pixelflow_ir::LatticeShape::POINT)
         .expect("round compiles")
         .kernel;
-    // Non-ties only. At a tie the two targets disagree by design (x86
-    // nearest-even, aarch64 FRINTA ties-away), so there is no answer to
-    // assert — see `tie_result_is_platform_specific`.
-    assert!(OpKind::Round.fold_is_platform_specific(&[2.5]));
-    for x in [2.4f32, 2.6, -2.4, -2.6, 0.2, 7.0, -7.0] {
+    // Ties included: every tier's instruction rounds them to even
+    // (`vroundps` imm 0x00, `FRINTN`), so the answer is written here and not
+    // only compared with the folder, and the folder may fold them.
+    for (x, want) in [
+        (2.5f32, 2.0f32),
+        (3.5, 4.0),
+        (0.5, 0.0),
+        (1.5, 2.0),
+        (-0.5, -0.0),
+        (-1.5, -2.0),
+        (-2.5, -2.0),
+        (-0.25, -0.0),
+    ] {
+        assert!(!OpKind::Round.fold_is_platform_specific(&[x]), "round({x})");
+        let got = eval_point(&jit, x, 0.0);
+        assert_eq!(got.to_bits(), want.to_bits(), "round({x}): JIT {got}");
+    }
+    for x in [2.4f32, 2.6, -2.4, -2.6, 0.2, 7.0, -7.0, 2.5, -0.5, -0.25] {
         let got = eval_point(&jit, x, 0.0);
         let want = OpKind::Round
             .eval_unary(Lit::Real(x))
             .and_then(Lit::real)
             .expect("oracle covers Round");
-        assert_eq!(got, want, "round({x}): JIT {got} vs oracle {want}");
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "round({x}): JIT {got} vs oracle {want}"
+        );
     }
 }
 
@@ -706,5 +723,202 @@ fn exp_agrees_with_std_up_to_the_clamp() {
             rel <= EXP_REL_TOL,
             "exp({x}): got {got}, want {want} (rel {rel:.2e})"
         );
+    }
+}
+
+// ── The absolute-value fusions: `AbsDiff` and the four magnitude comparisons ─
+//
+// Each is its meaning (`OpKind::meaning`) as one op: `FABD`, `FACGT` and
+// `FACGE` on aarch64, the meaning's own instructions on every other target.
+// What is pinned is that the op and its meaning are the same function on the
+// target that runs them, edge cases included, and that the folder agrees
+// wherever the targets do.
+
+const ABSOLUTE_COMPARISONS: [(pixelflow_ir::OpKind, pixelflow_ir::OpKind); 4] = {
+    use pixelflow_ir::OpKind::{AbsGe, AbsGt, AbsLe, AbsLt, Ge, Gt, Le, Lt};
+    [(AbsLt, Lt), (AbsLe, Le), (AbsGt, Gt), (AbsGe, Ge)]
+};
+
+/// Operands that reach every edge: both zeros, both infinities, a NaN of each
+/// sign, equal magnitudes of opposite sign, and ordinary values.
+const EDGES: [f32; 12] = [
+    0.0,
+    -0.0,
+    1.0,
+    -1.0,
+    2.5,
+    -2.5,
+    f32::MIN_POSITIVE,
+    f32::MAX,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    f32::NAN,
+    -f32::NAN,
+];
+
+/// `op(X, Y)` as a kernel of its own: one op the optimizer can only keep.
+fn binary_kernel(op: pixelflow_ir::OpKind) -> std::sync::Arc<crate::emit::CompiledKernel> {
+    let mut arena = ExprArena::new();
+    let x = arena.push_var(0);
+    let y = arena.push_var(1);
+    let root = arena.push_binary(op, x, y);
+    point(&Kernel::from_parts(arena, root))
+}
+
+fn point(k: &Kernel) -> std::sync::Arc<crate::emit::CompiledKernel> {
+    jit_cache::compile(k, pixelflow_ir::LatticeShape::POINT)
+        .expect("kernel compiles")
+        .kernel
+}
+
+/// The fused op against its meaning run one primitive at a time, each step a
+/// kernel of its own so that nothing can fuse it: the same bits for every
+/// pair of edge operands, NaNs and signed zeros included. This is what lets a
+/// rewrite rule substitute one for the other on any target.
+#[test]
+fn an_absolute_fusion_is_bit_for_bit_its_meaning_on_this_target() {
+    use pixelflow_ir::OpKind;
+    let magnitude = point(&Kernel::x().abs());
+    let difference = binary_kernel(OpKind::Sub);
+    let fused = binary_kernel(OpKind::AbsDiff);
+    for a in EDGES {
+        for b in EDGES {
+            let want = eval_point(&magnitude, eval_point(&difference, a, b), 0.0);
+            let got = eval_point(&fused, a, b);
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "AbsDiff({a}, {b}): {got} ({:#010x}) vs |{a} - {b}| = {want} ({:#010x})",
+                got.to_bits(),
+                want.to_bits()
+            );
+        }
+    }
+    // Signed zeros: a difference of equal operands is `+0`, and so is its
+    // magnitude, whichever zero each operand was.
+    for (a, b) in [(0.0f32, -0.0f32), (-0.0, 0.0), (-0.0, -0.0), (2.5, 2.5)] {
+        let got = eval_point(&fused, a, b);
+        assert!(
+            got.to_bits() == 0 || (a - b).abs().to_bits() == got.to_bits(),
+            "AbsDiff({a}, {b}) = {got} ({:#010x})",
+            got.to_bits()
+        );
+    }
+
+    for (fused_op, plain) in ABSOLUTE_COMPARISONS {
+        let fused = binary_kernel(fused_op);
+        let compare = binary_kernel(plain);
+        for a in EDGES {
+            for b in EDGES {
+                let (ma, mb) = (
+                    eval_point(&magnitude, a, 0.0),
+                    eval_point(&magnitude, b, 0.0),
+                );
+                let want = eval_point(&compare, ma, mb);
+                let got = eval_point(&fused, a, b);
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "{fused_op:?}({a}, {b}) vs {plain:?}(|{a}|, |{b}|)"
+                );
+            }
+        }
+    }
+}
+
+/// A magnitude comparison answers a mask: all-ones or all-zero in every case,
+/// a NaN operand included, and never `1.0`.
+#[test]
+fn a_magnitude_comparison_answers_an_all_ones_mask() {
+    use pixelflow_ir::OpKind;
+    for (fused_op, _) in ABSOLUTE_COMPARISONS {
+        let fused = binary_kernel(fused_op);
+        for a in EDGES {
+            for b in EDGES {
+                let bits = eval_point(&fused, a, b).to_bits();
+                assert!(
+                    bits == 0 || bits == u32::MAX,
+                    "{fused_op:?}({a}, {b}) wrote {bits:#010x}, which is not a mask"
+                );
+            }
+        }
+    }
+    // The sign of an operand is not read: -3 is the greater magnitude.
+    let truth = |op, a, b| eval_point(&binary_kernel(op), a, b).to_bits();
+    assert_eq!(truth(OpKind::AbsGt, -3.0, 2.0), u32::MAX);
+    assert_eq!(truth(OpKind::AbsGe, -3.0, 3.0), u32::MAX);
+    assert_eq!(truth(OpKind::AbsLt, -3.0, 2.0), 0);
+    assert_eq!(truth(OpKind::AbsLe, 2.0, -2.0), u32::MAX);
+    assert_eq!(truth(OpKind::AbsLt, -0.0, 0.0), 0);
+    assert_eq!(truth(OpKind::AbsGe, -0.0, 0.0), u32::MAX);
+
+    // And it blends as one: the arm it names, whole.
+    let mut arena = ExprArena::new();
+    let x = arena.push_var(0);
+    let y = arena.push_var(1);
+    let mask = arena.push_binary(OpKind::AbsGt, x, y);
+    let seven = arena.push_const(7.0);
+    let nine = arena.push_const(9.0);
+    let root = arena.push_ternary(OpKind::If, mask, seven, nine);
+    let blend = point(&Kernel::from_parts(arena, root));
+    assert_eq!(eval_point(&blend, -3.0, 2.0), 7.0);
+    assert_eq!(eval_point(&blend, 2.0, -3.0), 9.0);
+}
+
+/// The folder and the JIT agree wherever the targets do, and the one place
+/// they do not is marked: `AbsGt`/`AbsGe` with a NaN are `Gt`/`Ge` with a NaN,
+/// unordered (true) on x86 and ordered (false) on aarch64. `AbsLt`/`AbsLe` are
+/// ordered on both, and `AbsDiff` of a NaN is a NaN on both.
+#[test]
+fn the_absolute_fusions_agree_between_tiers_and_mark_where_targets_differ() {
+    use pixelflow_ir::OpKind;
+    let same_bits = |got: f32, want: f32| got.to_bits() == want.to_bits();
+    for (fused_op, _) in ABSOLUTE_COMPARISONS {
+        let mut arena = ExprArena::new();
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let root = arena.push_binary(fused_op, x, y);
+        let k = Kernel::from_parts(arena, root);
+        assert_tiers_agree_binary(fused_op.name(), &k, fused_op, same_bits);
+    }
+    let mut arena = ExprArena::new();
+    let x = arena.push_var(0);
+    let y = arena.push_var(1);
+    let root = arena.push_binary(OpKind::AbsDiff, x, y);
+    let k = Kernel::from_parts(arena, root);
+    assert_tiers_agree_binary("abs_diff", &k, OpKind::AbsDiff, same_bits_or_both_nan);
+
+    for op in [OpKind::AbsGt, OpKind::AbsGe] {
+        assert!(op.fold_is_platform_specific(&[f32::NAN, 1.0]));
+        assert!(op.fold_is_platform_specific(&[1.0, f32::NAN]));
+        // This target's answer is its `Gt`/`Ge`'s: the hardware's, recorded.
+        let unordered = match crate::isa::detect() {
+            crate::isa::Isa::Avx2 | crate::isa::Isa::Avx512 => u32::MAX,
+            crate::isa::Isa::Neon => 0,
+        };
+        let fused = binary_kernel(op);
+        for (a, b) in [(f32::NAN, 1.0f32), (1.0, f32::NAN), (f32::NAN, f32::NAN)] {
+            assert_eq!(
+                eval_point(&fused, a, b).to_bits(),
+                unordered,
+                "{op:?}({a}, {b})"
+            );
+        }
+    }
+    for op in [OpKind::AbsLt, OpKind::AbsLe] {
+        assert!(!op.fold_is_platform_specific(&[f32::NAN, 1.0]));
+        let fused = binary_kernel(op);
+        for (a, b) in [(f32::NAN, 1.0f32), (1.0, f32::NAN), (f32::NAN, f32::NAN)] {
+            assert_eq!(eval_point(&fused, a, b).to_bits(), 0, "{op:?}({a}, {b})");
+        }
+    }
+    assert!(!OpKind::AbsDiff.fold_is_platform_specific(&[f32::NAN, 1.0]));
+    let fused = binary_kernel(OpKind::AbsDiff);
+    for (a, b) in [
+        (f32::NAN, 1.0f32),
+        (1.0, f32::NAN),
+        (f32::INFINITY, f32::INFINITY),
+    ] {
+        assert!(eval_point(&fused, a, b).is_nan(), "AbsDiff({a}, {b})");
     }
 }

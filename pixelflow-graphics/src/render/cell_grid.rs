@@ -1214,9 +1214,10 @@ mod tests {
     /// (docs/results/2026-09-01-production-saturation-telemetry.md): write
     /// the packed cell-grid arena core-term actually compiles, for the
     /// geometries it actually compiles it at, so the measurer in
-    /// `pixelflow-search/src/runtime.rs` (`production_telemetry`) can replay
-    /// `optimize_runtime`'s calls on it and keep the `SaturationResult`
-    /// production discards. Lives here because `packed_kernel` is private to
+    /// `pixelflow-search/src/runtime.rs` (`production_telemetry`) can run
+    /// `Optimizer::production()` on it under the production tier's caps and
+    /// read the `OptimizerStats` (`Optimized::stats`) that `optimize_runtime`
+    /// does not return. Lives here because `packed_kernel` is private to
     /// this crate, and stays private itself.
     ///
     /// The shape is core-term's, not a fixture's: `TerminalApp::build_scene`

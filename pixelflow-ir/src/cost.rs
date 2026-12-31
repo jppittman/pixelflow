@@ -106,6 +106,13 @@ const fn neutral_op_cost(op: OpKind) -> usize {
 
         // Comparisons and control-flow blend.
         OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne => 3,
+        // One instruction where the target has it, so the neutral price is
+        // the instruction's class: `FABD` is an `FSUB`, `FACGT`/`FACGE` an
+        // `FCMGT`/`FCMGE`. A target without the instruction prices the
+        // meaning's own steps (`emit::avx2`, `emit::avx512`, `web::wasm`,
+        // `metal_cost`, `wgsl`).
+        OpKind::AbsDiff => 4,
+        OpKind::AbsLt | OpKind::AbsLe | OpKind::AbsGt | OpKind::AbsGe => 3,
         OpKind::If => 4,
 
         // Single-instruction integer / bitwise / conversion primitives.
@@ -129,6 +136,7 @@ const fn neutral_op_cost(op: OpKind) -> usize {
         OpKind::UAddSat => 3,
         OpKind::Popcount | OpKind::Lookup | OpKind::RawLookup => 12,
         OpKind::BitMatXor | OpKind::BitMatOr => 40,
+        OpKind::IDot | OpKind::UDot | OpKind::UIDot => 20,
 
         // Memory gathers.
         OpKind::Gather | OpKind::RawGather => 10,
@@ -280,6 +288,37 @@ impl PlatformCostVector {
         self
     }
 
+    /// Return a copy of this vector with `op` priced as the steps of its
+    /// meaning ([`OpKind::meaning`]) at this vector's own prices: what a
+    /// target with no instruction for a fused op pays, since it emits the
+    /// steps. Apply it after the steps' own prices are set.
+    ///
+    /// # Panics
+    ///
+    /// If `op` has no meaning: a primitive op has no steps to price it by.
+    #[must_use]
+    pub const fn with_meaning_price(self, op: OpKind) -> Self {
+        let Some(meaning) = op.meaning() else {
+            panic!("only a fused op is priced by its meaning");
+        };
+        let price = meaning.steps_price(&self.ops);
+        self.with_op(op, price)
+    }
+
+    /// [`Self::with_meaning_price`] for each absolute-value fusion
+    /// (`AbsDiff`, `AbsLt`, `AbsLe`, `AbsGt`, `AbsGe`): the prices of a
+    /// target without `FABD`/`FACGT`/`FACGE`. The fused form then costs such
+    /// a target exactly what its steps do, so an extraction priced
+    /// with this table takes it only where nothing else reads a step.
+    #[must_use]
+    pub const fn with_absolute_fusions_as_steps(self) -> Self {
+        self.with_meaning_price(OpKind::AbsDiff)
+            .with_meaning_price(OpKind::AbsLt)
+            .with_meaning_price(OpKind::AbsLe)
+            .with_meaning_price(OpKind::AbsGt)
+            .with_meaning_price(OpKind::AbsGe)
+    }
+
     /// Return a copy of this vector with `branch_cycles` replaced.
     #[must_use]
     pub const fn with_branch_cycles(mut self, branch_cycles: usize) -> Self {
@@ -429,6 +468,34 @@ mod tests {
             assert_eq!(names[i], op.name());
             assert_eq!(arr[i], PlatformCostVector::NEUTRAL.op_cost(op));
             assert_eq!(arr[i], op.default_cost());
+        }
+    }
+
+    #[test]
+    fn a_meaning_price_is_the_sum_of_the_steps_at_the_vectors_own_prices() {
+        let costs = PlatformCostVector::NEUTRAL
+            .with_op(OpKind::Sub, 7)
+            .with_op(OpKind::Abs, 2)
+            .with_op(OpKind::Gt, 5)
+            .with_absolute_fusions_as_steps();
+        assert_eq!(costs.op_cost(OpKind::AbsDiff), 7 + 2);
+        assert_eq!(costs.op_cost(OpKind::AbsGt), 2 + 2 + 5);
+        assert_eq!(
+            costs.op_cost(OpKind::AbsLt),
+            2 + 2 + costs.op_cost(OpKind::Lt)
+        );
+        // The neutral table prices each fusion as the one instruction it is
+        // where a target has it: below the steps it replaces.
+        let neutral = PlatformCostVector::NEUTRAL;
+        let steps = neutral.with_absolute_fusions_as_steps();
+        for op in [
+            OpKind::AbsDiff,
+            OpKind::AbsLt,
+            OpKind::AbsLe,
+            OpKind::AbsGt,
+            OpKind::AbsGe,
+        ] {
+            assert!(neutral.op_cost(op) < steps.op_cost(op), "{op:?}");
         }
     }
 

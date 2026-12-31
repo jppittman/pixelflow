@@ -96,21 +96,53 @@ Because shared `ubuntu-latest` runners exhibit cross-host variance that easily
 trips a 25% threshold on a single sample, `scripts/benchmark_regression.py
 confirm-regressions` compares `benchmark_results/output.txt` against the
 previous distinct commit in `gh-pages` to find candidate regressions above
-**125%**, then confirms only the flagged benchmark targets (capped at 10
-candidates and a 20-minute budget) with a **same-runner paired A/B run**:
+**125%**, and then sorts each candidate into one of three groups:
+
+- **Not this push's.** A benchmark is attributed to a push only when the push
+  changes a file its package is built from: the package itself, a path
+  dependency it reaches (`cargo metadata`), or a workspace-wide build input
+  (the root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`).
+  Tests and documentation do not count. Anything else is dropped before the
+  A/B run.
+- **Report-only.** The benchmarks in `REPORT_ONLY` time an OS thread handoff,
+  which on a shared runner is mostly the host's scheduler. They are A/B tested
+  and a slowdown above 25% goes to the job summary and to the
+  `performance-regression` issue, headed as report-only; it never fails the
+  job. Three paired rounds could not tell their noise from
+  code: run 52241479064 measured +51% and +28% on two of them for a push that
+  changed nothing they are built from. The per-round samples are logged so a
+  statistic that could gate them can be chosen from recorded data.
+- **Gated.** The rest.
+
+The cap of 10 candidates is applied after that, one bench target at a time, and
+gated candidates take their slots before report-only ones, so the noisiest
+target cannot use every slot.
+
+Every candidate that ends with no measurement is logged as
+`not measured: <name> (<ratio>): <reason>` and listed in the job summary and in
+any issue report. Some have no comparison to make: not this push's, over the
+cap, or absent from the base commit. For the others the measurement failed: a
+target could not be listed or built, `cargo bench` failed, or the time budget
+ran out. One such failure makes the job red, with an error that calls it an
+infrastructure failure. It files no issue and is not a verdict on the commit.
+If the push cannot be diffed or `cargo metadata` fails, no candidate can be
+attributed, and the confirmation step itself fails.
+
+The survivors get a **same-runner paired A/B run** within a 20-minute budget:
 `HEAD` and the push's `before` commit (`github.event.before`, falling back to
 `HEAD~1` if `before` is unavailable in history, in a detached `git worktree`
 with its own `CARGO_TARGET_DIR`) are benchmarked back-to-back across 3 paired
-rounds on the same VM. If every candidate's paired median stays within **25%**,
-the job concludes `success` and posts no alert.
+rounds on the same VM. If every gated candidate's paired median stays within
+**25%** and nothing failed to be measured, the job concludes `success`.
 
-When the same-runner paired median reproduces a slowdown above **25%**, the job
+When a gated candidate's paired median reproduces a slowdown above **25%**, the job
 fails and reports the affected benchmark names and paired timings to the single
 open `performance-regression` issue (creating one if none is open). Each report
 embeds an HTML comment marker (`<!-- benchmark-regression-sha:<full-sha> -->`);
 before commenting, the workflow queries the open issue body and all paginated
 comments for that marker so retrying a failed run for the same commit posts at
-most one report.
+most one report. A report-only slowdown goes to the same issue under its own
+marker (`benchmark-report-only-sha`).
 
 Perf regressions do **not** auto-revert: hosted-runner noise makes a
 threshold breach evidence, not proof. The issue is the escalation path.

@@ -368,14 +368,14 @@ impl Drawing {
 ///
 /// **It is a kernel.** [`Svg::at`] is the drawing placed in a scene, a field
 /// like any other; the scene's compile decides how to run it. At build time
-/// the 4-channel painting is serialized as a `v1alpha2` `.pixelflow` payload
+/// the 4-channel painting is serialized as a `v1alpha4` `.pixelflow` payload
 /// (`Contract` + `WireIr` + carried piece-row tables), and each channel's
 /// plane producer is compiled for every tier at every tile shape into
-/// `v1alpha2` linker descriptors + linked executable text. On first use
+/// `v1alpha4` linker descriptors + linked executable text. On first use
 /// [`Svg::painting`] registers those units through
 /// [`pixelflow_codegen::linker::register_static_units`] into
 /// [`pixelflow_codegen::linker::LinkRegistry::global`] and decodes the
-/// 4-channel painting directly from its `v1alpha2` wire IR, so a scene that
+/// 4-channel painting directly from its `v1alpha4` wire IR, so a scene that
 /// caches the drawing at its own density (`compile_scene_with` with
 /// `Automatic`) fills its planes with code that was in the binary at load.
 pub struct Svg {
@@ -415,14 +415,14 @@ impl Svg {
         self.frame
     }
 
-    /// The linked `v1alpha2` producer units. Not public API: the macro's tests read it.
+    /// The linked `v1alpha4` producer units. Not public API: the macro's tests read it.
     #[doc(hidden)]
     #[must_use]
     pub const fn __units(&self) -> &'static [LinkedUnitDesc] {
         self.units
     }
 
-    /// The `v1alpha2` serialized painting payload. Not public API: the macro's tests read it.
+    /// The `v1alpha4` serialized painting payload. Not public API: the macro's tests read it.
     #[doc(hidden)]
     #[must_use]
     pub const fn __painting(&self) -> LinkedPainting {
@@ -434,12 +434,12 @@ impl Svg {
     ///
     /// The first call registers every build-time compiled producer unit through
     /// [`pixelflow_codegen::linker::register_static_units`] and decodes the
-    /// 4-channel painting from its `v1alpha2` wire IR and carried piece-row
+    /// 4-channel painting from its `v1alpha4` wire IR and carried piece-row
     /// tables.
     ///
     /// # Panics
     ///
-    /// If the build-time `v1alpha2` metadata, wire IR, or linked native code
+    /// If the build-time `v1alpha4` metadata, wire IR, or linked native code
     /// fails validation or registration into
     /// [`pixelflow_codegen::linker::LinkRegistry::global`].
     #[must_use]
@@ -461,7 +461,7 @@ impl Svg {
         // executable text from `__static_tiers!`.
         unsafe {
             linker::register_static_units(&units)
-                .expect("include_svg! v1alpha2 units register into LinkRegistry::global()");
+                .expect("include_svg! v1alpha4 units register into LinkRegistry::global()");
         }
     }
 
@@ -506,13 +506,13 @@ impl fmt::Debug for Svg {
     }
 }
 
-/// A build-time serialized 4-channel SVG painting in `v1alpha2` format:
+/// A build-time serialized 4-channel SVG painting in `v1alpha4` format:
 /// `.pixelflow` metadata (`Contract` + `WireIr` for the `[R, G, B, A]` tuple)
 /// paired with the little-endian `f32` bytes of each carried piece-row table.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct LinkedPainting {
-    /// Serialized `v1alpha2` `.pixelflow` metadata (`Contract` + `WireIr`).
+    /// Serialized `v1alpha4` `.pixelflow` metadata (`Contract` + `WireIr`).
     pub metadata: &'static [u8],
     /// Raw little-endian `f32` bytes for each buffer slot declared in
     /// `metadata`, in dense slot order.
@@ -524,14 +524,14 @@ pub struct LinkedPainting {
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct EncodedPainting {
-    /// Serialized `v1alpha2` `.pixelflow` metadata (`Contract` + `WireIr`).
+    /// Serialized `v1alpha4` `.pixelflow` metadata (`Contract` + `WireIr`).
     pub metadata: Vec<u8>,
     /// Raw little-endian `f32` bytes for each carried buffer slot, in dense
     /// slot order.
     pub tables: Vec<Vec<u8>>,
 }
 
-/// Serialize the four channel kernels (`[R, G, B, A]`) into one `v1alpha2`
+/// Serialize the four channel kernels (`[R, G, B, A]`) into one `v1alpha4`
 /// metadata payload (`OpKind::Tuple` root so shared coverage DAGs, buffers,
 /// and uniforms are deduplicated once) plus the carried table bytes in dense
 /// buffer-slot order.
@@ -596,8 +596,8 @@ fn decode_painting(painting: LinkedPainting) -> [Kernel; 4] {
         export: _,
         body: wire,
     } = linker::decode_metadata(painting.metadata)
-        .expect("include_svg! emitted valid v1alpha2 painting metadata");
-    let wire = wire.expect("include_svg! painting carries v1alpha2 WireIr");
+        .expect("include_svg! emitted valid v1alpha4 painting metadata");
+    let wire = wire.expect("include_svg! painting carries v1alpha4 WireIr");
     let (arena, tuple_root) =
         linker::decode_term(&wire, |pk| linker::LinkRegistry::global().resolve_ref(pk))
             .expect("include_svg! painting WireIr decodes");
@@ -663,13 +663,13 @@ fn decode_painting(painting: LinkedPainting) -> [Kernel; 4] {
 }
 
 /// One channel's producer unit at one tile shape, compiled at build time into
-/// `v1alpha2` linker metadata and static native code tiers.
+/// `v1alpha4` linker metadata and static native code tiers.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub struct LinkedUnitDesc {
     /// Which of the four channels, red first.
     pub channel: usize,
-    /// Portable `v1alpha2` static linker descriptor and native code tiers.
+    /// Portable `v1alpha4` static linker descriptor and native code tiers.
     pub unit: StaticUnitDesc,
 }
 
@@ -1200,7 +1200,7 @@ mod tests {
 "##;
 
     #[test]
-    fn painting_v1alpha2_wire_round_trip_preserves_channels_tables_and_pixels() {
+    fn painting_v1alpha4_wire_round_trip_preserves_channels_tables_and_pixels() {
         let drawing = Drawing::parse(SAMPLE_SVG, 1.0).expect("parses").tiled();
         let original = drawing.channels();
         let encoded = encode_painting(&original);

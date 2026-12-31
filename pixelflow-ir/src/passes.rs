@@ -140,6 +140,24 @@ pub enum RecipLowering {
     ExactDiv,
 }
 
+/// How an unsigned by signed byte dot product (`UIDot`) the target has no
+/// instruction for is written in [`LoweringTarget::legalize_back`].
+///
+/// Public because the choice is the target's and the identity is the IR's: a
+/// backend says which products it has, and the rewrite is stated here, once,
+/// where its pieces are ordinary nodes that share and hoist like any other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MixedDot {
+    /// In word arithmetic: four byte products, summed.
+    Words,
+    /// Through the signed product (`IDot`), for a target that has that one
+    /// and not the mixed one. With `a' = a ^ 0x80808080`, each unsigned byte
+    /// is its signed reading of `a'` plus 128, so
+    /// `UIDot(acc, a, b) = IDot(acc, a', b) + (IDot(0, 0x01010101, b) << 7)`,
+    /// exactly, in arithmetic that wraps. The second term reads `b` alone.
+    ThroughSigned,
+}
+
 /// Target-capability description consulted by [`LoweringTarget::legalize_back`].
 ///
 /// Pure data: carries no `cfg` gates and names no backend.
@@ -151,6 +169,8 @@ pub struct LoweringTarget {
     pub reads: MemoryReads,
     /// Ratio lowering policy inside expanded polynomials.
     pub recip: RecipLowering,
+    /// How a `UIDot` the target does not keep is written.
+    pub mixed_dot: MixedDot,
 }
 
 impl LoweringTarget {
@@ -159,6 +179,7 @@ impl LoweringTarget {
         transcendentals: Transcendentals::Expand,
         reads: MemoryReads::Flatten1D,
         recip: RecipLowering::Estimate,
+        mixed_dot: MixedDot::Words,
     };
 
     /// WebAssembly SIMD128 (`Recip` lowers to `1.0 / x`, so exact division is
@@ -167,6 +188,7 @@ impl LoweringTarget {
         transcendentals: Transcendentals::Expand,
         reads: MemoryReads::Flatten1D,
         recip: RecipLowering::ExactDiv,
+        mixed_dot: MixedDot::Words,
     };
 
     /// GPU shader dialects (Metal MSL, WebGPU WGSL): domain-guarded native SFU
@@ -175,6 +197,7 @@ impl LoweringTarget {
         transcendentals: Transcendentals::NativeGuarded,
         reads: MemoryReads::Keep2D,
         recip: RecipLowering::ExactDiv,
+        mixed_dot: MixedDot::Words,
     };
 
     /// The legalization that comes after a backend's traversal, parameterized
@@ -190,7 +213,7 @@ impl LoweringTarget {
     ) -> (ExprArena, ExprId) {
         // First, while every node is the input's: `keep` reads the input arena.
         // The expansions read tables through `Gather`, which the next pass may lower.
-        let (arena, root) = words::expand_words_owned(arena, root, keep);
+        let (arena, root) = self.expand_words_owned(arena, root, keep);
         let (arena, root) = match self.reads {
             MemoryReads::Flatten1D => expand_gather_owned(&arena, root),
             MemoryReads::Keep2D => (arena, root),
@@ -1273,12 +1296,22 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
             | OpKind::Min
             | OpKind::Max
             | OpKind::Atan2
-            | OpKind::Pow => {
+            | OpKind::Pow
+            | OpKind::AbsDiff => {
                 stack.push(arena.id_of(a));
                 stack.push(arena.id_of(b));
             }
             // Masks: d = 0 without touching the operands.
-            OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne => {}
+            OpKind::Lt
+            | OpKind::Le
+            | OpKind::Gt
+            | OpKind::Ge
+            | OpKind::Eq
+            | OpKind::Ne
+            | OpKind::AbsLt
+            | OpKind::AbsLe
+            | OpKind::AbsGt
+            | OpKind::AbsGe => {}
             _ => {}
         },
         (ExprData::Op(op), &[a, b, c]) => match op {
@@ -1514,8 +1547,26 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                 Ok(arena.push_ternary(OpKind::If, mask, da, db))
             }
             // Masks are step functions: zero derivative almost everywhere.
-            OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne => {
-                Ok(arena.push_const(0.0))
+            OpKind::Lt
+            | OpKind::Le
+            | OpKind::Gt
+            | OpKind::Ge
+            | OpKind::Eq
+            | OpKind::Ne
+            | OpKind::AbsLt
+            | OpKind::AbsLe
+            | OpKind::AbsGt
+            | OpKind::AbsGe => Ok(arena.push_const(0.0)),
+            // d(|a − b|) = ((a − b)/|a − b|)·(a' − b'): `Abs`'s sign form on
+            // the difference (NaN where a = b, as there).
+            OpKind::AbsDiff => {
+                let da = dchild(memo, a);
+                let db = dchild(memo, b);
+                let du = d_sub(arena, da, db);
+                let diff = arena.push_binary(OpKind::Sub, a, b);
+                let magnitude = arena.push_binary(OpKind::AbsDiff, a, b);
+                let sign = arena.push_binary(OpKind::Div, diff, magnitude);
+                Ok(d_mul(arena, sign, du))
             }
             // d(atan2(y, x)) = (x·y' − y·x') / (x² + y²).
             OpKind::Atan2 => {
@@ -1593,7 +1644,7 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                 Ok(arena.push_ternary(OpKind::If, a, db, dc))
             }
             OpKind::Gather => rules.tabulation(arena, &[b, c]),
-            OpKind::BitMatXor | OpKind::BitMatOr => {
+            OpKind::BitMatXor | OpKind::BitMatOr | OpKind::IDot | OpKind::UDot | OpKind::UIDot => {
                 Err("lower_dwrt: cannot differentiate integer/bit-manipulation ops")
             }
             _ => Err("lower_dwrt: no derivative rule for this ternary op"),
@@ -1897,11 +1948,12 @@ impl RecipLowering {
         let half_pi = arena.push_const(core::f32::consts::FRAC_PI_2);
         let zero = arena.push_const(0.0);
 
-        let abs_x = arena.push_unary(OpKind::Abs, x);
-        let abs_y = arena.push_unary(OpKind::Abs, y);
-
         // swap = |y| > |x|; ratio = swap ? x/y : y/x  (keeps |ratio| <= 1).
-        let swap = arena.push_binary(OpKind::Gt, abs_y, abs_x);
+        // Nothing else reads either magnitude, so the comparison is the fused
+        // op: one instruction where the target has it, and the same two
+        // magnitudes and a compare everywhere else. An expansion runs after
+        // the e-graph, so it names the op itself, as it does `NegMulAdd`.
+        let swap = arena.push_binary(OpKind::AbsGt, y, x);
         let (x_over_y, y_over_x) = match self {
             Self::Estimate => {
                 let recip_y = arena.push_unary(OpKind::Recip, y);
@@ -2457,6 +2509,57 @@ mod dwrt_tests {
                 "eval_arena: unsupported node {other:?} with {} kids",
                 kids.len()
             ),
+        }
+    }
+
+    #[test]
+    fn lower_dwrt_differentiates_abs_diff_as_the_magnitude_of_a_difference() {
+        // d/dX |X² - 3X| = sign(X² - 3X)·(2X - 3), the same function whether
+        // the magnitude is spelled as one op or as `Abs(Sub(..))`.
+        let derivative = |fused: bool| {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let three = a.push_const(3.0);
+            let square = a.push_binary(OpKind::Mul, x, x);
+            let linear = a.push_binary(OpKind::Mul, three, x);
+            let expr = if fused {
+                a.push_binary(OpKind::AbsDiff, square, linear)
+            } else {
+                let difference = a.push_binary(OpKind::Sub, square, linear);
+                a.push_unary(OpKind::Abs, difference)
+            };
+            let wrt = a.push_const(0.0);
+            let root = a.push_binary(OpKind::Dwrt, expr, wrt);
+            lower_dwrt_owned(&a, root).expect("lower_dwrt AbsDiff")
+        };
+        let (fused, fused_root) = derivative(true);
+        let (spelled, spelled_root) = derivative(false);
+        for xv in [-2.0_f32, 0.5, 1.25, 2.0, 4.0] {
+            let eval = |arena, root| eval_arena(arena, root, &mut BTreeMap::from([(0u8, xv)]), &[]);
+            let u = xv * xv - 3.0 * xv;
+            let want = u.signum() * (2.0 * xv - 3.0);
+            let got = eval(&fused, fused_root);
+            assert!((got - want).abs() < 1e-5, "x={xv}: got {got}, want {want}");
+            assert_eq!(got, eval(&spelled, spelled_root), "x={xv}");
+        }
+    }
+
+    #[test]
+    fn lower_dwrt_gives_a_magnitude_comparison_a_zero_derivative() {
+        for op in [OpKind::AbsLt, OpKind::AbsLe, OpKind::AbsGt, OpKind::AbsGe] {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let mask = a.push_binary(op, x, y);
+            let square = a.push_binary(OpKind::Mul, x, x);
+            let expr = a.push_ternary(OpKind::If, mask, square, y);
+            let wrt = a.push_const(0.0);
+            let root = a.push_binary(OpKind::Dwrt, expr, wrt);
+            // The mask is a step function: it is kept as the selector and
+            // contributes no derivative of its own.
+            let (lowered, lroot) = lower_dwrt_owned(&a, root).expect("lower_dwrt mask");
+            assert_eq!(lowered.at(lroot).kind(), OpKind::If);
+            assert_eq!(lowered.at(lroot).kids()[0].kind(), op);
         }
     }
 

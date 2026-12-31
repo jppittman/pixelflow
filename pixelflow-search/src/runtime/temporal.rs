@@ -241,7 +241,7 @@ impl<'a> Repeated<'a> {
 }
 
 impl CostFunction for Repeated<'_> {
-    fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> usize {
+    fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> u64 {
         let dependencies = node
             .0
             .children_slice()
@@ -249,7 +249,7 @@ impl CostFunction for Repeated<'_> {
             .fold(Support::Fixed, |s, &c| {
                 s.join(self.support[self.graph.find(c).index()])
             });
-        let work = self.model.costs.node_cost(node) as u128;
+        let work = u128::from(self.model.costs.node_cost(node));
         let mut inputs = repeat::Inputs::default();
         match dependencies {
             Support::Fixed => inputs.fixed = work,
@@ -267,7 +267,7 @@ impl CostFunction for Repeated<'_> {
             local.row(site, repeat::COLUMNS, self.model.temporal.repeat.row()),
         );
         // The DP represents a prohibitive cost by its largest word.
-        score.min(usize::MAX as u128) as usize
+        u64::try_from(score).unwrap_or(u64::MAX)
     }
 
     fn extraction(&self) -> &Extraction {
@@ -306,15 +306,14 @@ pub fn extract_with_search(
 ) -> Result<(ExprArena, ExprId), OptimizationError> {
     let shape = LatticeShape::new(extent);
     let job = Job {
-        term: arena.term(root),
+        input: crate::runtime::Prepared::new(arena.term(root)),
         leaves: &std::collections::BTreeMap::new(),
         alternatives: &[],
     };
-    let canon = job.term.canonical();
-    let obtained = saturated_for(&job, &canon, &mut runtime_optimizer(shape).model(model))
+    let obtained = saturated_for(&job, &mut runtime_optimizer(shape).model(model))
         .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
     let problem = obtained.saturated.frozen.problem();
-    let demand = model.focused_demand(job.term);
+    let demand = model.focused_demand(job.input.term());
     let dag = extract_dag_over(
         problem,
         &Pricing {
@@ -325,7 +324,7 @@ pub fn extract_with_search(
     let (a, r) = dag.to_arena(problem.egraph());
     #[cfg(feature = "saturation-telemetry")]
     obtained.record(dag.report, &a, r);
-    Ok(job.restore_names(&obtained.saturated, &canon, a, r))
+    Ok(job.restore_names(&obtained.saturated, a, r))
 }
 
 /// Rank keys by the distinct spatial work they could make reusable. This

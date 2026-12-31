@@ -263,7 +263,7 @@ struct Args {
 struct ArmCurve {
     grid: Vec<usize>,
     app_actual: Vec<usize>,
-    cost: Vec<usize>,
+    cost: Vec<u64>,
     rounds: Vec<usize>,
     classes: Vec<usize>,
     ended: String,
@@ -278,7 +278,7 @@ impl ArmCurve {
             .position(|&g| g == b)
             .unwrap_or_else(|| panic!("budget {b} is not on this arm's grid {:?}", self.grid))
     }
-    fn cost_at(&self, b: usize) -> usize {
+    fn cost_at(&self, b: usize) -> u64 {
         self.cost[self.idx(b)]
     }
     fn apps_at(&self, b: usize) -> usize {
@@ -287,7 +287,7 @@ impl ArmCurve {
     fn rounds_at(&self, b: usize) -> usize {
         self.rounds[self.idx(b)]
     }
-    fn best_cost_up_to(&self, limit: usize) -> usize {
+    fn best_cost_up_to(&self, limit: usize) -> u64 {
         self.grid
             .iter()
             .zip(&self.cost)
@@ -695,7 +695,7 @@ fn dist(values: &[f64]) -> Dist {
 
 /// `a / b`, with the established zero-reference convention: a positive cost
 /// against a zero-cost reference is infinite, never 0%.
-fn ratio(a: usize, b: usize) -> f64 {
+fn ratio(a: u64, b: u64) -> f64 {
     if b == 0 {
         if a == 0 { 1.0 } else { f64::INFINITY }
     } else {
@@ -703,7 +703,7 @@ fn ratio(a: usize, b: usize) -> f64 {
     }
 }
 
-fn pct_over(a: usize, reference: usize) -> f64 {
+fn pct_over(a: u64, reference: u64) -> f64 {
     if reference == 0 {
         if a == 0 { 0.0 } else { f64::INFINITY }
     } else {

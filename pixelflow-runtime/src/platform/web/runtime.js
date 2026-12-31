@@ -1,10 +1,63 @@
 import {installInput,replaceCanvas} from "./input.js";
 import {PlatformInitPort,runShared} from "./shared.js";
 
-async function asset(path) {
-    const response = await fetch(path);
-    if (!response.ok) throw Error(path+" HTTP "+response.status);
-    return response;
+export function loadBundle(request = fetch, onInstallProgress) {
+    async function asset(path) {
+        let response = await request(path);
+        // Only a local static distribution can substitute the packaged file.
+        if (path === "play.wasm" && response.status === 404 && !response.redirected) {
+            response = unpackReactor(await asset("play.wasm.gz"));
+        }
+        if (!response.ok) throw Error(path+" HTTP "+response.status);
+        if (path === "play.wasm") {
+            return trackInstallation(response, await manifest, onInstallProgress);
+        }
+        return response;
+    }
+    // Distributors rewrite the reactor request to a CDN and use the in-flight
+    // manifest to track download progress during streaming compilation.
+    const manifest=asset("layout.json").then(response => response.json());
+    return Promise.all([manifest, WebAssembly.compileStreaming(asset("play.wasm"))]);
+}
+
+// Count the decoded bytes that reach the compiler. Content-Length can describe
+// the compressed transfer. Older layouts round the image up to a Wasm page.
+function trackInstallation(response, {imageBytes, imagePages}, report) {
+    const total = imageBytes ?? imagePages * 65536;
+    if (!Number.isSafeInteger(total) || total <= 0) throw Error("Invalid Wasm image size");
+    const minimum = imageBytes ?? total - 65535;
+    let loaded = 0;
+    let percent = 0;
+    report?.(0);
+    const stream = response.body.pipeThrough(new TransformStream({
+        transform(chunk, controller) {
+            loaded += chunk.byteLength;
+            if (loaded > total) throw Error("Wasm image exceeds its layout");
+            const next = Math.min(99, Math.floor(100 * loaded / total));
+            if (next !== percent) {
+                percent = next;
+                report?.(percent);
+            }
+            controller.enqueue(chunk);
+        },
+        flush() {
+            if (loaded < minimum) throw Error("Incomplete Wasm image");
+            report?.(100);
+        },
+    }));
+    return new Response(stream, {headers: response.headers});
+}
+
+function unpackReactor(packed) {
+    // Fetch has already decoded any HTTP content encoding. A bare gzip file
+    // still needs decompression before the browser can compile its stream.
+    const encoded = packed.headers.get("Content-Encoding") ?? "";
+    const body = /\bgzip\b/i.test(encoded)
+        ? packed.body
+        : packed.body.pipeThrough(new DecompressionStream("gzip"));
+    return new Response(body, {
+        headers: {"Content-Type": "application/wasm"},
+    });
 }
 
 export const OPTIONAL_FEATURES = Object.freeze([
@@ -66,15 +119,26 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
     };
     let nextHandle = 1;
     const pipelines = new Map();
+    let stagingBuffer = null;
+    let copySharedUploads = false;
+    let uploadScratch = null;
 
-    async function ensureDevice() {
+    function destroyStagingBuffer() {
+        stagingBuffer?.destroy();
+        stagingBuffer = null;
+    }
+
+    async function availableDevice() {
         if (!devicePromise) {
             devicePromise = (async () => {
                 const adapter = await navigator.gpu?.requestAdapter();
-                if (!adapter) throw Error("WebGPU adapter unavailable");
+                if (!adapter) return null;
                 const device = await adapter.requestDevice(negotiateDeviceDescriptor(adapter));
                 caps = readGpuCaps(device);
-                device.lost.then(info => fail(Error("GPU device lost: " + info.message)));
+                device.lost.then(info => {
+                    destroyStagingBuffer();
+                    fail(Error("GPU device lost: " + info.message));
+                });
                 device.onuncapturederror = event => fail(event.error);
                 format = navigator.gpu.getPreferredCanvasFormat();
                 gpuCanvas = document.createElement("canvas");
@@ -94,6 +158,12 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
             })();
         }
         return devicePromise;
+    }
+
+    async function ensureDevice() {
+        const device = await availableDevice();
+        if (!device) throw Error("WebGPU adapter unavailable");
+        return device;
     }
 
     function writeDiagnostic(msgPtr, cap, text) {
@@ -123,6 +193,68 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
         });
     }
 
+    function ensureStagingBuffer(device, requiredBytes) {
+        const size = Math.max(4, requiredBytes);
+        if (!stagingBuffer || stagingBuffer.size < size) {
+            const next = device.createBuffer({
+                size,
+                usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+            });
+            stagingBuffer?.destroy();
+            stagingBuffer = next;
+        }
+        return stagingBuffer;
+    }
+
+    function ensureBindGroup(device, entry, buffers) {
+        const prev = entry.boundBuffers;
+        if (entry.bindGroup && prev && prev.length === buffers.length) {
+            let same = true;
+            for (let i = 0; i < buffers.length; i++) {
+                if (prev[i] !== buffers[i]) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return entry.bindGroup;
+        }
+        entry.bindGroup = device.createBindGroup({
+            layout: entry.layout,
+            entries: buffers.map((buffer, binding) => ({binding, resource: {buffer}})),
+        });
+        entry.boundBuffers = buffers.slice();
+        return entry.bindGroup;
+    }
+
+    function writeF32Buffer(device, buffer, memory, ptr, count, byteOffset = 0) {
+        if (!count) return;
+        const view = new Float32Array(memory.buffer, ptr, count);
+        const isShared = typeof SharedArrayBuffer !== "undefined" && memory.buffer instanceof SharedArrayBuffer;
+        if (!copySharedUploads || !isShared) {
+            try {
+                device.queue.writeBuffer(buffer, byteOffset, view);
+                return;
+            } catch (error) {
+                if (!isShared || !(error instanceof TypeError)) {
+                    throw error;
+                }
+                copySharedUploads = true;
+                console.warn(
+                    "WebGPU queue.writeBuffer rejected SharedArrayBuffer view (" +
+                        (error.message || error) +
+                        "); falling back to scratch copy for this session",
+                    error,
+                );
+            }
+        }
+        if (!uploadScratch || uploadScratch.length < count) {
+            uploadScratch = new Float32Array(count);
+        }
+        const copy = uploadScratch.length === count ? uploadScratch : uploadScratch.subarray(0, count);
+        copy.set(view);
+        device.queue.writeBuffer(buffer, byteOffset, copy);
+    }
+
     function upload(device, owner, memory, ptr, count) {
         const bytes = Math.max(4, count * 4);
         if (!owner.buffer || owner.buffer.size < bytes) {
@@ -130,7 +262,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
             owner.buffer?.destroy();
             owner.buffer = buffer;
         }
-        if (count) device.queue.writeBuffer(owner.buffer, 0, new Float32Array(memory.buffer, ptr, count).slice());
+        writeF32Buffer(device, owner.buffer, memory, ptr, count);
         return owner.buffer;
     }
 
@@ -144,9 +276,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
             entry.args.buffer?.destroy();
             entry.args.buffer = buffer;
         }
-        if (count) {
-            device.queue.writeBuffer(entry.args.buffer, 0, new Float32Array(memory.buffer, ptr, count).slice());
-        }
+        writeF32Buffer(device, entry.args.buffer, memory, ptr, count);
         return entry.args.buffer;
     }
 
@@ -158,23 +288,22 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
             return {...caps};
         },
         bridge: {
-            async pf_wg_caps(outPtr, words) {
+            async pf_wg_caps(outPtr, words, msgPtr, cap) {
                 const ptr = outPtr >>> 0;
                 const count = words >>> 0;
-                if (!ptr || count < 2) {
-                    return 0;
-                }
                 try {
-                    await ensureDevice();
+                    if (!ptr || count < 2) throw Error("invalid WebGPU capability buffer");
+                    if (!await availableDevice()) return 0;
                     const dest = new Uint32Array(getMemory().buffer, ptr, 2);
                     dest[0] = caps.featureBits >>> 0;
                     dest[1] = caps.maxStorageBuffersPerShaderStage >>> 0;
                     return 1;
-                } catch {
-                    return 0;
+                } catch (error) {
+                    writeDiagnostic(msgPtr, cap, error?.message ?? error);
+                    return 2;
                 }
             },
-            async pf_wg_link(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap) {
+            async pf_wg_link_v2(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap, frameWords) {
                 let tablesBuffer;
                 try {
                     const device = await ensureDevice();
@@ -205,15 +334,13 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                         throw Error("too many WebGPU plane bindings");
                     }
                     const wordCount = tableWords >>> 0;
+                    frameWords >>>= 0;
                     tablesBuffer = createStorage(
                         device,
-                        wordCount * 4,
+                        (wordCount + frameWords) * 4,
                         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
                     );
-                    if (wordCount > 0) {
-                        const words = new Float32Array(memory.buffer, tablesPtr >>> 0, wordCount).slice();
-                        device.queue.writeBuffer(tablesBuffer, 0, words);
-                    }
+                    writeF32Buffer(device, tablesBuffer, memory, tablesPtr >>> 0, wordCount);
                     let pipeline, layout;
                     if (baseKind === KIND_SURFACE) {
                         layout = device.createBindGroupLayout({
@@ -251,9 +378,13 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                         pipeline,
                         layout,
                         tablesBuffer,
+                        wordCount,
+                        frameWords,
                         args: {},
                         inputs: Array.from({length: planes}, () => ({})),
                         outBuffer: null,
+                        bindGroup: null,
+                        boundBuffers: null,
                     });
                     return handle;
                 } catch (error) {
@@ -262,7 +393,8 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     return 0;
                 }
             },
-            async pf_wg_render(handle, w, h, argsPtr, argsLen, readbackPtr, readbackLen, msgPtr, cap) {
+            async pf_wg_render_v2(handle, w, h, argsPtr, argsLen, readbackPtr, readbackLen, msgPtr, cap,
+                               updatesPtr, updateCount) {
                 try {
                     const entry = pipelines.get(handle >>> 0);
                     if (!entry || entry.kind !== KIND_SURFACE) {
@@ -272,13 +404,19 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     const device = await ensureDevice();
                     const memory = getMemory();
                     const args = uploadArgs(device, entry, memory, argsPtr >>> 0, argsLen >>> 0);
-                    const group = device.createBindGroup({
-                        layout: entry.layout,
-                        entries: [
-                            {binding: 0, resource: {buffer: args}},
-                            {binding: 1, resource: {buffer: entry.tablesBuffer}},
-                        ],
-                    });
+                    // The immutable prefix was installed once. Every update
+                    // addresses words relative to the start of the frame area.
+                    const updates = new Uint32Array(memory.buffer, updatesPtr >>> 0, (updateCount >>> 0) * 3);
+                    for (let i = 0; i < updates.length; i += 3) {
+                        const offset = updates[i], ptr = updates[i + 1], count = updates[i + 2];
+                        if (!count || offset + count > entry.frameWords) {
+                            throw Error("invalid WebGPU frame table update");
+                        }
+                        writeF32Buffer(device, entry.tablesBuffer, memory, ptr, count, (entry.wordCount + offset) * 4);
+                    }
+                    const group = ensureBindGroup(device, entry, [args, entry.tablesBuffer]);
+                    if (gpuCanvas.width !== (w >>> 0)) gpuCanvas.width = w >>> 0;
+                    if (gpuCanvas.height !== (h >>> 0)) gpuCanvas.height = h >>> 0;
                     const texture = gpuContext.getCurrentTexture();
                     const encoder = device.createCommandEncoder();
                     const pass = encoder.beginRenderPass({
@@ -300,22 +438,24 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     let readBuf = null;
                     const row = rw * 4;
                     const bytesPerRow = Math.ceil(row / 256) * 256;
+                    const readBytes = bytesPerRow * rh;
                     if (rLen > 0) {
-                        readBuf = device.createBuffer({
-                            size: bytesPerRow * rh,
-                            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-                        });
+                        readBuf = ensureStagingBuffer(device, readBytes);
                         encoder.copyTextureToBuffer({texture}, {buffer: readBuf, bytesPerRow}, [rw, rh]);
                     }
                     device.queue.submit([encoder.finish()]);
                     if (readBuf) {
                         await readBuf.mapAsync(GPUMapMode.READ);
-                        const mapped = new Uint8Array(readBuf.getMappedRange());
-                        const dest = new Uint8Array(memory.buffer, readbackPtr >>> 0, rLen);
-                        for (let y = 0; y < rh; y++) {
-                            dest.set(mapped.subarray(y * bytesPerRow, y * bytesPerRow + row), y * row);
+                        let dest;
+                        try {
+                            const mapped = new Uint8Array(readBuf.getMappedRange(0, readBytes));
+                            dest = new Uint8Array(memory.buffer, readbackPtr >>> 0, rLen);
+                            for (let y = 0; y < rh; y++) {
+                                dest.set(mapped.subarray(y * bytesPerRow, y * bytesPerRow + row), y * row);
+                            }
+                        } finally {
+                            readBuf.unmap();
                         }
-                        readBuf.destroy();
                         if (format === "bgra8unorm") {
                             for (let i = 0; i < rLen; i += 4) {
                                 const blue = dest[i];
@@ -331,7 +471,6 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                 }
             },
             async pf_wg_submit(commandsPtr, words, outPtr, outBytes, msgPtr, cap) {
-                let staging;
                 try {
                     const device = await ensureDevice();
                     const memory = getMemory();
@@ -363,10 +502,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                             if (!plane) throw Error("missing WebGPU input plane");
                             buffers.push(plane);
                         }
-                        const group = device.createBindGroup({
-                            layout: entry.layout,
-                            entries: buffers.map((buffer, binding) => ({binding, resource: {buffer}})),
-                        });
+                        const group = ensureBindGroup(device, entry, buffers);
                         pass.setPipeline(entry.pipeline);
                         pass.setBindGroup(0, group);
                         pass.dispatchWorkgroups(cols, rows);
@@ -376,18 +512,20 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     const result = outputs.at(-1);
                     const bytes = outBytes >>> 0;
                     if (!result || result.size !== bytes) throw Error("invalid WebGPU result size");
-                    staging = device.createBuffer({size: bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+                    const staging = ensureStagingBuffer(device, bytes);
                     encoder.copyBufferToBuffer(result, 0, staging, 0, bytes);
                     device.queue.submit([encoder.finish()]);
                     await staging.mapAsync(GPUMapMode.READ);
-                    const mapped = new Uint8Array(staging.getMappedRange(), 0, bytes);
-                    new Uint8Array(memory.buffer, outPtr >>> 0, bytes).set(mapped);
+                    try {
+                        const mapped = new Uint8Array(staging.getMappedRange(0, bytes));
+                        new Uint8Array(memory.buffer, outPtr >>> 0, bytes).set(mapped);
+                    } finally {
+                        staging.unmap();
+                    }
                     return 1;
                 } catch (error) {
                     writeDiagnostic(msgPtr, cap, error?.message ?? error);
                     return 0;
-                } finally {
-                    staging?.destroy();
                 }
             },
             pf_wg_release(handle) {
@@ -397,7 +535,12 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                 entry.args.buffer?.destroy();
                 for (const input of entry.inputs) input.buffer?.destroy();
                 entry.outBuffer?.destroy();
+                entry.bindGroup = null;
+                entry.boundBuffers = null;
                 pipelines.delete(handle >>> 0);
+                if (pipelines.size === 0) {
+                    destroyStagingBuffer();
+                }
                 return 0;
             },
         },
@@ -405,12 +548,8 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
 }
 
 // One page owns one reactor and one outstanding frame loan.
-export async function openRuntime({mount,signal,fail,platformInit,browserInput=false,onRenderer=()=>{}}) {
-    const manifest=asset("layout.json").then(r=>r.json());
-    const [layout,module] = await Promise.all([
-        manifest,
-        WebAssembly.compileStreaming(asset("play.wasm")),
-    ]);
+export async function openRuntime({mount,signal,fail,platformInit,browserInput=false,onRenderer=()=>{},onInstallProgress}) {
+    const [layout,module] = await loadBundle(path => fetch(path, {signal}), onInstallProgress);
     const init = new PlatformInitPort();
     if (layout.platformInit !== undefined) init.send(layout.platformInit);
     if (platformInit !== undefined) init.send(platformInit);
@@ -479,9 +618,32 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
     };
     // The device links all resident entries before the worklet starts pulling.
     const entries=new Map();
-    const prepared=Promise.withResolvers();
+    const decoder=new TextDecoder();
+    // The engine opens and closes audio sinks. The page decides when it may
+    // make sound, which is after the first gesture.
+    const sinks=new Map();
+    let activated=false;
     const kernel={
-        ready: prepared.resolve,
+        open_sink(id,address,size) {
+            const name=decoder.decode(new Uint8Array(memory.buffer,address >>> 0,size >>> 0).slice());
+            const sink={id,name,device:0,closed:false,prepared:Promise.withResolvers()};
+            sinks.set(id,sink);
+            if (activated) openSink(sink).catch(fail);
+        },
+        list_audio_devices() {
+            listAudioDevices().catch(fail);
+        },
+        close_sink(id) {
+            const sink=sinks.get(id);
+            sinks.delete(id);
+            closeSink(sink).catch(fail);
+        },
+        ready(id,device) {
+            const sink=sinks.get(id);
+            sink.device=device >>> 0;
+            sink.prepared.resolve(Array.from(entries));
+            entries.clear();
+        },
         prepare(id,address,size) {
             if (entries.has(id)) return;
             const bytes=new Uint8Array(memory.buffer,address >>> 0,size >>> 0).slice();
@@ -524,12 +686,76 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
             clearTimeout(timeout);
         }
     }
-    async function connect(context) {
+    // Tell the engine when the context's samples are heard. The audio thread
+    // has no clock that it could compare to the rest of the page's.
+    function measure(context,device) {
+        const {contextTime,performanceTime}=context.getOutputTimestamp?.() ?? {};
+        if (performanceTime) {
+            app.audio_clock(device,contextTime,performanceTime-performance.now());
+            return;
+        }
+        // Nothing has been heard yet.
+        const latency=context.outputLatency || context.baseLatency || 0;
+        app.audio_clock(device,context.currentTime,latency*1000);
+    }
+    // The browser hides ids and labels until the page may use a microphone or
+    // the user has picked an output. What has no id cannot be opened by name.
+    async function audioDevices() {
+        if (!AudioContext.prototype.setSinkId || !navigator.mediaDevices) return [];
+        const found=await navigator.mediaDevices.enumerateDevices().catch(error=>{
+            console.error("The browser could not list its audio devices",error);
+            return [];
+        });
+        return found.filter(({kind,deviceId})=>
+            kind==="audiooutput" && deviceId && deviceId!=="default");
+    }
+    async function listAudioDevices() {
+        const encoder=new TextEncoder();
+        const found=await audioDevices();
+        if (signal.aborted) return;
+        for (const [i,{deviceId,label}] of found.entries()) {
+            const name=encoder.encode(deviceId);
+            const shown=encoder.encode(label || "Audio output "+(i+1));
+            const address=app.audio_device_text(name.length+shown.length) >>> 0;
+            const text=new Uint8Array(memory.buffer,address,name.length+shown.length);
+            text.set(name);
+            text.set(shown,name.length);
+            app.audio_device(name.length);
+        }
+        app.audio_devices_listed();
+    }
+    async function openSink(sink) {
+        const context=new AudioContext();
+        sink.context=context;
+        if (sink.name) {
+            if (!context.setSinkId) throw Error("This browser cannot choose an audio device");
+            await context.setSinkId(sink.name);
+            if (sink.closed) return;
+        }
+        const update=await connect(context,sink);
+        if (sink.closed) return;
+        sink.timer=setInterval(()=>{ if (context.state==="running") update(); },1000);
+    }
+    async function closeSink(sink) {
+        sink.closed=true;
+        clearInterval(sink.timer);
+        await sink.context?.close();
+        // No processor can run again, so nothing else holds the device.
+        if (sink.device) app.audio_close(sink.device);
+    }
+    // Play a waiting sink on `context`, the first one unless the caller names
+    // it. Returns a function that measures the context's clock again.
+    async function connect(context,sink=sinks.values().next().value) {
+        if (!sink) throw Error("The engine opened no audio sink");
         await context.audioWorklet.addModule("./worklet.js");
-        app.audio_open(context.sampleRate);
-        const device=await wait(prepared.promise);
-        const programs=await Promise.all(Array.from(entries,async ([id,code])=>[id,await code]));
-        entries.clear();
+        if (sink.closed) return;
+        app.audio_open(sink.id,context.sampleRate);
+        const compiling=await wait(sink.prepared.promise);
+        const programs=await Promise.all(compiling.map(async ([id,code])=>[id,await code]));
+        if (sink.closed) return;
+        const {device}=sink;
+        const update=()=>measure(context,device);
+        update();
         const stack=app.audio_stack();
         const node=new AudioWorkletNode(context,"pixelflow",{
             numberOfInputs:0,outputChannelCount:[1],
@@ -537,6 +763,7 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
         });
         node.onprocessorerror=e=>fail(Error("Audio worklet failed: "+e.message));
         node.connect(context.destination);
+        return update;
     }
     function key(k) {
         if (k.length!==1 || k.charCodeAt(0)>127) throw Error("Expected a single ASCII key");
@@ -544,14 +771,17 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
     }
     function play(onFrame = () => {}) {
         let scheduled = false, previous, listening = false;
-        let audio;
         function activate() {
-            if (!audio && app.has_audio()) {
-                audio = new AudioContext();
-                connect(audio).catch(fail);
-                signal.addEventListener("abort", () => audio.close().catch(console.error), {once: true});
+            if (!activated) signal.addEventListener("abort", () => {
+                for (const {context} of sinks.values()) {
+                    if (context && context.state !== "closed") context.close().catch(console.error);
+                }
+            }, {once: true});
+            activated = true;
+            for (const sink of sinks.values()) {
+                if (!sink.context) openSink(sink).catch(fail);
+                else if (sink.context.state !== "running") sink.context.resume().catch(fail);
             }
-            if (audio && audio.state !== "running") audio.resume().catch(fail);
         }
         function schedule() {
             if (scheduled || document.hidden || signal.aborted) return;

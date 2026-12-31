@@ -41,7 +41,7 @@ jobs:
           sparse-checkout: |
             /.gitattributes
             /.github/
-            /core-term/build.rs
+            /core-term/Info.plist
             /assets/icons/icon.icns
             /pixelflow-graphics/assets/NotoSansMono-Regular.ttf
           sparse-checkout-cone-mode: false

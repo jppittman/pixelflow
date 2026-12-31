@@ -1,19 +1,32 @@
 # Running a PixelFlow application in the browser
 
 The [browser session](session.rs) drives the same `EngineTroupe` API
-(`EngineTroupe::with_config`, `register_transducer`, `play`, and
-`play_with_audio`) as Linux and macOS. Keep the application constructor in
-shared Rust. Compile scenes with `SceneLattice` using `Lattice::new(extent)`
-for Wasm SIMD or `Lattice::new(extent).on(pixelflow_core::WebGpu)` for WebGPU.
+(`EngineTroupe::with_config`, `register_transducer` and `play`) and the same
+messages as Linux and macOS. Keep the application constructor in shared Rust.
 
-## Build an example
+## Build with Bazel
+
+Declare the crate and its programs once in
+[`pixelflow_application`](../../../../BAZEL.md#native-and-web-applications).
+Both native and threaded WASI builds link the same program list for their
+own target. The [example application](../../../../bazel/linked_scene_app.rs)
+links its scene at startup, schedules it for the window, and binds values
+on each frame request. The canvas driver installs the packaged WebGPU
+program on first use when available. It can present the same bound frame
+through Wasm SIMD when no device is available.
+
+Serve `web_dist` with cross-origin isolation for shared memory. The runtime
+supports both a `play.wasm` endpoint with WebAssembly MIME type and the
+bundled `play.wasm.gz` file on a static host.
+
+## Build a Cargo example
 
 1. Optional: if your application uses `AudioScene::export()`, generate `audio.pfl`
    in `--web <directory>` (as in [Foldlight](../../../examples/foldlight.rs)).
 2. Add a WASI `cdylib` example named `<example>-web`. In its
    [entry point](../../../examples/foldlight/web/mod.rs), compile the scene through
    `Lattice` (`Cpu` or `WebGpu`), export `start` with the C ABI, and launch via
-   `EngineTroupe::with_config`, `register_transducer`, and `play` / `play_with_audio`.
+   `EngineTroupe::with_config`, `register_transducer` and `play`.
 3. Install `wasm32-wasip1-threads` with rustup. From the workspace root run
    `bash pixelflow-runtime/src/platform/web/build.sh <package> <example>`. The script
    packages the runtime in `target.noindex/<example>-web`. Add your HTML and
@@ -45,42 +58,34 @@ Missing or duplicate inputs, invalid grids, shader errors and device
 limits are reported. Deploy the WASI module and runtime files from the
 same build. The driver imports for linking and submitting have changed.
 
-## Present sounds
+## Play sounds
 
-Create windows and bind their possible sounds before launch. Send a sound
-to a window to start it at the next device pull. Each window contributes
-one field to the mix. Presenting another sound replaces the previous one.
-Bind kernels with `AudioScene::bind`. Pass `..end` for a finite
-duration or `..` for a proven whole-sample period of at most 2²⁴ samples.
-The device prepares the same sampled manifolds on native and WASI.
-For fixed scenes, call `audio.export()` in the host exporter and write the
-bytes to `audio.pfl`. Build the same bindings in the app and pass
-`audio.with_image(include_bytes!(concat!(env!("PIXELFLOW_BUILD"), "/audio.pfl")))`
-to launch. Search runs once per continuous field during export. Device
-preparation verifies the source expressions and binds local tables and
-uniforms before specializing the sample clock and block widths. The image
-is specific to this build. Dynamic scenes can still prepare directly.
+Build the scene's kernel and its starts before launch, as on Linux and macOS
+([runtime audio](../../../README.md#audio)). Keep the starts in the application,
+and call `play` and `stop` on them.
+
+For a Bazel application, declare `soundtrack = "music"`, call
+`audio.export_library(directory)?` in the music build entry and pass
+`music::link(audio)?` to launch. The same program accepts every supported
+device rate. The sink binds its clock when it starts. An extraction alone
+(`with_image`) still requires the device to compile rows.
 A short-lived Rust worker prepares the browser device while rendering continues.
-Presentations queued before the first pull follow the usual last-write rule.
 The worklet links the resident modules once and reads captured tables
-from the shared heap. Silent scenes do not open an audio context.
+from the shared heap.
 
-```rust
-let music = audio.window();
-let theme = audio.bind(tune(), ..);
-music.present(theme)?;
-```
+Send `AppManagement::CreateSink` to play the scene, as on Linux and macOS.
+Each sink has its own `AudioContext`, which the page opens after the first
+gesture. The tune has been playing since `play`, so it joins part way through.
+`RequestAudioDevices` lists what `enumerateDevices` shows this page, which is
+nothing until the browser has granted it access to devices, and nothing where
+an `AudioContext` has no `setSinkId`. The default device always works. The
+page measures each context with `getOutputTimestamp` once a second, because the
+audio thread has no system clock.
 
-Keep the window and sound in the application. Send `music.present(Sound::ZERO)?`
-to silence that window and `music.present(theme)?` to restart it. Both messages
-use the same queue. If several arrive before the next pull, the last wins.
-A full queue reports an error. A dropped static sender leaves its last presentation
-in place until it expires or the device closes.
-
-For audio sinks, send `DisplayMgmt::CreateSink { surface }` (with `width_px` = frames
-per block, `height_px` = channels, `scale` = sample rate) and submit blocks with
-`DisplayData::PresentAudio { sink }`, reusing the same `Surface` shape as display
-windows.
+For finite sampled audio, create a window with `AudioScene::sampled_window` at
+the source rate before opening a sink. Send a whole clip with `present` or
+interrupt it with `stop`. Each sink begins a clip at its next pull. The worklet
+uses the same audio target and sample clock as native output.
 
 ## Mount the page
 
@@ -107,6 +112,13 @@ const runtime = await openRuntime({
 });
 const {input} = runtime.play();
 ```
+
+Pass an optional `onInstallProgress(percent)` to `openRuntime` to show loading
+progress inside the mount. The loader counts decoded Wasm bytes as the compiler
+consumes them, including a bare gzip file from a static server. At 100 the image
+has finished streaming. Keep the startup message visible until the first frame
+replaces the mount's contents. A distributor that replaces the reactor request
+with a CDN download owns progress for that stream.
 
 With `browserInput` enabled, keyboard events are scoped to the mount and
 its descendants. Make the mount focusable with `tabindex="0"`. The driver

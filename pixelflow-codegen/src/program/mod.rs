@@ -64,6 +64,37 @@ pub(crate) struct Def {
 }
 
 /// Info about an operation in the schedule.
+/// Byte signedness for a 4-byte dot product (`IDot`, `UDot`, `UIDot`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DotKind {
+    /// `i8 × i8 → i32` (ARM `SDOT`).
+    Signed,
+    /// `u8 × u8 → u32` (ARM `UDOT`).
+    Unsigned,
+    /// `u8 × i8 → i32`. No backend has an instruction for it, so
+    /// `legalize_back` leaves none standing.
+    UnsignedSigned,
+}
+
+impl DotKind {
+    pub(crate) const fn op_kind(self) -> pixelflow_ir::OpKind {
+        match self {
+            Self::Signed => pixelflow_ir::OpKind::IDot,
+            Self::Unsigned => pixelflow_ir::OpKind::UDot,
+            Self::UnsignedSigned => pixelflow_ir::OpKind::UIDot,
+        }
+    }
+}
+
+/// The first word of a proven in-bounds, unit-stride read.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoadStart {
+    /// Truncate lane zero of this sample to an integer.
+    Sample(ValueId),
+    /// The enclosing traversal already binds the exact integer address.
+    Sweep(Binder),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ScheduledOp {
     /// A selected closed implementation at the enclosing sample coordinates.
@@ -125,9 +156,9 @@ pub(crate) enum ScheduledOp {
     /// remainder batch), without clamping or crossing a row boundary. Lowered
     /// from `RawGather(Buffer(slot), index)` in the same single walk as
     /// [`ScheduledOp::Broadcast`]; emits one SIMD vector load (`LDR Q` /
-    /// `vmovups` / `v128.load`) starting at lane 0's truncated index.
-    /// Index first, base second, as `Gather`.
-    LoadContiguous(ValueId, ValueId),
+    /// `vmovups` / `v128.load`) starting at the first address.
+    /// Address first, base second, as `Gather`.
+    LoadContiguous(LoadStart, ValueId),
     /// The sixteen bytes of a lookup table's row, the four words from the
     /// word index the first operand holds in lane 0, in every 128-bit lane of
     /// the vector: what [`ScheduledOp::Shuffle`] reads its entries from. The
@@ -148,6 +179,11 @@ pub(crate) enum ScheduledOp {
     /// smaller, on a target that has the instruction; elsewhere `legalize_back`
     /// left word arithmetic, as for `Popcount`.
     SaturatingAdd(ValueId, ValueId),
+    /// A 4-byte dot product accumulated into the first operand:
+    /// `IDot` (`i8×i8`), `UDot` (`u8×u8`), or `UIDot` (`u8×i8`).
+    /// On targets without a native dot-product instruction, `legalize_back`
+    /// expands these to word arithmetic before lowering.
+    Dot(DotKind, ValueId, ValueId, ValueId),
     /// The matrix `(m0, m1)` of a `BitMatXor` in the layout the target's
     /// product reads, for two lanes of each four. Its own def so that it is
     /// placed by the matrix's variance and not the operand's.
@@ -347,16 +383,78 @@ legal_ops! {
     /// Two lanes in, a number or a word out (from `IAdd` on, both operands are
     /// read as words).
     BinaryOp {
-        Add, Sub, Mul, Div, Min, Max,
+        Add, Sub, Mul, Div, Min, Max, AbsDiff,
         IAdd, ISub, IMul, IMin, IMax, UMin, BitAnd, BitOr, BitXor,
     }
     /// Two lanes in, one lane out: native hardware transcendental preserved
     /// only for targets with `Transcendentals::NativeGuarded`.
     BinaryTranscendental { Atan2 }
-    /// Two lanes in, a mask out.
-    CompareOp { Lt, Le, Gt, Ge, Eq, Ne }
+    /// Two lanes in, a mask out. The `Abs` four compare magnitudes.
+    CompareOp { Lt, Le, Gt, Ge, Eq, Ne, AbsLt, AbsLe, AbsGt, AbsGe }
     /// A lane shifted by an immediate.
     ShiftOp { Shl, Shr, Sar }
+}
+
+/// One of the six relations between two values.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Relation {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+/// One of the four ordered relations: the ones a comparison of magnitudes
+/// tests.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Inequality {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl From<Inequality> for Relation {
+    fn from(inequality: Inequality) -> Self {
+        match inequality {
+            Inequality::Lt => Self::Lt,
+            Inequality::Le => Self::Le,
+            Inequality::Gt => Self::Gt,
+            Inequality::Ge => Self::Ge,
+        }
+    }
+}
+
+/// What a [`CompareOp`] tests, and on what: a relation between its two
+/// operands, or an inequality between their magnitudes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Comparison {
+    Values(Relation),
+    Magnitudes(Inequality),
+}
+
+impl CompareOp {
+    /// The comparison this op is. A target with an instruction for a
+    /// comparison of magnitudes emits it; any other takes each operand's
+    /// absolute value and compares those, which is what the op means
+    /// (`OpKind::meaning`).
+    pub(crate) fn comparison(self) -> Comparison {
+        use Comparison::{Magnitudes, Values};
+        match self {
+            Self::Lt => Values(Relation::Lt),
+            Self::Le => Values(Relation::Le),
+            Self::Gt => Values(Relation::Gt),
+            Self::Ge => Values(Relation::Ge),
+            Self::Eq => Values(Relation::Eq),
+            Self::Ne => Values(Relation::Ne),
+            Self::AbsLt => Magnitudes(Inequality::Lt),
+            Self::AbsLe => Magnitudes(Inequality::Le),
+            Self::AbsGt => Magnitudes(Inequality::Gt),
+            Self::AbsGe => Magnitudes(Inequality::Ge),
+        }
+    }
 }
 
 /// A bitwise op on two masks that leaves a mask: the part of [`BinaryOp`] a
@@ -391,6 +489,7 @@ impl BinaryOp {
             | Self::Div
             | Self::Min
             | Self::Max
+            | Self::AbsDiff
             | Self::IAdd
             | Self::ISub
             | Self::IMul
@@ -478,13 +577,32 @@ pub(crate) struct ScopeRegion<A> {
     pub(super) analysis: A,
 }
 
+/// One additional sibling reduction fused into a [`ScopeFold`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FoldOutput {
+    /// The `Reduce` def in `parent` whose result this output binds.
+    pub(crate) reduce: ValueId,
+    /// The root value in the fold's body accumulated by this output.
+    pub(crate) body: ValueId,
+    /// The reduction algebra (binder and monoid) for this output.
+    pub(crate) fold: Fold,
+}
+
 /// One surviving fold of a [`ScopedSchedule`]: a scope that opens in the
 /// middle of another scope.
+///
+/// Co-ranging independent sibling reductions may fuse into one loop; `reduce`
+/// is the anchor `Reduce` def of `parent` that opens the loop during
+/// selection, and `extra` carries the additional fused outputs in schedule
+/// order.
 pub(crate) struct ScopeFold<A> {
-    /// The scope whose schedule holds this loop's def.
+    /// The scope whose schedule holds this loop's def(s).
     pub(super) parent: Scope,
-    /// The `Reduce` def of `parent` this is the body of.
+    /// The primary `Reduce` def of `parent` that opens this loop.
     pub(super) reduce: ValueId,
+    /// Additional co-ranging sibling reductions fused into this loop, in
+    /// schedule order. Empty for sweeps and unfused reductions.
+    pub(super) extra: Vec<FoldOutput>,
     /// The fold's free variables: the values an enclosing scope computes that
     /// this fold reads, which `schedule` — only what the fold defines — does
     /// not hold.
@@ -496,6 +614,17 @@ pub(crate) struct ScopeFold<A> {
 }
 
 impl<A> ScopeFold<A> {
+    /// Every `Reduce` def in `parent` bound by this loop, anchor first.
+    pub(crate) fn reduces(&self) -> impl Iterator<Item = ValueId> + '_ {
+        core::iter::once(self.reduce).chain(self.extra.iter().map(|output| output.reduce))
+    }
+
+    /// Whether `reduce` is the anchor or an additional fused `Reduce` def of
+    /// this loop.
+    pub(crate) fn contains(&self, reduce: ValueId) -> bool {
+        self.reduce == reduce || self.extra.iter().any(|output| output.reduce == reduce)
+    }
+
     /// The ids the fold names: the ones it defines and the ones it reads
     /// from outside. Those its parent's schedule also holds are what the
     /// fold reads from there.
@@ -536,6 +665,7 @@ impl<A> ScopedSchedule<A> {
             .map(|(fold, analysis)| ScopeFold {
                 parent: fold.parent,
                 reduce: fold.reduce,
+                extra: fold.extra,
                 outer: fold.outer,
                 schedule: fold.schedule,
                 analysis,
@@ -559,6 +689,11 @@ pub(crate) enum IfArm {
 }
 
 /// How a scheduled definition is consumed within its scope.
+///
+/// No backend reads this now. It was what let NEON selection fuse a
+/// single-use `Sub` or `Abs` into its consumer, and that choice has moved to
+/// the e-graph, which prices the fused ops (`AbsDiff`, the magnitude
+/// comparisons) and hands selection the op to emit.
 ///
 /// A target selector may defer emitting a definition into its sole consumer
 /// only when [`UseKind::SingleLocal`] holds: the value has exactly one operand
@@ -670,6 +805,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         | ScheduledOp::Table(_)
         | ScheduledOp::Context(_)
         | ScheduledOp::Uniform(..)
+        | ScheduledOp::LoadContiguous(LoadStart::Sweep(_), _)
         | ScheduledOp::Seq(..) => (None, None, None),
         ScheduledOp::Reduce { lo, hi, .. } => (lo.value(), hi.value(), None),
         // A gather's base is a pointer, read through `pointer_operand`; the
@@ -681,7 +817,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         | ScheduledOp::ShiftImm(_, a, _)
         | ScheduledOp::Gather(a, _)
         | ScheduledOp::Broadcast(a, _)
-        | ScheduledOp::LoadContiguous(a, _)
+        | ScheduledOp::LoadContiguous(LoadStart::Sample(a), _)
         | ScheduledOp::TableRow(a, _) => (Some(*a), None, None),
         ScheduledOp::Write { value, .. } => (Some(*value), None, None),
         ScheduledOp::Call(_, a, b)
@@ -696,6 +832,7 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         ScheduledOp::MulAdd(a, b, c)
         | ScheduledOp::NegMulAdd(a, b, c)
         | ScheduledOp::If(a, b, c)
+        | ScheduledOp::Dot(_, a, b, c)
         | ScheduledOp::LanewiseMatrixProduct(a, b, c)
         | ScheduledOp::NibbleProduct(_, a, b, c) => (Some(*a), Some(*b), Some(*c)),
     };

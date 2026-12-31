@@ -46,9 +46,9 @@ fn assert_linked_is_compiled(svg: &Svg, source: &[u8], scale: f32) {
             linked.channel
         );
         let decoded = linker::decode_metadata(linked.unit.metadata)
-            .expect("valid v1alpha2 producer metadata");
+            .expect("valid v1alpha4 producer metadata");
         assert_eq!(decoded.contract, expected_contract);
-        assert!(decoded.body.is_some(), "producer carries v1alpha2 WireIr");
+        assert!(decoded.body.is_some(), "producer carries v1alpha4 WireIr");
         let (_, expected) = compiled
             .tiers
             .iter()
@@ -97,7 +97,7 @@ fn a_scaled_channel_reuses_the_linked_producer_when_its_tile_fits() {
         assert_eq!(
             jit_cache::linked_tile(&decoded_rescaled, grid),
             Some(shape),
-            "decoded v1alpha2 painting channel reuses the linked producer tile"
+            "decoded v1alpha4 painting channel reuses the linked producer tile"
         );
         let mut policy = pixelflow_codegen::platform_search_model().clone();
         let (tile, entry_link) = jit_cache::FrameImages::new(Some(&policy))
@@ -148,7 +148,7 @@ fn a_scaled_channel_reuses_the_linked_producer_when_its_tile_fits() {
 }
 
 #[test]
-fn v1alpha2_units_register_in_global_linker_and_match_the_document() {
+fn v1alpha4_units_register_in_global_linker_and_match_the_document() {
     let host_isa = IsaTag::from(isa::detect());
     for svg in [&SQUARE, &BADGE, &BADGE_LARGE] {
         let _painting = svg.painting();
@@ -180,7 +180,7 @@ fn v1alpha2_units_register_in_global_linker_and_match_the_document() {
         }
     }
 
-    // The decoded v1alpha2 painting (WireIr + carried piece-row tables) matches
+    // The decoded v1alpha4 painting (WireIr + carried piece-row tables) matches
     // the freshly parsed SVG document channel-for-channel in canonical IR,
     // portable contract, compile-cache digest, and rendered pixels.
     let parsed = Drawing::parse(BADGE_SVG, 1.0).expect("parses").tiled();
@@ -209,12 +209,12 @@ fn v1alpha2_units_register_in_global_linker_and_match_the_document() {
     assert_eq!(
         actual_packed.link_signature().expanded.key,
         expected_packed.link_signature().expanded.key,
-        "decoded v1alpha2 painting expands to identical canonical IR as freshly parsed SVG"
+        "decoded v1alpha4 painting expands to identical canonical IR as freshly parsed SVG"
     );
     assert_eq!(
         Contract::from_kernel(&actual_packed).portable_key,
         Contract::from_kernel(&expected_packed).portable_key,
-        "decoded v1alpha2 painting has identical portable contract as freshly parsed SVG"
+        "decoded v1alpha4 painting has identical portable contract as freshly parsed SVG"
     );
     let expected = Lattice::new(extent).bake(&expected_packed);
     let actual = Lattice::new(extent).bake(&actual_packed);

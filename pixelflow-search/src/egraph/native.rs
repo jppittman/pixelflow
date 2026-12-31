@@ -10,7 +10,11 @@ pub mod anytime;
 pub mod candidate;
 pub(crate) mod cost;
 pub mod decision;
+pub(crate) mod decomposition;
 pub mod derivative;
+pub(crate) use decomposition::decomposition_rules;
+pub(crate) mod enclosure;
+pub(crate) use enclosure::enclosure_rules;
 pub(crate) mod extract;
 pub mod fold_rules;
 mod graph;
@@ -93,8 +97,8 @@ pub use self::{
     rules::{Fingerprint, rule_label},
     saturate::{
         APPLICATIONS_PER_CLASS, CLASSICAL_CLASS_CEILING, CLASSICAL_CLASS_FLOOR,
-        CLASSICAL_CLASSES_PER_INSERTED_CLASS, SaturationConfig, SaturationResult, config_for_input,
-        config_for_node_count, saturate_with_budget, saturate_with_full_budget,
+        CLASSICAL_CLASSES_PER_INSERTED_CLASS, SaturationConfig, config_for_input,
+        config_for_node_count,
     },
     template::TemplateRewrite,
 };

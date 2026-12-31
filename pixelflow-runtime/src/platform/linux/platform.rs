@@ -11,7 +11,7 @@ use crate::platform::waker::X11Waker;
 use actor_scheduler::{ActorStatus, HandlerError, SystemStatus};
 use log::info;
 use std::mem;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use x11::{xlib, xshm};
 
 use super::connection::Connection;
@@ -23,21 +23,6 @@ use super::screen_format::{PixelLayout, ScreenFormat};
 #[cfg(all(test, x11_display_tests))]
 #[path = "display_tests.rs"]
 mod display_tests;
-
-/// Shared X11Waker instance.
-///
-/// The waker is created by the troupe and stored here so that LinuxOps
-/// can use the same instance. This ensures that when the troupe calls
-/// wake() on message send, it wakes the same waker that has been
-/// initialized with the X11 display/window via set_target().
-pub(super) static SHARED_WAKER: OnceLock<X11Waker> = OnceLock::new();
-
-/// Set the shared X11Waker for the Linux platform.
-///
-/// Called by the troupe before creating LinuxOps.
-pub fn set_shared_waker(waker: X11Waker) {
-    SHARED_WAKER.set(waker).ok();
-}
 
 /// Linux platform operations - direct X11 implementation.
 pub struct LinuxOps {
@@ -58,8 +43,8 @@ pub struct LinuxOps {
 impl LinuxOps {
     /// Open the display and decide, once, what frames on it are made of.
     ///
-    /// Uses the shared waker set by `set_shared_waker()`, or creates a new
-    /// one if not set (for backwards compatibility in tests).
+    /// `waker` is the one the troupe rings on every send to this driver; the window targets
+    /// it at itself when it is created, so there is no other waker these ops could use.
     ///
     /// Takes no engine handle: outbound events are returned via `DriverOut`, so these ops can
     /// be driven with no engine running at all. `PlatformActor` performs the sends.
@@ -72,8 +57,7 @@ impl LinuxOps {
     /// The memory probe sets a process-wide Xlib error handler while it runs, so this is the
     /// first thing in the process to use Xlib: the waker gets its display only when a window
     /// is created.
-    pub fn new() -> Result<Self, RuntimeError> {
-        let waker = SHARED_WAKER.get().cloned().unwrap_or_else(X11Waker::new);
+    pub fn new(waker: X11Waker) -> Result<Self, RuntimeError> {
         let connection = Connection::open()?;
         ScreenFormat::query(&connection)
             .holds_pixels(&PixelLayout::platform())
@@ -167,25 +151,18 @@ impl PlatformOps for LinuxOps {
     /// A frame of the kind the probe chose: a shared segment at the server's row pitch, or a
     /// heap block.
     fn allocate(&mut self, surface: &Surface) -> PlatformFrame {
-        self.memory
-            .frame(&self.connection, surface.frame_width, surface.frame_height)
+        self.memory.frame(
+            &self.connection,
+            surface.physical.width,
+            surface.physical.height,
+        )
     }
 
     /// Show the frame. The path is the frame's memory: a shared segment is named to the server
     /// and waits in `in_flight` for its completion; a heap frame is copied and released at
     /// once.
     fn handle_data(&mut self, data: DisplayData, out: &mut DriverOut) -> Result<(), HandlerError> {
-        let window = match data {
-            DisplayData::Present { window } => window,
-            DisplayData::PresentAudio { sink } => {
-                if let Some(audio) = self.sinks.get_mut(&sink.id) {
-                    audio.submit(sink);
-                } else {
-                    log::warn!("X11: PresentAudio for unknown sink {:?}", sink.id);
-                }
-                return Ok(());
-            }
-        };
+        let DisplayData::Present { window } = data;
         let Some(x11_window) = &self.window else {
             return Err(HandlerError::new(format!(
                 "X11: Present of frame {} for window {:?} with no X window to show it in",
@@ -222,8 +199,8 @@ impl PlatformOps for LinuxOps {
                 DisplayControl::SetTitle { title, .. } => {
                     window.set_title(&title);
                 }
-                DisplayControl::SetSize { width, height, .. } => {
-                    window.set_size(width, height);
+                DisplayControl::SetSize { size, .. } => {
+                    window.set_size(size);
                 }
                 DisplayControl::Copy { selection, text } => {
                     window.copy(selection, text);
@@ -261,11 +238,10 @@ impl PlatformOps for LinuxOps {
                 );
                 match X11Window::new(&settings, &self.waker, &self.connection) {
                     Ok(window) => {
-                        // Geometry only — the driver allocates the buffer from this. `width_px`
-                        // and `height_px` are logical points while `frame_width` and
-                        // `frame_height` are X11 device pixels.
+                        // Geometry only — the driver allocates the buffer from `surface.physical`
+                        // while the app lays out its grid in `surface.logical`.
                         out.event(DisplayEvent::WindowCreated {
-                            surface: window.surface(WindowId(window.window)),
+                            surface: window.surface(),
                         });
                         if self.observe_refresh {
                             self.clock = Some(super::refresh::Clock::new(
@@ -284,7 +260,16 @@ impl PlatformOps for LinuxOps {
                 }
             }
             DisplayMgmt::Destroy { id } => {
-                self.sinks.remove(&id);
+                if self.sinks.remove(&id).is_some() {
+                    return Ok(());
+                }
+                if self
+                    .window
+                    .as_ref()
+                    .is_none_or(|w| WindowId(w.window) != id)
+                {
+                    return Err(HandlerError::new(format!("X11: {id:?} is not open")));
+                }
                 // Drop the window to close it, then collect every frame still being read: the
                 // sync is the input after which every completion for a put already sent is
                 // queued, and with no window there is no event pump to wait for them.
@@ -303,14 +288,22 @@ impl PlatformOps for LinuxOps {
             }
             // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}
-            DisplayMgmt::CreateSink { surface } => {
-                let audio = super::audio::LinuxAudioSink::open_blocks(surface)
+            DisplayMgmt::RequestAudioDevices => out.event(DisplayEvent::AudioDevices {
+                devices: super::audio::devices(),
+            }),
+            DisplayMgmt::CreateSink { settings } => {
+                let id = settings.id;
+                if id == WindowId::PRIMARY || self.sinks.contains_key(&id) {
+                    return Err(HandlerError::new(format!("ALSA: {id:?} is already open")));
+                }
+                let audio = super::audio::LinuxAudioSink::open(settings)
                     .map_err(|e| HandlerError::new(format!("ALSA: CreateSink failed: {e}")))?;
-                let actual = audio.surface();
-                self.sinks.insert(actual.id, audio);
-                out.event(DisplayEvent::SinkCreated { surface: actual });
+                out.event(DisplayEvent::SinkCreated {
+                    id,
+                    format: audio.format(),
+                });
+                self.sinks.insert(id, audio);
             }
-            DisplayMgmt::RequestSink => {}
         }
         Ok(())
     }

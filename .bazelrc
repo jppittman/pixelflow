@@ -1,3 +1,55 @@
+# Common Bazel settings
+common --enable_bzlmod
+common --enable_platform_specific_config
+
+# Hermeticity & reproducibility
+build --incompatible_strict_action_env
+build --sandbox_default_allow_network=false
+build --action_env=ZERO_AR_DATE=1
+build --host_action_env=ZERO_AR_DATE=1
+build --nolegacy_external_runfiles
+build --remote_cache_compression
+
+# Prevent host C++ toolchain auto-detection on Linux (Zig handles Linux/cross C/C++).
+# macOS keeps the Apple toolchain for Objective-C ARC and Metal/IOSurface/Foundation frameworks.
+build:linux --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
+
+# Isolate /tmp inside sandboxes on Linux (macOS darwin-sandbox uses per-action TMPDIR).
+build:linux --sandbox_tmpfs_path=/tmp
+test:linux --sandbox_tmpfs_path=/tmp
+
+# Test settings (match .config/nextest.toml's 10-minute per-test timeout)
+test --test_output=errors
+test --test_timeout=600
+test --sandbox_default_allow_network=false
+
+# Test category configs
+test:unit --test_tag_filters=unit
+
+# Clippy / Rustfmt aspects
+build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
+build:clippy --output_groups=+clippy_checks
+build:rustfmt --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
+build:rustfmt --output_groups=+rustfmt_checks
+
+# CI settings
+common:ci --color=yes
+common:ci --curses=no
+common:ci --show_progress_rate_limit=5
+common:ci --lockfile_mode=error
+build:ci --verbose_failures
+# Deny warnings in workspace targets, including cross-compiled libraries.
+# rules_rust normalizes main-repository labels to // and retains external names.
+build:ci --@rules_rust//rust/settings:per_crate_rustc_flag=//@-Dwarnings
+test:ci --test_output=errors
+test:ci --test_summary=detailed
+
+# Cross-platform configs
+build:wasi --platforms=//:wasi_threads
+build:linux_arm64 --platforms=//:linux_aarch64
+build:linux_x86_64 --platforms=//:linux_x86_64
+
+# Distribution build
 build:dist -c opt
 build:dist --@rules_rust//rust/settings:lto=fat
 build:dist --@rules_rust//rust/settings:codegen_units=1

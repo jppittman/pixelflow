@@ -163,6 +163,8 @@ impl From<&Kernel> for Kernel {
 pub struct LinkSignature {
     /// Expanded graph bytes and the declarations in their ABI order.
     pub expanded: crate::key::Canonical,
+    /// Whether a reduction is reachable through any linked precision alternative.
+    pub has_reductions: bool,
     /// Call boundaries that can change extraction even for identical expansions.
     pub composition: Option<Vec<u8>>,
 }
@@ -543,6 +545,17 @@ impl Kernel {
     #[must_use]
     pub fn uniforms(&self) -> &[UniformDecl] {
         &self.inner.env.uniforms
+    }
+
+    /// Arguments of the linked expression in its expanded binding order.
+    /// Includes parameters captured by calls and preserves their original domains.
+    #[cfg(feature = "std")]
+    pub fn linked_uniforms(&self) -> impl ExactSizeIterator<Item = Uniform> + '_ {
+        self.link_signature()
+            .expanded
+            .uniforms
+            .iter()
+            .map(|&decl| Uniform { decl })
     }
 
     // ─────────────────────────── leaves ───────────────────────────
@@ -1265,82 +1278,103 @@ impl Kernel {
         let cycle = x.mul(&Self::constant(rate)).floor();
         self.at(x.sub(&cycle.mul(&Self::constant(period))), Self::y())
     }
-
-    /// Prove a common X period by cutting the DAG at explicit modulo warps.
-    /// An unwrapped X or an opaque identity reference invalidates the proof.
-    #[must_use]
-    pub fn x_period(&self) -> Option<f32> {
-        let (arena, root) = self.interned();
-        x_wrap(&arena, root).map(|(period, _)| period)
-    }
-
-    /// The field restricted to its first cycle, paired with its X period.
-    /// Once the caller wraps indices in integer space, a second floating
-    /// remainder can round the last sample onto the next cycle.
-    #[must_use]
-    pub fn x_cycle(&self) -> Option<(f32, Self)> {
-        let (source, root) = self.interned();
-        let (period, wrap) = x_wrap(&source, root)?;
-        let mut arena = ExprArena::new();
-        let x = arena.push_var(0);
-        let root = arena.splice_replacing(&source, root, &[(wrap, x)]);
-        Some((period, Self::adopt(arena, root, self.inner.buffers.clone())))
-    }
-
-    /// The term in an interning arena, where structurally equal subterms are
-    /// one id: the X-period proof matches `X − ⌊X·(1/p)⌋·p` by comparing ids, and
-    /// a layout built from two `Kernel::x()` calls holds two X nodes.
-    fn interned(&self) -> (ExprArena, ExprId) {
-        let (arena, roots) = crate::expr::arena_of(self.dag(), &[self.root()], &self.inner.env);
-        (arena, roots[0])
-    }
 }
 
-/// The one X-modulo warp `arena` reaches from `root`, as `(period, its id)`:
-/// `None` if there is none, if two disagree, or if X or an opaque reference
-/// is read outside one.
-fn x_wrap(arena: &ExprArena, root: ExprId) -> Option<(f32, ExprId)> {
-    let wrapped = |n: Node<'_, ExprData>| {
-        let (ExprData::Op(OpKind::Sub), &[x, product]) = (n.get(), &*n.kids()) else {
-            return None;
-        };
-        let ExprData::Var(0) = *x else { return None };
-        let (ExprData::Op(OpKind::Mul), &[floor, p]) = (product.get(), &*product.kids()) else {
-            return None;
-        };
-        let (ExprData::Op(OpKind::Floor), &[quotient]) = (floor.get(), &*floor.kids()) else {
-            return None;
-        };
-        let (ExprData::Op(OpKind::Mul), &[numerator, rate]) = (quotient.get(), &*quotient.kids())
-        else {
-            return None;
-        };
-        let (Some(period), Some(rate)) = (p.as_f32(), rate.as_f32()) else {
-            return None;
-        };
-        (numerator == x && rate == period.recip() && period.is_finite() && period > 0.)
-            .then_some(period)
-    };
-    let mut period = None;
-    let mut pending = alloc::vec![arena.at(root)];
-    let mut seen = arena.dag().side_table(false);
-    while let Some(n) = pending.pop() {
-        if core::mem::replace(&mut seen[n], true) {
-            continue;
-        }
-        if let Some(p) = wrapped(n) {
-            let id = arena.id_of(n);
-            if period.replace((p, id)).is_some_and(|old| old != (p, id)) {
-                return None;
-            }
-            continue;
-        }
-        if matches!(*n, ExprData::Var(0) | ExprData::Ref(_)) {
-            return None;
-        }
-        pending.extend(n.children());
+/// Pure comparison or boolean mask over affine coordinates: inline under
+/// `Kernel::at` rather than interning every seam or clip predicate as a callee.
+/// Closed under affine pullbacks (`Add`, `Sub`, constant-sided `Mul`, `Neg`) so
+/// nested `center()` + `fit()` clips stay inline while non-mask arithmetic,
+/// nonlinear comparisons (`x * y < c`), and raw bitwise coordinate ops (`x & y`)
+/// still intern.
+#[cfg(feature = "std")]
+fn is_pure_coord_mask(root: Node<'_, ExprData>) -> bool {
+    if !matches!(
+        *root,
+        ExprData::Op(
+            OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::BitAnd | OpKind::BitOr
+        )
+    ) {
+        return false;
     }
-    period
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MaskClass {
+        Other,
+        Const,
+        Affine,
+        Mask,
+    }
+    let mut class = root.dag().side_table(MaskClass::Other);
+    for n in root.dag().iter() {
+        class[n] = match *n {
+            ExprData::Const(_) => MaskClass::Const,
+            ExprData::Var(0 | 1) => MaskClass::Affine,
+            ExprData::Op(OpKind::Neg) => match &*n.kids() {
+                &[a] => match class[a] {
+                    MaskClass::Const => MaskClass::Const,
+                    MaskClass::Affine => MaskClass::Affine,
+                    _ => MaskClass::Other,
+                },
+                _ => MaskClass::Other,
+            },
+            ExprData::Op(OpKind::Add | OpKind::Sub) => match &*n.kids() {
+                &[a, b] => match (class[a], class[b]) {
+                    (MaskClass::Const, MaskClass::Const) => MaskClass::Const,
+                    (
+                        MaskClass::Const | MaskClass::Affine,
+                        MaskClass::Const | MaskClass::Affine,
+                    ) => MaskClass::Affine,
+                    _ => MaskClass::Other,
+                },
+                _ => MaskClass::Other,
+            },
+            ExprData::Op(OpKind::Mul) => match &*n.kids() {
+                &[a, b] => match (class[a], class[b]) {
+                    (MaskClass::Const, MaskClass::Const) => MaskClass::Const,
+                    (MaskClass::Const, MaskClass::Affine)
+                    | (MaskClass::Affine, MaskClass::Const) => MaskClass::Affine,
+                    _ => MaskClass::Other,
+                },
+                _ => MaskClass::Other,
+            },
+            ExprData::Op(OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge) => match &*n.kids() {
+                &[a, b] => match (class[a], class[b]) {
+                    (
+                        MaskClass::Const | MaskClass::Affine,
+                        MaskClass::Const | MaskClass::Affine,
+                    ) => MaskClass::Mask,
+                    _ => MaskClass::Other,
+                },
+                _ => MaskClass::Other,
+            },
+            ExprData::Op(OpKind::BitAnd | OpKind::BitOr) => match &*n.kids() {
+                &[a, b] if class[a] == MaskClass::Mask && class[b] == MaskClass::Mask => {
+                    MaskClass::Mask
+                }
+                _ => MaskClass::Other,
+            },
+            _ => MaskClass::Other,
+        };
+    }
+    class[root] == MaskClass::Mask
+}
+
+/// Whether an `ExprData::Apply` receiver's inner warp arguments are pure static
+/// coordinate expressions (no uniforms, buffers, reductions, or opaque callees).
+/// Inspects the warp DAG nodes rather than `KernelData::env`, because the
+/// `Apply` carries the referent's declarations even when the warp is static.
+#[cfg(feature = "std")]
+fn is_static_apply_warp(root: Node<'_, ExprData>) -> bool {
+    root.dag().iter().all(|n| {
+        n == root
+            || !matches!(
+                *n,
+                ExprData::Uniform(_)
+                    | ExprData::Buffer(_)
+                    | ExprData::Reduce(_)
+                    | ExprData::Ref(_)
+                    | ExprData::Apply(_)
+            )
+    })
 }
 
 impl Kernel {
@@ -1366,6 +1400,7 @@ impl Kernel {
                     *root,
                     ExprData::Ref(_) | ExprData::Const(_) | ExprData::Var(_) | ExprData::Uniform(_)
                 )
+                || is_pure_coord_mask(root)
             {
                 return self.substitute_at(cx, cy);
             }
@@ -1386,11 +1421,12 @@ impl Kernel {
             {
                 return self.substitute_at(cx, cy);
             }
-            // Preserve both sides of a composition unless the two warps
-            // cancel, in which case the original name is canonical.
+            // Compose static nested warps directly onto the referent; for
+            // moving or stateful inner warps, preserve the intermediate `Apply`
+            // unless the warps cancel back to `Ref`.
             if matches!(*root, ExprData::Apply(_)) {
                 let composed = self.substitute_at(cx, cy);
-                if matches!(*composed.root(), ExprData::Ref(_)) {
+                if is_static_apply_warp(root) || matches!(*composed.root(), ExprData::Ref(_)) {
                     return composed;
                 }
             }
@@ -1474,10 +1510,13 @@ impl Kernel {
     pub fn link_signature(&self) -> &LinkSignature {
         self.inner.signature.get_or_init(|| {
             let linked = self.root().names_a_kernel().then(|| self.linked());
+            let field = linked.as_ref().unwrap_or(self);
             alloc::boxed::Box::new(LinkSignature {
-                expanded: linked
-                    .as_ref()
-                    .map_or_else(|| self.term().canonical(), |k| k.term().canonical()),
+                expanded: field.term().canonical(),
+                has_reductions: field
+                    .root()
+                    .descendants()
+                    .any(|n| matches!(*n, ExprData::Reduce(_))),
                 composition: linked.as_ref().map(|_| self.term().composition_key()),
             })
         })
@@ -1939,6 +1978,38 @@ impl Bits {
         Int {
             inner: self.inner.map(OpKind::Popcount),
         }
+    }
+
+    fn dot(&self, other: &Self, acc: &Int, op: OpKind) -> Int {
+        Self::build_word(
+            [&acc.inner, &self.inner, &other.inner],
+            |mut arena, [acc, a, b]| {
+                let root = arena.push_ternary(op, acc, a, b);
+                (arena, root)
+            },
+        )
+        .int()
+    }
+
+    /// Signed 4-byte dot product accumulated into `acc`:
+    /// `acc + sum_{k=0..4} (self_k as i8 as i32) * (other_k as i8 as i32)`.
+    #[must_use]
+    pub fn idot(&self, other: &Self, acc: &Int) -> Int {
+        self.dot(other, acc, OpKind::IDot)
+    }
+
+    /// Unsigned 4-byte dot product accumulated into `acc`:
+    /// `acc + sum_{k=0..4} (self_k as u8 as i32) * (other_k as u8 as i32)`.
+    #[must_use]
+    pub fn udot(&self, other: &Self, acc: &Int) -> Int {
+        self.dot(other, acc, OpKind::UDot)
+    }
+
+    /// Mixed unsigned×signed 4-byte dot product accumulated into `acc`:
+    /// `acc + sum_{k=0..4} (self_k as u8 as i32) * (other_k as i8 as i32)`.
+    #[must_use]
+    pub fn uidot(&self, other: &Self, acc: &Int) -> Int {
+        self.dot(other, acc, OpKind::UIDot)
     }
 
     /// The same bits, read as a two's complement integer.
@@ -2832,7 +2903,8 @@ mod tests {
     }
 
     /// Warps compose: a warp of an `Apply` is an `Apply` at the composed
-    /// warp, still unexpanded, and expands to the inlined double warp.
+    /// warp, still unexpanded, keeping the original referent key, and expands
+    /// to the inlined double warp.
     #[cfg(feature = "std")]
     #[test]
     fn a_warp_of_an_apply_is_an_apply_at_the_composed_warp() {
@@ -2843,11 +2915,141 @@ mod tests {
             .by_ref()
             .at(&first.0, &first.1)
             .at(&second.0, &second.1);
-        assert!(matches!(*named.root(), ExprData::Apply(_)));
+        assert!(
+            matches!(named.root().get(), ExprData::Apply(r) if r.key() == body.term().key()),
+            "static nested apply should preserve the original referent key: {:?}",
+            *named.root()
+        );
         let inlined = body
             .substitute_at(&first.0, &first.1)
             .substitute_at(&second.0, &second.1);
         assert!(named.linked().root().subtree_eq(inlined.root()));
+
+        // Composition is uniform regardless of whether `floor` is in the inner
+        // or outer static warp: both retain `body`'s referent key.
+        let shift = (Kernel::x().add(&Kernel::constant(1.0)), Kernel::y());
+        let quantized = (Kernel::x().floor(), Kernel::y());
+        for (inner, outer) in [(&shift, &quantized), (&quantized, &shift)] {
+            let composed = body.by_ref().at(&inner.0, &inner.1).at(&outer.0, &outer.1);
+            assert!(
+                matches!(composed.root().get(), ExprData::Apply(r) if r.key() == body.term().key()),
+                "static nested apply with floor should preserve original referent key: {:?}",
+                *composed.root()
+            );
+            let expected = body
+                .substitute_at(&inner.0, &inner.1)
+                .substitute_at(&outer.0, &outer.1);
+            assert!(composed.linked().root().subtree_eq(expected.root()));
+        }
+    }
+
+    /// A moving inner warp (reading a `Uniform`) keeps its intermediate `Apply`
+    /// boundary instead of collapsing through an outer warp.
+    #[cfg(feature = "std")]
+    #[test]
+    fn moving_nested_apply_preserves_intermediate_boundary() {
+        let shift = Uniform::new(3.0);
+        let body = Kernel::x().mul(&Kernel::y());
+        let moving = body
+            .by_ref()
+            .at(Kernel::x().sub(&shift.kernel()), Kernel::y());
+        let outer = moving.at(Kernel::x().mul(&Kernel::constant(0.5)), Kernel::y());
+        assert!(
+            matches!(outer.root().get(), ExprData::Apply(r) if r.key() == moving.term().key()),
+            "moving inner warp must preserve its intermediate boundary: {:?}",
+            *outer.root()
+        );
+        // Conversely, a static inner warp over a body that itself carries a
+        // uniform still composes onto the body's referent.
+        let body_with_uniform = shift.kernel().mul(&Kernel::x()).add(&Kernel::y());
+        let shifted = body_with_uniform
+            .at(Kernel::x().sub(&Kernel::constant(4.0)), Kernel::y())
+            .at(Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y());
+        assert!(
+            matches!(
+                shifted.root().get(),
+                ExprData::Apply(r) if r.key() == body_with_uniform.term().key()
+            ),
+            "static inner warp over uniform-bearing body should keep body referent: {:?}",
+            *shifted.root()
+        );
+    }
+
+    /// Pure comparison and boolean masks over affine coordinates stay inline
+    /// under `Kernel::at` without interning into `KernelStore`, while masks
+    /// referencing uniforms or opaque callees still intern.
+    #[cfg(feature = "std")]
+    #[test]
+    fn pure_coord_masks_inline_under_at_without_interning() {
+        let warp_x = Kernel::x()
+            .sub(&Kernel::constant(5.0))
+            .mul(&Kernel::constant(0.5));
+        let warp_y = Kernel::y().add(&Kernel::constant(3.0));
+        let masks = [
+            Kernel::x().lt(&Kernel::constant(123_456.25)),
+            Kernel::x().le(&Kernel::constant(123_456.5)),
+            Kernel::y().gt(&Kernel::constant(123_456.75)),
+            Kernel::y().ge(&Kernel::constant(123_457.0)),
+            Kernel::x()
+                .ge(&Kernel::constant(-123_457.25))
+                .and(&Kernel::x().lt(&Kernel::constant(123_457.25)))
+                .and(
+                    &Kernel::y()
+                        .ge(&Kernel::constant(-123_457.5))
+                        .and(&Kernel::y().lt(&Kernel::constant(123_457.5))),
+                ),
+            Kernel::x()
+                .lt(&Kernel::constant(123_457.75))
+                .or(&Kernel::y().gt(&Kernel::constant(123_458.0))),
+        ];
+        for mask in &masks {
+            let once = mask.at(&warp_x, &warp_y);
+            let twice = once.at(&warp_x, &warp_y);
+            for warped in [&once, &twice] {
+                assert!(
+                    !warped
+                        .dag()
+                        .iter()
+                        .any(|n| matches!(*n, ExprData::Apply(_) | ExprData::Ref(_))),
+                    "pure coord mask should inline without Apply/Ref: {:?}",
+                    *warped.root()
+                );
+            }
+            assert!(
+                crate::store::KernelStore::resolve(mask.term().key()).is_none(),
+                "pure coord mask should not mint a KernelStore entry"
+            );
+            let expected = mask.substitute_at(&warp_x, &warp_y);
+            assert!(once.root().subtree_eq(expected.root()));
+        }
+
+        // Non-affine comparisons, raw bitwise coordinate ops, mixed
+        // predicate/coordinate bitwise ops, and masks reading a uniform are
+        // not pure affine coordinate masks and still intern.
+        let threshold = Uniform::new(0.5);
+        let non_affine_masks = [
+            ("uniform comparison", Kernel::x().lt(&threshold.kernel())),
+            (
+                "bilinear product comparison",
+                Kernel::x().mul(&Kernel::y()).lt(&Kernel::constant(1.0)),
+            ),
+            ("raw bitwise coordinates", Kernel::x().and(&Kernel::y())),
+            (
+                "predicate bitwise-and coordinate",
+                Kernel::x().lt(&Kernel::constant(1.0)).and(&Kernel::y()),
+            ),
+        ];
+        for (label, mask) in &non_affine_masks {
+            let warped = mask.at(&warp_x, &warp_y);
+            assert!(
+                matches!(
+                    warped.root().get(),
+                    ExprData::Apply(r) if r.key() == mask.term().key()
+                ),
+                "{label} should still intern: {:?}",
+                *warped.root()
+            );
+        }
     }
 
     /// `Apply(k, X, Y)` is `Ref(k)`: the identity warp is one node.

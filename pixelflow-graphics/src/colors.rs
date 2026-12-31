@@ -1,5 +1,26 @@
 //! Continuous color fields and their pullbacks. The final color cube
 //! quantizes logical RGBA into the selected pixel format exactly once.
+//!
+//! A function over a named refinement takes that type and nothing looser.
+//! [`channel_from_byte`] asks for a [`Byte`]:
+//!
+//! ```
+//! use pixelflow_graphics::colors::{Byte, channel_from_byte};
+//! let _channel = channel_from_byte(Byte::of(128));
+//! ```
+//!
+//! and a raw `u8`, which carries no such evidence, does not compile, nor does
+//! a [`Channel`], a different refinement:
+//!
+//! ```compile_fail
+//! use pixelflow_graphics::colors::channel_from_byte;
+//! let _channel = channel_from_byte(128u8);
+//! ```
+//!
+//! ```compile_fail
+//! use pixelflow_graphics::colors::{Channel, channel_from_byte};
+//! let _channel = channel_from_byte(Channel::of(0.5));
+//! ```
 use crate::render::Pixel;
 use pixelflow_core::{DiscreteManifold, Kernel, KernelFn};
 use pixelflow_ir::Bits;
@@ -9,6 +30,27 @@ fn k(v: f32) -> Kernel {
 }
 
 pixelflow_compiler::kernel! {
+    /// A normalized color channel in `[0, 1]`.
+    pub type Channel = {v in Real | 0 <= v and v <= 1};
+
+    /// An 8-bit quantized color channel in `0..=255` (compiler selects `u8`).
+    pub type Byte = {v in Count | 0 <= v and v <= 255};
+
+    /// Packed 4-channel 8-bit RGBA color (4 bytes, compiler-chosen `u8` lanes).
+    pub struct RgbaBytes {
+        pub r: Byte,
+        pub g: Byte,
+        pub b: Byte,
+        pub a: Byte,
+    }
+
+    const INV_255: f32 = 1.0 / 255.0;
+
+    /// Normalize an 8-bit channel to `[0, 1]` within half an 8-bit step.
+    pub fn channel_from_byte(b: Byte) -> Real where abs_error <= 1 / 510 {
+        (b as f32) * INV_255
+    }
+
     fn byte(value: f32) -> u32 {
         (value * 255.0).clamp(0.0, 255.0).trunc_to_int()
     }
@@ -17,6 +59,34 @@ pixelflow_compiler::kernel! {
     pub fn ColorCube(r: f32, g: f32, b: f32, a: f32) -> u32 {
         byte(r) | (byte(g) << 8) | (byte(b) << 16) | (byte(a) << 24)
     }
+}
+
+/// The one quantization of a normalized [`Channel`] to a [`Byte`]: scale by
+/// 255 and truncate, so `0.25` is `63`. [`ColorCube`] is the same policy in
+/// the kernel (`byte`), and [`Pixel::from_rgba`] reads this one; a test bakes
+/// both and compares the words.
+#[inline]
+#[must_use]
+pub fn quantize_truncating(c: Channel) -> Byte {
+    Byte::of((c.get() * 255.0) as u8)
+}
+
+/// Clamp a possibly out-of-range float to `[0, 1]` (mapping NaN to `0`) and
+/// quantize via [`quantize_truncating`].
+#[inline]
+#[must_use]
+pub fn quantize_clamped_truncating(value: f32) -> Byte {
+    if value.is_nan() {
+        return Byte::of(0);
+    }
+    quantize_truncating(Channel::clamp(value))
+}
+
+/// Single host normalization from an 8-bit [`Byte`] to a [`Channel`] in `[0, 1]`.
+#[inline]
+#[must_use]
+pub fn normalize_byte(b: Byte) -> Channel {
+    Channel::of(f32::from(b) / 255.0)
 }
 
 /// Pack logical RGBA fields for a particular pixel format.
@@ -96,7 +166,19 @@ impl Rgba {
     /// Logical 0xRRGGBBAA in all formats, including a leading zero red byte.
     #[must_use]
     pub fn from_rgba_bytes(value: u32) -> Self {
-        Self::from(value.to_be_bytes().map(|c| k(f32::from(c) / 255.)))
+        let [r, g, b, a] = value.to_be_bytes();
+        Self::from_bytes(RgbaBytes {
+            r: Byte::of(r),
+            g: Byte::of(g),
+            b: Byte::of(b),
+            a: Byte::of(a),
+        })
+    }
+
+    /// A constant color from a compiler-packed [`RgbaBytes`] record.
+    #[must_use]
+    pub fn from_bytes(bytes: RgbaBytes) -> Self {
+        Self::from([bytes.r, bytes.g, bytes.b, bytes.a].map(|c| k(normalize_byte(c).get())))
     }
 
     /// Transparent black, also the identity for premultiplied source-over.
@@ -287,7 +369,18 @@ impl From<u32> for Rgba {
 
 impl From<[u8; 3]> for Rgba {
     fn from([r, g, b]: [u8; 3]) -> Self {
-        Self::from_rgba_bytes(u32::from_be_bytes([r, g, b, 255]))
+        Self::from_bytes(RgbaBytes {
+            r: Byte::of(r),
+            g: Byte::of(g),
+            b: Byte::of(b),
+            a: Byte::of(Byte::MAX),
+        })
+    }
+}
+
+impl From<RgbaBytes> for Rgba {
+    fn from(bytes: RgbaBytes) -> Self {
+        Self::from_bytes(bytes)
     }
 }
 
@@ -320,6 +413,17 @@ impl Texture {
     #[must_use]
     pub fn from_rgba8(bytes: &[u8], width: usize, height: usize) -> Self {
         Self(Self::planes::<4>(bytes, width, height))
+    }
+
+    /// Sample three independently replaceable planes as one opaque texture.
+    ///
+    /// # Panics
+    /// Each channel must describe the same grid.
+    #[must_use]
+    pub fn rgb_inputs([r, g, b]: [pixelflow_core::DiscreteParam; 3]) -> Self {
+        assert_eq!(r.extent(), g.extent());
+        assert_eq!(g.extent(), b.extent());
+        Self([r.bilinear(), g.bilinear(), b.bilinear(), k(1.)])
     }
 
     /// Read interleaved RGB bytes. Panics on a size mismatch or empty texture.
@@ -431,5 +535,22 @@ mod tests {
         let mix = [63, 127, 63, 255];
         let blue = [0, 0, 255, 255];
         assert_eq!(row::<Rgba8>(&color), [mix, mix, mix, blue, blue]);
+    }
+
+    #[test]
+    fn rgba_bytes_packs_to_four_u8_lanes_and_round_trips_through_rgba8() {
+        assert_eq!(core::mem::size_of::<Byte>(), 1);
+        assert_eq!(core::mem::size_of::<RgbaBytes>(), 4);
+        let px = Rgba8::new(0x12, 0x34, 0x56, 0x78);
+        let bytes = RgbaBytes::from(px);
+        assert_eq!(Rgba8::from(bytes), px);
+
+        let color = Rgba::from(bytes);
+        let baked = row::<Rgba8>(&color);
+        assert_eq!(baked[0], [0x12, 0x34, 0x56, 0x78]);
+
+        // The certified `channel_from_byte` kernel stays within its bound.
+        let c = Lattice::eval_at(&channel_from_byte(Byte::of(128)), 0.0, 0.0);
+        assert!((c - 128.0 / 255.0).abs() <= 1.0 / 510.0);
     }
 }

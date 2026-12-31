@@ -332,3 +332,50 @@ fn contracted_entries_fail_closed() {
         assert!(message.contains(why), "expected {why}, got {message}");
     }
 }
+
+#[test]
+fn named_refinement_types_certify_packed_and_fixed_representations() {
+    let tokens = quote! {
+        type Nibble = {v in Count | 0 <= v and v <= 5};
+        type Byte = {v in Count | 0 <= v and v <= 120};
+        type Reading = {v in Real | -1000 <= v and v <= 1000};
+
+        pub fn add_nibbles(a: Nibble, b: Nibble) -> Real where abs_error <= 0 {
+            (a as f32) + (b as f32)
+        }
+        pub fn add_bytes(r: Byte, g: Byte) -> Real where abs_error <= 1 {
+            (r as f32) + (g as f32)
+        }
+        pub fn scanner(x: Reading) -> Real where abs_error <= 1 / 100000 {
+            x
+        }
+    };
+    let emitted = front_end(tokens, &mut Identity).expect("named refinements compile");
+    let rendered = emitted.to_string();
+    assert!(rendered.contains("fn add_nibbles (a : Nibble , b : Nibble)"));
+    assert!(rendered.contains("fn add_bytes (r : Byte , g : Byte)"));
+    assert!(rendered.contains("fn scanner (x : Reading)"));
+}
+
+#[test]
+fn generated_library_rejects_same_length_payloads_from_another_build() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("pixelflow-image-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = dir.join("scene.rs");
+    for name in ["scene.bin", "scene.text"] {
+        let payload = dir.join(name);
+        let expected = pixelflow_ir::key::fnv1a64(b"first");
+        let check = || crate::verify_artifact(quote!(#name, #expected), Some(&source));
+        fs::write(&payload, b"first").unwrap();
+        assert!(check().is_empty());
+        fs::write(&payload, b"other").unwrap();
+        let error = check().to_string();
+        assert!(
+            error.contains("compile_error") && error.contains(name),
+            "{error}"
+        );
+        fs::remove_file(&payload).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+}

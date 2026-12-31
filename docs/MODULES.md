@@ -59,6 +59,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Guards](../pixelflow-codegen/src/guards/intent.md) | Which control paths demand a use of a value |
 | [ISA](../pixelflow-codegen/src/isa/intent.md) | Detecting admissible CPU instruction sets for the running process |
 | [Linker](../pixelflow-codegen/src/linker/intent.md) | `v1alpha1` KernelRef ABI, wire IR codec, static/dynamic linking, and native object emission/loading |
+| [Resident code](../pixelflow-codegen/src/linker/resident/intent.md) | Resolve closed calls against the exact emitted implementations |
 | [Native emission](../pixelflow-codegen/src/emit/intent.md) | Selecting CPU operations and emitting executable code |
 | [Register allocation](../pixelflow-codegen/src/emit/regalloc/intent.md) | Live ranges, physical locations, spills and reloads |
 | [Metal](../pixelflow-codegen/src/metal/intent.md) | Metal shaders, pipeline resources and dispatch |
@@ -88,6 +89,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Fonts](../pixelflow-graphics/src/fonts/intent.md) | Face and glyph identity, layout, text kernels and reusable glyph artifacts |
 | [UI](../pixelflow-graphics/src/ui/intent.md) | Colour, interaction and labels in a common coordinate system |
 | [Render](../pixelflow-graphics/src/render/intent.md) | Scene contracts, specialization, coverage, byte packing and placement |
+| [Linked presentation](../pixelflow-graphics/src/render/contract/archive/surface/intent.md) | Binding a prepared surface to a raster frame |
 | [Renderer actor](../pixelflow-graphics/src/render/renderer/intent.md) | Accepting owned frames, rendering a bound scene and handing off completion |
 | [Image comparisons](../pixelflow-graphics/tests/common/intent.md) | Shared RGB verification for integration fixtures |
 | [pixelflow-svg](../pixelflow-svg/intent.md) | Compile-time SVG inclusion, frozen layers and linked producers |
@@ -138,16 +140,6 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | --- | --- |
 | [xtask](../xtask/intent.md) | ISA test matrix, application bundling and launch diagnostics |
 | [pfc](../pfc/intent.md) | Standalone `.pf` AOT compiler CLI emitting `.o`, `.dylib`, and `.so` artifacts |
-| [desloppify](../desloppify/intent.md) | Rule-driven review and reporting |
-| [Review](../desloppify/src/review/intent.md) | Rule execution, module context and review orchestration |
-| [Rule](../desloppify/src/rule/intent.md) | Validating the review contract and required context |
-| [Language](../desloppify/src/language/intent.md) | Selecting source handling for a language |
-| [Snippet](../desloppify/src/snippet/intent.md) | Turning source into reviewable spans |
-| [Skills](../desloppify/src/skills/intent.md) | Resolving named read-only instructions |
-| [Decide](../desloppify/src/decide/intent.md) | The first applicability decision in a review |
-| [Model](../desloppify/src/model/intent.md) | Provider-specific model resolution by level |
-| [Rate limit](../desloppify/src/rate_limit/intent.md) | Reserving provider capacity |
-| [Agent](../desloppify/src/agent/intent.md) | Sending model questions and interpreting replies |
 
 ## Keeping the map current
 

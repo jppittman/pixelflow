@@ -36,6 +36,10 @@ whose argument snapshot can be rendered into a particular frame.
 - [Exports](mod.rs) include `Frame` and `Pixel`. [Scene contracts](contract.rs)
   expose `SceneLattice::compile_scene` and `SceneProgram::bind` via `scene`.
   `compile_scene_with` accepts an explicit reconstruction policy.
+  `SceneProgram` erases the backend for scalar bindings. A `CpuScene` can
+  also accept open tables via `bind_with_inputs`. A scene is one submission
+  with its pixel layout, coverage and device lifetime. [Manifold](../../../pixelflow-core/src/lattice/manifold.rs)
+  already snapshots the scalar and table arguments of a CPU kernel.
 - `compile_packed_for<P>` prepares general CPU rows and an optional tile.
   Repeated CPU scenes instead prepare the [worker shapes](../../../pixelflow-core/src/lattice/manifold.rs)
   they submit. Both consult the same [tile cache](../../../pixelflow-codegen/src/jit_cache.rs).
@@ -45,8 +49,9 @@ whose argument snapshot can be rendered into a particular frame.
   frame's `collapse_rows` first computes the atlas tiles its rows sample, so
   no caller has to.
 - `Scene::render` draws on the calling thread. [The renderer](renderer/intent.md)
-  shares the bands of `Packed` and `CellGrid` among workers, and leaves `Metal`
-  and `WebGpu` to `RenderTarget::render_scene`.
+  shares the bands of `Packed` and `CellGrid` among workers, and leaves `Metal`,
+  `WebGpu` and a `Packed` frame with a [linked surface](contract/archive/surface/intent.md)
+  to `RenderTarget::render_scene`. Without a device, bands draw the linked frame too.
 
 ## Enforced by
 [Scene tests](scene.rs) reject crossed formats and check padding and parallel

@@ -19,7 +19,7 @@ pub struct Candidate {
     /// Outermost operation.
     pub op: OpKind,
     /// Distinct work up to other independently cacheable frontier nodes.
-    pub cost: usize,
+    pub cost: u128,
     /// Priority for exploring this candidate. Final ranking prices the entire plan.
     pub priority: u128,
     /// Incoming operand edges in the shared graph.
@@ -557,7 +557,7 @@ impl<'a> Frontier<'a> {
             // A blend can read both b and (a - b). Once b qualifies on its
             // own, the difference saves only the subtraction. Walk in DAG
             // order so a shared input is offered before its consumers.
-            let mut cost = 0usize;
+            let mut cost = 0u128;
             let mut nodes = 0u128;
             let mut correction = 0i128;
             pending.push(node);
@@ -571,12 +571,12 @@ impl<'a> Frontier<'a> {
                     .checked_add(edges.on(pixelflow_ir::LatticeShape::POINT, n))
                     .expect("cache admission correction overflow");
                 cost = cost
-                    .checked_add(usize::try_from(unit.price(n)).expect("unit cost exceeds usize"))
-                    .expect("candidate unit cost exceeds usize");
+                    .checked_add(unit.price(n))
+                    .expect("candidate unit cost overflow");
                 pending.extend(n.children());
             }
             let mut upper = Inputs {
-                removed: cost as u128,
+                removed: cost,
                 ..Inputs::default()
             };
             upper.add_reads(v, 1);
@@ -585,7 +585,7 @@ impl<'a> Frontier<'a> {
             rows.push((
                 Site::Cut(op, v),
                 priority::Inputs {
-                    work: cost as u128,
+                    work: cost,
                     nodes,
                     readers: readers[node] as u128,
                 }
@@ -1181,6 +1181,7 @@ impl FrameInput<'_> {
             model,
         } = prices;
         assert!(!extent.contains(&0), "empty placement domain");
+        let exact_enabled = exact_enabled && domains != super::Domains::LatticeIndices;
         let (arena, root, applications, mut offers) =
             Applications::link(field, collect, |a, roots| {
                 super::indices::close_bounds(a, roots, varies);
@@ -1224,7 +1225,6 @@ impl FrameInput<'_> {
         };
         let edges = Edges::new(&arena, model);
         use crate::egraph::extract::storage::{FrameOffers, LinkedFrame, Storage};
-        let mut projected = domains.offers(&arena, &scopes, varies);
         let trace = std::env::var_os("PF_PATH_AUDIT").is_some()
             || std::env::var_os("PF_COORDINATE_TRACE").is_some_and(|v| v == "1");
         let started = trace.then(std::time::Instant::now);
@@ -1233,6 +1233,7 @@ impl FrameInput<'_> {
             varies,
             filtered: &|id| offers.get(&id).is_some_and(Option::is_some),
         };
+        let mut projected = domains.offers(&arena, &scopes, &domain);
         let (mut cells, captures, updates) = match (mode, exact_enabled, domains) {
             (Coordinates::Off, _, _) => Default::default(),
             (_, true, super::Domains::WithIndices | super::Domains::Paged(_)) => {
@@ -1407,8 +1408,10 @@ impl FrameInput<'_> {
                     lookups.push((id, p.residual));
                     continue;
                 }
-                Storage::Index(id) => {
-                    let p = projected.remove(&id).expect("index choice without recipe");
+                Storage::Index(id, choice) => {
+                    let p = projected
+                        .remove(&(id, choice))
+                        .expect("index choice without recipe");
                     for (decl, body) in p.producers {
                         indices.entry(decl.id).or_insert((decl, body));
                     }

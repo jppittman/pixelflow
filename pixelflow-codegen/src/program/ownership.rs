@@ -70,11 +70,15 @@ impl Pass for Own {
 impl<A> ScopedSchedule<A> {
     /// The same reads constrain ownership and subsequent scheduling.
     pub(super) fn opened(&self, scope: super::Scope) -> FoldReads {
-        self.folds
-            .iter()
-            .filter(|fold| fold.parent == scope)
-            .map(|fold| (fold.reduce, fold.reads().collect()))
-            .collect()
+        let mut reads = FoldReads::new();
+        for fold in self.folds.iter().filter(|fold| fold.parent == scope) {
+            let values: Vec<ValueId> = fold.reads().collect();
+            for output in &fold.extra {
+                reads.insert(output.reduce, values.clone());
+            }
+            reads.insert(fold.reduce, values);
+        }
+        reads
     }
 }
 

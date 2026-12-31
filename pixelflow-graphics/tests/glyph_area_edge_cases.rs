@@ -26,7 +26,7 @@
 //! `extent` the outline's larger side: the parameter an arc is read at
 //! resolves to `2⁻²⁴`, which the arc's extent multiplies, and the
 //! coordinates carry their rounding into the clamp
-//! (`fonts/loop_blinn.rs`, `RisingArc::pixel_area`, "Floating point";
+//! (`vector/loop_blinn/formula.rs`, `clamped_box_area`, "Floating point";
 //! pinned arc by arc by `loop_blinn`'s `adversarial` tests). Derived, not
 //! measured:
 //! the worst texel here uses under a quarter of it (a random contour off

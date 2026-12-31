@@ -227,12 +227,22 @@ pub(crate) const COST_VECTOR: pixelflow_ir::PlatformCostVector =
         .with_op(pixelflow_ir::OpKind::UAddSat, 3)
         .with_op(pixelflow_ir::OpKind::BitMatXor, 40)
         .with_op(pixelflow_ir::OpKind::BitMatOr, 40)
+        // `abs(a - b)` and `abs(a) > abs(b)`: WGSL has no single builtin.
+        .with_absolute_fusions_as_steps()
         .with_branch_cycles(24)
         .with_guard_edge_min_work(0);
 
 #[must_use]
 pub(crate) fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
     &COST_VECTOR
+}
+
+pub(crate) fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+    use pixelflow_search::egraph::{CostModel, decision::SearchModel};
+    static MODEL: std::sync::LazyLock<SearchModel> = std::sync::LazyLock::new(|| {
+        SearchModel::from_cost_model(CostModel::from_platform_vector(*cost_vector()))
+    });
+    &MODEL
 }
 
 impl Dialect for Wgsl<'_> {
@@ -246,8 +256,8 @@ impl Dialect for Wgsl<'_> {
     const TO_BITS: &str = "bitcast<u32>";
     const TO_REAL: &str = "bitcast<f32>";
     const TO_SIGNED: &str = "bitcast<i32>";
-    fn cost_vector() -> &'static pixelflow_ir::PlatformCostVector {
-        cost_vector()
+    fn search_model() -> &'static pixelflow_search::egraph::decision::SearchModel {
+        search_model()
     }
     fn trunc(value: String) -> String {
         format!("u32(i32({value}))")
@@ -471,6 +481,40 @@ mod tests {
             wgsl.starts_with("enable f16;\nenable subgroups;\n@group(0) @binding(0) var<uniform>"),
             "{wgsl}"
         );
+    }
+
+    /// WGSL has no builtin for an absolute difference or a comparison of
+    /// magnitudes, so each op is written as its meaning: `abs` of the
+    /// difference, and the relation between two `abs`.
+    #[test]
+    fn wgsl_writes_the_absolute_fusions_as_their_meaning() {
+        for (op, relation) in [
+            (OpKind::AbsLt, "<"),
+            (OpKind::AbsLe, "<="),
+            (OpKind::AbsGt, ">"),
+            (OpKind::AbsGe, ">="),
+        ] {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let zero = a.push_const(0.0);
+            let mask = a.push_binary(op, x, y);
+            let distance = a.push_binary(OpKind::AbsDiff, x, y);
+            let chosen = a.push_ternary(OpKind::If, mask, distance, zero);
+            let root = a.push_unary(OpKind::TruncToInt, chosen);
+            let wgsl = pixels(&a, root, &[]).expect("wgsl emit");
+            let difference = wgsl
+                .lines()
+                .any(|line| line.contains("abs(") && line.contains(" - "));
+            assert!(difference, "expected `abs(a - b)` for AbsDiff in:\n{wgsl}");
+            let compared = wgsl.lines().any(|line| {
+                line.matches("abs(").count() == 2 && line.contains(&format!(") {relation} abs("))
+            });
+            assert!(
+                compared,
+                "expected `abs(a) {relation} abs(b)` for {op:?} in:\n{wgsl}"
+            );
+        }
     }
 
     #[test]

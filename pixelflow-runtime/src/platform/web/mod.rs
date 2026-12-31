@@ -190,19 +190,28 @@ impl crate::testing::TestMemory for PlatformMemory {
 
 impl RenderTarget<PlatformPixel> for PlatformMemory {
     /// WebGPU calls leave the principal's thread as messages to it, and wait for its answer.
-    const DEVICE: Option<fn(&Scene) -> bool> = Some(|scene| matches!(scene, Scene::WebGpu(_)));
+    const DEVICE: Option<fn(&Scene) -> bool> = Some(|scene| match scene {
+        Scene::WebGpu(_) => true,
+        Scene::Packed(packed) => packed.may_present(),
+        Scene::CellGrid(_) => false,
+    });
 
     fn render_scene(mut frame: PlatformFrame, scene: &Scene) -> PlatformFrame {
-        let Scene::WebGpu(submission) = scene else {
-            scene.render(&mut frame);
-            return frame;
-        };
         let memory = &mut frame.data;
-        submission
-            .program()
-            .render(&mut memory.surface)
-            .expect("render WebGPU scene into canvas");
-        memory.gpu = true;
+        memory.gpu = match scene {
+            Scene::WebGpu(submission) => {
+                submission
+                    .program()
+                    .render(&mut memory.surface)
+                    .expect("render WebGPU scene into canvas");
+                true
+            }
+            Scene::Packed(packed) => packed.present(&mut memory.surface),
+            Scene::CellGrid(_) => false,
+        };
+        if !memory.gpu {
+            scene.render(&mut frame);
+        }
         frame
     }
 }
@@ -213,14 +222,17 @@ impl PlatformOps for WebOps {
     const FRAMES: usize = 1;
     fn allocate(&mut self, s: &Surface) -> PlatformFrame {
         let extent = EXTENT.with_borrow_mut(|p| p.take().expect("browser program not linked"));
-        assert_eq!(extent, [s.frame_width, s.frame_height]);
+        assert_eq!(extent, s.physical.as_array());
         let memory = PlatformMemory::new(extent);
-        PlatformFrame::from_memory(memory, s.frame_width, s.frame_height, s.frame_width)
+        PlatformFrame::from_memory(
+            memory,
+            s.physical.width,
+            s.physical.height,
+            s.physical.width,
+        )
     }
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-        let DisplayData::Present { window } = msg else {
-            return Ok(());
-        };
+        let DisplayData::Present { window } = msg;
         let m = &window.frame.data;
         present(m.pixels.as_ptr(), m.gpu);
         out.blitted(window);
@@ -254,20 +266,19 @@ impl PlatformOps for WebOps {
             DisplayMgmt::Create { settings } => {
                 ready();
                 out.event(DisplayEvent::WindowCreated {
-                    surface: Surface {
-                        id: WindowId::PRIMARY,
-                        width_px: settings.width,
-                        height_px: settings.height,
-                        frame_width: settings.width,
-                        frame_height: settings.height,
-                        scale: 1.,
-                    },
+                    surface: Surface::from_logical(
+                        WindowId::PRIMARY,
+                        crate::geometry::LogicalSize::new(settings.width, settings.height),
+                        1.,
+                    ),
                 });
             }
-            DisplayMgmt::CreateSink { surface } => {
-                out.event(DisplayEvent::SinkCreated { surface });
-            }
-            DisplayMgmt::RequestSink | DisplayMgmt::Destroy { .. } => {}
+            // The context picks the rate, and a page has none before a gesture,
+            // so there is no geometry to report yet.
+            DisplayMgmt::CreateSink { settings } => session::Sinks::open(settings)?,
+            // The page answers later, through `events`.
+            DisplayMgmt::RequestAudioDevices => events::request_audio_devices(),
+            DisplayMgmt::Destroy { id } => session::Sinks::close(id)?,
             other => panic!("unexpected Web management {other:?}"),
         }
         Ok(())
@@ -290,4 +301,21 @@ pub(super) fn set_memory_limit(_: std::num::NonZeroU64) -> std::io::Result<()> {
         std::io::ErrorKind::AlreadyExists,
         "Wasm memory already exists; send platformInit to the browser host before launch",
     ))
+}
+
+/// Start the same application function on every supported platform.
+/// The browser calls the reactor after linking its memory and worker imports.
+/// A non-success termination status fails startup in the browser host.
+#[macro_export]
+macro_rules! application {
+    ($run:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn start() {
+            let status = ::std::process::Termination::report($run());
+            assert!(
+                status == ::std::process::ExitCode::SUCCESS,
+                "application startup failed"
+            );
+        }
+    };
 }

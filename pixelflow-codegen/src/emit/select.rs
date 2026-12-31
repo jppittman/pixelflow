@@ -236,25 +236,31 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         &mut self,
         scope: LoopScope,
         index: Self::Index,
-        identity: Self::Lane,
-    ) -> Result<LoopHeader<Loop, Self::Index, Self::Lane>, CompileError> {
-        let id = B::materialize(&mut self.b, identity)?;
-        let (head, [i, acc]) =
-            self.loop_head(scope.fold, scope.parent, scope.count, [index.name(), id])?;
+        identities: &[Self::Lane],
+    ) -> Result<LoopHeader<Loop, Self::Index, Vec<Self::Lane>>, CompileError> {
+        let mut seeds = Vec::with_capacity(identities.len() + 1);
+        seeds.push(index.name());
+        for &identity in identities {
+            seeds.push(B::materialize(&mut self.b, identity)?);
+        }
+        let (head, params) = self.loop_params(scope.fold, scope.parent, scope.count, seeds);
         Ok(LoopHeader {
             head,
-            counter: i.typed(),
-            state: B::param_lane(acc),
+            counter: params[0].typed(),
+            state: params[1..].iter().copied().map(B::param_lane).collect(),
         })
     }
     fn next_counted(
         &mut self,
         head: Loop,
         remaining: core::ops::Range<Self::Index>,
-        sum: Self::Lane,
+        sums: &[Self::Lane],
     ) -> Result<(), CompileError> {
-        let sum = B::materialize(&mut self.b, sum)?;
-        let args = alloc::vec![remaining.start.name(), sum];
+        let mut args = Vec::with_capacity(sums.len() + 1);
+        args.push(remaining.start.name());
+        for &sum in sums {
+            args.push(B::materialize(&mut self.b, sum)?);
+        }
         B::repeat(
             &mut self.b,
             remaining.start,
@@ -274,16 +280,18 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         &mut self,
         scope: LoopScope,
         start: Self::Lane,
-        identity: Self::Lane,
-    ) -> Result<LoopHeader<Loop, Self::Lane, Self::Lane>, CompileError> {
-        let start = B::materialize(&mut self.b, start)?;
-        let identity = B::materialize(&mut self.b, identity)?;
-        let (head, [i, acc]) =
-            self.loop_head(scope.fold, scope.parent, scope.count, [start, identity])?;
+        identities: &[Self::Lane],
+    ) -> Result<LoopHeader<Loop, Self::Lane, Vec<Self::Lane>>, CompileError> {
+        let mut seeds = Vec::with_capacity(identities.len() + 1);
+        seeds.push(B::materialize(&mut self.b, start)?);
+        for &identity in identities {
+            seeds.push(B::materialize(&mut self.b, identity)?);
+        }
+        let (head, params) = self.loop_params(scope.fold, scope.parent, scope.count, seeds);
         Ok(LoopHeader {
             head,
-            counter: B::param_lane(i),
-            state: B::param_lane(acc),
+            counter: B::param_lane(params[0]),
+            state: params[1..].iter().copied().map(B::param_lane).collect(),
         })
     }
     fn next_fold(
@@ -291,9 +299,9 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         head: Loop,
         done: Self::Lane,
         step: Self::Lane,
-        sum: Self::Lane,
+        sums: &[Self::Lane],
     ) -> Result<(), CompileError> {
-        self.next_product(head, done, step, &[sum])
+        self.next_product(head, done, step, sums)
     }
     fn begin_product(
         &mut self,
@@ -383,6 +391,13 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         y: B::Lane,
     ) -> Result<B::Lane, CompileError> {
         B::half(&mut self.b, op, [x, y])
+    }
+    fn load_sweep(
+        &mut self,
+        base: Value<Pointer>,
+        counter: Value<Integer>,
+    ) -> Result<B::Lane, CompileError> {
+        Ok(B::load_batch(&mut self.b, base, counter))
     }
     fn lane(&mut self, op: LaneOp<B::Lane>) -> Result<B::Lane, CompileError> {
         B::lane(&mut self.b, op)

@@ -1,6 +1,6 @@
 ---
 name: denotational-design
-description: Design a thing by saying what it means before building it, in three passes — Abbott (the problem in plain English; its nouns, verbs and categories), Elliott (a meaning for each noun, a law for each verb, the opinion in the types), Pike (code in which the algebra is invisible and the result looks obvious). Use forward, before writing anything new, and backward whenever symptoms converge — a desloppify review's roots, a simplify run that keeps finding the same recurring parameters or name family, five functions that pass the same loose pieces around, a design that keeps growing special cases, or someone asking why a module is a mess. Replaces denotational-diagnosis.
+description: Design a thing by saying what it means before building it, in three passes — Abbott (the problem in plain English; its nouns, verbs and categories), Elliott (a meaning for each noun, a law for each verb, the opinion in the types), Pike (code in which the algebra is invisible and the result looks obvious). Use forward, before writing anything new, and backward whenever symptoms converge — a simplify run that keeps finding the same recurring parameters or name family, five functions that pass the same loose pieces around, a design that keeps growing special cases, or someone asking why a module is a mess. Replaces denotational-diagnosis.
 ---
 
 # Denotational design
@@ -27,13 +27,12 @@ Findings are symptoms. Many of them in one place are usually one wrong
 model, not many bugs. Fix the model and the symptoms disappear; fix the
 symptoms one at a time and the model grows new ones.
 
-1. **Collect symptoms. Fix none yet.** desloppify findings and roots; a
-   simplify run's recurring cleanups; the same three parameters travelling
-   through five functions; a name family (`s3_upload`, `s3_copy`,
-   `s3_delete`); a resource chosen outside the component that owns it; a
-   special case defended in a comment; an identity formatted into a string;
-   an earlier stage told what a later one will need; an invariant kept by
-   convention.
+1. **Collect symptoms. Fix none yet.** A simplify run's recurring cleanups;
+   the same three parameters travelling through five functions; a name family
+   (`s3_upload`, `s3_copy`, `s3_delete`); a resource chosen outside the
+   component that owns it; a special case defended in a comment; an identity
+   formatted into a string; an earlier stage told what a later one will need;
+   an invariant kept by convention.
 
 2. **Name the thing** in its domain's words, as a practitioner would: "an
    object store", "a register allocator", "instruction selection", "a
@@ -41,8 +40,7 @@ symptoms one at a time and the model grows new ones.
 
 3. **Do not reread the code before pass 2.** The code's model is the suspect,
    and reading it first borrows it. Pass 1 describes the *problem* the code
-   is solving, as if the code did not exist. desloppify's `identify` stage
-   already does this: the describing call is never shown the code.
+   is solving, as if the code did not exist.
 
 Then run passes 1–3. Pass 4 is where the code comes back in.
 
@@ -202,15 +200,6 @@ exception.
 
 ## Tools
 
-- `desloppify`'s pipeline is passes 0–2 in code: `identify` names each
-  converging module's thing and describes it without the code; `synthesize`
-  diagnoses, roots, and writes for each root a **brief** — the pass-1
-  harvest already drafted from the evidence. A review whose roots carry
-  briefs is an instruction to run this skill, forward, from those briefs.
-- Its `function-shapes` (recurring arguments, name families, missing
-  types), `trait-first` (bypassed general path), `invariant-in-comment`
-  (identity in a string, overloaded type) and `phases-in-order` rules are
-  tuned to the pass-0 symptoms.
 - `/simplify` finds the same recurring shapes in a diff. When its cleanups
   keep touching one type's parameters or one name family, stop simplifying
   and run this skill on that thing.

@@ -170,6 +170,45 @@ pub fn insert_with_witness(
     Ok(InsertedWitness { root, entries })
 }
 
+struct ExpansionInput<'a> {
+    term: Term<'a>,
+    choices: &'a [(Node<'a, ExprData>, Node<'a, ExprData>)],
+}
+
+impl<'a> ExpansionInput<'a> {
+    fn insert(
+        self,
+        graph: &mut EGraph,
+        witness: Option<&mut Vec<(EClassId, ENodeId, ENode)>>,
+    ) -> Result<EClassId, Declined> {
+        let mut memo = self.term.node().dag().side_table(None);
+        for &(leaf, body) in self.choices {
+            let named = insert_root(
+                self.term.at(leaf),
+                graph,
+                Vocabulary::Runtime,
+                &mut memo,
+                None,
+            )?;
+            let inline = insert_root(
+                self.term.at(body),
+                graph,
+                Vocabulary::Runtime,
+                &mut memo,
+                None,
+            )?;
+            graph.union(named, inline);
+            assert_eq!(
+                graph.find(named),
+                graph.find(inline),
+                "call and implementation must share an e-class"
+            );
+        }
+        let root = insert_root(self.term, graph, Vocabulary::Runtime, &mut memo, witness)?;
+        Ok(graph.find(root))
+    }
+}
+
 /// All exact alternatives and their caller share a DAG and its bindings.
 /// Remember each insertion once. Union can change a saved representative,
 /// so the graph canonicalizes children on add and the final root on return.
@@ -178,19 +217,20 @@ pub(crate) fn with_expansions<'a>(
     choices: &[(Node<'a, ExprData>, Node<'a, ExprData>)],
     graph: &mut EGraph,
 ) -> Result<EClassId, Declined> {
-    let mut memo = term.node().dag().side_table(None);
-    for &(leaf, body) in choices {
-        let named = insert_root(term.at(leaf), graph, Vocabulary::Runtime, &mut memo, None)?;
-        let inline = insert_root(term.at(body), graph, Vocabulary::Runtime, &mut memo, None)?;
-        graph.union(named, inline);
-        assert_eq!(
-            graph.find(named),
-            graph.find(inline),
-            "call and implementation must share an e-class"
-        );
-    }
-    let root = insert_root(term, graph, Vocabulary::Runtime, &mut memo, None)?;
-    Ok(graph.find(root))
+    ExpansionInput { term, choices }.insert(graph, None)
+}
+
+/// Like [`with_expansions`], additionally recording the source-node
+/// [`InsertedWitness`] during the exact same insertion traversal.
+#[cfg(feature = "native-api")]
+pub(crate) fn with_expansions_witness<'a>(
+    term: Term<'a>,
+    choices: &[(Node<'a, ExprData>, Node<'a, ExprData>)],
+    graph: &mut EGraph,
+) -> Result<InsertedWitness, Declined> {
+    let mut entries = Vec::new();
+    let root = ExpansionInput { term, choices }.insert(graph, Some(&mut entries))?;
+    Ok(InsertedWitness { root, entries })
 }
 
 fn add_node_maybe_record(

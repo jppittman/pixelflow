@@ -6,15 +6,23 @@ Subcommands:
                        .github/workflows/ pushes (using the push's `before`
                        SHA when available, with a conservative fallback).
   confirm-regressions  Compare current bencher output against the previous
-                       gh-pages baseline, then run a bounded paired HEAD vs
-                       base-ref confirmation on the same runner VM for flagged
-                       benchmark targets.
+                       gh-pages baseline, keep the flagged benchmarks this push
+                       can have changed, then run a bounded paired HEAD vs
+                       base-ref confirmation on the same runner VM for them.
+
+A benchmark is attributed to a push only when the push changes a file its
+package is built from: the package, a path dependency of it, or a
+workspace-wide build input. The ones in REPORT_ONLY are measured and reported
+but never fail the job. Every flagged benchmark that yields no measurement is an
+`Unmeasured`, logged and listed in the job summary with the reason.
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import enum
+import itertools
 import json
 import os
 from pathlib import Path
@@ -38,6 +46,52 @@ BENCHER_LINE_RE = re.compile(
 )
 CRITERION_LIST_SUFFIX = ": benchmark"
 
+# Root-level files every package is built from. A push that changes one of
+# them can move any benchmark.
+WORKSPACE_WIDE_FILES = frozenset(
+    {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain"}
+)
+WORKSPACE_WIDE_DIRS = (".cargo",)
+
+# Source text that marks a bench file as timing an OS thread handoff.
+THREAD_SPAWN_MARKER = "thread::spawn"
+
+
+@dataclass(frozen=True)
+class ReportOnly:
+    """Benchmarks that are measured and reported but do not fail the job.
+
+    `name_prefix` narrows the entry to the benchmarks of the target whose names
+    start with it; empty means the whole target.
+    """
+
+    package: str
+    target: str
+    name_prefix: str
+    reason: str
+
+
+# The timed region of each of these crosses OS threads, so on a shared hosted
+# runner the number is mostly the host's scheduler. Three paired rounds cannot
+# separate that from code: run 52241479064 "confirmed" +51% and +28% on two of
+# them for a push that changed no file they are built from, and issue #1498
+# holds the same two for seven such pushes. They stay measured, and the
+# per-round samples are logged, so a statistic that could gate them can be
+# calibrated from recorded data. test_benchmark_regression.py fails when a bench
+# file that spawns threads is missing here, and when an entry here is dead.
+_HOST_SCHEDULER = "times an OS thread handoff, which a shared runner dominates"
+REPORT_ONLY = (
+    ReportOnly("actor-scheduler", "bench_adversarial", "", _HOST_SCHEDULER),
+    ReportOnly("actor-scheduler", "bench_latency", "", _HOST_SCHEDULER),
+    ReportOnly(
+        "actor-scheduler", "bench_mealy", "pipeline_3_stage/three_threads/", _HOST_SCHEDULER
+    ),
+    ReportOnly("actor-scheduler", "bench_optimize", "", _HOST_SCHEDULER),
+    ReportOnly("actor-scheduler", "bench_optimize_spsc", "", _HOST_SCHEDULER),
+    ReportOnly("actor-scheduler", "bench_spsc_vs_mpsc", "", _HOST_SCHEDULER),
+    ReportOnly("actor-scheduler", "bench_throughput", "", _HOST_SCHEDULER),
+)
+
 
 @dataclass(frozen=True)
 class Candidate:
@@ -45,6 +99,63 @@ class Candidate:
     current_ns: float
     baseline_ns: float
     ratio: float
+
+
+@dataclass(frozen=True)
+class Workspace:
+    """What `cargo metadata` says each package is built from.
+
+    `closure` maps a package to the directories, relative to the workspace
+    root, of the package and every path dependency it reaches, through normal,
+    dev and build dependencies alike: a benchmark links all three.
+    """
+
+    closure: dict[str, frozenset[str]]
+    bench_targets: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class Attribution:
+    """What decides whether a flagged benchmark can be this push's doing."""
+
+    workspace: Workspace
+    name_to_target: dict[str, tuple[str, str]]
+    unlisted: tuple[tuple[str, str], ...]
+    """Bench targets whose benchmarks could not be listed."""
+    changed: tuple[str, ...]
+
+
+class Cause(enum.Enum):
+    """Why a flagged benchmark has no measurement."""
+
+    EXCLUDED = "the gate has no comparison to make"
+    FAILED = "the comparison was due and something broke or ran out of time"
+
+
+@dataclass(frozen=True)
+class Unmeasured:
+    candidate: Candidate
+    cause: Cause
+    reason: str
+
+
+@dataclass(frozen=True)
+class Triage:
+    """Every flagged benchmark, in exactly one of the three lists."""
+
+    gated: list[Candidate]
+    report_only: list[Candidate]
+    unmeasured: list[Unmeasured]
+
+
+@dataclass(frozen=True)
+class AbPlan:
+    candidates: list[Candidate]
+    name_to_target: dict[str, tuple[str, str]]
+    base_commit: str
+    rounds: int
+    time_budget_secs: float
+    threshold: float
 
 
 @dataclass(frozen=True)
@@ -144,6 +255,20 @@ def resolve_ab_base_commit(
     return None, ""
 
 
+def changed_files(repo_root: Path, base_sha: str, head_sha: str) -> list[str] | None:
+    """Paths `base_sha..head_sha` changes, or None when git cannot diff them."""
+    proc = subprocess.run(
+        ["git", "diff", "--name-only", base_sha, head_sha],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
 def classify_changed_files(
     repo_root: Path, base_ref: str, head_ref: str
 ) -> tuple[bool, str]:
@@ -160,17 +285,9 @@ def classify_changed_files(
     if head_sha is None:
         return False, f"head ref {head_ref!r} unavailable; running benchmarks"
 
-    proc = subprocess.run(
-        ["git", "diff", "--name-only", base_sha, head_sha],
-        cwd=repo_root,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0:
+    changed = changed_files(repo_root, base_sha, head_sha)
+    if changed is None:
         return False, f"cannot diff {base_sha[:8]}..{head_sha[:8]}; running benchmarks"
-
-    changed = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if not changed:
         return False, "empty diff; running benchmarks"
 
@@ -268,32 +385,178 @@ def find_candidates(
     return candidates[:max_candidates]
 
 
-def discover_bench_targets(repo_root: Path) -> list[tuple[str, str]]:
-    """Return `(package_name, bench_target_name)` pairs from `cargo metadata`."""
+def relative_dir(directory: Path, root: Path) -> str:
+    """`directory` relative to `root`, in the form `git diff` prints paths."""
+    return Path(os.path.relpath(directory, root)).as_posix()
+
+
+def workspace_from_metadata(metadata: dict) -> Workspace:
+    """Read package closures and bench targets out of `cargo metadata --no-deps`."""
+    root = Path(metadata["workspace_root"])
+    own_dir: dict[str, str] = {}
+    dep_dirs: dict[str, set[str]] = {}
+    bench_targets: list[tuple[str, str]] = []
+    for pkg in metadata["packages"]:
+        name = pkg["name"]
+        own_dir[name] = relative_dir(Path(pkg["manifest_path"]).parent, root)
+        dep_dirs[name] = {
+            relative_dir(Path(dep["path"]), root)
+            for dep in pkg.get("dependencies") or []
+            if dep.get("path")
+        }
+        for target in pkg.get("targets") or []:
+            if "bench" in (target.get("kind") or []):
+                bench_targets.append((name, target["name"]))
+
+    # A path dependency that is not a workspace member has no entry of its own;
+    # its directory still counts, it just reaches nothing further.
+    deps_of_dir = {own_dir[name]: dirs for name, dirs in dep_dirs.items()}
+    closure: dict[str, frozenset[str]] = {}
+    for name, start in own_dir.items():
+        seen: set[str] = set()
+        frontier = [start]
+        while frontier:
+            directory = frontier.pop()
+            if directory in seen:
+                continue
+            seen.add(directory)
+            frontier.extend(deps_of_dir.get(directory, ()))
+        closure[name] = frozenset(seen)
+    return Workspace(closure=closure, bench_targets=tuple(bench_targets))
+
+
+def load_workspace(repo_root: Path) -> Workspace:
     proc = subprocess.run(
         ["cargo", "metadata", "--no-deps", "--format-version", "1"],
         cwd=repo_root,
         text=True,
         capture_output=True,
-        check=True,
+        check=False,
     )
+    if proc.returncode != 0:
+        print(proc.stderr.strip(), file=sys.stderr)
+        raise RuntimeError(f"`cargo metadata` failed (exit {proc.returncode})")
     metadata = json.loads(proc.stdout)
-    targets: list[tuple[str, str]] = []
-    for pkg in metadata.get("packages") or []:
-        pkg_name = pkg["name"]
-        for target in pkg.get("targets") or []:
-            if "bench" in (target.get("kind") or []):
-                targets.append((pkg_name, target["name"]))
-    return targets
+    if not os.path.samefile(metadata["workspace_root"], repo_root):
+        raise RuntimeError(
+            f"cargo workspace root {metadata['workspace_root']!r} is not the "
+            f"repository root {str(repo_root)!r}; changed paths cannot be matched "
+            "to package directories"
+        )
+    return workspace_from_metadata(metadata)
+
+
+def is_under(path: str, directory: str) -> bool:
+    return directory in ("", ".") or path == directory or path.startswith(directory + "/")
+
+
+def attributable_change(changed: tuple[str, ...], closure: frozenset[str]) -> str | None:
+    """The first changed path a benchmark built from `closure` can feel, if any."""
+    for path in changed:
+        if is_skippable_path(path):
+            continue
+        if path in WORKSPACE_WIDE_FILES:
+            return path
+        if any(is_under(path, directory) for directory in WORKSPACE_WIDE_DIRS):
+            return path
+        if any(is_under(path, directory) for directory in closure):
+            return path
+    return None
+
+
+def report_only_reason(candidate: Candidate, target: tuple[str, str]) -> str | None:
+    for entry in REPORT_ONLY:
+        if (entry.package, entry.target) == target and candidate.name.startswith(
+            entry.name_prefix
+        ):
+            return entry.reason
+    return None
+
+
+def spread_cap(
+    candidates: list[Candidate], attribution: Attribution, limit: int
+) -> tuple[list[Candidate], list[Candidate]]:
+    """Keep `limit` candidates, taking one per bench target in turn.
+
+    Cutting a ratio-sorted list instead gives every slot to whichever target is
+    noisiest, and the others are never measured.
+    """
+    by_target: dict[tuple[str, str], list[Candidate]] = {}
+    for cand in sorted(candidates, key=lambda c: c.ratio, reverse=True):
+        by_target.setdefault(attribution.name_to_target[cand.name], []).append(cand)
+    turns = itertools.zip_longest(*by_target.values())
+    in_turn = [cand for turn in turns for cand in turn if cand is not None]
+    return in_turn[:limit], in_turn[limit:]
+
+
+def unmapped(cand: Candidate, unlisted: tuple[tuple[str, str], ...]) -> Unmeasured:
+    if not unlisted:
+        return Unmeasured(cand, Cause.EXCLUDED, "no cargo bench target lists this name")
+    failed = ", ".join(f"`{pkg}/{target}`" for pkg, target in unlisted)
+    return Unmeasured(
+        cand,
+        Cause.FAILED,
+        f"its bench target is unknown: `cargo bench -- --list` failed on HEAD for {failed}",
+    )
+
+
+def triage_candidates(
+    candidates: list[Candidate], attribution: Attribution, max_candidates: int
+) -> Triage:
+    """Sort flagged benchmarks into gated, report-only and unmeasured.
+
+    The cap is applied last, to what the push can have changed, and gated
+    benchmarks take their slots before report-only ones.
+    """
+    gated: list[Candidate] = []
+    report_only: list[Candidate] = []
+    unmeasured: list[Unmeasured] = []
+    for cand in candidates:
+        target = attribution.name_to_target.get(cand.name)
+        if target is None:
+            unmeasured.append(unmapped(cand, attribution.unlisted))
+            continue
+        pkg = target[0]
+        cause = attributable_change(attribution.changed, attribution.workspace.closure[pkg])
+        if cause is None:
+            unmeasured.append(
+                Unmeasured(
+                    cand,
+                    Cause.EXCLUDED,
+                    f"the push changes no file `{pkg}` is built from",
+                )
+            )
+            continue
+        if report_only_reason(cand, target) is None:
+            gated.append(cand)
+        else:
+            report_only.append(cand)
+
+    gated, over = spread_cap(gated, attribution, max_candidates)
+    report_only, over_reported = spread_cap(
+        report_only, attribution, max_candidates - len(gated)
+    )
+    unmeasured.extend(
+        Unmeasured(
+            cand, Cause.EXCLUDED, f"over the cap of {max_candidates} A/B candidates"
+        )
+        for cand in over + over_reported
+    )
+    return Triage(gated=gated, report_only=report_only, unmeasured=unmeasured)
 
 
 def map_benchmarks_to_targets(
     repo_root: Path,
     needed_names: set[str],
-    targets: list[tuple[str, str]],
-) -> dict[str, tuple[str, str]]:
-    """Map each needed benchmark name to its `(package, bench_target)`."""
+    targets: tuple[tuple[str, str], ...],
+) -> tuple[dict[str, tuple[str, str]], tuple[tuple[str, str], ...]]:
+    """Map each needed benchmark name to its `(package, bench_target)`.
+
+    The second value is the targets that could not be listed: a name missing
+    from the mapping may belong to any of them.
+    """
     mapping: dict[str, tuple[str, str]] = {}
+    unlisted: list[tuple[str, str]] = []
     remaining = set(needed_names)
     for pkg, target in targets:
         if not remaining:
@@ -311,6 +574,7 @@ def map_benchmarks_to_targets(
                 f"{proc.stderr.strip()}",
                 file=sys.stderr,
             )
+            unlisted.append((pkg, target))
             continue
         for line in proc.stdout.splitlines():
             stripped = line.strip()
@@ -320,7 +584,7 @@ def map_benchmarks_to_targets(
             if bench_name in remaining:
                 mapping[bench_name] = (pkg, target)
                 remaining.remove(bench_name)
-    return mapping
+    return mapping, tuple(unlisted)
 
 
 def build_exact_filter_regex(bench_names: list[str]) -> str:
@@ -334,7 +598,8 @@ def run_filtered_bench(
     target: str,
     bench_names: list[str],
     env: dict[str, str] | None = None,
-) -> dict[str, float]:
+) -> dict[str, float] | None:
+    """Results by benchmark name, or None when `cargo bench` failed."""
     regex = build_exact_filter_regex(bench_names)
     proc = subprocess.run(
         [
@@ -361,7 +626,7 @@ def run_filtered_bench(
             f"{proc.stderr.strip()}",
             file=sys.stderr,
         )
-        return {}
+        return None
     return parse_bencher_output(proc.stdout)
 
 
@@ -371,18 +636,22 @@ def evaluate_paired_samples(
     base_samples: dict[str, list[float]],
     threshold: float,
 ) -> list[ConfirmedRegression]:
-    """Return confirmed regressions where paired median exceeds `threshold`."""
+    """Return confirmed regressions where paired median exceeds `threshold`.
+
+    Every candidate must have at least one pair, and no base sample may be 0.
+    """
     confirmed: list[ConfirmedRegression] = []
     for cand in candidates:
-        heads = head_samples.get(cand.name) or []
-        bases = base_samples.get(cand.name) or []
+        heads = head_samples[cand.name]
+        bases = base_samples[cand.name]
         n_pairs = min(len(heads), len(bases))
-        if n_pairs == 0:
-            continue
+        pairs = ", ".join(
+            f"{format_ns(h)}/{format_ns(b)}={h / b:.2f}x"
+            for h, b in zip(heads[:n_pairs], bases[:n_pairs])
+        )
+        print(f"samples (HEAD/base per round): {cand.name}: {pairs}", file=sys.stderr)
         head_med = statistics.median(heads[:n_pairs])
         base_med = statistics.median(bases[:n_pairs])
-        if base_med <= 0:
-            continue
         paired_ratio = head_med / base_med
         if paired_ratio > threshold:
             confirmed.append(
@@ -405,6 +674,56 @@ def format_ns(value: float) -> str:
     if value == int(value):
         return f"{int(value)}"
     return f"{value:.1f}"
+
+
+def render_report_only_markdown(
+    reported: list[ConfirmedRegression],
+    threshold: float,
+    base_label: str,
+) -> str:
+    """The same table for benchmarks that are reported and do not fail the job."""
+    pct = round((threshold - 1.0) * 100)
+    table = render_confirmed_markdown(reported, threshold, base_label).split("\n", 2)[2]
+    return (
+        f"Reported only, not gating: **{len(reported)}** benchmark(s) measured above "
+        f"**+{pct}%** on the same runner (`HEAD` vs `{base_label}`). Each "
+        f"{_HOST_SCHEDULER}, so this is a reading to look at, not a confirmed "
+        "regression:\n\n" + table
+    )
+
+
+def render_unmeasured_markdown(unmeasured: list[Unmeasured]) -> str:
+    failed = sum(item.cause is Cause.FAILED for item in unmeasured)
+    lines = [
+        f"Flagged against `gh-pages` and not measured: **{len(unmeasured)}**, of which "
+        f"**{failed}** because the measurement failed:",
+        "",
+        "| Benchmark | Single-sample vs `gh-pages` | Why not measured |",
+        "| --- | ---: | --- |",
+    ]
+    for item in unmeasured:
+        pct = (item.candidate.ratio - 1.0) * 100.0
+        prefix = "**failed:** " if item.cause is Cause.FAILED else ""
+        lines.append(
+            f"| `{item.candidate.name}` | +{pct:.1f}% ({item.candidate.ratio:.2f}x) | "
+            f"{prefix}{item.reason} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def log_unmeasured(unmeasured: list[Unmeasured]) -> None:
+    for item in unmeasured:
+        print(
+            f"not measured: {item.candidate.name} ({item.candidate.ratio:.2f}x): "
+            f"{item.reason}",
+            file=sys.stderr,
+        )
+
+
+def append_step_summary(path: str, sections: list[str]) -> None:
+    if sections and path:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(sections))
 
 
 def render_confirmed_markdown(
@@ -431,37 +750,47 @@ def render_confirmed_markdown(
     return "\n".join(lines) + "\n"
 
 
-def run_paired_confirmation(
-    repo_root: Path,
-    candidates: list[Candidate],
-    base_ref: str,
-    rounds: int,
-    time_budget_secs: float,
-    threshold: float,
-) -> list[ConfirmedRegression]:
-    """Run paired HEAD vs base_ref benchmarks on the same runner VM."""
-    resolved_base, _ = resolve_ab_base_commit(repo_root, base_ref)
-    if resolved_base is None:
-        return []
+def add_worktree(repo_root: Path, worktree_dir: Path, commit: str) -> None:
+    proc = subprocess.run(
+        ["git", "worktree", "add", "--detach", str(worktree_dir), commit],
+        cwd=repo_root,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        print(proc.stderr.strip(), file=sys.stderr)
+        raise RuntimeError(f"`git worktree add` failed (exit {proc.returncode})")
 
-    deadline = time.monotonic() + time_budget_secs
-    targets = discover_bench_targets(repo_root)
-    needed_names = {c.name for c in candidates}
-    name_to_target = map_benchmarks_to_targets(repo_root, needed_names, targets)
+
+def run_paired_confirmation(
+    repo_root: Path, plan: AbPlan
+) -> tuple[list[ConfirmedRegression], list[Unmeasured]]:
+    """Run paired HEAD vs `plan.base_commit` benchmarks on the same runner VM.
+
+    Returns the candidates above the threshold and those with no paired sample.
+    """
+    candidates = plan.candidates
+    resolved_base = plan.base_commit
+    rounds = plan.rounds
+    threshold = plan.threshold
+    deadline = time.monotonic() + plan.time_budget_secs
 
     by_target: dict[tuple[str, str], list[str]] = {}
     for cand in candidates:
-        target_key = name_to_target.get(cand.name)
-        if target_key is None:
-            print(
-                f"warning: could not map candidate benchmark {cand.name!r} to a cargo bench target",
-                file=sys.stderr,
-            )
-            continue
-        by_target.setdefault(target_key, []).append(cand.name)
+        by_target.setdefault(plan.name_to_target[cand.name], []).append(cand.name)
 
     if not by_target:
-        return []
+        return [], []
+
+    # Why a benchmark has no paired sample yet; the first reason is kept.
+    why: dict[str, tuple[Cause, str]] = {}
+
+    def note(names: list[str], cause: Cause, reason: str) -> None:
+        for name in names:
+            why.setdefault(name, (cause, reason))
+
+    out_of_time = f"the A/B time budget of {plan.time_budget_secs:g}s ran out first"
 
     tmp_root = Path(tempfile.mkdtemp(prefix="bench-ab-"))
     worktree_dir = tmp_root / "base-worktree"
@@ -472,20 +801,30 @@ def run_paired_confirmation(
     base_samples: dict[str, list[float]] = {c.name: [] for c in candidates}
 
     try:
-        subprocess.run(
-            ["git", "worktree", "add", "--detach", str(worktree_dir), resolved_base],
-            cwd=repo_root,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-        # Build each flagged target once on resolved_base; skip targets newly added in HEAD.
+        # Build each flagged target once on resolved_base.
         available_targets: list[tuple[str, str, list[str]]] = []
+        base_targets: tuple[tuple[str, str], ...] = ()
+        try:
+            add_worktree(repo_root, worktree_dir, resolved_base)
+            base_targets = load_workspace(worktree_dir).bench_targets
+        except RuntimeError as err:
+            note(
+                [c.name for c in candidates],
+                Cause.FAILED,
+                f"the base {resolved_base[:8]} could not be set up: {err}",
+            )
+            by_target = {}
         for (pkg, target), bench_names in by_target.items():
+            if (pkg, target) not in base_targets:
+                note(
+                    bench_names,
+                    Cause.EXCLUDED,
+                    f"the base {resolved_base[:8]} has no bench target `{pkg}/{target}`",
+                )
+                continue
             if time.monotonic() >= deadline:
-                print("time budget reached during base build; stopping", file=sys.stderr)
-                break
+                note(bench_names, Cause.FAILED, out_of_time)
+                continue
             build_proc = subprocess.run(
                 ["cargo", "bench", "--no-run", "-p", pkg, "--bench", target],
                 cwd=worktree_dir,
@@ -496,27 +835,28 @@ def run_paired_confirmation(
             )
             if build_proc.returncode != 0:
                 print(
-                    f"notice: target {pkg}/{target} unavailable on {resolved_base[:8]}; skipping",
+                    f"warning: building {pkg}/{target} failed on {resolved_base[:8]}: "
+                    f"{build_proc.stderr.strip()}",
                     file=sys.stderr,
+                )
+                note(
+                    bench_names,
+                    Cause.FAILED,
+                    f"building `{pkg}/{target}` failed on the base {resolved_base[:8]}",
                 )
                 continue
             available_targets.append((pkg, target, bench_names))
 
         # Run paired rounds back-to-back on the same runner VM.
         for round_idx in range(1, rounds + 1):
-            if time.monotonic() >= deadline:
-                print(
-                    f"time budget reached before round {round_idx}; evaluating collected samples",
-                    file=sys.stderr,
-                )
-                break
             for pkg, target, bench_names in available_targets:
                 if time.monotonic() >= deadline:
                     print(
-                        f"time budget reached during round {round_idx}; stopping",
+                        f"time budget reached: no round {round_idx} for {pkg}/{target}",
                         file=sys.stderr,
                     )
-                    break
+                    note(bench_names, Cause.FAILED, out_of_time)
+                    continue
                 print(
                     f"[A/B round {round_idx}/{rounds}] {pkg}/{target}: {', '.join(bench_names)}",
                     file=sys.stderr,
@@ -525,8 +865,28 @@ def run_paired_confirmation(
                 base_res = run_filtered_bench(
                     worktree_dir, pkg, target, bench_names, env=base_env
                 )
+                if head_res is None:
+                    note(bench_names, Cause.FAILED, "`cargo bench` failed on HEAD")
+                    continue
+                if base_res is None:
+                    note(
+                        bench_names,
+                        Cause.FAILED,
+                        f"`cargo bench` failed on the base {resolved_base[:8]}",
+                    )
+                    continue
                 for name in bench_names:
-                    if name in head_res and name in base_res:
+                    if name not in head_res:
+                        note([name], Cause.FAILED, "`cargo bench` printed no result on HEAD")
+                    elif name not in base_res:
+                        note(
+                            [name],
+                            Cause.EXCLUDED,
+                            f"the base {resolved_base[:8]} does not have this benchmark",
+                        )
+                    elif base_res[name] <= 0:
+                        note([name], Cause.EXCLUDED, "the base reads 0 ns/iter, so no ratio")
+                    else:
                         head_samples[name].append(head_res[name])
                         base_samples[name].append(base_res[name])
     finally:
@@ -539,7 +899,13 @@ def run_paired_confirmation(
         )
         shutil.rmtree(tmp_root, ignore_errors=True)
 
-    return evaluate_paired_samples(candidates, head_samples, base_samples, threshold)
+    sampled = [c for c in candidates if head_samples[c.name]]
+    unmeasured = [Unmeasured(c, *why[c.name]) for c in candidates if not head_samples[c.name]]
+    log_unmeasured(unmeasured)
+    return (
+        evaluate_paired_samples(sampled, head_samples, base_samples, threshold),
+        unmeasured,
+    )
 
 
 def cmd_classify_changes(args: argparse.Namespace) -> int:
@@ -550,6 +916,27 @@ def cmd_classify_changes(args: argparse.Namespace) -> int:
         args.github_output,
     )
     return 0
+
+
+def load_attribution(
+    repo_root: Path, base_commit: str, names: set[str]
+) -> Attribution:
+    changed = changed_files(repo_root, base_commit, "HEAD")
+    if changed is None:
+        raise RuntimeError(
+            f"cannot diff {base_commit[:8]}..HEAD, so no benchmark can be "
+            "attributed to this push or cleared of it"
+        )
+    workspace = load_workspace(repo_root)
+    name_to_target, unlisted = map_benchmarks_to_targets(
+        repo_root, names, workspace.bench_targets
+    )
+    return Attribution(
+        workspace=workspace,
+        name_to_target=name_to_target,
+        unlisted=unlisted,
+        changed=tuple(changed),
+    )
 
 
 def cmd_confirm_regressions(args: argparse.Namespace) -> int:
@@ -593,54 +980,96 @@ def cmd_confirm_regressions(args: argparse.Namespace) -> int:
         )
         return 0
 
-    capped_candidates = all_candidates[: args.max_candidates]
-    if len(all_candidates) > len(capped_candidates):
-        print(
-            f"{len(all_candidates)} candidate(s) exceeded {args.threshold:.2f}x; "
-            f"capping A/B confirmation to top {len(capped_candidates)}",
-            file=sys.stderr,
-        )
-    else:
-        print(
-            f"{len(capped_candidates)} candidate(s) exceeded {args.threshold:.2f}x "
-            f"vs {(baseline_sha or 'unknown')[:8]}; running same-runner A/B confirmation",
-            file=sys.stderr,
-        )
-
     resolved_base, base_label = resolve_ab_base_commit(repo_root, args.base_ref)
     if resolved_base is None:
-        confirmed: list[ConfirmedRegression] = []
-    else:
-        confirmed = run_paired_confirmation(
-            repo_root=repo_root,
-            candidates=capped_candidates,
-            base_ref=resolved_base,
+        no_base = [
+            Unmeasured(c, Cause.EXCLUDED, "the push has no earlier commit to compare with")
+            for c in all_candidates
+        ]
+        log_unmeasured(no_base)
+        append_step_summary(args.step_summary, [render_unmeasured_markdown(no_base)])
+        write_github_outputs(
+            {
+                "candidates": str(len(all_candidates)),
+                "confirmed": "false",
+                "confirmed_count": "0",
+            },
+            args.github_output,
+        )
+        return 0
+
+    try:
+        attribution = load_attribution(
+            repo_root, resolved_base, {c.name for c in all_candidates}
+        )
+    except RuntimeError as err:
+        unattributed = [Unmeasured(c, Cause.FAILED, str(err)) for c in all_candidates]
+        log_unmeasured(unattributed)
+        append_step_summary(args.step_summary, [render_unmeasured_markdown(unattributed)])
+        raise
+    triage = triage_candidates(all_candidates, attribution, args.max_candidates)
+
+    print(
+        f"{len(all_candidates)} candidate(s) exceeded {args.threshold:.2f}x vs "
+        f"{(baseline_sha or 'unknown')[:8]}: {len(triage.gated)} gated, "
+        f"{len(triage.report_only)} report-only, {len(triage.unmeasured)} not to be measured",
+        file=sys.stderr,
+    )
+    log_unmeasured(triage.unmeasured)
+
+    slower, not_sampled = run_paired_confirmation(
+        repo_root,
+        AbPlan(
+            candidates=triage.gated + triage.report_only,
+            name_to_target=attribution.name_to_target,
+            base_commit=resolved_base,
             rounds=args.rounds,
             time_budget_secs=args.time_budget_secs,
             threshold=args.threshold,
-        )
+        ),
+    )
+    unmeasured = triage.unmeasured + not_sampled
+    failures = [item for item in unmeasured if item.cause is Cause.FAILED]
+    gated_names = {c.name for c in triage.gated}
+    confirmed = [r for r in slower if r.name in gated_names]
+    reported = [r for r in slower if r.name not in gated_names]
 
-    if confirmed and args.report_out:
+    sections: list[str] = []
+    if confirmed:
+        sections.append(
+            render_confirmed_markdown(confirmed, args.threshold, base_label=base_label)
+        )
+    if reported:
+        sections.append(render_report_only_markdown(reported, args.threshold, base_label))
+        for item in reported:
+            print(
+                f"reported only, not gating: {item.name} "
+                f"({item.paired_ratio:.2f}x over {item.rounds_completed} round(s))",
+                file=sys.stderr,
+            )
+    if unmeasured:
+        sections.append(render_unmeasured_markdown(unmeasured))
+
+    if (confirmed or reported) and args.report_out:
         report_path = Path(args.report_out)
         report_path.parent.mkdir(parents=True, exist_ok=True)
-        report_path.write_text(
-            render_confirmed_markdown(
-                confirmed, args.threshold, base_label=base_label or "HEAD~1"
-            ),
-            encoding="utf-8",
-        )
+        report_path.write_text("\n".join(sections), encoding="utf-8")
+    append_step_summary(args.step_summary, sections)
 
     if not confirmed:
         print(
-            "same-runner A/B confirmation dismissed all candidates as within threshold",
+            "no gated candidate reproduced above threshold on the same runner",
             file=sys.stderr,
         )
 
     write_github_outputs(
         {
             "candidates": str(len(all_candidates)),
+            "attributable": str(len(triage.gated) + len(triage.report_only)),
             "confirmed": "true" if confirmed else "false",
             "confirmed_count": str(len(confirmed)),
+            "report_only_count": str(len(reported)),
+            "measurement_failures": str(len(failures)),
         },
         args.github_output,
     )
@@ -671,6 +1100,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--time-budget-secs", type=float, default=DEFAULT_TIME_BUDGET_SECS
     )
     confirm.add_argument("--report-out", default="")
+    confirm.add_argument(
+        "--step-summary", default=os.environ.get("GITHUB_STEP_SUMMARY", "")
+    )
     confirm.add_argument("--github-output", default=os.environ.get("GITHUB_OUTPUT"))
     confirm.set_defaults(func=cmd_confirm_regressions)
 

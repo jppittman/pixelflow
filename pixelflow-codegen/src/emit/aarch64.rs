@@ -7,7 +7,6 @@
 //! [`Neon`] is the machine the compiler targets: it selects [`Inst`]s over
 //! values and leaves the registers to the allocator.
 
-pub(super) mod projections;
 use super::asm::Encoding;
 use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameBytes, FrameSlot, Reg};
@@ -18,7 +17,7 @@ use super::{
     Stage, Target, Test, Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::error::CompileError;
-use crate::program::{BinaryOp, CompareOp, ShiftOp, UnaryOp, UseKind};
+use crate::program::{BinaryOp, CompareOp, Comparison, Inequality, Relation, ShiftOp, UnaryOp};
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use pixelflow_ir::kind::{OpKind, OpSet};
@@ -135,6 +134,18 @@ pub(super) enum Inst<S: Stage> {
     },
     /// `fmls acc.4s, a.4s, b.4s`: `acc -= a·b`, one rounding.
     Fmls {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
+    },
+    /// `sdot acc.4s, a.16b, b.16b`: signed 4-byte dot product accumulate (`FEAT_DotProd`).
+    Sdot {
+        acc: S::Tie<Vector>,
+        a: S::Read<Vector>,
+        b: S::Read<Vector>,
+    },
+    /// `udot acc.4s, a.16b, b.16b`: unsigned 4-byte dot product accumulate (`FEAT_DotProd`).
+    Udot {
         acc: S::Tie<Vector>,
         a: S::Read<Vector>,
         b: S::Read<Vector>,
@@ -484,6 +495,16 @@ impl Inst<Selected> {
                 a: f.read(*a),
                 b: f.read(*b),
             },
+            Inst::Sdot { acc, a, b } => Inst::Sdot {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
+            Inst::Udot { acc, a, b } => Inst::Udot {
+                acc: f.tie(acc),
+                a: f.read(*a),
+                b: f.read(*b),
+            },
             Inst::FmulElem {
                 dst,
                 a,
@@ -799,6 +820,8 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             Inst::Alu { op, dst, a, b } => *op as u32 | rd(dst) | rn(a) | rm(b),
             Inst::Fmla { acc, a, b } => 0x4E20_CC00 | rd(acc) | rn(a) | rm(b),
             Inst::Fmls { acc, a, b } => 0x4EA0_CC00 | rd(acc) | rn(a) | rm(b),
+            Inst::Sdot { acc, a, b } => Alu::Sdot as u32 | rd(acc) | rn(a) | rm(b),
+            Inst::Udot { acc, a, b } => Alu::Udot as u32 | rd(acc) | rn(a) | rm(b),
             Inst::FmulElem {
                 dst,
                 a,
@@ -1046,25 +1069,44 @@ enum Spill {
 }
 
 fn transfer_words(direction: Transfer, spill: Spill, put: &mut impl FnMut(u32)) {
-    let (mut mask, offset, pair, single, unit) = match spill {
-        Spill::Vector { mask, offset } => (mask, offset, 0xad00_0000, 0x3d80_0000, 16),
-        Spill::General { mask, offset } => (mask, offset, 0xa900_0000, 0xf900_0000, 8),
-        Spill::Double { mask, offset } => (mask, offset, 0x6d00_0000, 0xfd00_0000, 8),
+    let (mut mask, offset, pair, single, unit) = match (direction, spill) {
+        (Transfer::Save, Spill::Vector { mask, offset }) => {
+            (mask, offset, PairOp::StpQ, SingleOp::StrQ, Q_BYTES)
+        }
+        (Transfer::Restore, Spill::Vector { mask, offset }) => {
+            (mask, offset, PairOp::LdpQ, SingleOp::LdrQ, Q_BYTES)
+        }
+        (Transfer::Save, Spill::General { mask, offset }) => {
+            (mask, offset, PairOp::StpX, SingleOp::StrX, X_BYTES)
+        }
+        (Transfer::Restore, Spill::General { mask, offset }) => {
+            (mask, offset, PairOp::LdpX, SingleOp::LdrX, X_BYTES)
+        }
+        (Transfer::Save, Spill::Double { mask, offset }) => {
+            (mask, offset, PairOp::StpD, SingleOp::StrD, X_BYTES)
+        }
+        (Transfer::Restore, Spill::Double { mask, offset }) => {
+            (mask, offset, PairOp::LdpD, SingleOp::LdrD, X_BYTES)
+        }
     };
     assert_eq!(offset % unit, 0);
     let mut slot = offset / unit;
-    let opcode = SP_RN | (u32::from(direction == Transfer::Restore) << 22);
     while mask != 0 {
         let a = mask.trailing_zeros();
         mask &= mask - 1;
         if mask == 0 {
-            assert!(slot < 4096);
-            put(single | opcode | (slot << 10) | a);
+            put(encode_single(
+                single,
+                a,
+                SingleBase {
+                    rn: SP_RN,
+                    slot: Imm12::new(slot),
+                },
+            ));
         } else {
             let b = mask.trailing_zeros();
             mask &= mask - 1;
-            assert!(slot <= 63);
-            put(pair | opcode | (slot << 15) | (b << 10) | a);
+            put(encode_pair(pair, [a, b], PairBase { rn: SP_RN, slot }));
         }
         slot += 2;
     }
@@ -1314,25 +1356,25 @@ struct CompareForm {
     inverted: bool,
 }
 
-fn compare_form(op: CompareOp) -> CompareForm {
+fn compare_form(op: Relation) -> CompareForm {
     let plain = |op| CompareForm {
         op,
         swapped: false,
         inverted: false,
     };
     match op {
-        CompareOp::Gt => plain(Alu::Fcmgt),
-        CompareOp::Ge => plain(Alu::Fcmge),
-        CompareOp::Eq => plain(Alu::Fcmeq),
-        CompareOp::Lt => CompareForm {
+        Relation::Gt => plain(Alu::Fcmgt),
+        Relation::Ge => plain(Alu::Fcmge),
+        Relation::Eq => plain(Alu::Fcmeq),
+        Relation::Lt => CompareForm {
             swapped: true,
             ..plain(Alu::Fcmgt)
         },
-        CompareOp::Le => CompareForm {
+        Relation::Le => CompareForm {
             swapped: true,
             ..plain(Alu::Fcmge)
         },
-        CompareOp::Ne => CompareForm {
+        Relation::Ne => CompareForm {
             inverted: true,
             ..plain(Alu::Fcmeq)
         },
@@ -1359,6 +1401,7 @@ fn arithmetic_alu(op: BinaryOp) -> Alu {
     match op {
         BinaryOp::Add => Alu::Fadd,
         BinaryOp::Sub => Alu::Fsub,
+        BinaryOp::AbsDiff => Alu::Fabd,
         BinaryOp::Mul => Alu::Fmul,
         BinaryOp::Div => Alu::Fdiv,
         BinaryOp::Min => Alu::Fmin,
@@ -1384,7 +1427,7 @@ fn unary(b: &mut Builder<Neon>, op: UnaryOp, src: Value<Vector>) -> Value<Vector
         UnaryOp::Sqrt => Lanewise::Fsqrt,
         UnaryOp::Floor => Lanewise::Frintm,
         UnaryOp::Ceil => Lanewise::Frintp,
-        UnaryOp::Round => Lanewise::Frinta,
+        UnaryOp::Round => Lanewise::Frintn,
         UnaryOp::TruncToInt => Lanewise::Fcvtzs,
         UnaryOp::IntToFloat => Lanewise::Scvtf,
         UnaryOp::Rsqrt => {
@@ -1413,10 +1456,10 @@ pub(in crate::emit) enum Neon {}
 ///
 /// Pure constant leaves (`Zero`, `ScalarConst`) emit nothing until consumed,
 /// enabling `#0.0` compares and 4-scalar `ConstPack` indexed-element
-/// `FMUL`/`FMLA`/`FMLS` without a second pass. `PendingAbs` and `PendingSub`
-/// are deferred ONLY when `use_kind == UseKind::SingleLocal` (guaranteed one
-/// consumer in the exact same flat block segment), enabling `FABD` and
-/// `FACGT`/`FACGE` with zero duplication or cross-block leakage.
+/// `FMUL`/`FMLA`/`FMLS` without a second pass. Both change how an operand is
+/// encoded and never which op is emitted: an op arrives chosen (`FABD` is
+/// `BinaryOp::AbsDiff`, `FACGT`/`FACGE` the magnitude comparisons), and
+/// selection emits the one it is given.
 #[derive(Copy, Clone, Debug)]
 pub(super) enum NeonLane {
     /// Already materialized in a vector register value.
@@ -1425,10 +1468,6 @@ pub(super) enum NeonLane {
     Zero,
     /// Deferred non-zero 32-bit scalar constant.
     ScalarConst(u32),
-    /// Deferred `fabs(x)`, valid only for `UseKind::SingleLocal`.
-    PendingAbs(Value<Vector>),
-    /// Deferred `fsub(a, b)`, valid only for `UseKind::SingleLocal`.
-    PendingSub(Value<Vector>, Value<Vector>),
 }
 
 /// One 4-scalar constant pool entry packed for indexed-element `FMUL.S[i]`,
@@ -1587,8 +1626,6 @@ fn materialize(b: &mut Builder<Neon>, lane: NeonLane) -> Result<Value<Vector>, C
         NeonLane::Reg(v) => Ok(v),
         NeonLane::Zero => splat_entry(b, 0),
         NeonLane::ScalarConst(bits) => splat_entry(b, bits),
-        NeonLane::PendingAbs(src) => Ok(lanewise(b, Lanewise::Fabs, src)),
-        NeonLane::PendingSub(a, c) => Ok(alu(b, Alu::Fsub, a, c)),
     }
 }
 
@@ -1690,25 +1727,25 @@ impl FmaKind {
     }
 }
 
-fn flip_compare(op: CompareOp) -> CompareOp {
+fn flip_compare(op: Relation) -> Relation {
     match op {
-        CompareOp::Lt => CompareOp::Gt,
-        CompareOp::Le => CompareOp::Ge,
-        CompareOp::Gt => CompareOp::Lt,
-        CompareOp::Ge => CompareOp::Le,
-        CompareOp::Eq => CompareOp::Eq,
-        CompareOp::Ne => CompareOp::Ne,
+        Relation::Lt => Relation::Gt,
+        Relation::Le => Relation::Ge,
+        Relation::Gt => Relation::Lt,
+        Relation::Ge => Relation::Le,
+        Relation::Eq => Relation::Eq,
+        Relation::Ne => Relation::Ne,
     }
 }
 
-fn compare_zero(b: &mut Builder<Neon>, op: CompareOp, src: Value<Vector>) -> Value<Vector> {
+fn compare_zero(b: &mut Builder<Neon>, op: Relation, src: Value<Vector>) -> Value<Vector> {
     let (lanewise_op, inverted) = match op {
-        CompareOp::Gt => (Lanewise::FcmgtZero, false),
-        CompareOp::Ge => (Lanewise::FcmgeZero, false),
-        CompareOp::Eq => (Lanewise::FcmeqZero, false),
-        CompareOp::Le => (Lanewise::FcmleZero, false),
-        CompareOp::Lt => (Lanewise::FcmltZero, false),
-        CompareOp::Ne => (Lanewise::FcmeqZero, true),
+        Relation::Gt => (Lanewise::FcmgtZero, false),
+        Relation::Ge => (Lanewise::FcmgeZero, false),
+        Relation::Eq => (Lanewise::FcmeqZero, false),
+        Relation::Le => (Lanewise::FcmleZero, false),
+        Relation::Lt => (Lanewise::FcmltZero, false),
+        Relation::Ne => (Lanewise::FcmeqZero, true),
     };
     let result = lanewise(b, lanewise_op, src);
     if inverted {
@@ -1718,29 +1755,33 @@ fn compare_zero(b: &mut Builder<Neon>, op: CompareOp, src: Value<Vector>) -> Val
     }
 }
 
-/// True iff `bits` is an IEEE-754 `f32` in `[+0.0, +Inf]` (non-negative and
-/// not NaN), so `|f32::from_bits(bits)| == f32::from_bits(bits)`.
-fn is_non_negative_non_nan(bits: u32) -> bool {
-    bits <= 0x7F80_0000
-}
-
-fn compare_abs(b: &mut Builder<Neon>, op: CompareOp, pair: [Value<Vector>; 2]) -> Value<Vector> {
-    let [a, c] = pair;
-    match op {
-        CompareOp::Gt => alu(b, Alu::Facgt, a, c),
-        CompareOp::Ge => alu(b, Alu::Facge, a, c),
-        CompareOp::Lt => alu(b, Alu::Facgt, c, a),
-        CompareOp::Le => alu(b, Alu::Facge, c, a),
-        CompareOp::Eq | CompareOp::Ne => unreachable!("FAC* handles ordered inequalities only"),
+/// An inequality between two magnitudes: `FACGT` or `FACGE`, with the
+/// operands swapped for the two "less" forms.
+fn compare_magnitudes(
+    b: &mut Builder<Neon>,
+    inequality: Inequality,
+    [a, c]: [Value<Vector>; 2],
+) -> Value<Vector> {
+    match inequality {
+        Inequality::Gt => alu(b, Alu::Facgt, a, c),
+        Inequality::Ge => alu(b, Alu::Facge, a, c),
+        Inequality::Lt => alu(b, Alu::Facgt, c, a),
+        Inequality::Le => alu(b, Alu::Facge, c, a),
     }
 }
 
 fn select_compare(
     b: &mut Builder<Neon>,
     op: CompareOp,
-    pair: [NeonLane; 2],
+    [a, c]: [NeonLane; 2],
 ) -> Result<NeonLane, CompileError> {
-    let [a, c] = pair;
+    let op = match op.comparison() {
+        Comparison::Magnitudes(inequality) => {
+            let pair = [materialize(b, a)?, materialize(b, c)?];
+            return Ok(NeonLane::Reg(compare_magnitudes(b, inequality, pair)));
+        }
+        Comparison::Values(relation) => relation,
+    };
     match (a, c) {
         (lhs, NeonLane::Zero) => {
             let src = materialize(b, lhs)?;
@@ -1751,29 +1792,6 @@ fn select_compare(
             return Ok(NeonLane::Reg(compare_zero(b, flip_compare(op), src)));
         }
         _ => {}
-    }
-    if matches!(
-        op,
-        CompareOp::Gt | CompareOp::Ge | CompareOp::Lt | CompareOp::Le
-    ) {
-        match (a, c) {
-            (NeonLane::PendingAbs(x), NeonLane::PendingAbs(y)) => {
-                return Ok(NeonLane::Reg(compare_abs(b, op, [x, y])));
-            }
-            (NeonLane::PendingAbs(x), NeonLane::ScalarConst(bits))
-                if is_non_negative_non_nan(bits) =>
-            {
-                let rhs = splat_entry(b, bits)?;
-                return Ok(NeonLane::Reg(compare_abs(b, op, [x, rhs])));
-            }
-            (NeonLane::ScalarConst(bits), NeonLane::PendingAbs(y))
-                if is_non_negative_non_nan(bits) =>
-            {
-                let lhs = splat_entry(b, bits)?;
-                return Ok(NeonLane::Reg(compare_abs(b, op, [lhs, y])));
-            }
-            _ => {}
-        }
     }
     let a = materialize(b, a)?;
     let c = materialize(b, c)?;
@@ -2020,6 +2038,8 @@ impl IsaBackend for Neon {
             Inst::StorePairBatch { .. } => 0x138_0000_0000,
             Inst::Ld1rS { .. } => 0x139_0000_0000,
             Inst::Fmls { .. } => 0x13a_0000_0000,
+            Inst::Sdot { .. } => 0x13f_0000_0000,
+            Inst::Udot { .. } => 0x140_0000_0000,
             Inst::FmulElem { .. } => 0x13b_0000_0000,
             Inst::FmlaElem { .. } => 0x13c_0000_0000,
             Inst::FmlsElem { .. } => 0x13d_0000_0000,
@@ -2228,15 +2248,13 @@ impl IsaBackend for Neon {
             }
         }))
     }
-    fn lane(b: &mut Builder<Self>, op: LaneOp<NeonLane>) -> Result<NeonLane, CompileError> {
-        Self::lane_with_use(b, op, UseKind::Shared)
+    fn load_batch(b: &mut Builder<Self>, base: Value<Pointer>, index: Value<Integer>) -> NeonLane {
+        let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
+        let addr = Mem { base, offset: 0 };
+        NeonLane::Reg(define(b, |dst| Inst::LdrQ { dst, addr }))
     }
 
-    fn lane_with_use(
-        b: &mut Builder<Self>,
-        op: LaneOp<NeonLane>,
-        use_kind: UseKind,
-    ) -> Result<NeonLane, CompileError> {
+    fn lane(b: &mut Builder<Self>, op: LaneOp<NeonLane>) -> Result<NeonLane, CompileError> {
         Ok(match op {
             LaneOp::Const(value) => {
                 let bits = value.bits();
@@ -2247,28 +2265,9 @@ impl IsaBackend for Neon {
                 }
             }
             LaneOp::Lanes => NeonLane::Reg(pooled(b, IOTA)?),
-            LaneOp::Unary(UnaryOp::Abs, NeonLane::PendingSub(a, c)) => {
-                NeonLane::Reg(alu(b, Alu::Fabd, a, c))
-            }
-            LaneOp::Unary(UnaryOp::Abs, NeonLane::PendingAbs(src)) => match use_kind {
-                UseKind::SingleLocal => NeonLane::PendingAbs(src),
-                UseKind::Shared => NeonLane::Reg(lanewise(b, Lanewise::Fabs, src)),
-            },
-            LaneOp::Unary(UnaryOp::Abs, src) => {
-                let src = materialize(b, src)?;
-                match use_kind {
-                    UseKind::SingleLocal => NeonLane::PendingAbs(src),
-                    UseKind::Shared => NeonLane::Reg(lanewise(b, Lanewise::Fabs, src)),
-                }
-            }
             LaneOp::Unary(op, src) => {
                 let src = materialize(b, src)?;
                 NeonLane::Reg(unary(b, op, src))
-            }
-            LaneOp::Binary(BinaryOp::Sub, a, c) if use_kind == UseKind::SingleLocal => {
-                let a = materialize(b, a)?;
-                let c = materialize(b, c)?;
-                NeonLane::PendingSub(a, c)
             }
             LaneOp::Binary(BinaryOp::Mul, a, c) => select_mul(b, [a, c])?,
             LaneOp::Binary(op, a, c) => {
@@ -2375,9 +2374,7 @@ impl IsaBackend for Neon {
             LaneOp::TableRow { base, index } | LaneOp::LoadContiguous { base, index } => {
                 let index = materialize(b, index)?;
                 let index = scalar_index(b, index);
-                let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
-                let addr = Mem { base, offset: 0 };
-                NeonLane::Reg(define(b, |dst| Inst::LdrQ { dst, addr }))
+                Self::load_batch(b, base, index)
             }
             LaneOp::SaturatingAdd(x, y) => {
                 let x = materialize(b, x)?;
@@ -2413,6 +2410,40 @@ impl IsaBackend for Neon {
                 let bytes = lanewise(b, Lanewise::Cnt, x);
                 let halves = lanewise(b, Lanewise::UaddlpBytes, bytes);
                 NeonLane::Reg(lanewise(b, Lanewise::UaddlpHalves, halves))
+            }
+            LaneOp::Dot(kind, acc_op, a_op, b_op) => {
+                let (acc_v, a_v, b_v) = (
+                    materialize(b, acc_op)?,
+                    materialize(b, a_op)?,
+                    materialize(b, b_op)?,
+                );
+                match kind {
+                    crate::program::DotKind::Signed => {
+                        let acc = b.tie(acc_v);
+                        let out = acc.write();
+                        b.push(Inst::Sdot {
+                            acc,
+                            a: a_v,
+                            b: b_v,
+                        });
+                        NeonLane::Reg(out)
+                    }
+                    crate::program::DotKind::Unsigned => {
+                        let acc = b.tie(acc_v);
+                        let out = acc.write();
+                        b.push(Inst::Udot {
+                            acc,
+                            a: a_v,
+                            b: b_v,
+                        });
+                        NeonLane::Reg(out)
+                    }
+                    // `legalize_back` writes the mixed product through the
+                    // signed one on a target that has it (`MixedDot`).
+                    crate::program::DotKind::UnsignedSigned => {
+                        crate::selection::not_native("an unsigned by signed byte dot product")
+                    }
+                }
             }
         })
     }
@@ -3614,23 +3645,9 @@ mod tests {
         let m0 = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Mul, x, c0)).expect("fmul_elem");
         let m1 = Neon::lane(&mut b, LaneOp::MulAdd(y, c1, m0)).expect("fmla_elem");
         let m2 = Neon::lane(&mut b, LaneOp::NegMulAdd(x, c2, m1)).expect("fmls_elem");
-        let d = Neon::lane_with_use(
-            &mut b,
-            LaneOp::Binary(BinaryOp::Sub, m2, y),
-            UseKind::SingleLocal,
-        )
-        .expect("sub");
-        let abd = Neon::lane(&mut b, LaneOp::Unary(UnaryOp::Abs, d)).expect("fabd");
-        let ax = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, x), UseKind::SingleLocal)
-            .expect("ax");
-        let ay = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, y), UseKind::SingleLocal)
-            .expect("ay");
-        let acgt = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, ax, ay)).expect("facgt");
-        let ax2 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, x), UseKind::SingleLocal)
-            .expect("ax2");
-        let ay2 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, y), UseKind::SingleLocal)
-            .expect("ay2");
-        let acge = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Ge, ax2, ay2)).expect("facge");
+        let abd = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::AbsDiff, m2, y)).expect("fabd");
+        let acgt = Neon::lane(&mut b, LaneOp::Compare(CompareOp::AbsGt, x, y)).expect("facgt");
+        let acge = Neon::lane(&mut b, LaneOp::Compare(CompareOp::AbsGe, x, y)).expect("facge");
         let gt0 = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, abd, zero)).expect("gt0");
         let combined = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::BitOr, acgt, acge)).expect("or");
         let out = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::BitOr, combined, gt0)).expect("out");
@@ -3812,36 +3829,21 @@ mod tests {
         let p8 = Neon::lane(&mut b, LaneOp::NegMulAdd(x, two, p7)).expect("p8 fmls modimm");
         let p9 = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Mul, p8, two)).expect("p9 modimm");
 
-        // FABD: SingleLocal Sub -> Abs.
-        let sub_local = Neon::lane_with_use(
-            &mut b,
-            LaneOp::Binary(BinaryOp::Sub, x, y),
-            UseKind::SingleLocal,
-        )
-        .expect("sub_local");
-        let abd = Neon::lane(&mut b, LaneOp::Unary(UnaryOp::Abs, sub_local)).expect("abd");
+        // FABD is the op `AbsDiff`, and only that op.
+        let abd = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::AbsDiff, x, y)).expect("abd");
 
-        // Shared Sub must emit FSUB eagerly, NOT FABD.
-        let sub_shared =
-            Neon::lane_with_use(&mut b, LaneOp::Binary(BinaryOp::Sub, x, y), UseKind::Shared)
-                .expect("sub_shared");
-        let abs_shared =
-            Neon::lane(&mut b, LaneOp::Unary(UnaryOp::Abs, sub_shared)).expect("abs_shared");
+        // A `Sub` feeding an `Abs` is those two instructions: selection emits
+        // the ops it is given and fuses nothing.
+        let sub = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Sub, x, y)).expect("sub");
+        let abs_of_sub = Neon::lane(&mut b, LaneOp::Unary(UnaryOp::Abs, sub)).expect("abs_of_sub");
 
-        // FACGT / FACGE on two PendingAbs, and PendingAbs vs positive ModImm,
-        // vs negative constant (must NOT fuse to FAC*).
-        let ax1 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, x), UseKind::SingleLocal)
-            .expect("ax1");
-        let ay1 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, y), UseKind::SingleLocal)
-            .expect("ay1");
-        let acgt = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, ax1, ay1)).expect("acgt");
-        let ax2 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, x), UseKind::SingleLocal)
-            .expect("ax2");
-        let acle_pos = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Le, ax2, two)).expect("acle");
-        let ax3 = Neon::lane_with_use(&mut b, LaneOp::Unary(UnaryOp::Abs, x), UseKind::SingleLocal)
-            .expect("ax3");
+        // FACGT / FACGE are the magnitude comparisons, the "less" forms with
+        // their operands swapped. A plain `Gt` of an `Abs` stays FABS + FCMGT.
+        let acgt = Neon::lane(&mut b, LaneOp::Compare(CompareOp::AbsGt, x, y)).expect("acgt");
+        let acle_pos = Neon::lane(&mut b, LaneOp::Compare(CompareOp::AbsLe, x, two)).expect("acle");
+        let abs_x = Neon::lane(&mut b, LaneOp::Unary(UnaryOp::Abs, x)).expect("abs_x");
         let cmp_neg =
-            Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, ax3, neg_one)).expect("cmp_neg");
+            Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, abs_x, neg_one)).expect("cmp_neg");
 
         // Compare against `#0.0` in both operand orders (Zero never materialized!).
         let gt_z = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, x, zero)).expect("x > 0");
@@ -3849,7 +3851,7 @@ mod tests {
         let ne_z = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Ne, x, zero)).expect("x != 0");
 
         let _ = (
-            p9, abd, abs_shared, acgt, acle_pos, cmp_neg, gt_z, z_lt, ne_z,
+            p9, abd, abs_of_sub, acgt, acle_pos, cmp_neg, gt_z, z_lt, ne_z,
         );
         Neon::ret(&mut b);
         let f = b.finish();
@@ -3954,9 +3956,9 @@ mod tests {
         assert_eq!(fmls_plain, 1); // ModImm 2.0 stayed plain Fmls
         assert_eq!(fmul_plain, 1); // ModImm 2.0 stayed plain Fmul
         assert_eq!(fabd, 1);
-        assert_eq!(fsub, 1); // only sub_shared
-        assert_eq!(facgt, 1); // |x| > |y|
-        assert_eq!(facge, 1); // |x| <= 2.0 -> FACGE(2.0, x)
+        assert_eq!(fsub, 1); // the plain `Sub`, left as it was given
+        assert_eq!(facgt, 1); // AbsGt(x, y)
+        assert_eq!(facge, 1); // AbsLe(x, 2.0) -> FACGE(2.0, x)
         assert_eq!(fcmgt_zero, 2); // x > 0 AND 0 < y
         assert_eq!(fcmeq_zero, 1); // x != 0 -> FCMEQ #0.0 + NOT
         assert_eq!(
@@ -3965,7 +3967,7 @@ mod tests {
         );
         assert_eq!(
             fabs_count, 2,
-            "expected FABS only for abs_shared and cmp_neg (|x| > -1.0)"
+            "expected FABS for the two plain `Abs` ops and nothing else"
         );
     }
 
@@ -4010,6 +4012,29 @@ mod tests {
         assert_eq!(
             emit(Transfer::Restore, (0x3F << 8) | (1 << 15)),
             alloc::vec![0x6d40_27e8, 0x6d41_2fea, 0x6d42_37ec, 0xfd40_1bef]
+        );
+    }
+
+    #[test]
+    fn vector_pair_transfers_encode_through_table_ops() {
+        let emit = |direction, mask, offset| {
+            let mut words = Vec::new();
+            transfer_words(direction, Spill::Vector { mask, offset }, &mut |w| {
+                words.push(w)
+            });
+            words
+        };
+        // `stp q0, q1, [sp, #32]` / `ldp q0, q1, [sp, #32]`
+        assert_eq!(emit(Transfer::Save, 0b11, 32), alloc::vec![0xad01_07e0]);
+        assert_eq!(emit(Transfer::Restore, 0b11, 32), alloc::vec![0xad41_07e0]);
+        // Odd 3-register spill: `stp q0, q1, [sp]; str q2, [sp, #32]`.
+        assert_eq!(
+            emit(Transfer::Save, 0b111, 0),
+            alloc::vec![0xad00_07e0, 0x3d80_0be2]
+        );
+        assert_eq!(
+            emit(Transfer::Restore, 0b111, 0),
+            alloc::vec![0xad40_07e0, 0x3dc0_0be2]
         );
     }
 }
@@ -4104,5 +4129,22 @@ mod disp_field_tests {
     fn an_unaligned_displacement_is_a_bug() {
         let mut code = alloc::vec![0u8; 4];
         DispField::IMM26.write(&mut code, 0, 2);
+    }
+
+    /// `frintn`, `sdot` and `udot` verified
+    /// against `clang -target aarch64-unknown-linux-gnu -march=armv8.2-a+dotprod`
+    /// + `objdump -d`.
+    #[test]
+    fn neon_extended_primitives_encode_as_the_assembler_says() {
+        let rrr = |op: Alu, d: u32, n: u32, m: u32| {
+            op as u32 | (d & 0x1F) | ((n & 0x1F) << 5) | ((m & 0x1F) << 16)
+        };
+        let rr = |op: Lanewise, d: u32, n: u32| op as u32 | (d & 0x1F) | ((n & 0x1F) << 5);
+
+        assert_eq!(rr(Lanewise::Frintn, 0, 2), 0x4e21_8840);
+        assert_eq!(rrr(Alu::Sdot, 0, 1, 2), 0x4e82_9420);
+        assert_eq!(rrr(Alu::Udot, 0, 1, 2), 0x6e82_9420);
+        assert_eq!(rrr(Alu::Sdot, 17, 25, 9), 0x4e89_9731);
+        assert_eq!(rrr(Alu::Udot, 17, 25, 9), 0x6e89_9731);
     }
 }

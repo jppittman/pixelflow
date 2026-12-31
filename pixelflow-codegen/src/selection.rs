@@ -4,8 +4,8 @@
 use crate::error::CompileError;
 use crate::pass::Pass;
 use crate::program::{
-    BinaryOp, BinaryTranscendental, CompareOp, Def, Flow, Guard, IfArm, Item, LanePair, Looping,
-    ScheduledOp, Scope, ScopedSchedule, UnaryTranscendental, UseKind, ValueId, legal,
+    BinaryOp, BinaryTranscendental, CompareOp, Def, Flow, Guard, IfArm, Item, LanePair, LoadStart,
+    Looping, ScheduledOp, Scope, ScopedSchedule, UnaryTranscendental, UseKind, ValueId, legal,
 };
 use crate::program::{ShiftOp, UnaryOp};
 use alloc::collections::BTreeMap;
@@ -91,6 +91,9 @@ pub(crate) enum LaneOp<L, P> {
     /// The unsigned sum of two lanes, or `2^32 - 1` where that is smaller. Only
     /// a target whose `NATIVE` holds `UAddSat` is handed one.
     SaturatingAdd(L, L),
+    /// A 4-byte dot product accumulated into `acc`. Only a target whose
+    /// `NATIVE` holds the matching `OpKind` (`IDot`/`UDot`/`UIDot`) is handed one.
+    Dot(crate::program::DotKind, L, L, L),
     /// The matrix `(m0, m1)`, columns, in the layout this target's product
     /// reads, for two lanes of each four. This and the two products after it
     /// are for a target whose native ops hold `BitMatXor`.
@@ -155,9 +158,9 @@ pub(crate) struct LoopHeader<H, C, S> {
 pub(crate) type ColumnsLoop<S> =
     LoopHeader<<S as Selection>::Loop, <S as Selection>::Index, <S as Selection>::Pointer>;
 pub(crate) type CountedLoop<S> =
-    LoopHeader<<S as Selection>::Loop, <S as Selection>::Index, <S as Selection>::Lane>;
+    LoopHeader<<S as Selection>::Loop, <S as Selection>::Index, Vec<<S as Selection>::Lane>>;
 pub(crate) type FoldLoop<S> =
-    LoopHeader<<S as Selection>::Loop, <S as Selection>::Lane, <S as Selection>::Lane>;
+    LoopHeader<<S as Selection>::Loop, <S as Selection>::Lane, Vec<<S as Selection>::Lane>>;
 pub(crate) type ProductLoop<S> =
     LoopHeader<<S as Selection>::Loop, <S as Selection>::Lane, Vec<<S as Selection>::Lane>>;
 
@@ -220,6 +223,16 @@ pub(crate) trait Selection: Sized {
         panic!("narrow schedule reached an unsupported selector")
     }
     fn lane(&mut self, op: LaneOp<Self::Lane, Self::Pointer>) -> Result<Self::Lane, CompileError>;
+    /// Read a batch at an exact integer word index. A target using only
+    /// sampled addresses can convert this restricted index losslessly.
+    fn load_sweep(
+        &mut self,
+        base: Self::Pointer,
+        counter: Self::Index,
+    ) -> Result<Self::Lane, CompileError> {
+        let index = self.coordinate(counter);
+        self.lane(LaneOp::LoadContiguous { base, index })
+    }
     /// Select a lane op with target-agnostic consumer information from the
     /// schedule. Backends that defer single-use definitions override this;
     /// others inherit [`Self::lane`].
@@ -279,28 +292,22 @@ pub(crate) trait Selection: Sized {
     ) -> Result<(), CompileError>;
     fn begin_counted(
         &mut self,
-        _scope: LoopScope,
-        _start: Self::Index,
-        _identity: Self::Lane,
-    ) -> Result<CountedLoop<Self>, CompileError> {
-        unreachable!("target has no counted reduction")
-    }
+        scope: LoopScope,
+        start: Self::Index,
+        identities: &[Self::Lane],
+    ) -> Result<CountedLoop<Self>, CompileError>;
     fn next_counted(
         &mut self,
-        _head: Self::Loop,
-        _remaining: core::ops::Range<Self::Index>,
-        _sum: Self::Lane,
-    ) -> Result<(), CompileError> {
-        unreachable!("target has no counted reduction")
-    }
-    fn fold_coordinate(&mut self, _index: Self::Index) -> Result<Self::Lane, CompileError> {
-        unreachable!("target has no counted reduction")
-    }
+        head: Self::Loop,
+        remaining: core::ops::Range<Self::Index>,
+        sums: &[Self::Lane],
+    ) -> Result<(), CompileError>;
+    fn fold_coordinate(&mut self, index: Self::Index) -> Result<Self::Lane, CompileError>;
     fn begin_fold(
         &mut self,
         scope: LoopScope,
         start: Self::Lane,
-        identity: Self::Lane,
+        identities: &[Self::Lane],
     ) -> Result<FoldLoop<Self>, CompileError>;
     fn begin_product(
         &mut self,
@@ -325,7 +332,7 @@ pub(crate) trait Selection: Sized {
         head: Self::Loop,
         done: Self::Lane,
         step: Self::Lane,
-        sum: Self::Lane,
+        sums: &[Self::Lane],
     ) -> Result<(), CompileError>;
     fn finish(self, scheduled: Vec<u64>, batches: u32) -> Self::Output;
 }
@@ -339,13 +346,13 @@ pub(crate) fn scope_ix(scope: Scope) -> usize {
 
 pub(crate) struct Select<B: Selection>(pub B);
 impl<B: Selection> Pass for Select<B> {
-    type Input = ScopedSchedule<Flow>;
+    type Input = crate::schedule::Ready;
     type Output = B::Output;
 
     /// # Errors
     ///
     /// [`CompileError::BudgetExceeded`] when the backend refuses a constant.
-    fn run(self, scoped: ScopedSchedule<Flow>) -> Result<B::Output, CompileError> {
+    fn run(self, scoped: Self::Input) -> Result<B::Output, CompileError> {
         let mut streams = scoped
             .folds
             .iter()
@@ -388,7 +395,7 @@ impl<B: Selection> Pass for Select<B> {
                 selector.splats.insert(k, s);
             }
         }
-        selector.scope(Scope::Body, None)?;
+        selector.scope(Scope::Body, &[])?;
         Ok(selector.b.finish(selector.scheduled, selector.batches))
     }
 }
@@ -428,7 +435,7 @@ enum Binding<L, I> {
 impl<L, I> Binding<L, I> {
     fn index(self) -> I {
         let Self::Index(index) = self else {
-            unreachable!("a store must use traversal indices")
+            unreachable!("a sweep address must use a traversal index")
         };
         index
     }
@@ -471,15 +478,11 @@ impl<B: Selection> Frame<B> {
 }
 
 impl<B: Selection> Selector<'_, B> {
-    /// Select `scope`'s schedule, and return the lane of `root`, the value it
-    /// computes: `None` when it computes an effect (a store, a sequence, a
-    /// fold over the unit monoid) and not a value. A fold's root may be a
-    /// value an enclosing scope computed, which its schedule does not hold.
-    fn scope(
-        &mut self,
-        scope: Scope,
-        root: Option<ValueId>,
-    ) -> Result<Option<B::Lane>, CompileError> {
+    /// Select `scope`'s schedule and return the lane of every root in `roots`
+    /// (zero for an effect-only scope, one for a single-output loop, or many
+    /// for a fused reduction). A fold's root may be a value an enclosing scope
+    /// computed, which its schedule does not hold.
+    fn scope(&mut self, scope: Scope, roots: &[ValueId]) -> Result<Vec<B::Lane>, CompileError> {
         let scoped = self.scoped;
         let (schedule, flow) = match scope {
             Scope::Body => (&scoped.body.schedule, &scoped.body.analysis),
@@ -487,9 +490,9 @@ impl<B: Selection> Selector<'_, B> {
         };
         self.frames.push(Frame::new());
         self.items(scope, schedule, flow, &flow.items)?;
-        let result = root.map(|root| self.lookup(root));
+        let results = roots.iter().map(|&root| self.lookup(root)).collect();
         self.frames.pop();
-        Ok(result)
+        Ok(results)
     }
 
     fn guard(
@@ -761,7 +764,7 @@ impl<B: Selection> Selector<'_, B> {
                             .scoped
                             .folds
                             .iter()
-                            .position(|f| f.parent == scope && f.reduce == d.value)
+                            .position(|f| f.parent == scope && f.contains(d.value))
                             .expect("product body");
                         let range = Looping::Fold(source)
                             .range(Bound::Lit(lo), Bound::Lit(hi))
@@ -870,10 +873,23 @@ impl<B: Selection> Selector<'_, B> {
                 let j = scoped
                     .folds
                     .iter()
-                    .position(|f| f.parent == scope && f.reduce == def.value)
+                    .position(|f| f.parent == scope && f.contains(def.value))
                     .unwrap_or_else(|| panic!("{:?} opens no fold in its scope", def.value));
+                if scoped.folds[j].reduce != def.value {
+                    // Emitted as part of the fused loop opened by `reduce`,
+                    // which must already have bound every member in this frame.
+                    assert!(
+                        self.frames
+                            .last()
+                            .is_some_and(|frame| frame.lanes.contains_key(&def.value)),
+                        "non-anchor fused reduction {:?} visited before anchor {:?}",
+                        def.value,
+                        scoped.folds[j].reduce,
+                    );
+                    return Ok(());
+                }
                 self.scheduled[scope_ix(scope)] += 1;
-                match self.fold(
+                if let Some(results) = self.fold(
                     scope,
                     j,
                     Looped {
@@ -883,9 +899,11 @@ impl<B: Selection> Selector<'_, B> {
                         body,
                     },
                 )? {
-                    Some(result) => result,
-                    None => return Ok(()),
+                    for (reduce_vid, lane) in scoped.folds[j].reduces().zip(results) {
+                        self.bind(reduce_vid, lane);
+                    }
                 }
+                return Ok(());
             }
             ScheduledOp::Var(binder) => match self.binder(*binder) {
                 Binding::Sample(value) => value,
@@ -990,7 +1008,11 @@ impl<B: Selection> Selector<'_, B> {
                 self.b
                     .lane_with_use(LaneOp::Broadcast { base, index }, use_kind)?
             }
-            ScheduledOp::LoadContiguous(index, base) => {
+            ScheduledOp::LoadContiguous(LoadStart::Sweep(binder), base) => {
+                let (base, index) = (self.pointer(*base), self.binder(*binder).index());
+                self.b.load_sweep(base, index)?
+            }
+            ScheduledOp::LoadContiguous(LoadStart::Sample(index), base) => {
                 let (base, index) = (self.pointer(*base), self.lookup(*index));
                 self.b
                     .lane_with_use(LaneOp::LoadContiguous { base, index }, use_kind)?
@@ -1013,6 +1035,11 @@ impl<B: Selection> Selector<'_, B> {
                 let (a, b) = (self.lookup(*a), self.lookup(*b));
                 self.b
                     .lane_with_use(LaneOp::SaturatingAdd(a, b), use_kind)?
+            }
+            ScheduledOp::Dot(kind, acc, a, b) => {
+                let (acc, a, b) = (self.lookup(*acc), self.lookup(*a), self.lookup(*b));
+                self.b
+                    .lane_with_use(LaneOp::Dot(*kind, acc, a, b), use_kind)?
             }
             ScheduledOp::MatrixRows(pair, m0, m1) => {
                 let (pair, m0, m1) = (*pair, self.lookup(*m0), self.lookup(*m1));
@@ -1059,7 +1086,7 @@ impl<B: Selection> Selector<'_, B> {
         parent: Scope,
         j: usize,
         looped: Looped,
-    ) -> Result<Option<B::Lane>, CompileError> {
+    ) -> Result<Option<Vec<B::Lane>>, CompileError> {
         let Looped {
             looping,
             lo,
@@ -1171,16 +1198,14 @@ impl<B: Selection> Selector<'_, B> {
                             self.current = Some(self.b.take_lane());
                         }
                         self.binders.push((binder, Binding::Index(index)));
-                        let value = self.scope(Scope::Fold(j), store.map(|_| body))?;
+                        let root = store.map(|_| body);
+                        let values = self.scope(Scope::Fold(j), root.as_slice())?;
                         self.binders.pop();
                         if let Some((row, col, lanes)) = store {
                             assert_eq!(row, binder);
+                            assert_eq!(values.len(), 1, "inner row must produce a batch");
                             let cursor = self.b.output(index, self.binder(col).index());
-                            self.b.store(
-                                cursor,
-                                &[value.expect("inner row must produce a batch")],
-                                lanes,
-                            )?;
+                            self.b.store(cursor, &values, lanes)?;
                         }
                         let step = self.b.advance(index, stride);
                         (head, step, None)
@@ -1197,21 +1222,26 @@ impl<B: Selection> Selector<'_, B> {
                 None
             }
             Looping::Fold(fold) => {
-                let (head, sample, acc) = if self.scoped.folds[j].analysis.index_counter {
+                let extra = &self.scoped.folds[j].extra;
+                let mut identities = Vec::with_capacity(1 + extra.len());
+                identities.push(self.constant(fold.monoid().identity())?);
+                for output in extra {
+                    identities.push(self.constant(output.fold.monoid().identity())?);
+                }
+                let (head, sample, accs) = if self.scoped.folds[j].analysis.index_counter {
                     let r = range.expect("only a literal range can carry an index");
                     assert_eq!(r.stride, UNIT_STRIDE, "nonunit index reduction");
                     let start =
                         u32::try_from(lo.lit().expect("literal start")).expect("exact fold");
                     let index = self.b.index(start);
-                    let identity = self.constant(fold.monoid().identity())?;
                     let LoopHeader {
                         head,
                         counter: i,
-                        state: acc,
+                        state: accs,
                     } = self
                         .b
-                        .begin_counted(scope(Count::Exact(r.trips)), index, identity)?;
-                    (head, Binding::FoldIndex(i), acc)
+                        .begin_counted(scope(Count::Exact(r.trips)), index, &identities)?;
+                    (head, Binding::FoldIndex(i), accs)
                 } else {
                     let seed = self.bound(lo)?;
                     // A dynamic -0 must start at the same +0 as a literal.
@@ -1222,7 +1252,6 @@ impl<B: Selection> Selector<'_, B> {
                             self.binary(BinaryOp::Add, seed, zero)?
                         }
                     };
-                    let identity = self.constant(fold.monoid().identity())?;
                     let count = match range {
                         Some(range) => Count::Exact(range.trips),
                         None => {
@@ -1232,23 +1261,28 @@ impl<B: Selection> Selector<'_, B> {
                     let LoopHeader {
                         head,
                         counter: i,
-                        state: acc,
-                    } = self.b.begin_fold(scope(count), start, identity)?;
-                    (head, Binding::Sample(i), acc)
+                        state: accs,
+                    } = self.b.begin_fold(scope(count), start, &identities)?;
+                    (head, Binding::Sample(i), accs)
                 };
+                let mut roots = Vec::with_capacity(1 + extra.len());
+                roots.push(body);
+                roots.extend(extra.iter().map(|output| output.body));
                 self.binders.push((fold.binder(), sample));
-                let value = self
-                    .scope(Scope::Fold(j), Some(body))?
-                    .expect("reduction body");
+                let values = self.scope(Scope::Fold(j), &roots)?;
                 self.binders.pop();
-                let sum = self.combine(fold, acc, value)?;
+                let folds = core::iter::once(fold).chain(extra.iter().map(|output| output.fold));
+                let mut sums = Vec::with_capacity(1 + extra.len());
+                for ((f, acc), value) in folds.zip(accs).zip(values) {
+                    sums.push(self.combine(f, acc, value)?);
+                }
                 match sample {
                     Binding::FoldIndex(i) => {
                         let step = self.b.advance(i, 1);
                         let end = self.b.index(
                             u32::try_from(hi.lit().expect("literal end")).expect("exact fold"),
                         );
-                        self.b.next_counted(head, step..end, sum)?;
+                        self.b.next_counted(head, step..end, &sums)?;
                     }
                     Binding::Sample(lane) => {
                         let stride = self.constant(Lit::Real(
@@ -1257,11 +1291,11 @@ impl<B: Selection> Selector<'_, B> {
                         let step = self.binary(BinaryOp::Add, lane, stride)?;
                         let end = self.bound(hi)?;
                         let done = self.lane(LaneOp::Compare(CompareOp::Ge, step, end))?;
-                        self.b.next_fold(head, done, step, sum)?;
+                        self.b.next_fold(head, done, step, &sums)?;
                     }
                     Binding::Index(_) => unreachable!("sweep in a reduction"),
                 }
-                Some(sum)
+                Some(sums)
             }
         };
 

@@ -12,7 +12,7 @@ use crate::{
     term::action::UserInputAction,
     term::cursor::CursorShape, // Assumes CursorShape is in `crate::term::modes`
 };
-use log::{error, info};
+use log::info;
 use pixelflow_runtime::config::PerformanceConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -22,25 +22,21 @@ use std::sync::LazyLock;
 // --- Global Configuration Access ---
 
 /// Lazily initialized global static storage for the application's configuration.
-pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
-    // This closure is executed once.
-    // It attempts to load the configuration and falls back to defaults if necessary.
-    match load_config_from_file_or_defaults() {
-        Ok(cfg) => {
-            info!("Configuration loaded successfully (or defaults used).");
-            cfg
-        }
-        Err(e) => {
-            // The terminal still starts, on defaults, but says loudly why
-            // the user's settings are not in effect.
-            error!(
-                "Critical error during configuration loading: {:?}. Using emergency default configuration.",
-                e
-            );
-            Config::default()
-        }
-    }
-});
+///
+/// The first use loads it, and `main` makes that first use at startup. A file
+/// that exists but cannot be read or parsed stops the terminal there, with the
+/// reason: running on defaults the user did not choose would report the typo
+/// nowhere they would look.
+pub static CONFIG: LazyLock<Config> =
+    LazyLock::new(|| in_effect(load_config_from_file_or_defaults()));
+
+/// The loaded configuration, or no terminal at all.
+///
+/// Panics with the whole error chain; `main`'s panic hook prints it to stderr
+/// and exits non-zero.
+fn in_effect(loaded: anyhow::Result<Config>) -> Config {
+    loaded.unwrap_or_else(|e| panic!("Configuration error: {e:#}"))
+}
 
 /// The configuration file's name inside the configuration directory.
 const CONFIG_FILE: &str = "core-term/config.json";
@@ -470,5 +466,25 @@ mod tests {
         std::fs::write(&path, r#"{ "appearance": { "cell_height_px": "tall" } }"#).expect("write");
 
         assert!(load_config_from(&path).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "Configuration error: Failed to parse")]
+    fn it_should_stop_instead_of_starting_on_defaults_when_a_file_does_not_parse() {
+        let path = scratch("stops").join("config.json");
+        std::fs::write(&path, r#"{ "appearance": { "cell_height_px": "tall" } }"#).expect("write");
+
+        let _config = in_effect(load_config_from(&path));
+    }
+
+    #[test]
+    fn it_should_start_on_defaults_when_there_is_no_file() {
+        let path = scratch("absent").join("config.json");
+
+        let config = in_effect(load_config_from(&path));
+        assert_eq!(
+            config.appearance.columns,
+            Config::default().appearance.columns
+        );
     }
 }

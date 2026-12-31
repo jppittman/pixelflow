@@ -183,10 +183,8 @@ impl<Ops: PlatformOps> PlatformActor<Ops> {
 
 impl<Ops: PlatformOps> Actor<DisplayData, DisplayControl, DisplayMgmt> for PlatformActor<Ops> {
     fn handle_data(&mut self, msg: DisplayData) -> HandlerResult {
-        match msg {
-            DisplayData::Present { window } => self.apply(WindowInput::Present(window))?,
-            DisplayData::PresentAudio { .. } => self.ops.handle_data(msg, &mut self.out)?,
-        }
+        let DisplayData::Present { window } = msg;
+        self.apply(WindowInput::Present(window))?;
         self.flush()
     }
     fn handle_control(&mut self, msg: DisplayControl) -> HandlerResult {
@@ -235,10 +233,8 @@ mod tests {
                 .step(
                     WindowInput::SurfaceChanged(crate::display::messages::Surface {
                         id: crate::display::messages::WindowId::PRIMARY,
-                        width_px: 20,
-                        height_px: 10,
-                        frame_width: 40,
-                        frame_height: 20,
+                        logical: crate::geometry::LogicalSize::new(20, 10),
+                        physical: crate::geometry::PhysicalSize::new(40, 20),
                         scale: 2.,
                     })
                     .into()
@@ -264,7 +260,7 @@ mod tests {
                     target_timestamp,
                     refresh_interval,
                 }) => {
-                    assert_eq!(target.surface.frame_width, 40);
+                    assert_eq!(target.surface.physical.width, 40);
                     assert_eq!(index % 2, 0);
                     assert_eq!(
                         (timestamp, target_timestamp, refresh_interval),

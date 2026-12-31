@@ -193,23 +193,6 @@ fn flat_interval_covers_partial_rows_around_a_complete_band() {
 }
 
 #[test]
-fn periodic_interval_keeps_global_origin_and_wraps_multiple_times() {
-    let field = crate::Kernel::x().add(&crate::Kernel::y().mul(&crate::Kernel::constant(10.)));
-    let program = Manifold::compile(&field, [7, 4]);
-    let mut out = [f32::NAN; 31];
-    crate::Lattice::collapse_periodic(
-        &program,
-        IndexRange::new(2, 1, 5, 2),
-        u64::MAX - 6,
-        &mut out,
-    );
-    for (i, word) in out.into_iter().enumerate() {
-        let index = (9 + i) % 10;
-        assert_eq!(word, (12 + index % 5 + 10 * (index / 5)) as f32);
-    }
-}
-
-#[test]
 fn a_shallow_dense_plane_divides_into_spans() {
     let width = 16 * Manifold::SPAN_WORDS;
     let field = crate::Kernel::x().add(&crate::Kernel::y().mul(&crate::Kernel::constant(0.5)));

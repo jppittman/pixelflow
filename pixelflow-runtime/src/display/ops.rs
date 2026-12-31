@@ -68,8 +68,8 @@ pub trait PlatformOps: Send + 'static {
     /// Test drivers may inject observations directly through DriverOut.
     fn observe_refresh(&mut self) {}
 
-    /// One frame for `surface`, at its sample lattice (`frame_width × frame_height`), not its
-    /// point extent. Its pitch is whatever this platform's memory needs, `>= frame_width`.
+    /// One frame for `surface`, at its `physical` size, not its `logical` one. Its
+    /// pitch is whatever this platform's memory needs, at least the physical width.
     ///
     /// Called [`FRAMES`](Self::FRAMES) times per surface change, by the
     /// [`WindowKeeper`](super::window_keeper::WindowKeeper). There is no way to refuse: a platform that cannot allocate a frame for a window

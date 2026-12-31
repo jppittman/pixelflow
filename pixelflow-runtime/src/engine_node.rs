@@ -169,6 +169,7 @@ mod tests {
         WindowId,
     };
     use crate::driver_line::DriverMessage;
+    use crate::geometry::{LogicalSize, PhysicalSize};
     use crate::vsync_actor::VsyncCommand;
     use actor_scheduler::mealy::{NoLane, Node, Step};
     use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
@@ -179,10 +180,8 @@ mod tests {
     const TARGET: FrameTarget = FrameTarget {
         surface: Surface {
             id: WindowId::PRIMARY,
-            width_px: 8,
-            height_px: 8,
-            frame_width: 8,
-            frame_height: 8,
+            logical: LogicalSize::new(8, 8),
+            physical: PhysicalSize::new(8, 8),
             scale: 1.0,
         },
         generation: Generation::NONE,
@@ -355,7 +354,7 @@ mod tests {
         for width in [1, 2, 3] {
             rig.feed(DisplayEvent::Resized {
                 surface: Surface {
-                    frame_width: width,
+                    physical: PhysicalSize::new(width, 8),
                     ..TARGET.surface
                 },
             });

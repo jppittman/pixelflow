@@ -32,7 +32,7 @@ pub use frontier::{
     LinkedCall, Order, Quote,
 };
 use pixelflow_ir::{
-    ExprArena, ExprData, ExprId, LatticeShape, Lit, Node, OpKind, Term,
+    Dag, ExprArena, ExprData, ExprId, LatticeShape, Lit, Node, OpKind, SideTable, Term,
     arena::{UniformDecl, UniformIdentity},
     variance,
 };
@@ -76,6 +76,20 @@ fn pointwise(term: Term<'_>) -> bool {
     linked_all(term, |n| {
         !matches!(*n, ExprData::Reduce(_) | ExprData::Op(OpKind::Dwrt))
     })
+}
+
+// A table read has no derivative along its index, so no node a `Dwrt`
+// reaches may become one, including through a second user outside it.
+fn differentiated(dag: &Dag<ExprData>) -> SideTable<bool> {
+    let mut under = dag.side_table(false);
+    for n in dag.iter().rev() {
+        if under[n] || matches!(*n, ExprData::Op(OpKind::Dwrt)) {
+            for c in n.children() {
+                under[c] = true;
+            }
+        }
+    }
+    under
 }
 
 fn linked_all(term: Term<'_>, predicate: impl Fn(Node<'_, ExprData>) -> bool) -> bool {
@@ -441,7 +455,7 @@ fn flat(
     // Use the same frozen graph and slot remapping as ordinary extraction.
     let term = frame.term();
     let job = Job {
-        term,
+        input: super::Prepared::new(term),
         leaves: &std::collections::BTreeMap::new(),
         alternatives: &[],
     };
@@ -509,10 +523,10 @@ pub fn resident_step(length: u32, limit: u32) -> u32 {
         let scale = arena.push_const(step as f32);
         let q = arena.push_binary(OpKind::Div, x, scale);
         let bucket = arena.push_unary(OpKind::Floor, q);
-        if let Some((_, size)) =
+        if let Some(part) =
             applications::partition(arena.at(bucket), variance::Variance::X, [length, 1])
         {
-            return size;
+            return part.step;
         }
     }
     limit

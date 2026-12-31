@@ -9,9 +9,10 @@
 # docs-only CL most needs.
 #
 # The metadata jobs (CL metadata, driver-cfg coverage, bin declarations,
-# platform-cfg encapsulation, provenance-journal scope, doc source paths, emit
-# boundary, append-only LFS paths) still run on every CL because they are
-# seconds each and none of them needs a build.
+# platform-cfg encapsulation, platform seams, signatures, script portability,
+# provenance-journal scope, doc source paths, emit boundary, append-only LFS
+# paths) and the `Charter checks` aggregate still run on every CL because they
+# are seconds each and none of them needs a build.
 #
 # An empty diff, an unreadable range, or any path outside the pattern is NOT
 # docs-only: the conservative answer is to run everything.

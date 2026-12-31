@@ -5,7 +5,7 @@
 
 use crate::io::event_monitor_actor::{PtyWriterHandle, WriterControl};
 use actor_scheduler::Message;
-use actor_scheduler::mealy::{Flush, PortTarget, Wiring, send_port};
+use actor_scheduler::mealy::{Flush, Wiring, send_port};
 use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
 use pixelflow_runtime::api::private::{EngineControl, EngineData};
 use pixelflow_runtime::api::public::{AppManagement, EngineHandle};
@@ -15,6 +15,9 @@ pub(super) type EngineMessage = Message<EngineData, EngineControl, AppManagement
 pub(super) type WriterMessage = Message<Vec<u8>, WriterControl, !>;
 
 /// One thing the terminal asks of a peer.
+///
+/// It is not `Debug`, so that one that is dropped cannot be logged. It may hold a password or the
+/// clipboard.
 pub(super) enum Effect {
     Engine(EngineMessage),
     Writer(WriterMessage),
@@ -23,10 +26,21 @@ pub(super) enum Effect {
 /// The terminal's output word: everything one message made it ask for, oldest first.
 pub(super) type Effects = VecDeque<Effect>;
 
+/// Where the terminal is in its life, which decides what a missing peer means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Life {
+    /// The engine and the PTY writer are both expected to be there.
+    Running,
+    /// A quit was asked for, a close was announced, or the engine was found shut down. The PTY
+    /// writer has been told to stop, so finding either peer gone is the expected end, not a loss.
+    Closing,
+}
+
 /// Delivers [`Effects`] in order. An effect waits for the ones before it, whoever they are for.
 pub(super) struct AppWiring {
     engine: EngineHandle,
     writer: PtyWriterHandle,
+    life: Life,
     /// Sends the emptied word back for the next message to fill.
     emptied: SpscSender<Effects>,
 }
@@ -41,9 +55,68 @@ impl AppWiring {
         let wiring = Self {
             engine,
             writer,
+            life: Life::Running,
             emptied,
         };
         (wiring, refill)
+    }
+
+    #[cfg(test)]
+    pub(super) fn life(&self) -> Life {
+        self.life
+    }
+
+    /// Deliver `message` to the engine, or give it back if there is no room.
+    ///
+    /// An engine that is gone has shut down in order, because one that fails takes the process
+    /// with it. It may do so before its `CloseRequested` is handled here, so this is also how the
+    /// terminal learns that it is closing.
+    fn send_engine(&mut self, message: EngineMessage) -> Option<EngineMessage> {
+        let mut port = Some(message);
+        if send_port(&mut port, &self.engine) == Flush::Disconnected {
+            log::info!("The engine has shut down; dropping a message for it");
+            self.close();
+            return None;
+        }
+        port
+    }
+
+    /// Deliver `message` to the PTY writer, or give it back if there is no room.
+    ///
+    /// Two things stop the writer in order: this terminal, on closing, and `main`, once the
+    /// engine has returned. The second can happen before the terminal has read its
+    /// `CloseRequested`. So with the writer missing, whether the engine is there tells a shutdown
+    /// from a loss, and asking it to quit is the question.
+    ///
+    /// # Panics
+    ///
+    /// If the writer is gone while the engine still runs, because the shell missed something.
+    fn send_writer(&mut self, message: WriterMessage) -> Option<WriterMessage> {
+        let mut port = Some(message);
+        if send_port(&mut port, &self.writer) != Flush::Disconnected {
+            return port;
+        }
+        if self.life == Life::Running {
+            let mut quit = Some(Message::Management(AppManagement::Quit));
+            assert!(
+                send_port(&mut quit, &self.engine) == Flush::Disconnected,
+                "the PTY writer is gone while the engine runs"
+            );
+            self.life = Life::Closing;
+        }
+        log::debug!("The PTY writer has stopped; dropping a message for it");
+        None
+    }
+
+    /// Stop the PTY writer, so that nothing more is written during the teardown. Shutdown is a
+    /// latch, so it needs no room.
+    fn close(&mut self) {
+        if self.life == Life::Closing {
+            return;
+        }
+        self.life = Life::Closing;
+        log::info!("[TERM] Closing; shutting down the PTY writer");
+        send_port(&mut Some(Message::Shutdown), &self.writer);
     }
 }
 
@@ -53,12 +126,12 @@ impl Wiring for AppWiring {
     fn flush(&mut self, out: &mut Effects) -> Flush {
         while let Some(effect) = out.pop_front() {
             let refused = match effect {
-                Effect::Engine(message) => {
-                    deliver(message, &self.engine, "engine").map(Effect::Engine)
+                Effect::Engine(message) => self.send_engine(message).map(Effect::Engine),
+                Effect::Writer(Message::Shutdown) => {
+                    self.close();
+                    None
                 }
-                Effect::Writer(message) => {
-                    deliver(message, &self.writer, "PTY writer").map(Effect::Writer)
-                }
+                Effect::Writer(message) => self.send_writer(message).map(Effect::Writer),
             };
             if let Some(effect) = refused {
                 out.push_front(effect);
@@ -69,20 +142,4 @@ impl Wiring for AppWiring {
         drop(self.emptied.try_send(std::mem::take(out)));
         Flush::Done
     }
-}
-
-/// Deliver `message`, or give it back if `target` is full.
-///
-/// A target that is gone is not an error here. The engine and the writer both stop before the
-/// terminal does, and the terminal may still be answering the shell when they do.
-///
-/// `T` is not required to be `Debug`, so that what is dropped cannot be logged. It may be a
-/// password or the clipboard.
-fn deliver<T>(message: T, target: &impl PortTarget<T>, peer: &'static str) -> Option<T> {
-    let mut port = Some(message);
-    if send_port(&mut port, target) == Flush::Disconnected {
-        log::warn!("The {peer} has stopped; dropping a message for it");
-        return None;
-    }
-    port
 }

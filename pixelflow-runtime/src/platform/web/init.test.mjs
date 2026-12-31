@@ -64,3 +64,31 @@ test("the engine is over when its main actor is, whatever its workers do", async
     assert.equal(workers, 1);
     assert.equal(running, 0);
 });
+
+test("a queued worker wake after cancellation cannot reach the closed actor", async t => {
+    const controller = new AbortController();
+    const previous = {Worker: globalThis.Worker, isolated: globalThis.crossOriginIsolated};
+    let lateWake;
+    globalThis.crossOriginIsolated = true;
+    globalThis.Worker = class {
+        postMessage() {
+            lateWake = this.onmessage.bind(this, {data: {type: "wake"}});
+            controller.abort();
+        }
+        terminate() {}
+    };
+    t.after(() => {
+        if (previous.Worker === undefined) delete globalThis.Worker;
+        else globalThis.Worker = previous.Worker;
+        if (previous.isolated === undefined) delete globalThis.crossOriginIsolated;
+        else globalThis.crossOriginIsolated = previous.isolated;
+    });
+    t.mock.method(WebAssembly, "instantiate", async (_, imports) => ({
+        exports: {dispatch() {
+            imports.wasi["thread-spawn"](0);
+            return 1;
+        }},
+    }));
+    await assert.rejects(runShared({}, controller.signal, {initial: 1}), {name: "AbortError"});
+    assert.doesNotThrow(lateWake);
+});

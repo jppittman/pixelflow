@@ -4,7 +4,7 @@
 //! bake evaluates every reachable node per pixel). A glyph is **one fold
 //! over one coefficient table** — a `sum_over` of each piece's area term,
 //! one fixed body reading its numbers by column at the fold's binder — and
-//! the body is each piece's area in closed form (`fonts/loop_blinn.rs`). So
+//! the body is each piece's area in closed form (`vector/loop_blinn.rs`). So
 //! the two things worth pinning are that the built arena does not grow with
 //! the outline, and that the body the optimizer hands the emitter has a
 //! fixed budget per piece.
@@ -104,7 +104,7 @@ fn regular_polygon(n: usize) -> Outline {
 /// The closed body's square roots: one per root of the arc's rise the
 /// closed form evaluates — where the arc enters and leaves the pixel's
 /// rows, and where it reaches the pixel's left and right edges
-/// (`fonts/loop_blinn.rs`, `RisingArc::pixel_area`).
+/// (`vector/loop_blinn/formula.rs`, `clamped_box_area`).
 const SQRT_PER_PIECE: usize = 4;
 
 /// **A glyph is one body, and the fold says how many times it runs.**

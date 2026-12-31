@@ -145,6 +145,8 @@ mod record;
 pub use record::{Record, RecordField, RecordKernel, RecordTable};
 pub mod materialize;
 pub mod quotient;
+#[cfg(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32"))]
+pub use backend::Evaluated;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use backend::Metal;
 #[cfg(target_arch = "wasm32")]
@@ -507,6 +509,7 @@ pub(crate) mod exports {
         ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments,
     };
     pub use super::union::IndexRange;
+    pub use pixelflow_ir::arena::{Admits, Parameter};
     pub use pixelflow_ir::{Inadmissible, OpenArguments};
 }
 

@@ -22,11 +22,6 @@ pub use linux::PlatformMemory;
 #[cfg(target_os = "macos")]
 pub use macos::PlatformMemory;
 
-#[cfg(target_os = "linux")]
-pub use linux::LinuxAudioSink as NativeAudioSink;
-#[cfg(target_os = "macos")]
-pub use macos::MacAudioSink as NativeAudioSink;
-
 /// The one frame type the runtime carries: platform pixels in platform memory.
 pub type PlatformFrame = pixelflow_graphics::render::Frame<PlatformPixel, PlatformMemory>;
 
@@ -56,3 +51,6 @@ use linux::set_memory_limit;
 use macos::set_memory_limit;
 #[cfg(target_os = "wasi")]
 use web::set_memory_limit;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod entry;

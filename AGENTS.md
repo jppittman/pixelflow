@@ -16,6 +16,10 @@ nowhere else. Two documents carry the depth:
 **pixelflow-runtime** offers a platform agnostic runtime for applications using pixelflow rendering.
 **actor-scheduler** offers a user space cooperative scheduler for actor model based libraries/applications
 
+## Build Systems
+
+Bazel is the primary build system (`MODULE.bazel`, `BUILD.bazel`, `.bazelrc`). Cargo manifests (`Cargo.toml`, `Cargo.lock`, and minimal `build.rs` shims) stay working so crates can be published to crates.io and consumed by Cargo projects, but CI, native/Objective-C compilation, linking, and bundling live in Bazel.
+
 ## Architecture map
 
 For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLAN.md). Use [DENOTATION](docs/DENOTATION.md) for semantics and the [module map](docs/MODULES.md) to reach each module’s `intent.md`. The [path audit](docs/COMPILER_PATHS.md) identifies shared work, legitimate specializations and the decisions connecting them. Check the linked implementation and tests before proposing new machinery. Distinguish local experiments from committed behavior and update the relevant section of the map when an architectural decision changes.
@@ -47,7 +51,7 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 
   So: **when you extend a type's meaning, extend its type.** The escape hatch — "reinterpret is free", "this operand must be a literal", "these coordinates are in the caller's space" — is the moment to pay. Afterwards it is a bug hunt rather than a refactor, and the fix arrives as a runtime guard defending what a type should have made unrepresentable. Prioritize by whether a wrong value would be *silently* representable: a domain confusion produces plausible pixels and deserves a type; an out-of-range index that panics on the next line does not.
 
-  The procedure is `.claude/skills/denotational-design/SKILL.md`: the problem in plain English (Abbott), a meaning and a law for each of its nouns and verbs (Elliott), then code in which the algebra is invisible (Pike). Run it forward before building anything new, and backward when symptoms converge — a desloppify review's roots each carry the brief it starts from, and a `/simplify` run that keeps meeting the same recurring parameters or name family is the same signal.
+  The procedure is `.claude/skills/denotational-design/SKILL.md`: the problem in plain English (Abbott), a meaning and a law for each of its nouns and verbs (Elliott), then code in which the algebra is invisible (Pike). Run it forward before building anything new, and backward when symptoms converge — a `/simplify` run that keeps meeting the same recurring parameters or name family is the same signal.
 
 ### Platform boundary
 
@@ -59,6 +63,8 @@ Do **not** write platform-gnostic code, platform-specific forks, or new `target_
   3. `pixelflow-runtime/src/platform/` & `pixelflow-runtime/src/engine_troupe/launch/` — OS drivers (`linux/`, `macos/`, `web/`).
 - **No single-platform files or crates**: Do not add a web-only (or any single-OS) crate, file, or API without an existing parallel for Linux **and** macOS unless a human explicitly authorizes it. All browser host glue belongs inside `pixelflow-runtime/src/platform/web/`.
 - **Never exclude the JIT or threads**: Do not add `cfg` gates that compile out the JIT, threads, rasterizer, or shared graphics/runtime modules on a target. Every target runs the same lattice, JIT, and scheduler architecture behind the three seams.
+
+The seams are enforced by `scripts/check-platform-seams.sh` (CI job `Platform seams`): a platform `cfg` in a non-test file outside them fails. The cfgs that were already outside when the check was written are listed in `scripts/platform_seam_allowlist.txt`, which only shrinks: adding a line to it fails the same check, so the way to get a new one past CI is to put it in a seam.
 
 ### Floating point at the edges
 
@@ -82,8 +88,11 @@ Behavior every target agrees on, pinned by
 |---|---|
 | `Lt`, `Le` | ordered — false for NaN |
 | `Eq`, `Ne` | **exact** comparison; NaN never equal, always unequal |
+| `AbsLt`, `AbsLe` | `Lt`, `Le` of the two magnitudes: ordered — false for NaN |
+| `AbsDiff` | `\|a - b\|`: `+0.0` for equal operands of either zero sign; NaN for a NaN operand or `inf - inf` |
 | every comparison's *result* | an **all-ones** lane for true, all-zero for false — a mask, never `1.0` |
 | `exp`, `exp2` | saturate past ±126 exponents rather than overflowing to `inf` |
+| `Round` | nearest, ties to **even**, the sign of a zero kept — `round(2.5) == 2`, `round(-0.25) == -0.0` (`vroundps` imm 0x00, `FRINTN`, `f32x4.nearest`, Metal `rint`, WGSL `round`) |
 
 A mask is a bit pattern, not a number, and that is a load-bearing distinction:
 `If`'s final **select** is a bitwise blend on every backend
@@ -111,13 +120,30 @@ Behavior that differs by target, because the instructions do:
 | `Min`, `Max` (NaN operand) | `(a OP b) ? a : b` → the **second** operand | `FMIN`/`FMAX` **propagate** NaN |
 | `Min`, `Max` (opposite-signed zeros) | operand order → the **second** zero | `FMIN` picks `-0.0`, `FMAX` picks `+0.0` |
 | `Gt`, `Ge` (NaN operand) | unordered (imm8 6/5) — **true** | `FCMGT`/`FCMGE` ordered — **false** |
-| `Round` (exact tie) | nearest-**even** (imm 0x00) → `round(2.5) == 2` | `FRINTA` ties-**away** → `3` |
-| `Round` (`-0.5 ≤ x ≤ -0.0`) | `-0.0` (sign preserved) | `-0.0` |
+| `AbsGt`, `AbsGe` (NaN operand) | two `vandps` then the same unordered `vcmpps` — **true** | `FACGT`/`FACGE` ordered — **false** |
 | `Recip`, `Rsqrt` | `vdivps` with numerator one, after `vsqrtps` for `Rsqrt` | `FRECPE` + one `FRECPS` step |
 | `MulAdd` | **one** rounding (`vfmadd231ps`; every selectable tier has FMA3), under any register pressure | one (`FMLA`) |
 | `NegMulAdd` | **one** rounding (`vfnmadd{132,213,231}ps`; every selectable tier has FMA3), under any register pressure | one (`FMLS`) |
 | `TruncToInt` (NaN, or `x >= 2^31`) | `cvttps2dq` → **`i32::MIN`** (integer indefinite) | `FCVTZS` **saturates**; NaN → 0 |
 | `Shl`, `Shr` (count outside `0..32`) | count > 31 zeroes the **whole** destination | immediate carries into `immh` → decodes as **`.2D`**, crossing lanes |
+
+`AbsDiff` and the four magnitude comparisons are fused ops: each states its
+meaning once (`OpKind::meaning`: `Abs(Sub(a, b))`, `Gt(Abs(a), Abs(b))` and its
+three siblings), a rewrite rule offers it, and the tier's price decides.
+aarch64 has the instruction (`FABD`, `FACGT`, `FACGE`, the last two with
+operands swapped for `AbsLt`/`AbsLe`); x86-64, WebAssembly, Metal and WebGPU
+emit the meaning's own steps and price the op as those steps, so under such a
+target's own prices the fused form costs what its steps do and loses to them
+whenever something else reads a step. Only the runtime tier offers these
+rules. The `kernel!` step saturates before the target is known and nothing
+takes a fused op back to its steps, so a kernel fused there would repeat a
+shared subtraction or magnitude on x86, and would hide `Lt(Abs(x - c), c)` from
+the passes that read it before saturation. On any one target the op and its
+meaning are the same function bit for bit, which is what
+`an_absolute_fusion_is_bit_for_bit_its_meaning_on_this_target` pins. There are
+four comparison ops and not two because `Lt`/`Le` are ordered everywhere while
+`Gt`/`Ge` are not: `|a| < |b|` spelled as `AbsGt(b, a)` would answer a NaN
+differently on x86.
 
 The x86 tiers use hardware division here because a shared reciprocal can
 feed a cell boundary or a glyph area. A raw `rcpps` changes even `1 / 4`.
@@ -135,9 +161,10 @@ round once too (`libm::fmaf`); one rounding versus two stays within the
 documented precision tolerance, so a differential check bounds the product's
 rounding as tolerance rather than skipping the point.
 
-Unifying any row costs instructions — x86 has no ties-away rounding mode, and
-NaN or signed-zero blending is a compare plus a select — so none of them are
-unified. Portable code should not depend on a single row's answer;
+Unifying any row costs instructions — NaN or signed-zero blending is a compare
+plus a select — so none of them are unified. (`Round` was a row until aarch64
+moved from `FRINTA`, ties away, to `FRINTN`: that unification was free, one
+instruction for another.) Portable code should not depend on a single row's answer;
 `OpKind::fold_is_platform_specific(args)` marks them, and is value-aware because
 the divergence is: `min(1.0, 2.0)` is perfectly foldable, `min(-0.0, 0.0)` is
 not. Note `==` cannot see the signed-zero case (`-0.0 == 0.0`), so compare bit
@@ -208,27 +235,26 @@ copy is a future divergence.
 
 ## Workspace Structure
 
-Cargo workspace with 17 member crates:
+Workspace with 16 member crates:
 
 | Crate | Purpose |
 |-------|---------|
-| `pixelflow-core` | Lattices, the compiled `Manifold`, `collapse`, and the cell grid. Targets x86-64 and aarch64 only — no portable/scalar fallback — and holds no vector code of its own: the ISA tier is the JIT's, decided at startup. `no_std`. Edition 2024. |
+| `pixelflow-core` | Lattices, the compiled `Manifold`, `collapse`, and the cell grid. No portable/scalar fallback, and no vector code of its own: the ISA tier is the JIT's, decided at startup. `no_std`. Edition 2024. |
 | `pixelflow-frontend` | Standalone PixelFlow (`.pf`) language front end: parser, sema, arena lowering, macro-tier optimization, Rust token emission, and direct `.pf` AOT compilation (`compile_pf_source`). Edition 2024. |
 | `pixelflow-compiler` | Thin `proc-macro = true` crate exposing `kernel!` and `kernel_raw!` by delegating to `pixelflow-frontend`. Edition 2024. |
 | `pfc` | Standalone ahead-of-time compiler CLI wiring `pixelflow-frontend` into `pixelflow-codegen::linker` to emit `.o`, `.dylib`, and `.so` artifacts. Edition 2024. |
 | `pixelflow-ir` | Shared IR. `ExprArena` (sole IR), OpKind enum, the `Kernel` value/AST. |
-| `pixelflow-codegen` | Expression graphs to machine code: per-ISA emitters (x86-64 AVX2 and AVX-512, aarch64 NEON), the startup ISA decision (`isa`), register allocation, executable memory, the JIT compile cache (`jit_cache`, `CompiledKernel`). Runs the optimizer itself, so a compiled kernel is never obtained unoptimized. |
+| `pixelflow-codegen` | Expression graphs to machine code: per-ISA emitters (x86-64 AVX2 and AVX-512, aarch64 NEON, Wasm SIMD128 under `web/`), the Metal and WebGPU shader backends, the startup ISA decision (`isa`), register allocation, executable memory, the JIT compile cache (`jit_cache`, `CompiledKernel`). Runs the optimizer itself, so a compiled kernel is never obtained unoptimized. |
 | `pixelflow-graphics` | Font loading (TTF, SDF), colors (`Rgba8`, `Color`), the packed frame program, analytic 3-D scenes. |
 | `pixelflow-svg` | `include_svg!`: an SVG document as a kernel whose producers were compiled at build time and linked into the binary (`pixelflow_codegen::aot`). |
 | `pixelflow-ml` | Graphics ML experiments (harmonic attention, SH feature maps). Not part of the compiler cost model. |
 | `pixelflow-search` | E-graph optimization. Rewrite rules, saturation, static latency-prior extraction, rule provenance + hindsight labeling, the saturation Guide. |
 | `pixelflow-pipeline` | Measurement harness. JIT bench session, corpus generation (quarantine/split/mint), Guide-program research bins. |
-| `pixelflow-runtime` | Display drivers (macOS Cocoa, X11, Metal; Web WASM driver exists but can't compile yet — pixelflow-ir's JIT emitter has no wasm32 backend), input handling, vsync, render pool. |
+| `pixelflow-runtime` | Display drivers (macOS Cocoa, X11, Metal, and the web driver under `platform/web/`, which targets `wasm32-wasip1-threads` through the codegen Wasm SIMD128 and WebGPU backends; only the bare `wasm32-unknown-unknown` build is baselined as failing, in `scripts/wasm_status_baseline.txt`), input handling, vsync, render pool. |
 | `actor-scheduler` | Priority channels with `troupe!` macro. Control > Management > Data lanes. |
 | `actor-scheduler-macros` | Procedural macros for actor system. |
 | `core-term` | Terminal application: PTY management, ANSI processing, terminal emulator, key translation. |
 | `xtask` | Build tooling: macOS app bundling (`bundle-run`), codegen tasks. |
-| `desloppify` | Review tooling: per-rule code review over a unit, the diagnosis and synthesis passes over its findings, and the model backends behind them. Not part of the rendering pipeline. |
 
 Each crate and each `mod.rs` directory carries an `intent.md`: what the module
 is, owns, never does, and is behind on (`docs/process/2026-10-15-intent-lives-with-the-module.md`).
@@ -305,10 +331,9 @@ The compiler uses e-graphs (equality graphs) to find optimal instruction sequenc
 A non-additive schedule cost belongs at extraction as a learned residual over the table, not
 a replacement for it, once codegen gives the e-graph schedules to choose. It is denoted, not
 built: docs/compiler/2026-09-01-schedule-cost-model-denotation.md, which also records why a
-model that replaced the table was dropped. Its seams are in place: the `Reranker` trait over the
-swap-refinement search (`egraph/extract.rs`, no implementation shipped), the prior-seeded
-`OpEmbeddings`, the typed edge stream, and per-node variance classification
-(`Extraction::chosen_variance`).
+model that replaced the table was dropped. Of the groundwork kept for it, only the prior-seeded
+`OpEmbeddings` (`pixelflow-search/src/nnue/factored.rs`) remains, and the Guide uses it. The rest
+had no caller and is deleted; a schedule cost brings what it needs when it is built.
 
 The e-graph also records **rule provenance** (node origins + union journal,
 `pixelflow-search/src/egraph/provenance.rs`), enabling hindsight labeling of which rule
@@ -367,6 +392,17 @@ And the corollary to that: **when a bug ships green, the retrospective is about
 the gate, not the author.** "Should have looked harder" is not a finding.
 "This class of bug is invisible to every job we run" is one, and it has a fix.
 
+The checks that hold a written principle (platform seams, cfg encapsulation,
+signatures, module intent, emit boundary, the ISA matrix and the rest) report
+through one job, `Charter checks`, which fails when any of them failed, was
+cancelled, or was skipped on a CL that is not docs-only. That is the one name
+branch protection needs for all of them; requiring it is a repository setting,
+not something this file can do. A new job in `rust.yaml` is either added to
+that job's `needs:` or listed in `scripts/check_charter_jobs.py` with the
+reason it does not gate a merge, and the job fails until it is one or the
+other. A baseline or allow-list beside a check only shrinks
+(`scripts/baseline_ratchet.py`): a dead line fails and so does an added one.
+
 A CL that touches only `docs/` and Markdown skips the build-and-test jobs
 (`scripts/ci-change-scope.sh` classifies the diff; the four metadata jobs still
 run). The skip is a job-level `if`, so the required checks report "skipped" and
@@ -391,9 +427,9 @@ the lint.
 
 ### Which tests to run
 
-Use Bazel for covered tests and `cargo test -p <crate>` for other tests
-while iterating. Run `cargo test --workspace` once before pushing. CI runs every feature, OS and ISA tier, and
-postsubmit runs what is too slow for either. Do not run the workspace suite
+Use `bazel test //... --config=unit` by default while iterating. Run
+`bazel test //...` once before pushing. CI runs every feature, OS and ISA tier, and
+postsubmit runs what is too slow for either. Do not run the full suite
 after each edit. A test has 30 seconds; one that needs more is made cheaper or
 goes to the postsubmit tier. The tiers, and what each slow test is worth, are
 in `docs/process/TESTING.md`.
@@ -412,45 +448,21 @@ terminal output when the UI or runtime behavior changed.
 
 ### Build Commands
 
-Use Bazel first for the compiler libraries, runtime, graphics, scheduler,
-threaded WASI applications, JIT sharing test and collapse benchmark. Direct Cargo builds reuse less work
-across worktrees. Share a local cache as described in [BAZEL.md](BAZEL.md).
+Use Bazel for building and testing. Share a local cache as described in
+[BAZEL.md](BAZEL.md).
 
 ```bash
 cache="$HOME/.cache/pixelflow"
 shared=(--disk_cache="$cache/actions" --repo_contents_cache="$cache/repos")
+bazel test "${shared[@]}" //... --config=unit     # Default while iterating
+bazel test "${shared[@]}" //...                   # Once, before pushing
 bazel build "${shared[@]}" //:pixelflow_codegen
 bazel test "${shared[@]}" //:jit_cache_sharing
+bazel build "${shared[@]}" --config=clippy //...  # Clippy lints
+bazel build "${shared[@]}" --config=rustfmt //... # Formatting checks
 bazel build "${shared[@]}" --config=dist //:pfbench
-```
-
-Use Cargo for remaining targets, feature combinations, linting and the
-pre-push workspace suite. Report Bazel failures before trying another tool.
-
-Cargo keeps a separate copy of every affected crate for each combination of
-features, profile settings and `RUSTFLAGS`, and never deletes the old ones.
-
-- Do not set `RUSTFLAGS` or `CARGO_PROFILE_*` for routine builds. The dev
-  profile already keeps debuginfo small.
-- Use the default features or `--all-features`. Name individual features only
-  when the change is about them.
-- If you point `CARGO_TARGET_DIR` at a scratch directory, delete it when the
-  task ends. Keep results outside it. If you will not edit and rebuild there,
-  set `CARGO_INCREMENTAL=0` too: incremental state is most of the directory.
-
-```bash
-cargo build                       # Auto-detects display driver
-cargo build --release             # opt-level=3
-cargo build --profile dist        # LTO, strip, codegen-units=1
-cargo test -p pixelflow-core      # While iterating: the crate you are changing
-cargo test --workspace            # Once, before pushing (about a minute)
-cargo bench -p pixelflow-core     # Benchmarks
-cargo clippy --workspace --all-targets --all-features -- -D warnings  # What CI lints
-bash scripts/setup-git-hooks.sh   # Once per clone: activate .githooks/
-bash scripts/check-pre-commit.sh  # Fast checks on the index; --all for the whole tree
-cargo run --release -p core-term  # Run terminal directly
-cargo bundle-run            # macOS bundled app
-cargo bundle-run --features profiling  # Flamegraph on exit
+bash scripts/setup-git-hooks.sh                   # Once per clone: activate .githooks/
+bash scripts/check-pre-commit.sh                  # Fast checks on the index; --all for the whole tree
 ```
 
 ### Build Profiles
@@ -513,8 +525,9 @@ and the examples. Change a style rule there; this is its table of contents.
   builder.
 - **Trait first.** A second way of doing something is a second `impl`.
 - **Platform `cfg` is encapsulation, not sprinkle.** It gates a whole file or
-  module, or selects one in `mod.rs` (`scripts/check-cfg-encapsulation.sh`). See
-  also "Platform boundary" above.
+  module, or selects one in `mod.rs` (`scripts/check-cfg-encapsulation.sh`). Which
+  files may hold one at all is "Platform boundary" above
+  (`scripts/check-platform-seams.sh`).
 - **`#[expect(lint, reason = "...")]`**, never `#[allow]`.
 
 ## Common Patterns
@@ -538,6 +551,11 @@ let plane = Lattice::frame(64, 64).bake(&unit_circle);
 Use `kernel_raw!` to skip optimization (for benchmarking exact expression forms).
 
 ### Composing Kernels
+
+Formulas go in `kernel!`. Host Rust joins finished kernels with the `Kernel`
+methods and the `pixelflow-graphics` types. Before writing a kernel for a
+scene, a UI surface or an audio cue, read the kernel-author skill:
+`.agents/skills/pixelflow-kernel-author/SKILL.md`.
 
 ```rust
 let warped = k.at(&Kernel::x().mul(&Kernel::constant(2.0)), &y);
@@ -565,7 +583,6 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 
 ### macOS
 - Cocoa MUST run on main thread
-- `cargo bundle-run` creates `CoreTerm.app`
 - PTY I/O: kqueue-based on dedicated thread
 
 ### Linux
@@ -580,7 +597,7 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 - **"this CPU lacks `avx2`" at startup**: the floor. The JIT emits AVX2+FMA or AVX-512 on x86-64 and nothing narrower; the refusal names the feature, and there is no override that lowers it.
 - **Cocoa main thread panic**: Ensure `pixelflow_runtime::run()` called from `fn main()`, not a spawned thread.
 - **Looking for `Field`**: there is none. pixelflow-core holds no vector; the width is the JIT's (`pixelflow_codegen::jit_vector_bytes()`). Compose `Kernel` values and collapse them; there is no per-batch value to hold.
-- **Why did the e-graph pick that?**: Build with `--features saturation-telemetry` (e.g. `cargo run -p core-term --features saturation-telemetry`) and every production saturation run — macro-tier `kernel!` expansions and runtime-tier `Lattice::bake`/glyph bakes alike — appends a JSONL record (budget, stop reason, cost, wall clock) to `$PIXELFLOW_SATURATION_TELEMETRY` if set, else stderr; see `pixelflow-search/src/telemetry.rs`.
+- **Why did the e-graph pick that?**: Build with the `saturation-telemetry` feature and every production saturation run — macro-tier `kernel!` expansions and runtime-tier `Lattice::bake`/glyph bakes alike — appends a JSONL record (budget, stop reason, cost, wall clock) to `$PIXELFLOW_SATURATION_TELEMETRY` if set, else stderr; see `pixelflow-search/src/telemetry.rs`.
 - **A kernel built differently on two machines?** By design it should not be, and a difference is worth investigating — but it is engineering intent, not a promise to callers: output is promised only within tolerance (`docs/process/2026-10-13-tests-check-the-as-if-contract.md`, item 4). Production saturation budgets are denominated in **rule applications** (`SaturationConfig::max_applications`: 20,000/80,000 blitz/rapid; classical 200,000, rising to 2,000,000 with the input's inserted classes past 625), plus the minted-id cap (`max_minted`: e-class ids ever minted, which only rises) and the iteration cap — all three deterministic functions of the input, with the tier read off the class count the input inserts to. Wall clock is **not** a budget dimension; it is `SaturationConfig::safety_ceiling` (30s/120s, classical 300s–3,000s), a fail-loud assertion that **panics the build** rather than silently truncating saturation and emitting a worse kernel. A panic there means the budget is wrong for that input or the host is pathologically slow — investigate it, don't raise it. `PIXELFLOW_SATURATION_CEILING_MS` (ms; `0`/`off` disables) overrides the ceiling *for diagnosis only*: it can change whether the build panics, never which kernel is emitted. See `docs/archive/plans/2026-09-01-production-budget-determinism.md`.
 - **Need rule provenance (origins, union journal, derivation ancestry, the hindsight labeler)?**: build `pixelflow-search` with `--features provenance-journal` (default OFF; `pixelflow-pipeline` and `pixelflow-search`'s own tests enable it already) — without it, `Provenance::origins`/`applications`/`unions` and friends don't exist as types, they don't just return empty; `Saturation::application_count()` (the saturation budget's denominator) stays available either way. The journal is chosen when the graph is built: `Optimizer::egraph()` keeps one exactly when an observer is attached, and a graph built without one has no journal to query (`EGraph::provenance()` is `None`).
 
@@ -588,7 +605,7 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 
 - **Hot paths:** the loop nest is inside the emitted code — one collapse call per stripe, not one per row or per SIMD batch
 - **Glyph caching:** a glyph is computed once into a tile of the glyph atlas (`fonts/atlas.rs`), by the first cell-grid frame that draws it (`render/cell_grid.rs`)
-- **Glyph coverage:** the exact area of the pixel under ink, `min(|Σ_p σ_p·A_p|, 1)` — one fold over a table of monotone quadratic arcs, each piece's area `A_p` written in closed form (`fonts/loop_blinn.rs`, `RisingArc::pixel_area`; `fonts/monotone.rs`). Nothing integrates: the IR, the e-graph and `kernel!` have no integral: a closed form is a formula to write down, not a derivation to rediscover under a saturation budget. The closed form bakes the ±½ pixel in the kernel's frame, so a glyph kernel is correct under translation only — a scaling `at` covers a pixel of the wrong size
+- **Glyph coverage:** the exact area of the pixel under ink, `min(|Σ_p σ_p·A_p|, 1)` — one fold over a table of monotone quadratic arcs, each piece's area `A_p` written in closed form (`clamped_box_area` in `pixelflow-graphics/src/vector/loop_blinn/formula.rs`, which carries the derivation; `vector/monotone.rs`). Nothing integrates: the IR, the e-graph and `kernel!` have no integral: a closed form is a formula to write down, not a derivation to rediscover under a saturation budget. The closed form bakes the ±½ pixel in the kernel's frame, so a glyph kernel is correct under translation only — a scaling `at` covers a pixel of the wrong size
 - **Antialiasing:** is the area — no ramp, no distance. `Kernel::dx()`/`dy()` remain the symbolic derivatives, resolved before emission, for a kernel that does ramp on a distance
 - **One kernel per scene:** four channel kernels compile together, so shared geometry is emitted once
 

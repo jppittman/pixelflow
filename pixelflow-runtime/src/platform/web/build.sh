@@ -10,5 +10,6 @@ PIXELFLOW_BUILD="$build" cargo rustc --release --target wasm32-wasip1-threads -p
 mkdir -p "$out"
 wasm="target.noindex/wasm32-wasip1-threads/release/examples/${app//-/_}_web.wasm"
 cp "$wasm" "$out/play.wasm"
-printf '{"extent":[960,540],"tablePages":0,"imagePages":%s}\n' "$(( ( $(wc -c <"$wasm") + 65535 ) / 65536 ))" >"$out/layout.json"
+bytes=$(wc -c <"$wasm")
+printf '{"extent":[960,540],"tablePages":0,"imagePages":%s,"imageBytes":%d}\n' "$(( (bytes + 65535) / 65536 ))" "$bytes" >"$out/layout.json"
 cp pixelflow-runtime/src/platform/web/*.js "$out/"

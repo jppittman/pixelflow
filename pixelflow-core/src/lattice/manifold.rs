@@ -44,6 +44,7 @@ pub use cache::producer_shapes;
 pub mod archive;
 pub mod image;
 mod record;
+mod schedule;
 mod spans;
 pub use spans::{PageGrid, SpanSource};
 mod strip;
@@ -192,6 +193,12 @@ enum Directory {
         owners: [Owner; 2],
     },
     Shared(Arc<Tables>),
+    /// Only a closed directory can share immutable tables and a plan whose
+    /// snapshots depend exclusively on this binding's scalar arguments.
+    Scheduled {
+        tables: Arc<Tables>,
+        plan: Arc<schedule::Schedule>,
+    },
     /// A joined frame delegates every read to the owning page's directory.
     Pages(Arc<spans::Pages>),
 }
@@ -202,7 +209,7 @@ impl Directory {
             Self::Open => panic!("missing discrete arguments"),
             Self::Pages(_) => panic!("joined frames have page-local arguments"),
             Self::Inline { bases, .. } => bases,
-            Self::Shared(tables) => &tables.bases,
+            Self::Shared(tables) | Self::Scheduled { tables, .. } => &tables.bases,
         };
         words.as_ptr().cast()
     }
@@ -224,6 +231,7 @@ impl Directory {
         match self {
             Self::Open => unreachable!("directory was initialized above"),
             Self::Pages(_) => panic!("bind discrete inputs before joining pages"),
+            Self::Scheduled { .. } => panic!("a closed program has no discrete inputs"),
             Self::Inline { bases, owners } => (bases, owners),
             Self::Shared(tables) => {
                 let t = Arc::make_mut(tables);
@@ -349,6 +357,17 @@ impl PlaneRegion {
         }
     }
 
+    pub(crate) fn ordinal(width: usize, rows: usize) -> Self {
+        Self::at_index(width, rows, 0, 0)
+    }
+
+    fn ordinal_pixels(width: usize, rows: usize) -> Self {
+        Self {
+            origin: [0., PIXEL_CENTER],
+            ..Self::ordinal(width, rows)
+        }
+    }
+
     /// A single sample at the literal coordinate `(x, y)` — not an index and
     /// not a pixel center, the one case where an arbitrary real-valued
     /// coordinate is legitimate: both axes are fixed, so there is no index
@@ -398,10 +417,10 @@ impl Manifold {
     /// or if compilation fails.
     #[must_use]
     pub fn compile(kernel: &Kernel, extent: [u32; crate::lattice::AXES]) -> Self {
-        Self::compile_output(kernel, extent, "scalar")
+        Self::compile_output(kernel, extent, "scalar").scheduled(kernel)
     }
 
-    fn compile_output(kernel: &Kernel, extent: [u32; 2], output: &str) -> Self {
+    pub(crate) fn compile_output(kernel: &Kernel, extent: [u32; 2], output: &str) -> Self {
         assert!(
             extent.iter().all(|&e| e > 0),
             "Manifold::compile: degenerate extent {extent:?}"
@@ -428,14 +447,14 @@ impl Manifold {
         extent: [u32; 2],
         regions: impl IntoIterator<Item = [u32; 2]>,
     ) -> Self {
-        Self::regions_with(kernel, extent, regions, jit_cache::compile)
+        Self::regions_with(kernel, extent, regions, jit_cache::compile).scheduled(kernel)
     }
 
     pub(super) fn regions_with(
         kernel: &Kernel,
         extent: [u32; 2],
         regions: impl IntoIterator<Item = [u32; 2]>,
-        compile: impl Fn(
+        mut compile: impl FnMut(
             &Kernel,
             LatticeShape,
         ) -> Result<jit_cache::Linked, pixelflow_codegen::CompileError>,
@@ -490,7 +509,7 @@ impl Manifold {
         }
         let (linked, tile) =
             jit_cache::compile_pixels(kernel, shape).expect("compile CPU pixel traversal");
-        Self::from_link(kernel, shape, linked, tile)
+        Self::from_link(kernel, shape, linked, tile).scheduled(kernel)
     }
 
     /// Default height of a worker claim when no tile wins.
@@ -596,16 +615,22 @@ impl Manifold {
         let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
         let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel program");
         codes.band_rows = band as usize;
-        let span = Self::SPAN_WORDS as u32;
-        let spans = (height == 1 && width > span).then_some([span, 1]);
-        let remainder = (spans.is_some() && width % span != 0).then_some([width % span, 1]);
-        for region in full.into_iter().chain(tail).chain(spans).chain(remainder) {
+        for region in full.into_iter().chain(tail).chain(Self::spans(extent)) {
             let shape = LatticeShape::new(region);
             let entry = compile(shape);
             codes.check_link(&entry);
             codes.resident.push((shape, entry.kernel));
         }
         program
+    }
+
+    // Dense row tabulation can claim either the entire row or a series
+    // of spans followed by a clipped tail, depending on worker capacity.
+    fn spans([width, height]: [u32; 2]) -> impl Iterator<Item = [u32; 2]> {
+        let span = Self::SPAN_WORDS as u32;
+        let spans = (height == 1 && width > span).then_some([span, 1]);
+        let remainder = (spans.is_some() && width % span != 0).then_some([width % span, 1]);
+        spans.into_iter().chain(remainder)
     }
 
     fn from_link(
@@ -744,6 +769,32 @@ impl Manifold {
         }
     }
 
+    /// Only slots without a capture or a cache producer need frame snapshots.
+    pub(crate) fn open_inputs(&self) -> impl Iterator<Item = &BufferDecl> {
+        let fixed = self
+            .cache
+            .as_deref()
+            .map_or(&self.codes.captured[..], cache::Resident::fixed);
+        self.codes
+            .slots
+            .iter()
+            .zip(fixed)
+            .filter_map(|(decl, base)| base.is_none().then_some(decl))
+    }
+
+    /// Select the snapshots read by this pass from a shared frame.
+    /// A channel or schedule variant can omit inputs read by its siblings.
+    /// Binding still requires exactly one value per open parameter.
+    pub fn project_inputs<'a>(
+        &'a self,
+        inputs: &'a [DiscreteArgument],
+    ) -> impl Iterator<Item = DiscreteArgument> + 'a {
+        inputs
+            .iter()
+            .filter(|arg| self.open_inputs().any(|slot| arg.param.matches(slot)))
+            .cloned()
+    }
+
     /// Apply discrete arguments and keep this program available for other calls.
     #[must_use]
     pub fn with_inputs(&self, values: &[DiscreteArgument]) -> Self {
@@ -757,7 +808,8 @@ impl Manifold {
         let owners = match &self.directory {
             Directory::Inline { owners, .. } => &owners[..],
             Directory::Shared(tables) => &tables.owners,
-            Directory::Open | Directory::Pages(_) => &[],
+            // A scheduled program is closed, so it was given none.
+            Directory::Open | Directory::Pages(_) | Directory::Scheduled { .. } => &[],
         };
         let slots = self.codes.slots.iter().zip(owners);
         slots.filter_map(|(slot, owner)| Some((slot.width as usize, owner.as_ref()?.as_slice())))
@@ -880,9 +932,6 @@ struct ShapeCache {
     schedule: Option<Arc<SearchModel>>,
     entries: Vec<(LatticeShape, Arc<CompiledKernel>)>,
 }
-
-type RegionCompiler =
-    fn(&Kernel, LatticeShape) -> Result<jit_cache::Linked, pixelflow_codegen::CompileError>;
 
 impl Codes {
     fn check_link(&self, linked: &jit_cache::Linked) {
@@ -1016,10 +1065,14 @@ impl Manifold {
         if let Err(open) = block.values() {
             panic!("Manifold::with_uniforms: {open}");
         }
-        Self {
+        let mut bound = Self {
             uniforms: Arc::clone(&block.values),
             ..self.clone()
+        };
+        if let Directory::Scheduled { plan, .. } = &mut bound.directory {
+            *plan = plan.rebound();
         }
+        bound
     }
 
     /// Evaluate this manifold at one literal coordinate — a single-sample
@@ -1135,6 +1188,11 @@ impl Manifold {
     /// elements — which [`Manifold::check`] asserted for the slice it
     /// came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
+        if let Some(bound) = self.projected_on(region) {
+            // SAFETY: the prepared residual fills this same checked region.
+            unsafe { bound.collapse(region, out, stride) };
+            return;
+        }
         if let Directory::Pages(pages) = &self.directory {
             // SAFETY: every intersection is inside the checked output region.
             unsafe {
@@ -1245,162 +1303,46 @@ impl Manifold {
     }
 }
 
-/// Express X * numerator / denominator as two fields, an integer tap
-/// and a fraction. Build the product one bit at a time so a fractional
-/// tap never shares a float with a large integer, even at coprime rates.
-fn sample_phase(numerator: usize, denominator: usize) -> (Kernel, Kernel) {
-    let modulus = Kernel::constant(denominator as f32);
-    let zero = Kernel::constant(0.);
-    let one = Kernel::constant(1.);
-    let add = |whole: Kernel, rem: &Kernel, rhs: &Kernel| {
-        let gap = modulus.sub(rhs);
-        let carry = rem.ge(&gap);
-        (
-            whole.add(&carry.select(&one, &zero)),
-            carry.select(rem.sub(&gap), rem.add(rhs)),
-        )
-    };
-    let x = Kernel::x();
-    let (whole, rem) =
-        (0..numerator.ilog2())
-            .rev()
-            .fold((zero.clone(), x.clone()), |(whole, rem), bit| {
-                let (whole, rem) = add(whole.add(&whole), &rem, &rem);
-                if numerator & (1 << bit) == 0 {
-                    return (whole, rem);
-                }
-                add(whole, &rem, &x)
-            });
-    // The denominator is fixed at specialization. Round its reciprocal once
-    // here instead of asking a target to approximate a varying division.
-    (
-        whole,
-        rem.mul(&Kernel::constant((denominator as f32).recip())),
-    )
+fn row_regions(width: u32) -> impl Iterator<Item = [u32; 2]> {
+    (0..width.ilog2()).map(|shift| [1 << shift, 1])
 }
 
 impl crate::Lattice {
-    /// Extract one continuous field for a family of index regions. The
-    /// sampling clock and captured data are supplied when linking the image.
-    pub fn export_x(field: &Kernel, width: u32, out: &mut Vec<u8>) {
-        let cycle = field.x_cycle();
-        let body = cycle.as_ref().map_or(field, |(_, b)| b);
-        let slots = &body.link_signature().expanded;
+    /// Extract `field` over a row of `width` samples, for a program on another
+    /// host to link with [`compile_row`](Self::compile_row).
+    pub fn export_row(field: &Kernel, width: u32, out: &mut Vec<u8>) {
+        let slots = &field.link_signature().expanded;
         term::word(out, slots.key.len());
         out.extend_from_slice(&slots.key);
-        let (arena, root) = term::extract(body, [width, 1]);
+        let (arena, root) = term::extract(field, [width, 1]);
         term::write(out, &arena, root);
     }
 
-    /// Bind an optional build image and specialize every resident region
-    /// for this clock. A mismatched image is a build error. All regions share
-    /// one extraction, so a sample does not depend on the block it is pulled in.
-    pub fn compile_x(
-        field: &Kernel,
-        rate: core::num::NonZeroU32,
-        width: u32,
-        regions: impl IntoIterator<Item = [u32; 2]>,
-        image: Option<&mut &[u8]>,
-    ) -> (Manifold, Option<usize>) {
-        let extent = [width, 1];
-        if image.is_none() {
-            let (sampled, period) = Self::sample_x(field, rate);
-            return (Manifold::compile_blocks(&sampled, extent, regions), period);
-        }
-        let compile: RegionCompiler = |k, s| jit_cache::FrameImages::new(None).extracted(k, s);
-        let (sampled, period) = Self::sample_with(field, rate, compile, image);
-        (
-            Manifold::regions_with(&sampled, extent, regions, compile),
-            period,
-        )
-    }
-
-    /// Resample a cyclic, row-major table to a different number of samples
-    /// per row. The output uses the ordinary two-dimensional index lattice.
-    /// Keep the integer tap and its fractional weight separate so the latter
-    /// never loses precision to the magnitude of an absolute sample index.
-    pub fn compile_resampled(
-        samples: &crate::DiscreteManifold,
-        density: core::num::NonZeroU32,
-        block: u32,
-        regions: impl IntoIterator<Item = [u32; 2]>,
-        image: Option<&mut &[u8]>,
-    ) -> (Manifold, crate::IndexRange) {
-        let field = samples.kernel();
-        let (width, rows) = (samples.width(), samples.height());
-        let n = density.get() as usize;
-        assert!(
-            [width, rows, n]
-                .into_iter()
-                .all(|v| (1..=EXACT_F32_INDEX).contains(&v)),
-            "inexact resampling extent"
-        );
-        let extracted = image.is_some();
-        let source = match image {
-            Some(bytes) => term::bind(&field, bytes),
-            None => field,
-        };
-        let (x, f) = sample_phase(width, n);
-        let y = Kernel::y();
-        let one = Kernel::constant(1.);
-        let zero = Kernel::constant(0.);
-        let next = x.add(&one);
-        let edge = next.ge(&Kernel::constant(width as f32));
-        let row = y.add(&one);
-        let wrap = row.ge(&Kernel::constant(rows as f32)).select(&zero, &row);
-        let a = source.at(&x, &y);
-        let b = source.at(edge.select(&zero, &next), edge.select(&wrap, &y));
-        let sampled = a.add(&f.mul(&b.sub(&a))).linked();
-        let extent = [block, 1];
-        let program = if extracted {
-            Manifold::regions_with(&sampled, extent, regions, |k, s| {
-                jit_cache::FrameImages::new(None).extracted(k, s)
-            })
-        } else {
-            Manifold::compile_blocks(&sampled, extent, regions)
-        };
-        (program, crate::IndexRange::new(0, 0, n, rows))
-    }
-
-    /// Sample a line at its exact period when available.
+    /// Compile a row of `width` samples for
+    /// [`collapse_row`](Self::collapse_row). The powers of two below `width`
+    /// stay resident and cover any shorter block. All of them share one
+    /// extraction, the exported one if there is an `image`, so a sample does
+    /// not depend on the block it is pulled in.
+    ///
+    /// # Panics
+    /// Panics if `image` was exported from another field.
     #[must_use]
-    pub fn sample_x(field: &Kernel, rate: core::num::NonZeroU32) -> (Kernel, Option<usize>) {
-        Self::sample_with(field, rate, jit_cache::compile, None)
-    }
-
-    fn sample_with(
-        field: &Kernel,
-        rate: core::num::NonZeroU32,
-        compile: RegionCompiler,
-        image: Option<&mut &[u8]>,
-    ) -> (Kernel, Option<usize>) {
-        const TABLE_BYTES: usize = 4 * 1024 * 1024;
-        let cycle = field.x_cycle();
-        let period = cycle.as_ref().and_then(|(p, _)| Self::cycle_len(*p, rate));
-        let body = cycle.as_ref().map_or(field, |(_, b)| b);
-        // Keep the proof from the source even when extraction folds away X.
-        let restored;
-        let body = if let Some(input) = image {
-            let linked = term::bind(body, input);
-            restored = match (&cycle, period) {
-                (Some((p, _)), None) => linked.periodic_x(*p),
-                _ => linked,
-            };
-            &restored
-        } else if period.is_some() {
-            body
-        } else {
-            field
+    pub fn compile_row(field: &Kernel, width: u32, image: Option<&[u8]>) -> Manifold {
+        let extent = [width, 1];
+        let regions = row_regions(width);
+        let Some(mut bytes) = image else {
+            return Manifold::compile_blocks(field, extent, regions);
         };
-        let x = Kernel::x().mul(&Kernel::constant(1. / rate.get() as f32));
-        let sampled = body.at(x, Kernel::constant(0.));
-        if let Some(n) = period.filter(|&n| n <= TABLE_BYTES / size_of::<f32>()) {
-            let lattice = Self::index(n);
-            let program = Manifold::regions_with(&sampled, lattice.extent, [], compile);
-            return (lattice.collapse(&program).kernel(), period);
-        }
-        (sampled, period)
+        let linked = term::bind(field, &mut bytes);
+        assert!(bytes.is_empty(), "trailing bytes in a row image");
+        linked_row(&linked, width)
     }
+}
+
+fn linked_row(linked: &Kernel, width: u32) -> Manifold {
+    Manifold::regions_with(linked, [width, 1], row_regions(width), |k, s| {
+        jit_cache::FrameImages::new(None).extracted(k, s)
+    })
 }
 
 #[cfg(test)]
@@ -1583,30 +1525,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn only_exact_periods_can_use_a_discrete_manifold() {
-        let ramp = Kernel::x().periodic_x(0.375);
-        assert_eq!(ramp.x_period(), Some(0.375));
-        let (_, body) = ramp.x_cycle().expect("known period");
-        assert_eq!(body.x_period(), None);
-        assert_eq!(crate::Lattice::index(2).bake(&body).buffer(), &[0., 1.]);
-        assert_eq!(ramp.add(&Kernel::x()).x_period(), None);
-        let (table, period) = crate::Lattice::sample_x(&ramp, 8.try_into().unwrap());
-        assert_eq!(period, Some(3));
-        assert_eq!(
-            table.buffer_data().next().unwrap().1.as_ref(),
-            &[0., 0.125, 0.25]
-        );
-        assert_eq!(
-            crate::Lattice::sample_x(&ramp, 9.try_into().unwrap()).1,
-            None
-        );
-        let (live, period) =
-            crate::Lattice::sample_x(&Kernel::x().periodic_x(120.), 48_000.try_into().unwrap());
-        assert_eq!(period, Some(5_760_000));
-        assert!(live.buffer_data().next().is_none());
     }
 
     fn expected(col: usize, row: usize) -> f32 {

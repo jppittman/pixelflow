@@ -685,4 +685,58 @@ mod tests {
         assert_eq!(check_2d(false), Some(69));
         assert_eq!(check_2d(true), Some(69));
     }
+
+    #[test]
+    fn abs_diff_is_total_arithmetic_and_a_magnitude_comparison_is_not() {
+        // `Sin(AbsDiff(floor(x), 3.0))` against the unfused
+        // `Sin(Abs(floor(x) - 3.0))`: one meaning, so one baked table offer.
+        let offer = |fused: bool| {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let xf = a.push_unary(OpKind::Floor, x);
+            let three = a.push_const(3.0);
+            let expr = if fused {
+                a.push_binary(OpKind::AbsDiff, xf, three)
+            } else {
+                let difference = a.push_binary(OpKind::Sub, xf, three);
+                a.push_unary(OpKind::Abs, difference)
+            };
+            assert!(total_arithmetic(a.at(expr)));
+            let shade = a.push_unary(OpKind::Sin, expr);
+            let root = a.push_binary(OpKind::Add, shade, y);
+            let (_ordinary, baked, _) = Domain {
+                extent: [16, 16],
+                varies: &|_| true,
+                filtered: &|_| false,
+            }
+            .options(&a, root, Coordinates::Bake);
+            baked.get(&shade).map(|b| b.samples())
+        };
+        assert_eq!(offer(false), Some(16));
+        assert_eq!(offer(true), offer(false));
+
+        // A comparison answers a mask, which is not arithmetic, and comparing
+        // magnitudes does not make it so: the fused op is refused as the
+        // comparison it means is.
+        for (fused, plain) in [
+            (OpKind::AbsLt, OpKind::Lt),
+            (OpKind::AbsLe, OpKind::Le),
+            (OpKind::AbsGt, OpKind::Gt),
+            (OpKind::AbsGe, OpKind::Ge),
+        ] {
+            let mut a = ExprArena::new();
+            let x = a.push_var(0);
+            let y = a.push_var(1);
+            let one = a.push_binary(fused, x, y);
+            let [ax, ay] = [x, y].map(|v| a.push_unary(OpKind::Abs, v));
+            let spelled = a.push_binary(plain, ax, ay);
+            assert!(!total_arithmetic(a.at(spelled)));
+            assert_eq!(
+                total_arithmetic(a.at(one)),
+                total_arithmetic(a.at(spelled)),
+                "{fused:?}"
+            );
+        }
+    }
 }

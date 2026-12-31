@@ -5,7 +5,7 @@ use crate::{
     wgsl_compute::{ComputeKind, ComputeSpec, RUN_ROWS, VerticalRuns, decode_device_caps},
 };
 use pixelflow_ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
-use std::ffi::CStr;
+use std::{ffi::CStr, sync::Arc};
 
 /// Fixed-shape platform cost vector for WebGPU (WGSL).
 #[must_use]
@@ -26,11 +26,14 @@ const KIND_COMPUTE_REAL: u32 = 1;
 const KIND_COMPUTE_WORD: u32 = 2;
 const KIND_ARGS_STORAGE: u32 = 1 << 8;
 const DIAGNOSTIC_BYTES: usize = 4096;
+// A surface archive indexes either the immutable scene dictionary or the
+// caller's frame arguments. The host layout puts the immutable prefix first.
+const FRAME_SLOT: u32 = 1 << 31;
 
 #[link(wasm_import_module = "webgpu")]
 unsafe extern "C" {
-    fn pf_wg_caps(out: *mut u32, words: usize) -> u32;
-    fn pf_wg_link(
+    fn pf_wg_caps(out: *mut u32, words: usize, message: *mut u8, capacity: usize) -> u32;
+    fn pf_wg_link_v2(
         kind: u32,
         source: *const u8,
         source_len: usize,
@@ -39,8 +42,9 @@ unsafe extern "C" {
         planes: usize,
         message: *mut u8,
         capacity: usize,
+        frame_words: u32,
     ) -> u32;
-    fn pf_wg_render(
+    fn pf_wg_render_v2(
         handle: u32,
         width: u32,
         height: u32,
@@ -50,6 +54,8 @@ unsafe extern "C" {
         readback_len: usize,
         message: *mut u8,
         capacity: usize,
+        updates: *const [u32; 3],
+        update_count: usize,
     ) -> bool;
     fn pf_wg_submit(
         commands: *const u32,
@@ -75,16 +81,31 @@ fn diagnostic(message: &[u8]) -> Error {
         .into()
 }
 
-pub(crate) fn device_caps() -> Result<WgslCaps, Error> {
+fn device_words() -> Result<Option<[u32; 2]>, Error> {
     let mut words = [0u32; 2];
-    // SAFETY: `words` is a live writable two-word buffer for the synchronous bridge call.
-    let ok = unsafe { pf_wg_caps(words.as_mut_ptr(), words.len()) };
-    if ok == 0 {
-        // Device setup failed (e.g. adapter unavailable); fall through so `pf_wg_link`
-        // reports the full host diagnostic rather than losing the error message.
-        return Ok(WgslCaps::default());
+    let mut message = [0u8; DIAGNOSTIC_BYTES];
+    // SAFETY: both output buffers are writable for the supplied lengths throughout the call.
+    let status = unsafe {
+        pf_wg_caps(
+            words.as_mut_ptr(),
+            words.len(),
+            message.as_mut_ptr(),
+            message.len(),
+        )
+    };
+    match status {
+        0 => Ok(None),
+        1 => Ok(Some(words)),
+        _ => Err(diagnostic(&message)),
     }
-    decode_device_caps(words[0], words[1])
+}
+
+pub(crate) fn device_caps() -> Result<WgslCaps, Error> {
+    let Some([features, buffers]) = device_words()? else {
+        // An explicitly requested GPU program reports a missing adapter at link time.
+        return Ok(WgslCaps::default());
+    };
+    decode_device_caps(features, buffers)
 }
 
 /// WebGPU canvas presentation target owned by the browser platform driver.
@@ -161,30 +182,28 @@ enum Target {
 struct WebGpuCompiler<'a> {
     target: Target,
     tables: &'a [(u32, u32)],
-    table_words: &'a [f32],
     planes: &'a [usize],
     options: WgslOptions,
     runs: VerticalRuns,
 }
 
 impl Backend for WebGpuCompiler<'_> {
-    type Program = u32;
+    type Program = (u32, String);
     type Error = Error;
 
     fn row_lanes(&self) -> core::num::NonZeroU32 {
         core::num::NonZeroU32::MIN
     }
     fn search_model(&self) -> &'static pixelflow_search::egraph::decision::SearchModel {
-        static MODEL: std::sync::LazyLock<pixelflow_search::egraph::decision::SearchModel> =
-            std::sync::LazyLock::new(|| {
-                pixelflow_search::egraph::decision::SearchModel::from_cost_model(
-                    cost_model().clone(),
-                )
-            });
-        &MODEL
+        crate::wgsl::search_model()
     }
 
-    fn emit(&self, arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<u32, Error> {
+    fn emit(
+        &self,
+        arena: &ExprArena,
+        root: ExprId,
+        shape: LatticeShape,
+    ) -> Result<Self::Program, Error> {
         let args_flag = if ArgsStorage::for_count(arena.uniforms().len()).is_storage() {
             KIND_ARGS_STORAGE
         } else {
@@ -216,19 +235,147 @@ impl Backend for WebGpuCompiler<'_> {
                 )
             }
         };
+        Ok((kind, source))
+    }
+}
+
+/// Frame tables share a single storage binding with the constant tables.
+/// The shader orders the reads, while each slot names the caller's input.
+#[derive(Default)]
+struct FrameTables {
+    slots: Vec<(u32, u32)>,
+    words: u32,
+}
+
+impl FrameTables {
+    fn push(&mut self, index: u32, words: u32) -> Result<(), Error> {
+        if index >= FRAME_SLOT || words == 0 {
+            return Err("invalid WebGPU frame table".into());
+        }
+        self.words = self
+            .words
+            .checked_add(words)
+            .filter(|&n| n <= u32::MAX / 4)
+            .ok_or("WebGPU frame table overflow")?;
+        self.slots.push((index, words));
+        Ok(())
+    }
+
+    fn updates(&self, inputs: &[Option<&[f32]>]) -> Result<Vec<[u32; 3]>, Error> {
+        let mut offset = 0;
+        let mut updates = Vec::new();
+        for &(slot, words) in &self.slots {
+            let input = inputs
+                .get(slot as usize)
+                .ok_or("missing WebGPU frame table")?;
+            if let Some(data) = input {
+                if data.len() != words as usize {
+                    return Err("invalid WebGPU frame table length".into());
+                }
+                updates.push([offset, data.as_ptr() as u32, words]);
+            }
+            offset += words;
+        }
+        Ok(updates)
+    }
+}
+
+/// Device-independent result of a WebGPU compilation.
+pub struct Shader {
+    kind: u32,
+    source: String,
+    tables: Vec<Arc<[f32]>>,
+    frame: FrameTables,
+    planes: usize,
+    workgroups: [u32; 2],
+}
+
+impl Shader {
+    /// Prepare a portable surface without requesting a device.
+    pub fn surface(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
+        Self::surface_with_inputs(kernel, extent, |_| None)
+    }
+
+    /// Resolve open buffer identities to stable positions in the frame's
+    /// argument list. Unused positions require no storage or upload.
+    pub fn surface_with_inputs(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        mut position: impl FnMut(&BufferDecl) -> Option<usize>,
+    ) -> Result<Self, Error> {
+        let mut slots = Vec::new();
+        let mut shader = Compilation {
+            shape: LatticeShape::new(extent),
+            target: Target::Surface,
+            caps: WgslCaps::default(),
+        }
+        .prepare(kernel, Some(&mut slots))?;
+        for decl in slots {
+            let index =
+                position(&decl).ok_or_else(|| format!("missing WebGPU input {:?}", decl.id))?;
+            shader
+                .frame
+                .push(u32::try_from(index)?, decl.width * decl.height)?;
+        }
+        Ok(shader)
+    }
+
+    /// Write the device program and record its slots in the scene dictionary.
+    /// The device buffer is assembled in shader order only at installation.
+    pub fn write(
+        &self,
+        mut output: impl std::io::Write,
+        mut intern: impl FnMut(&[f32]) -> usize,
+    ) -> std::io::Result<()> {
+        output.write_all(&self.kind.to_le_bytes())?;
+        output.write_all(
+            &u32::try_from(self.source.len())
+                .map_err(std::io::Error::other)?
+                .to_le_bytes(),
+        )?;
+        output.write_all(self.source.as_bytes())?;
+        for table in &self.tables {
+            let index = u32::try_from(intern(table)).map_err(std::io::Error::other)?;
+            if index >= FRAME_SLOT {
+                return Err(std::io::Error::other("surface dictionary too large"));
+            }
+            output.write_all(&index.to_le_bytes())?;
+            output.write_all(
+                &u32::try_from(table.len())
+                    .map_err(std::io::Error::other)?
+                    .to_le_bytes(),
+            )?;
+        }
+        for &(index, words) in &self.frame.slots {
+            output.write_all(&(FRAME_SLOT | index).to_le_bytes())?;
+            output.write_all(&words.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn install(&self) -> Result<u32, Error> {
+        let Self {
+            kind,
+            source,
+            tables,
+            planes,
+            ..
+        } = self;
+        let table_words = tables.concat();
         let mut message = [0u8; DIAGNOSTIC_BYTES];
         // SAFETY: source and table_words slices remain valid for the duration of the host compile call,
         // and message is writable for DIAGNOSTIC_BYTES.
         let handle = unsafe {
-            pf_wg_link(
-                kind,
+            pf_wg_link_v2(
+                *kind,
                 source.as_ptr(),
                 source.len(),
-                self.table_words.as_ptr(),
-                self.table_words.len(),
-                self.planes.len(),
+                table_words.as_ptr(),
+                table_words.len(),
+                *planes,
                 message.as_mut_ptr(),
                 message.len(),
+                self.frame.words,
             )
         };
         if handle == 0 {
@@ -246,6 +393,7 @@ pub struct Program<T = f32> {
     workgroups: [u32; 2],
     identities: Vec<pixelflow_ir::arena::UniformIdentity>,
     args: pixelflow_ir::Bindings,
+    frame: FrameTables,
     out: Vec<T>,
 }
 
@@ -256,7 +404,7 @@ unsafe impl<T: Send> Send for Program<T> {}
 impl<T> Drop for Program<T> {
     fn drop(&mut self) {
         if self.handle != 0 {
-            // SAFETY: handle was returned by pf_wg_link and has not yet been released.
+            // SAFETY: handle was returned by pf_wg_link_v2 and has not yet been released.
             unsafe { pf_wg_release(self.handle) };
         }
     }
@@ -322,6 +470,71 @@ impl Program<u32> {
 }
 
 impl Program<Surface> {
+    /// Install a portable surface once. Its viewport is a draw-time property.
+    /// A valid surface without a browser device returns `Ok(None)`.
+    ///
+    /// # Errors
+    /// Reports corrupt surface data, device setup and pipeline installation failures.
+    pub fn resident(
+        data: &[u8],
+        params: &[pixelflow_ir::Uniform],
+        captures: &[Arc<[f32]>],
+    ) -> Result<Option<Self>, Error> {
+        let (header, body) = data.split_at_checked(8).ok_or("missing surface header")?;
+        let kind = u32::from_le_bytes(header[..4].try_into()?);
+        let len = u32::from_le_bytes(header[4..].try_into()?) as usize;
+        let (source, tables) = body
+            .split_at_checked(len)
+            .ok_or("truncated surface source")?;
+        let (slots, tail) = tables.as_chunks::<8>();
+        if kind & !KIND_ARGS_STORAGE != KIND_SURFACE || !tail.is_empty() {
+            return Err("invalid surface image".into());
+        }
+        let mut tables = Vec::with_capacity(slots.len());
+        let mut frame = FrameTables::default();
+        for slot in slots {
+            let index = u32::from_le_bytes(slot[..4].try_into()?);
+            let len = u32::from_le_bytes(slot[4..].try_into()?);
+            if index & FRAME_SLOT != 0 {
+                frame.push(index & !FRAME_SLOT, len)?;
+                continue;
+            }
+            let table = captures
+                .get(index as usize)
+                .filter(|t| t.len() == len as usize && frame.slots.is_empty())
+                .ok_or("invalid surface capture")?;
+            tables.push(Arc::clone(table));
+        }
+        let source = std::str::from_utf8(source)?;
+        if device_words()?.is_none() {
+            return Ok(None);
+        }
+        let shader = Shader {
+            kind,
+            source: source.to_owned(),
+            tables,
+            frame,
+            planes: 0,
+            workgroups: [0, 0],
+        };
+        let decls: Vec<_> = params.iter().map(|p| p.decl()).collect();
+        Ok(Some(Self {
+            output: std::marker::PhantomData,
+            handle: shader.install()?,
+            frame: shader.frame,
+            extent: [0, 0],
+            workgroups: [0, 0],
+            identities: decls.iter().map(|d| d.id).collect(),
+            args: pixelflow_ir::Bindings::new(&decls),
+            out: Vec::new(),
+        }))
+    }
+
+    /// Set the drawable extent of a fullscreen fragment program.
+    pub fn resize(&mut self, extent: [u32; 2]) {
+        self.extent = extent;
+    }
+
     /// Compile an RGBA fragment shader for direct canvas presentation.
     pub fn rgba(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
         Self::build(kernel, LatticeShape::new(extent), Target::Surface)
@@ -329,6 +542,17 @@ impl Program<Surface> {
 
     /// Draw the compiled scene onto the browser WebGPU canvas surface.
     pub fn render(&mut self, target: &mut Surface) -> Result<(), Error> {
+        self.render_with_inputs(target, &[])
+    }
+
+    /// Draw after updating the supplied frame arguments. Omitted snapshots
+    /// (`None`) keep their previous contents in the resident device table.
+    pub fn render_with_inputs(
+        &mut self,
+        target: &mut Surface,
+        inputs: &[Option<&[f32]>],
+    ) -> Result<(), Error> {
+        let updates = self.frame.updates(inputs)?;
         let [w, h] = self.extent;
         let (ptr, len) = match target.readback.as_mut() {
             Some(buf) => (buf.as_mut_ptr(), buf.len()),
@@ -336,9 +560,10 @@ impl Program<Surface> {
         };
         let mut message = [0u8; DIAGNOSTIC_BYTES];
         let args = self.args.values()?;
-        // SAFETY: args and optional readback buffer remain borrowed for the synchronous bridge call.
+        // SAFETY: the update descriptors and their sample slices, args and
+        // optional readback buffer are borrowed for the synchronous call.
         let ok = unsafe {
-            pf_wg_render(
+            pf_wg_render_v2(
                 self.handle,
                 w,
                 h,
@@ -348,6 +573,8 @@ impl Program<Surface> {
                 len,
                 message.as_mut_ptr(),
                 message.len(),
+                updates.as_ptr(),
+                updates.len(),
             )
         };
         if !ok {
@@ -524,8 +751,58 @@ impl<T> Program<T> {
         kernel: &Kernel,
         shape: LatticeShape,
         target: Target,
-        mut open: Option<&mut Vec<BufferDecl>>,
+        open: Option<&mut Vec<BufferDecl>>,
     ) -> Result<Self, Error> {
+        let shader = Compilation {
+            shape,
+            target,
+            caps: device_caps()?,
+        }
+        .prepare(kernel, open)?;
+        let handle = shader.install()?;
+        let plan = &kernel.link_signature().expanded;
+        Ok(Self {
+            output: std::marker::PhantomData,
+            handle,
+            extent: shape.extent(),
+            workgroups: shader.workgroups,
+            frame: shader.frame,
+            identities: plan.uniforms.iter().map(|u| u.id).collect(),
+            args: pixelflow_ir::Bindings::new(&plan.uniforms),
+            out: Vec::new(),
+        })
+    }
+
+    /// Rebind a linked argument by identity without recompiling.
+    pub fn set(&mut self, uniform: pixelflow_ir::Uniform, value: f32) -> Result<(), Error> {
+        let index = self
+            .identities
+            .iter()
+            .position(|id| *id == uniform.identity())
+            .ok_or("unknown WebGPU uniform")?;
+        self.args.set(index, value)?;
+        Ok(())
+    }
+}
+
+/// Device and lattice for which extraction is priced.
+struct Compilation {
+    shape: LatticeShape,
+    target: Target,
+    caps: WgslCaps,
+}
+
+impl Compilation {
+    fn prepare(
+        self,
+        kernel: &Kernel,
+        mut open: Option<&mut Vec<BufferDecl>>,
+    ) -> Result<Shader, Error> {
+        let Self {
+            shape,
+            target,
+            caps,
+        } = self;
         let extent = shape.extent();
         let [w, h] = extent;
         if w == 0 || h == 0 || w.checked_mul(h).is_none() {
@@ -533,7 +810,8 @@ impl<T> Program<T> {
         }
         let plan = &kernel.link_signature().expanded;
         let mut tables = Vec::with_capacity(plan.buffers.len());
-        let mut table_words = Vec::new();
+        let mut captures = Vec::new();
+        let mut offset = 0_u32;
         let mut planes = Vec::new();
         for decl in &plan.buffers {
             let len = decl
@@ -553,14 +831,25 @@ impl<T> Program<T> {
             if data.len() != len as usize {
                 return Err(format!("invalid WebGPU table size for {:?}", decl.id).into());
             }
-            let start = u32::try_from(table_words.len()).map_err(|_| "WebGPU table overflow")?;
-            tables.push((start, len));
-            table_words.extend_from_slice(data);
+            tables.push((offset, len));
+            offset = offset.checked_add(len).ok_or("WebGPU table overflow")?;
+            captures.push(Arc::clone(data));
         }
-        let caps = device_caps()?;
         let options = WgslOptions { caps };
         let (runs, workgroups) = match target {
-            Target::Surface => (VerticalRuns::Single, [0, 0]),
+            Target::Surface => {
+                // Keep the fragment layout independent of how many inputs the
+                // scene reads. Each open plane follows the captured prefix.
+                for slot in planes.drain(..) {
+                    let (start, len) = &mut tables[slot];
+                    *start = offset;
+                    offset = offset
+                        .checked_add(*len)
+                        .filter(|&n| n <= u32::MAX / 4)
+                        .ok_or("WebGPU surface table overflow")?;
+                }
+                (VerticalRuns::Single, [0, 0])
+            }
             Target::Compute(_) => {
                 let runs = if extent[1].is_multiple_of(RUN_ROWS) {
                     VerticalRuns::Multi
@@ -574,31 +863,18 @@ impl<T> Program<T> {
         let compiler = WebGpuCompiler {
             target,
             tables: &tables,
-            table_words: &table_words,
             planes: &planes,
             options,
             runs,
         };
-        let handle = compiler.compile(kernel, shape)?;
-        Ok(Self {
-            output: std::marker::PhantomData,
-            handle,
-            extent,
+        let (kind, source) = compiler.compile(kernel, shape)?;
+        Ok(Shader {
+            kind,
+            source,
+            tables: captures,
+            frame: FrameTables::default(),
+            planes: planes.len(),
             workgroups,
-            identities: plan.uniforms.iter().map(|u| u.id).collect(),
-            args: pixelflow_ir::Bindings::new(&plan.uniforms),
-            out: Vec::new(),
         })
-    }
-
-    /// Rebind a linked argument by identity without recompiling.
-    pub fn set(&mut self, uniform: pixelflow_ir::Uniform, value: f32) -> Result<(), Error> {
-        let index = self
-            .identities
-            .iter()
-            .position(|id| *id == uniform.identity())
-            .ok_or("unknown WebGPU uniform")?;
-        self.args.set(index, value)?;
-        Ok(())
     }
 }

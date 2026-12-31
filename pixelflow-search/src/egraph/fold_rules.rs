@@ -615,30 +615,7 @@ fn peel_token<'a>(egraph: &'a EGraph, mut node: &'a ENode, path: &[u16]) -> Opti
         site = site.of_child(node, position);
         node = site.member(egraph, egraph.find(child))?;
     }
-    // Use the same tokens as local IR queries. Graph-only nodes have
-    // distinct tags; neither class ids nor node insertion order are inputs.
-    Some(match node {
-        ENode::Op { op, .. } => 0x100 + u64::from(op.marshal().to_bytes()[0]),
-        ENode::Shift { direction, .. } => 0x100 + u64::from(direction.op().marshal().to_bytes()[0]),
-        ENode::Derivative { .. } => 0x100 + u64::from(OpKind::Dwrt.marshal().to_bytes()[0]),
-        ENode::Reduce { header, .. } => {
-            0x200 + u64::from(header.fold().combine_op().marshal().to_bytes()[0])
-        }
-        ENode::Var(i) => 0x300 + u64::from(*i),
-        ENode::Const(Lit::Real(_)) => 1,
-        ENode::Const(Lit::Int(_)) => 2,
-        ENode::Const(Lit::Mask(_)) => 3,
-        ENode::Uniform(_) => 4,
-        ENode::Buffer(_) => 5,
-        ENode::Ref { .. } => 6,
-        ENode::Param(_) => 8,
-        ENode::Partition { .. } => 9,
-        ENode::Extent(_) => 10,
-        ENode::Collect { .. } => 11,
-        ENode::At { .. } => 12,
-        ENode::Pair(_) => 13,
-        ENode::Lift { op, .. } => 0x400 + u64::from(op.marshal().to_bytes()[0]),
-    })
+    Some(crate::egraph::decision::focus::node_token(node))
 }
 
 impl Rewrite for PeelFold {
@@ -1349,7 +1326,7 @@ mod tests {
                     eg.add(ENode::Var(0))
                 });
                 let price = CostModel::latency_prior().node_op_cost(&folded.node);
-                assert!(price < usize::MAX / 4, "{monoid:?} has no price");
+                assert!(price < u64::MAX / 4, "{monoid:?} has no price");
                 let Some(RewriteAction::Plan(plan)) =
                     rule.apply(&folded.eg, folded.class, &folded.node)
                 else {
@@ -2893,6 +2870,7 @@ mod tests {
         assert_eq!(rules.last().expect("fold rules").name(), "unique-fiber");
 
         let mut before = crate::egraph::all_rules();
+        before.extend(RuleSet::compiled_runtime_fusions());
         before.extend([
             Box::new(HalveFold) as Box<dyn Rewrite>,
             Box::new(PeelFold),
@@ -2927,7 +2905,7 @@ mod production_shape_tests {
 
     /// What a loop costs [`LoopsCostMore`] beyond the latency prior: more than
     /// any unrolling these tests build.
-    const LOOP_PENALTY: usize = 1 << 24;
+    const LOOP_PENALTY: u64 = 1 << 24;
 
     /// The latency prior with every `Reduce` priced out, so extraction takes
     /// an unrolled form whenever the class holds one.
@@ -2945,7 +2923,7 @@ mod production_shape_tests {
     struct LoopsCostMore(CostModel);
 
     impl CostFunction for LoopsCostMore {
-        fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> usize {
+        fn node_cost(&self, node: crate::egraph::CostNode<'_>) -> u64 {
             let own = self.0.node_cost(node);
             if node.fold().is_some() {
                 own.saturating_add(LOOP_PENALTY)

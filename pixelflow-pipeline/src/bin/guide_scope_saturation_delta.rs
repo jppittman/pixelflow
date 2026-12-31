@@ -69,7 +69,7 @@
 //! not of this harness. Unions are instead reported per **iteration**
 //! (`Provenance::union_count()` before/after each round — exact at that
 //! granularity) alongside `stats.total_unions` (the narrower "distinct
-//! committed rewrite actions" count `SaturationResult` already uses
+//! committed rewrite actions" count `SaturationStats` already uses
 //! elsewhere, which excludes congruence-only merges discovered by the
 //! round's closing `rebuild()`).
 //!

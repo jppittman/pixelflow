@@ -7,10 +7,31 @@ use crate::jit_cache::grid::Grid;
 use crate::{
     error::CompileError,
     pass::Pass,
-    schedule::{legalization, schedule_for_batches},
+    schedule::{
+        Rows,
+        rows::{Prepared, RowBody},
+    },
 };
 use pixelflow_ir::{ExprArena, ExprId, LatticeShape, Term};
-use pixelflow_search::representation::JointKey;
+use pixelflow_search::{representation::JointKey, runtime::ProductFold};
+/// Legalization of a collapse of a lattice of `shape` on a target of
+/// `lanes` lanes, which has an instruction for the optional ops in `native`:
+/// the kernel comes back spelled through the target's traversal, every op a
+/// backend can emit. The traversal sits between the IR's two halves of
+/// legalization (`pixelflow_ir::passes`'s module doc for why).
+pub(crate) fn legalization<'a>(
+    shape: LatticeShape,
+    lanes: u32,
+    native: impl Into<crate::schedule::Native>,
+) -> impl Pass<Input = Term<'a>, Output = crate::program::Factored> {
+    crate::schedule::legalization_for(
+        shape.into(),
+        lanes,
+        native,
+        crate::program::Batches::Independent(crate::platform_search_model()),
+    )
+}
+
 /// The term as the CPU compiles it for a lattice of `shape`, one
 /// step before scheduling: spelled through the traversal's binders at this
 /// host's lane width, every op legal. For tools that read the arena a compile would
@@ -66,106 +87,6 @@ pub(crate) fn compile_term(
     compile_term_with_schedule(term, shape, isa::target().search_model())
 }
 
-use crate::program::{Flow, Item, Looping, ScheduledOp, Scope, ScopedSchedule};
-use pixelflow_search::runtime::ProductFold;
-struct AttachProduct(Option<ProductFold>);
-
-/// Whether `op` reads a table: per lane, one word for the batch, or a
-/// lookup's row.
-fn reads_a_table(op: &ScheduledOp) -> bool {
-    matches!(
-        op,
-        ScheduledOp::Gather(..)
-            | ScheduledOp::Gather2D(..)
-            | ScheduledOp::Broadcast(..)
-            | ScheduledOp::LoadContiguous(..)
-            | ScheduledOp::TableRow(..)
-    )
-}
-
-impl Pass for AttachProduct {
-    type Input = ScopedSchedule<Flow>;
-    type Output = Self::Input;
-    fn run(self, mut scoped: Self::Input) -> Result<Self::Output, CompileError> {
-        // Factoring may have moved the reduction outside the column loop.
-        // A merged guard must never speculate a memory access.
-        scoped.product = self.0.filter(|product| {
-            let mut reductions = scoped.folds.iter().enumerate().flat_map(|(j, f)| {
-                f.schedule.iter().filter_map(move |d| match d.op {
-                    ScheduledOp::Reduce {
-                        looping: Looping::Fold(fold),
-                        lo,
-                        hi,
-                        body,
-                    } => Some((j, d.value, fold, lo, hi, body)),
-                    _ => None,
-                })
-            });
-            let Some((j, value, fold, lo, hi, body)) = reductions.next() else {
-                return false;
-            };
-            let (source, start, end) = product.domain();
-            if reductions.next().is_some()
-                || source != fold
-                || lo.lit() != Some(start)
-                || hi.lit() != Some(end)
-            {
-                return false;
-            }
-            let col = &scoped.folds[j];
-            let Some(binder) = col.schedule.iter().find_map(|d| match d.op {
-                ScheduledOp::Write { col, .. } => Some(col),
-                _ => None,
-            }) else {
-                return false;
-            };
-            let inner = scoped
-                .folds
-                .iter()
-                .find(|f| f.parent == Scope::Fold(j) && f.reduce == value)
-                .expect("reduction scope");
-            if !inner.schedule.iter().any(|d| d.value == body) {
-                return false;
-            }
-            // Product guards can share a broadcast only if its address
-            // and the guards inside the reduction agree across vectors.
-            let guarded_read =
-                |item: &Item| matches!(*item, Item::Def(at) if reads_a_table(&col.schedule[at].op));
-            if col
-                .analysis
-                .arms
-                .iter()
-                .any(|arm| arm.items.iter().any(guarded_read))
-            {
-                return false;
-            }
-            if !inner.schedule.iter().any(|d| reads_a_table(&d.op)) {
-                return true;
-            }
-            inner.schedule.iter().all(|d| match &d.op {
-                ScheduledOp::Gather(..)
-                | ScheduledOp::Gather2D(..)
-                | ScheduledOp::LoadContiguous(..) => false,
-                op => !reads_a_table(op) || d.variance.is_invariant_in(binder.var()),
-            }) && inner.analysis.arms.iter().all(|arm| {
-                let invariant = |mask| {
-                    inner
-                        .schedule
-                        .iter()
-                        .chain(&col.schedule)
-                        .find(|d| d.value == mask)
-                        .is_none_or(|d| d.variance.is_invariant_in(binder.var()))
-                };
-                match &arm.guard {
-                    crate::program::Guard::Edge(mask, _) => invariant(*mask),
-                    crate::program::Guard::Any(paths) => paths.keys().copied().all(invariant),
-                }
-            })
-        });
-        Ok(scoped)
-    }
-}
-
 impl crate::jit_cache::Cpu {
     pub(crate) fn scheduled_rows(
         &self,
@@ -190,13 +111,10 @@ impl crate::jit_cache::Cpu {
         kernel: &pixelflow_ir::Kernel,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
-        let mut search = pixelflow_search::runtime::RowSearch::new(kernel.term(), shape)
+        let link = &kernel.link_signature().expanded;
+        let mut search = pixelflow_search::runtime::RowSearch::for_kernel(kernel, shape)
             .with_oracle(crate::linker::LinkRegistry::global());
-        let (machine, tables) = rows_machine(
-            isa::target(),
-            &mut search,
-            &kernel.link_signature().expanded,
-        )?;
+        let (machine, tables) = rows_machine(isa::target(), &mut search, link)?;
         let mut result = machine.load()?;
         result.code.tables = tables;
         Ok(result)
@@ -390,7 +308,7 @@ impl crate::jit_cache::Cpu {
         let target = isa::target();
         let abi = &kernel.link_signature().expanded;
         let search =
-            RowSearch::new(kernel.term(), shape).with_oracle(crate::linker::LinkRegistry::global());
+            RowSearch::for_kernel(kernel, shape).with_oracle(crate::linker::LinkRegistry::global());
         let kind = search.row_kind();
         let local;
         let rows;
@@ -432,32 +350,18 @@ impl crate::jit_cache::Cpu {
     }
 }
 
-// A precision quote already ran the front end. Emit exactly that schedule
-// if it wins, with its original prices and caller ABI.
-struct Prepared<'m> {
-    schedule: ScopedSchedule<Flow>,
-    model: std::borrow::Cow<'m, pixelflow_search::egraph::decision::SearchModel>,
-    tables: usize,
-}
-
-struct Narrow<'m> {
-    prepared: std::rc::Rc<Prepared<'m>>,
-    index: usize,
-    plan: crate::program::half::Plan,
-}
-
-struct Selected;
-impl Pass for Selected {
-    type Input = ScopedSchedule<Flow>;
-    type Output = Self::Input;
-    fn run(self, s: Self::Input) -> Result<Self::Output, CompileError> {
-        Ok(s)
-    }
-}
-
 impl Prepared<'_> {
     fn emit(self, target: Target) -> Result<(emit::Machine, usize), CompileError> {
-        let machine = emit::machine(target, |_, _| Selected, self.schedule, self.model.as_ref())?;
+        let mut definitions = alloc::collections::BTreeMap::new();
+        for (key, (schedule, model)) in self.definitions {
+            let body = emit::Link::Definition.machine(target, schedule, model.as_ref())?;
+            assert!(
+                definitions.insert(key, body).is_none(),
+                "duplicate machine definition"
+            );
+        }
+        let machine =
+            emit::Link::Entry(definitions).machine(target, self.schedule, self.model.as_ref())?;
         Ok((machine, self.tables))
     }
 }
@@ -483,36 +387,26 @@ impl<'m> RowEmitter<'m> {
             );
             return self.emit_rows(program, shape.into(), link);
         }
-        let selection =
-            search.select_rows(row_target(self.target, shape), |candidate, _prices| {
-                self.layouts(
-                    candidate,
-                    crate::program::half::Grid { shape, origin },
-                    link,
-                )
-            })?;
+        let selection = self.compiler(shape).select(search, origin, link)?;
         // The selected scalar term is common to both traversals. Keep
         // shape-specific fold products and the arbitrary-origin ABI out of
         // this proof. A smaller traversal needs its own native schedule.
-        if let Some((grid, storage)) = bound
-            && link.uniforms.is_empty()
-            && link.buffers.is_empty()
-            && let Some(key) = selection.joint_key(grid.origin, self.model)
-        {
+        let crate::schedule::rows::Choice {
+            program,
+            prepared,
+            key,
+        } = selection;
+        if let Some(key) = key {
             let producer = LatticeShape::new([key.keys(), 1]);
+            let (_, storage) = bound.expect("a joint key requires a bound grid");
             *storage = Some(key);
-            let (program, _) = selection.into_parts();
             return self.emit_rows(&program, producer.into(), link);
         }
-        let (program, narrow) = selection.into_parts();
-        if let Some(narrow) = narrow {
+        if let Some(ready) = prepared {
             assert!(
                 witness.is_none() && program.product.is_none(),
                 "precision requires a shape-local schedule"
             );
-            let mut ready = std::rc::Rc::into_inner(narrow.prepared)
-                .expect("only the winning schedule survives");
-            ready.schedule.folds[narrow.index].analysis.narrow = Some(Box::new(narrow.plan));
             return ready.emit(self.target);
         }
         let machine =
@@ -527,61 +421,14 @@ impl<'m> RowEmitter<'m> {
         Ok(machine)
     }
 
-    fn layouts(
-        self,
-        candidate: &pixelflow_search::runtime::ColumnProgram,
-        grid: crate::program::half::Grid,
-        link: crate::backend::Slots<'_>,
-    ) -> Result<Vec<pixelflow_search::runtime::LaneLayout<Narrow<'m>>>, CompileError> {
-        use crate::program::half;
-        use pixelflow_search::runtime::LaneLayout;
-        use std::sync::LazyLock;
-        // NEON is the only target with this projection dictionary.
-        static NEON_ROUTES: LazyLock<Vec<half::route::Route>> =
-            LazyLock::new(|| half::route::compile(emit::half_dictionary()));
-        let root = candidate.term.0.at(candidate.term.1);
-        if !emit::supports_half(self.target, half::BATCHES)
-            || candidate.product.is_some()
-            || root.names_a_kernel()
-            || !root
-                .descendants()
-                .any(|n| n.kind() == pixelflow_ir::OpKind::TruncToInt)
-        {
-            return Ok(Vec::new());
-        }
-        let term = crate::backend::linked(&candidate.term, link);
-        let prepared = std::rc::Rc::new(self.prepare(term.0.term(term.1), grid, None)?);
-        let layouts = half::layouts(&prepared.schedule, grid, &NEON_ROUTES);
-        Ok(layouts
-            .into_iter()
-            .map(|l| LaneLayout {
-                lanes: l.lanes,
-                groups: l.groups,
-                routing: l.routing,
-                issued: l.issued,
-                removed: l.removed,
-                layout: Narrow {
-                    prepared: prepared.clone(),
-                    index: l.layout.0,
-                    plan: l.layout.1,
-                },
-            })
-            .collect())
-    }
-
     fn emit_rows(
         self,
         program: &pixelflow_search::runtime::ColumnProgram,
         grid: crate::program::half::Grid,
         link: crate::backend::Slots<'_>,
     ) -> Result<(emit::Machine, usize), CompileError> {
-        let RowEmitter { target, model } = self;
         let term = crate::backend::linked(&program.term, link);
         let (arena, root) = (&term.0, term.1);
-        if arena.at(root).names_a_kernel() {
-            assert!(program.product.is_none() && target.isa() == Isa::Neon);
-            return batch_machine(RowEmitter { target, model }, arena.term(root), grid.shape);
-        }
         self.machine(arena.term(root), grid, program.product.clone())
     }
 }
@@ -610,67 +457,6 @@ pub(crate) fn compile_term_with_schedule(
     Ok(result)
 }
 
-/// Compile the closed implementations selected in the caller, without
-/// revisiting either admission or extraction. All entries inherit the
-/// enclosing directory, including holes for slots used only by siblings.
-fn batch_machine(
-    RowEmitter { target, model }: RowEmitter<'_>,
-    term: Term<'_>,
-    shape: LatticeShape,
-) -> Result<(emit::Machine, usize), CompileError> {
-    use crate::program::Batches;
-    use pixelflow_ir::ExprData;
-    let mut definitions = alloc::collections::BTreeMap::new();
-    for n in term.node().descendants() {
-        let ExprData::Ref(name) = n.get() else {
-            continue;
-        };
-        let mut arena = ExprArena::new();
-        let root = arena.splice_term(name.kernel().term());
-        assert!(!arena.at(root).names_a_kernel(), "a callee must be closed");
-        let (body, root) = arena.relink(root, &term.env().buffers, &term.env().uniforms);
-        let local = model.focused("definition", body.term(root));
-        let model = local.as_ref();
-
-        let front = |lanes, native| {
-            schedule_for_batches(
-                LatticeShape::new([lanes, 1]),
-                lanes,
-                native,
-                Batches::Callee,
-            )
-            .then(crate::program::JoinGuards(model))
-            .then(crate::program::PriceCounters(model))
-        };
-        let body = emit::Link::Definition.machine_linked(
-            target,
-            emit::Lowering {
-                front,
-                input: body.term(root),
-            },
-            model,
-        )?;
-        assert!(
-            definitions.insert(name.key().bits(), body).is_none(),
-            "duplicate native definition"
-        );
-    }
-    assert!(!definitions.is_empty(), "missing batch definitions");
-    let local = model.focused("caller", term);
-    let model = local.as_ref();
-    let front = |lanes, native| {
-        schedule_for_batches(shape, lanes, native, Batches::Caller(model))
-            .then(crate::program::JoinGuards(model))
-            .then(crate::program::PriceCounters(model))
-    };
-    let entry = emit::Link::Entry(definitions).machine_linked(
-        target,
-        emit::Lowering { front, input: term },
-        model,
-    )?;
-    Ok((entry, term.env().buffers.len()))
-}
-
 impl<'m> RowEmitter<'m> {
     fn machine(
         self,
@@ -678,47 +464,22 @@ impl<'m> RowEmitter<'m> {
         grid: crate::program::half::Grid,
         product: Option<ProductFold>,
     ) -> Result<(emit::Machine, usize), CompileError> {
-        self.prepare(term, grid, product)?.emit(self.target)
+        self.compiler(grid.shape)
+            .prepare(
+                emit::native_schedule(self.target),
+                RowBody { term, product },
+                grid,
+            )?
+            .emit(self.target)
     }
-    fn prepare(
-        self,
-        term: Term<'_>,
-        grid: crate::program::half::Grid,
-        product: Option<ProductFold>,
-    ) -> Result<Prepared<'m>, CompileError> {
-        let shape = grid.shape;
-        let model = self.model.focused("emit", term);
-        let retired = term.node().retired_axis();
-        assert!(
-            retired.is_none(),
-            "emit::compile: the term names Var({retired:?}), a coordinate axis a \
-         lattice no longer has; a per-call scalar is a Uniform"
-        );
-        assert!(
-            shape.extent().iter().all(|&e| e > 0),
-            "emit::compile: degenerate extent {:?}",
-            shape.extent()
-        );
-        let batches = if product.is_some() {
-            crate::program::Batches::Product
-        } else {
-            crate::program::Batches::Independent(model.as_ref())
-        };
-        let schedule = schedule_for_batches(
-            grid,
-            row_target(self.target, shape).lanes.get(),
-            emit::native_schedule(self.target),
-            batches,
-        )
-        .then(AttachProduct(product))
-        .then(crate::program::JoinGuards(model.as_ref()))
-        .then(crate::program::PriceCounters(model.as_ref()))
-        .run(term)?;
-        Ok(Prepared {
-            schedule,
-            model,
-            tables: term.env().buffers.len(),
-        })
+
+    fn compiler(self, shape: LatticeShape) -> Rows<'m> {
+        Rows {
+            target: row_target(self.target, shape),
+            model: self.model,
+            projections: emit::supports_half(self.target, crate::program::half::BATCHES)
+                .then(|| emit::native_schedule(self.target)),
+        }
     }
 }
 
@@ -753,6 +514,7 @@ pub(crate) mod tests {
     mod native_calls;
     use super::*;
     use crate::pass::Pass;
+    use crate::schedule::schedule_for_batches;
     use crate::{
         program::{Factored, Lowered, Nest},
         schedule::Lower,
@@ -1041,9 +803,18 @@ pub(crate) mod tests {
         let reads: Vec<_> = lattice
             .flat_map(|fold| fold.outer.iter().copied())
             .collect();
+        let body_uses_guarded: Vec<_> = scoped
+            .body
+            .schedule
+            .iter()
+            .filter(|def| {
+                def.value == guarded || crate::program::operands(&def.op).any(|v| v == guarded)
+            })
+            .map(|def| def.value)
+            .collect();
         assert!(
-            reads.contains(&guarded),
-            "the lattice's folds read the outer `If`"
+            reads.iter().any(|v| body_uses_guarded.contains(v)),
+            "the lattice's folds read the outer `If` (directly or through a call-hoisted op)"
         );
         assert!(
             !reads.contains(&written.reduce),
@@ -1195,20 +966,55 @@ pub(crate) mod tests {
         assert!(valued[0].known_range().is_none());
 
         let new_root = legalized.at(new_root);
-        let (ExprData::Op(OpKind::Add), &[_, guarded]) = (new_root.get(), &*new_root.kids()) else {
-            panic!("the kernel's value is `x + sum`");
-        };
-        let (ExprData::Op(OpKind::If), &[_, ran, nan]) = (guarded.get(), &*guarded.kids()) else {
-            panic!("the sum reaches the store through its guard");
-        };
-        assert!(matches!(
-            *nan,
-            ExprData::Const(Lit::Real(v)) if v.is_nan()
-        ));
-        let (ExprData::Op(OpKind::If), &[_, fold, _]) = (ran.get(), &*ran.kids()) else {
-            panic!("the guard's true arm is the range test");
-        };
-        assert_eq!(fold, valued[0]);
+        let fold_node = valued[0];
+        // Every def-use path from `new_root` to the value-bounded fold must
+        // pass through the two-level guard `If(_, If(_, fold, _), NaN)`,
+        // regardless of how affine hoisting reassociates outer sums.
+        fn every_path_to_fold_is_guarded(
+            node: Node<'_, ExprData>,
+            fold: Node<'_, ExprData>,
+        ) -> (bool, bool) {
+            if node == fold {
+                return (true, false);
+            }
+            if let (ExprData::Op(OpKind::If), &[_, ran, nan]) = (node.get(), &*node.kids())
+                && matches!(*nan, ExprData::Const(Lit::Real(v)) if v.is_nan())
+                && let (ExprData::Op(OpKind::If), &[_, inner, _]) = (ran.get(), &*ran.kids())
+                && inner == fold
+            {
+                return (true, true);
+            }
+            let mut reaches_fold = false;
+            for child in node.children() {
+                let (reaches, guarded) = every_path_to_fold_is_guarded(child, fold);
+                if reaches {
+                    if !guarded {
+                        return (true, false);
+                    }
+                    reaches_fold = true;
+                }
+            }
+            (reaches_fold, reaches_fold)
+        }
+        let (reaches, all_guarded) = every_path_to_fold_is_guarded(new_root, fold_node);
+        assert!(reaches, "the bounded fold must remain reachable from root");
+        assert!(
+            all_guarded,
+            "every path from root to the bounded fold must pass through its two-level guard"
+        );
+        // Negative check: an unguarded second use fails the path-guard invariant.
+        let mut bad = legalized.clone();
+        let bad_root = bad.push_binary(
+            OpKind::Add,
+            legalized.id_of(new_root),
+            legalized.id_of(fold_node),
+        );
+        let (_, bad_guarded) =
+            every_path_to_fold_is_guarded(bad.at(bad_root), bad.at(legalized.id_of(fold_node)));
+        assert!(
+            !bad_guarded,
+            "an unguarded second consumer must fail guard coverage"
+        );
 
         let lowered = schedule_for(a.term(root), LatticeShape::new([4, 2]), FOUR_LANES);
         let scoped = Nest.run(lowered).expect("the schedule nests");
@@ -1380,9 +1186,14 @@ pub(crate) mod tests {
         let left = a.push_ternary(OpKind::If, before, root, low);
         let right = a.push_ternary(OpKind::If, inside, high, root);
         let siblings = a.push_binary(OpKind::Add, left, right);
-        let scoped = crate::schedule::schedule(LatticeShape::new([64, 3]), 4, OpSet::EMPTY)
-            .run(a.term(siblings))
-            .unwrap();
+        let scoped = schedule_for_batches(
+            LatticeShape::new([64, 3]),
+            4,
+            OpSet::EMPTY,
+            crate::platform_search_model(),
+        )
+        .run(a.term(siblings))
+        .unwrap();
         assert!(scoped.folds.iter().any(|f| {
             f.analysis
                 .arms
@@ -1402,8 +1213,8 @@ pub(crate) mod tests {
         .unwrap();
         assert!(selected.product.is_some(), "no product selected");
         let (arena, root) = selected.term.as_ref();
-        let scoped = schedule_for_batches(shape, 4, OpSet::EMPTY, crate::program::Batches::Product)
-            .then(AttachProduct(selected.product))
+        let scoped = schedule_for_batches(shape, 4, OpSet::EMPTY, crate::platform_search_model())
+            .product(selected.product)
             .run(arena.term(*root))
             .unwrap();
         assert!(scoped.product.is_some());
@@ -1464,8 +1275,8 @@ pub(crate) mod tests {
                 pixelflow_search::runtime::optimize_columns(kernel.term(), shape, lanes).unwrap();
             assert!(selected.product.is_some(), "no product selected");
             let (arena, root) = selected.term.as_ref();
-            schedule_for_batches(shape, FOUR_LANES, native, crate::program::Batches::Product)
-                .then(AttachProduct(selected.product))
+            schedule_for_batches(shape, FOUR_LANES, native, crate::platform_search_model())
+                .product(selected.product)
                 .run(arena.term(*root))
                 .unwrap()
                 .product

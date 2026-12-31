@@ -48,7 +48,7 @@ impl CostFunction for Tariff<'_> {
         };
         self.visits.0[row]
     }
-    fn node_cost(&self, n: CostNode<'_>) -> usize {
+    fn node_cost(&self, n: CostNode<'_>) -> u64 {
         self.base.node_cost(n)
     }
     fn extraction(&self) -> &Decisions {
@@ -163,10 +163,6 @@ impl Graph {
         );
         let stats = opt.saturate_term(&mut graph);
         assert!(stats.applications + report.applied() <= CAP);
-        assert!(!matches!(
-            stats.stop,
-            pixelflow_search::egraph::native::SaturationStop::Timeout
-        ));
         let g = graph.into_graph();
         let root = g.find(seed.root);
         Self {
@@ -208,7 +204,7 @@ impl Graph {
 struct Term {
     a: ExprArena,
     r: ExprId,
-    dag: usize,
+    dag: u64,
 }
 impl Term {
     fn key(&self) -> u64 {

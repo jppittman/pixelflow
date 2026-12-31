@@ -37,6 +37,19 @@ def require(ok, message):
         raise ValueError(message)
 
 
+# The names joint_eval.rs writes: the Debug form of pixelflow-search's
+# SaturationStop. Each is a deterministic count, so a run that stopped on a
+# cap is as reproducible as one that quiesced, and the comparison holds its
+# arms to matched caps. No stop is a clock: a worker that runs past its
+# wall-clock ceiling panics and writes no record.
+STOPS = frozenset(("Quiesced", "MintedCap", "IterationCeiling", "ApplicationBudget"))
+
+
+def require_stop(stop):
+    if stop not in STOPS:
+        raise ValueError(f"unknown saturation stop {stop!r}, expected one of {sorted(STOPS)}")
+
+
 def save(path, data):
     with path.open("x") as target:
         json.dump(data, target, allow_nan=False, sort_keys=True, indent=2)

@@ -5,7 +5,7 @@
 //! each saturation round visits the rules in sequence.
 //! Which rule fires *first* inside a round, when several match the same
 //! e-class, changes what an early-terminated sweep (an iteration cap, a
-//! class cap, a wall-clock deadline) has done by the time it stops. Round 2
+//! minted-id cap, an application budget) has done by the time it stops. Round 2
 //! v3 (`docs/archive/plans/2026-09-01-phase3-round2-registration-v3.md` §6b) found
 //! this order effect dominant on synthetic classical expressions; this
 //! module is the harness-scale piece that lets
@@ -23,13 +23,32 @@ use super::{rewrite::Rewrite, rules::rule_label};
 
 pub(crate) const FITTED_LABELS: &str = include_str!("graph/clock.rules");
 
+/// Rules added after the checkpoint was fitted: their columns are unfitted.
+pub(crate) const EXTRA_RULES: &[&str] = &[
+    "neg-fma-fusion",
+    "prune-proven-compare",
+    "prune-constant-if",
+    "factor-decomposition",
+];
+
+/// Unfitted too, and in the runtime tier's set alone
+/// (`crate::math::fusion::absolute_fusion_rules`).
+pub(crate) const RUNTIME_EXTRA_RULES: &[&str] = &[
+    "abs-diff-fusion",
+    "abs-lt-fusion",
+    "abs-le-fusion",
+    "abs-gt-fusion",
+    "abs-ge-fusion",
+    "abs-bound-fusion",
+];
+
 type Sweep = Vec<Box<dyn Rewrite>>;
 
 // Round 2 and NumericFirst apply positional indices to the same historical
 // macro vocabulary. Validate names in order before using those indices.
 pub(crate) fn registered(rules: Sweep) -> (Sweep, Sweep) {
     let (extras, base): (Sweep, Sweep) = rules.into_iter().partition(|r| {
-        r.name() == "neg-fma-fusion"
+        EXTRA_RULES.contains(&r.name())
             || crate::math::laws::LAWS
                 .iter()
                 .any(|law| law.name == r.name())

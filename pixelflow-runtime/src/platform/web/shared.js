@@ -113,6 +113,9 @@ export async function runShared(module, signal, {
         // never return, so there is no waiting for them.
         return {exports: actor.exports, workers: workers.length};
     } finally {
+        // Abort and worker failure skip the normal drain. A wake already
+        // queued on the main thread can still arrive after terminate().
+        mainFinished = true;
         signal?.removeEventListener("abort", abort);
         for (const worker of workers) worker.terminate();
         actor?.close();

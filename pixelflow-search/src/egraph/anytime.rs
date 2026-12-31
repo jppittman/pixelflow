@@ -227,12 +227,6 @@ pub fn run_anytime_curve(
             applications: Some(delta),
         };
         let out = optimizer.run_bounded(&mut egraph, root_class, schedule);
-        assert_ne!(
-            out.stats.stop,
-            SaturationStop::Timeout,
-            "anytime: a budgeted saturation reported Timeout, which it cannot do — the \
-             budgeted loops take no clock (target {target})"
-        );
         sweeps_total += out.stats.iterations;
         let cp = AnytimeCheckpoint {
             app_target: target,

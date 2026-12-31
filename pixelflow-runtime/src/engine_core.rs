@@ -10,6 +10,7 @@ use crate::api::public::{
 use crate::coordinator_node::CoordinatorData;
 use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt};
 use crate::driver_line::DriverMessage;
+use crate::geometry::LogicalSize;
 use crate::vsync_actor::VsyncCommand;
 use actor_scheduler::{Handler, HandlerError, Message};
 
@@ -60,39 +61,38 @@ impl EngineCore {
             // Geometry is observable before a frame pool is needed.
             DisplayEvent::WindowCreated { surface } => {
                 log::debug!(
-                    "Relaying WindowCreated: id={}, {}x{}, scale={}",
+                    "Relaying WindowCreated: id={}, {}x{} logical, {}x{} physical, scale={}",
                     surface.id.0,
-                    surface.width_px,
-                    surface.height_px,
+                    surface.logical.width,
+                    surface.logical.height,
+                    surface.physical.width,
+                    surface.physical.height,
                     surface.scale
                 );
 
                 out.coordinator = Some(CoordinatorData::Advance);
                 out.app = Some(EngineEvent::Control(EngineEventControl::WindowCreated {
                     id: surface.id,
-                    width_px: surface.width_px,
-                    height_px: surface.height_px,
-                    frame_extent: [surface.frame_width, surface.frame_height],
+                    logical: surface.logical,
+                    physical: surface.physical,
                     scale: surface.scale,
                 }));
             }
             DisplayEvent::Resized { surface } => {
                 log::debug!(
-                    "Relaying Resized: id={}, {}x{}",
+                    "Relaying Resized: id={}, {}x{} logical, {}x{} physical",
                     surface.id.0,
-                    surface.width_px,
-                    surface.height_px
+                    surface.logical.width,
+                    surface.logical.height,
+                    surface.physical.width,
+                    surface.physical.height
                 );
 
-                out.coordinator = Some(CoordinatorData::Resized([
-                    surface.frame_width,
-                    surface.frame_height,
-                ]));
+                out.coordinator = Some(CoordinatorData::Resized(surface.physical.as_array()));
                 out.app = Some(EngineEvent::Control(EngineEventControl::Resized {
                     id: surface.id,
-                    width_px: surface.width_px,
-                    height_px: surface.height_px,
-                    frame_extent: [surface.frame_width, surface.frame_height],
+                    logical: surface.logical,
+                    physical: surface.physical,
                 }));
             }
             DisplayEvent::Key {
@@ -107,43 +107,41 @@ impl EngineCore {
                     text,
                 }));
             }
-            DisplayEvent::MouseButtonPress { button, x, y, .. } => {
+            DisplayEvent::MouseButtonPress {
+                button, position, ..
+            } => {
                 out.app = Some(EngineEvent::Management(EngineEventManagement::MouseClick {
-                    x: x as u32,
-                    y: y as u32,
+                    position,
                     button,
                 }));
             }
-            DisplayEvent::MouseButtonRelease { button, x, y, .. } => {
+            DisplayEvent::MouseButtonRelease {
+                button, position, ..
+            } => {
                 out.app = Some(EngineEvent::Management(
-                    EngineEventManagement::MouseRelease {
-                        x: x as u32,
-                        y: y as u32,
-                        button,
-                    },
+                    EngineEventManagement::MouseRelease { position, button },
                 ));
             }
             DisplayEvent::MouseMove {
-                x, y, modifiers, ..
+                position,
+                modifiers,
+                ..
             } => {
                 out.app = Some(EngineEvent::Management(EngineEventManagement::MouseMove {
-                    x: x as u32,
-                    y: y as u32,
+                    position,
                     mods: modifiers,
                 }));
             }
             DisplayEvent::MouseScroll {
                 dx,
                 dy,
-                x,
-                y,
+                position,
                 modifiers,
                 ..
             } => {
                 out.app = Some(EngineEvent::Management(
                     EngineEventManagement::MouseScroll {
-                        x: x as u32,
-                        y: y as u32,
+                        position,
                         dx,
                         dy,
                         mods: modifiers,
@@ -176,13 +174,18 @@ impl EngineCore {
                     scale,
                 }));
             }
-            DisplayEvent::SinkCreated { surface } => {
+            DisplayEvent::AudioDevices { devices } => {
+                out.app = Some(EngineEvent::Management(
+                    EngineEventManagement::AudioDevices(devices),
+                ));
+            }
+            DisplayEvent::SinkCreated { id, format } => {
                 log::debug!(
                     "SinkCreated: id={}, frames={}, channels={}, rate={}",
-                    surface.id.0,
-                    surface.frame_width,
-                    surface.frame_height,
-                    surface.scale
+                    id.0,
+                    format.frames,
+                    format.channels,
+                    format.sample_rate
                 );
             }
         }
@@ -246,8 +249,7 @@ impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
             AppManagement::ResizeRequest(width, height) => {
                 out.driver = Some(Message::Control(DisplayControl::SetSize {
                     id: WindowId::PRIMARY,
-                    width,
-                    height,
+                    size: LogicalSize::new(width, height),
                 }));
             }
             AppManagement::Copy { selection, text } => {
@@ -284,6 +286,15 @@ impl Handler<EngineData, EngineControl, AppManagement> for EngineCore {
                     settings: descriptor,
                 }));
             }
+            AppManagement::CreateSink(settings) => {
+                out.driver = Some(Message::Management(DisplayMgmt::CreateSink { settings }));
+            }
+            AppManagement::RequestAudioDevices => {
+                out.driver = Some(Message::Management(DisplayMgmt::RequestAudioDevices));
+            }
+            AppManagement::DestroySink(id) => {
+                out.driver = Some(Message::Management(DisplayMgmt::Destroy { id }));
+            }
             AppManagement::Quit => out.quit = true,
         }
         Ok(out)
@@ -295,7 +306,9 @@ mod tests {
     //! `EngineCore` alone: which port each input fires, with no mailbox and no channel.
 
     use super::*;
+    use crate::api::public::{AudioDevice, SinkDescriptor};
     use crate::display::messages::{Generation, Surface, Window, WindowMeta};
+    use crate::geometry::{LogicalPoint, PhysicalSize};
     use crate::input::{Modifiers, MouseButton};
     use std::time::{Duration, Instant};
 
@@ -312,10 +325,8 @@ mod tests {
     fn surface(width_px: u32, height_px: u32) -> Surface {
         Surface {
             id: WindowId(1),
-            width_px,
-            height_px,
-            frame_width: width_px,
-            frame_height: height_px,
+            logical: LogicalSize::new(width_px, height_px),
+            physical: PhysicalSize::new(width_px, height_px),
             scale: 1.0,
         }
     }
@@ -325,8 +336,7 @@ mod tests {
             crate::testing::frame(meta_size.0, meta_size.1),
             WindowMeta {
                 id: WindowId(1),
-                width_px: meta_size.0,
-                height_px: meta_size.1,
+                logical: LogicalSize::new(meta_size.0, meta_size.1),
                 scale: 1.0,
                 generation: Generation::NONE,
             },
@@ -341,10 +351,8 @@ mod tests {
                 target: crate::display::messages::FrameTarget {
                     surface: crate::display::messages::Surface {
                         id: crate::display::messages::WindowId::PRIMARY,
-                        width_px: 800,
-                        height_px: 600,
-                        frame_width: 800,
-                        frame_height: 600,
+                        logical: LogicalSize::new(800, 600),
+                        physical: PhysicalSize::new(800, 600),
                         scale: 1.,
                     },
                     generation: crate::display::messages::Generation::NONE.next(),
@@ -442,6 +450,58 @@ mod tests {
     }
 
     #[test]
+    fn audio_sinks_open_and_close_by_message() {
+        const HEADPHONES: WindowId = WindowId(2);
+        let core = EngineCore;
+        let out = core
+            .handle_management(AppManagement::RequestAudioDevices)
+            .unwrap();
+        assert!(matches!(
+            out.driver,
+            Some(Message::Management(DisplayMgmt::RequestAudioDevices))
+        ));
+        let offered = AudioDevice {
+            name: "hw:1".into(),
+            label: "Headphones".into(),
+        };
+        let out = core
+            .handle_data(EngineData::FromDriver(DisplayEvent::AudioDevices {
+                devices: vec![offered.clone()],
+            }))
+            .unwrap();
+        let Some(EngineEvent::Management(EngineEventManagement::AudioDevices(devices))) = out.app
+        else {
+            panic!("the application was not told its devices");
+        };
+        assert_eq!(devices, [offered]);
+        assert_eq!(devices[0].label(), "Headphones");
+        assert!(!format!("{devices:?}").contains("hw:1"));
+
+        let scene = std::sync::Arc::new(crate::audio::AudioScene::default());
+        let out = core
+            .handle_management(AppManagement::CreateSink(SinkDescriptor {
+                id: HEADPHONES,
+                device: devices.first().cloned(),
+                scene: scene.clone(),
+            }))
+            .unwrap();
+        let Some(Message::Management(DisplayMgmt::CreateSink { settings })) = out.driver else {
+            panic!("the driver was not asked to open the sink");
+        };
+        assert_eq!(settings.id, HEADPHONES);
+        assert_eq!(settings.device.as_ref(), devices.first());
+        assert!(std::sync::Arc::ptr_eq(&settings.scene, &scene));
+
+        let out = core
+            .handle_management(AppManagement::DestroySink(HEADPHONES))
+            .unwrap();
+        assert!(matches!(
+            out.driver,
+            Some(Message::Management(DisplayMgmt::Destroy { id: HEADPHONES }))
+        ));
+    }
+
+    #[test]
     fn an_app_bell_rings_the_driver_bell() {
         let core = EngineCore;
         let out = core.handle_management(AppManagement::Bell).unwrap();
@@ -488,8 +548,7 @@ mod tests {
     fn frame_extent_follows_the_driver_even_when_only_density_changes() {
         let core = EngineCore;
         let retina = Surface {
-            frame_width: 1920,
-            frame_height: 1080,
+            physical: PhysicalSize::new(1920, 1080),
             scale: 2.,
             ..surface(960, 540)
         };
@@ -501,9 +560,14 @@ mod tests {
         assert!(matches!(
             created.app,
             Some(EngineEvent::Control(EngineEventControl::WindowCreated {
-                width_px: 960,
-                height_px: 540,
-                frame_extent: [1920, 1080],
+                logical: LogicalSize {
+                    width: 960,
+                    height: 540,
+                },
+                physical: PhysicalSize {
+                    width: 1920,
+                    height: 1080,
+                },
                 ..
             }))
         ));
@@ -515,9 +579,14 @@ mod tests {
         assert!(matches!(
             resized.app,
             Some(EngineEvent::Control(EngineEventControl::Resized {
-                width_px: 960,
-                height_px: 540,
-                frame_extent: [960, 540],
+                logical: LogicalSize {
+                    width: 960,
+                    height: 540,
+                },
+                physical: PhysicalSize {
+                    width: 960,
+                    height: 540,
+                },
                 ..
             }))
         ));
@@ -609,16 +678,14 @@ mod tests {
                 .handle_data(EngineData::FromDriver(DisplayEvent::MouseButtonPress {
                     id: WindowId::PRIMARY,
                     button,
-                    x: 12,
-                    y: 34,
+                    position: LogicalPoint { x: 12, y: 34 },
                     modifiers: Modifiers::empty(),
                 }))
                 .unwrap();
             assert!(matches!(
                 press_out.app,
                 Some(EngineEvent::Management(EngineEventManagement::MouseClick {
-                    x: 12,
-                    y: 34,
+                    position: LogicalPoint { x: 12, y: 34 },
                     button: got,
                 })) if got == button
             ));
@@ -627,8 +694,7 @@ mod tests {
                 .handle_data(EngineData::FromDriver(DisplayEvent::MouseButtonRelease {
                     id: WindowId::PRIMARY,
                     button,
-                    x: 12,
-                    y: 34,
+                    position: LogicalPoint { x: 12, y: 34 },
                     modifiers: Modifiers::empty(),
                 }))
                 .unwrap();
@@ -636,12 +702,31 @@ mod tests {
                 release_out.app,
                 Some(EngineEvent::Management(
                     EngineEventManagement::MouseRelease {
-                        x: 12,
-                        y: 34,
+                        position: LogicalPoint { x: 12, y: 34 },
                         button: got,
                     }
                 )) if got == button
             ));
         }
+    }
+
+    #[test]
+    fn sink_created_with_audio_format_does_not_emit_window_events() {
+        let core = EngineCore;
+        let format = crate::display::messages::AudioFormat::new(
+            128,
+            2,
+            std::num::NonZeroU32::new(48_000).expect("non-zero sample rate"),
+        );
+        let out = core
+            .handle_data(EngineData::FromDriver(DisplayEvent::SinkCreated {
+                id: WindowId(2),
+                format,
+            }))
+            .unwrap();
+        assert!(out.app.is_none());
+        assert!(out.coordinator.is_none());
+        assert!(out.driver.is_none());
+        assert!(!out.quit);
     }
 }

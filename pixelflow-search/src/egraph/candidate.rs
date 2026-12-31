@@ -67,7 +67,7 @@ use super::rules::RuleId;
 /// when the design doc talks about "budget spent, in units of B": both the
 /// offline label-minting replay (`gen_strict_labels`, which has no live
 /// per-call budget to report) and the live guided saturation loop
-/// (`super::saturate::saturate_guided_until_applications`) import this same
+/// (`GuidedEpisode::advance` in `super::guided`) import this same
 /// constant rather than each supplying their own call's budget argument as
 /// the denominator.
 ///

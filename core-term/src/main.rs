@@ -95,6 +95,9 @@ fn configured_shell() -> String {
 fn main() -> anyhow::Result<()> {
     // Install panic hook FIRST - any panic in any thread kills the whole process
     std::panic::set_hook(Box::new(|info| {
+        // The log too: a terminal started from the desktop has no stderr to
+        // read. Before the logger exists this does nothing.
+        log::error!("FATAL: {info}");
         eprintln!("\n══════════════════════════════════════════");
         eprintln!("FATAL: {}", info);
         if std::env::var("RUST_BACKTRACE").is_ok() {
@@ -145,6 +148,9 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     info!("Starting core-term...");
+    // Load the configuration now: a file that does not parse stops startup
+    // here, before a shell or a window exists.
+    std::sync::LazyLock::force(&CONFIG);
     #[cfg(feature = "profiling")]
     info!("CPU profiling enabled - flamegraph.svg will be written on exit");
 
