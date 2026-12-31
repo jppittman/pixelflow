@@ -137,7 +137,7 @@ pub(super) fn partition<'a>(
             }
             ExprData::Ref(_)
             | ExprData::Apply(_)
-            | ExprData::Reduce(_)
+            | ExprData::Fold(_)
             | ExprData::Op(OpKind::Dwrt) => return None,
             _ => {}
         }
@@ -567,7 +567,7 @@ fn prices_expansion(
         && model.open.body_work >= model.hold.body_work;
     let mut has_fold = false;
     for node in body.root().descendants() {
-        has_fold |= matches!(*node, ExprData::Reduce(_));
+        has_fold |= matches!(*node, ExprData::Fold(_));
         if let ExprData::Op(op) = *node
             && !crate::search::egraph::Vocabulary::Runtime.admits(op)
         {
@@ -2493,7 +2493,7 @@ mod tests {
         let entry = plane.push_gather(slot, x, zero);
         let read = Kernel::from_parts(plane, entry);
         let c = CostModel::latency_prior();
-        let body = (c.cost(OpKind::Add) + c.cost(OpKind::Abs)) as u64;
+        let body = (2 * c.cost(OpKind::Add) + c.cost(OpKind::Abs)) as u64;
         let direct = c.fold_cost(art.root().fold_header().fold(), 8, body);
         let saving = 8 * u128::from(direct - c.cost(OpKind::Gather) as u64);
         let sampled = |setup| {

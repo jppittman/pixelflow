@@ -21,9 +21,8 @@ fn a_fold_over_nothing_varies_with_nothing() {
     let y = arena.push_var(1);
     let index = arena.push_var(i.var());
     let body = arena.push_binary(OpKind::Mul, index, x);
-    let fold = Fold::new(Monoid::PRODUCT, i);
-    let none = arena.push_reduce(fold, Bound::Lit(0), Bound::Lit(0), body);
-    let some = arena.push_reduce(fold, Bound::Lit(0), Bound::Lit(3), body);
+    let none = arena.push_monoid_fold((Monoid::PRODUCT, i), [Bound::Lit(0), Bound::Lit(0)], body);
+    let some = arena.push_monoid_fold((Monoid::PRODUCT, i), [Bound::Lit(0), Bound::Lit(3)], body);
     let read = arena.push_binary(OpKind::Add, y, none);
 
     let variance = crate::ir::variance::table(arena.dag());

@@ -555,8 +555,8 @@ impl core::fmt::Display for BoundRefusal {
 /// [`Reduce`]: crate::ir::expr::ExprData::Reduce
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct Fold {
-    monoid: Monoid,
     binder: Binder,
+    acc: Binder,
     /// The step between visited indices: 1 from [`Fold::new`]. Not 1 only
     /// over a known range it divides, which the constructors that meet the
     /// bounds check ([`FoldHeader::new`], `KnownRange::new`); only `pack` and
@@ -585,63 +585,50 @@ impl Fold {
     /// and no width lifts it.
     pub const EXACT_BOUND: u64 = 1 << f32::MANTISSA_DIGITS;
 
-    /// The fold of `monoid` binding `binder`, visiting every index its bounds
-    /// name — [`Fold::strided`] with a stride of `1`.
-    #[must_use]
-    pub fn new(monoid: Monoid, binder: Binder) -> Self {
-        Self::strided(monoid, binder, 1)
-    }
-
-    /// The fold of `monoid` binding `binder`, visiting every `stride`-th
-    /// index from its first bound — the strip-mining `pack` uses to carve a
-    /// lattice's column fold into a lane-width main fold and a narrower
-    /// remainder (docs/archive/plans/2026-09-16-collapse-is-a-fold.md §2.3).
+    /// The fold binding index `binder` and accumulator `acc`, visiting every
+    /// index its bounds name — [`Fold::strided`] with a stride of `1`.
     ///
     /// # Panics
     ///
-    /// Panics if `stride` is `0`, or past [`Fold::EXACT_BOUND`]. That the
-    /// stride divides the bounds' span is checked where the bounds meet it:
-    /// `KnownRange::new`, and [`FoldHeader::new`] through it.
+    /// Panics if `binder == acc`.
     #[must_use]
-    pub fn strided(monoid: Monoid, binder: Binder, stride: u64) -> Self {
+    pub fn new(binder: Binder, acc: Binder) -> Self {
+        Self::strided(binder, acc, 1)
+    }
+
+    /// The fold binding index `binder` and accumulator `acc`, visiting every
+    /// `stride`-th index from its first bound.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `binder == acc`, `stride` is `0`, or `stride` is past
+    /// [`Fold::EXACT_BOUND`]. That the stride divides the bounds' span is
+    /// checked where the bounds meet it: `KnownRange::new`, and
+    /// [`FoldHeader::new`] through it.
+    #[must_use]
+    pub fn strided(binder: Binder, acc: Binder, stride: u64) -> Self {
+        assert!(
+            binder != acc,
+            "a fold's index and accumulator binders must be distinct: {binder:?}"
+        );
         assert_stride(stride);
         Self {
-            monoid,
             binder,
+            acc,
             stride,
         }
     }
 
-    /// The algebra combining the terms.
+    /// The accumulator this fold binds inside its step expression.
     #[must_use]
-    pub fn monoid(self) -> Monoid {
-        self.monoid
+    pub fn acc(self) -> Binder {
+        self.acc
     }
 
-    /// Retain this reduction's domain and binder under integer representation selection.
+    /// The stride between visited indices.
     #[must_use]
-    pub fn integer_sum(self) -> Option<Self> {
-        (self.monoid == Monoid::SUM).then_some(Self {
-            monoid: Monoid::ISUM,
-            ..self
-        })
-    }
-
-    /// The combining opcode, for a backend that has decided to *emit* this
-    /// fold as a loop rather than have the e-graph reason about it further.
-    ///
-    /// `Monoid::op` stays crate-private — "consumers name algebras, not
-    /// opcodes" is right for anything still inside the algebra (rewrite
-    /// rules, extraction, the cost model). Codegen is not that: once a
-    /// `Reduce` has survived extraction, the surviving loop's own combine
-    /// instruction has to be *some* opcode, and this is the one narrow door
-    /// for the one consumer past the e-graph that needs it (see
-    /// `pixelflow-codegen`'s selection (`emit/select.rs`), and
-    /// docs/codegen/2026-09-10-a-surviving-reduce-is-a-loop.md's "2a″" for why
-    /// the combine could not live in the arena instead).
-    #[must_use]
-    pub fn combine_op(self) -> OpKind {
-        self.monoid.op()
+    pub fn stride(self) -> u64 {
+        self.stride
     }
 
     /// The index this fold binds.
@@ -715,7 +702,20 @@ impl Fold {
     #[inline]
     #[must_use]
     pub fn bound_may_read(self, reads: Variance) -> bool {
-        let refused = Variance::COORDS.union(Variance::from_var(self.binder.var()));
+        let refused = Variance::COORDS
+            .union(Variance::from_var(self.binder.var()))
+            .union(Variance::from_var(self.acc.var()));
+        reads.intersection(refused).is_const()
+    }
+
+    /// Whether this fold's `init` expression may vary with `reads`: it may
+    /// read coordinates, uniforms, or enclosing binders, but never this fold's
+    /// own `index` or `acc` binders.
+    #[inline]
+    #[must_use]
+    pub fn init_may_read(self, reads: Variance) -> bool {
+        let refused =
+            Variance::from_var(self.binder.var()).union(Variance::from_var(self.acc.var()));
         reads.intersection(refused).is_const()
     }
 
@@ -825,7 +825,7 @@ impl Held {
 /// order on a literal fold is the old one.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct FoldHeader {
-    monoid: Monoid,
+    acc: Binder,
     binder: Binder,
     lo: u32,
     hi: u32,
@@ -837,16 +837,14 @@ pub struct FoldHeader {
 impl FoldHeader {
     /// `fold` between `lo` and `hi`, with what the fold asks of its bounds
     /// checked: a literal pair by `KnownRange::new` (order, domain, stride), a
-    /// value bound against the monoid, the stride, and any literal beside it.
+    /// value bound against the stride and any literal beside it.
     ///
     /// # Panics
     ///
     /// On a literal pair `KnownRange::new` refuses (backwards, ending past
     /// [`Fold::EXACT_BOUND`], a stride that does not divide the span), with its
-    /// messages. On a value bound the fold cannot take: under `ANY` or
-    /// `ALL` ([`BoundRefusal::BoundSort`]); at a stride other than 1, which
-    /// only a known range it divides may have; or beside a literal past
-    /// [`Fold::EXACT_BOUND`].
+    /// messages. On a value bound at a stride other than 1, or beside a literal
+    /// past [`Fold::EXACT_BOUND`].
     #[must_use]
     pub fn new(fold: Fold, lo: Bound<()>, hi: Bound<()>) -> Self {
         let (Bound::Lit(l), Bound::Lit(h)) = (lo, hi) else {
@@ -858,15 +856,6 @@ impl FoldHeader {
     /// `fold` between `lo` and `hi`, at least one of them a value: what a value
     /// bound asks of its fold, checked, and the header stored.
     fn with_a_value(fold: Fold, lo: Bound<()>, hi: Bound<()>) -> Self {
-        let end = match lo {
-            Bound::Value(()) => BoundEnd::Lo,
-            Bound::Lit(_) => BoundEnd::Hi,
-        };
-        assert!(
-            fold.monoid.takes_a_value_bound(),
-            "{}: {fold:?}",
-            BoundRefusal::BoundSort { end }
-        );
         assert!(
             fold.stride == 1,
             "a fold's stride is not 1 only over a known range it divides: {fold:?} from {lo:?} \
@@ -896,7 +885,7 @@ impl FoldHeader {
     fn store(fold: Fold, lo: Bound<()>, hi: Bound<()>) -> Self {
         let ((lo_held, lo), (hi_held, hi)) = (Held::hold(lo), Held::hold(hi));
         Self {
-            monoid: fold.monoid,
+            acc: fold.acc,
             binder: fold.binder,
             lo: field(lo),
             hi: field(hi),
@@ -906,12 +895,12 @@ impl FoldHeader {
         }
     }
 
-    /// The fold: its monoid, its binder and its stride.
+    /// The fold: its index binder, its accumulator binder, and its stride.
     #[must_use]
     pub fn fold(self) -> Fold {
         Fold {
-            monoid: self.monoid,
             binder: self.binder,
+            acc: self.acc,
             stride: u64::from(self.stride),
         }
     }
@@ -944,25 +933,25 @@ impl FoldHeader {
         IndexDomain::new(lo..hi, self.fold().stride)
     }
 
-    /// How many children a node with this header has: its body, and one per
-    /// value bound. What the arena's edge decode and `ExprData`'s builder
+    /// How many children a node with this header has: `init`, `step`, and one
+    /// per value bound. What the arena's edge decode and `ExprData`'s builder
     /// check a node's edges against.
     #[must_use]
     pub fn arity(self) -> usize {
-        1 + usize::from(self.lo().value().is_some()) + usize::from(self.hi().value().is_some())
+        2 + usize::from(self.lo().value().is_some()) + usize::from(self.hi().value().is_some())
     }
 
     /// The bounds with their children: `values` are the node's children
-    /// after its body, in order (`lo`'s child before `hi`'s).
+    /// after `[init, step]`, in order (`lo`'s child before `hi`'s).
     ///
     /// # Panics
     ///
-    /// Unless `values` holds exactly `arity() - 1` items: a node whose edges
+    /// Unless `values` holds exactly `arity() - 2` items: a node whose edges
     /// disagree with its header ("a fold header with {n} value bounds was
     /// given {m} children").
     #[must_use]
     pub fn attach<R>(self, values: impl IntoIterator<Item = R>) -> (Bound<R>, Bound<R>) {
-        let wanted = self.arity() - 1;
+        let wanted = self.arity() - 2;
         let mut values = values.into_iter();
         let mut given = 0;
         let mut take = |bound: Bound<()>| match bound {
@@ -985,76 +974,34 @@ impl FoldHeader {
         (lo, hi)
     }
 
-    /// The monoid's byte in [`FoldHeader::to_bits`]: its code
-    /// (`Monoid::marshal`), the one encoding of a monoid.
-    fn monoid_byte(self) -> u8 {
-        let [byte] = self.monoid.marshal().to_bytes();
-        byte
-    }
-
-    /// This header as opaque bits, and [`FoldHeader::from_bits`] back.
-    ///
-    /// Three callers need exactly this and nothing else: the runtime tier's
-    /// JIT-cache key, [`canonical`](crate::ir::Term::canonical)'s content digest,
-    /// and the `kernel!` macro, which emits an arena as tokens that rebuild
-    /// it at load time. Each of them is *serializing* a fold rather than
-    /// reasoning about one, so this is what they get — not an accessor for
-    /// the combining opcode: the op set is an IR concept, a consumer names
-    /// algebras, and `Monoid::op` is crate-private. The opcode itself is
-    /// reachable — these bits decode, the monoid's code in them round-trips
-    /// through `OpKind::unmarshal`, and a backend emitting a surviving loop
-    /// reads it through [`Fold::combine_op`] — so what is withheld is
-    /// an accessor offered to anything that reasons about a fold.
-    ///
-    /// The layout is `stride << 80 | op << 72 | binder << 64 | lo << 32 |
-    /// hi`, and nothing is written at or above bit `UNUSED_BITS` (112). The
-    /// counts are 32-bit fields because [`Fold::EXACT_BOUND`] fits them:
-    /// lifting it is a key-format change, which widens these fields and
-    /// re-keys everything that carries them.
-    ///
-    /// Total. A bound that is a value writes the all-ones count field
-    /// (`VALUE_FIELD`), which no literal reaches. The child it marks is not in
-    /// the bits: it is the node's next edge after the body, for whoever
-    /// serializes the node's children to write ([`FoldHeader::arity`] says how
-    /// many follow).
     #[must_use]
     pub fn to_bits(self) -> u128 {
         u128::from(self.stride) << 80
-            | u128::from(self.monoid_byte()) << 72
+            | u128::from(self.acc.slot()) << 72
             | u128::from(self.binder.slot()) << 64
             | u128::from(count_field(self.lo())) << 32
             | u128::from(count_field(self.hi()))
     }
 
     /// The header [`FoldHeader::to_bits`] wrote, or `None` if the bits do not
-    /// name one: anything at or above bit `UNUSED_BITS` (112), an op that
-    /// generates no algebra, an index outside the binder space, a zero stride
-    /// or one past [`Fold::EXACT_BOUND`], a literal range [`KnownRange::admits`]
-    /// does not (reversed, or ending past the bound) or that the stride does
-    /// not divide exactly, or a value bound (`VALUE_FIELD`, a count field of
-    /// all ones) its fold cannot take: under `ANY` or `ALL`, at a stride
-    /// other than 1, or beside a literal past the bound.
-    ///
-    /// Total, and the exact inverse of [`FoldHeader::to_bits`]: a corrupt
-    /// cache key or a hand-written token stream is a `None` at the boundary
-    /// rather than a fold that means something else. A literal never decodes
-    /// as a value (no count is all ones) and a value never as a literal.
+    /// name one.
     #[must_use]
     pub fn from_bits(bits: u128) -> Option<Self> {
         if bits >> UNUSED_BITS != 0 {
             return None;
         }
         let stride = u64::from(((bits >> 80) & 0xffff_ffff) as u32);
-        let monoid = Monoid::unmarshal(OpCode::from_bytes([((bits >> 72) & 0xff) as u8]))?;
+        let acc = Binder::from_slot(((bits >> 72) & 0xff) as u8)?;
         let binder = Binder::from_slot(((bits >> 64) & 0xff) as u8)?;
+        if acc == binder {
+            return None;
+        }
         let lo = field_bound(((bits >> 32) & 0xffff_ffff) as u32);
         let hi = field_bound((bits & 0xffff_ffff) as u32);
         if stride == 0 || !Fold::is_exact(stride) {
             return None;
         }
-        let fold = Fold::strided(monoid, binder, stride);
-        // A value bound settles the header by what the fold asks of one; the
-        // rest is a literal range.
+        let fold = Fold::strided(binder, acc, stride);
         let (Bound::Lit(first), Bound::Lit(end)) = (lo, hi) else {
             return admits_a_value(fold, lo, hi).then(|| Self::store(fold, lo, hi));
         };
@@ -1109,8 +1056,7 @@ fn field_bound(field: u32) -> Bound<()> {
 /// there naming which part; `new_panics_exactly_where_the_predicate_refuses`
 /// holds the two equal.
 fn admits_a_value(fold: Fold, lo: Bound<()>, hi: Bound<()>) -> bool {
-    fold.monoid.takes_a_value_bound()
-        && fold.stride == 1
+    fold.stride == 1
         && [lo.lit(), hi.lit()]
             .into_iter()
             .flatten()
@@ -1136,12 +1082,7 @@ const _: () = assert!(Fold::EXACT_BOUND < VALUE_FIELD as u64);
 /// display prints it after the body.
 impl core::fmt::Display for FoldHeader {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "{}_{}[",
-            self.fold().combine_op().name(),
-            self.binder.var()
-        )?;
+        write!(f, "fold_{},{}[", self.binder.var(), self.acc.var())?;
         write_bound(f, self.lo())?;
         f.write_str("..")?;
         write_bound(f, self.hi())?;
@@ -1449,7 +1390,7 @@ mod tests {
 
     #[test]
     fn guarded_indices_have_precision_even_when_trips_are_unknown() {
-        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).unwrap());
+        let fold = Fold::new(b(0), b(1));
         let unknown = FoldHeader::new(fold, Bound::Value(()), Bound::Value(()));
         assert_eq!(unknown.known_range(), None);
         assert_eq!(unknown.index_domain().bits(), 24);
@@ -1501,15 +1442,9 @@ mod tests {
         Binder::from_slot(slot).expect("the slot exists")
     }
 
-    /// The sum binding the `slot`-th binder.
+    /// The fold binding the `slot`-th binder with `slot + 1` as accumulator.
     fn sum(slot: u8) -> Fold {
-        Fold::new(Monoid::SUM, b(slot))
-    }
-
-    /// The monoid's byte in a header's bits: its code.
-    fn monoid_byte(monoid: Monoid) -> u8 {
-        let [byte] = monoid.marshal().to_bytes();
-        byte
+        Fold::new(b(slot), b(slot + 1))
     }
 
     /// What a test's terms (named by a `u8`) are, for [`Bound::discover`]: a
@@ -1694,14 +1629,10 @@ mod tests {
 
     #[test]
     fn an_empty_fold_is_its_identity() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
         let empty = known(5..5);
         assert!(empty.is_empty());
         assert_eq!(empty.peel(), None);
-        assert_eq!(
-            Fold::new(Monoid::SUM, b).monoid().identity(),
-            Lit::Real(0.0)
-        );
+        assert_eq!(Monoid::SUM.identity(), Lit::Real(0.0));
         assert_eq!(Monoid::PRODUCT.identity(), Lit::Real(1.0));
         assert_eq!(Monoid::MIN.identity(), Lit::Real(f32::INFINITY));
         assert_eq!(Monoid::ALL.identity(), Lit::Mask(true));
@@ -1802,8 +1733,7 @@ mod tests {
     /// `None` at the boundary, not a fold whose index rounds.
     #[test]
     fn from_bits_refuses_a_range_past_the_exact_bound() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let bits = header(Fold::new(Monoid::SUM, b), 0, 4).to_bits();
+        let bits = header(sum(0), 0, 4).to_bits();
         let past = (bits & !0xffff_ffffu128) | u128::from(Fold::EXACT_BOUND + 1);
         assert_eq!(FoldHeader::from_bits(past), None);
         let at = (bits & !0xffff_ffffu128) | u128::from(Fold::EXACT_BOUND);
@@ -1815,8 +1745,7 @@ mod tests {
     /// no literal shares it.
     #[test]
     fn an_end_field_of_all_ones_is_a_value_bound() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let fold = Fold::new(Monoid::SUM, b);
+        let fold = sum(0);
         let bits = header(fold, 0, 4).to_bits();
         let hi_ones = bits | 0xffff_ffffu128;
         assert_eq!(
@@ -1846,8 +1775,7 @@ mod tests {
     /// this costs a counter, not sixty-six thousand copies of a body.
     #[test]
     fn a_range_past_sixteen_bits_is_a_fold_like_any_other() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let wide = header(Fold::new(Monoid::SUM, b), 1_000, 1_000_000);
+        let wide = header(sum(0), 1_000, 1_000_000);
         let range = wide.known_range().expect(KNOWN_RANGE);
         assert_eq!(range.len(), 999_000);
         assert_eq!(range.range(), 1_000..1_000_000);
@@ -1859,8 +1787,7 @@ mod tests {
 
     #[test]
     fn strided_builds_with_the_given_step() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let fold = Fold::strided(Monoid::SUM, b, 3);
+        let fold = Fold::strided(b(0), b(1), 3);
         let strided = header(fold, 0, 12);
         let range = strided.known_range().expect(KNOWN_RANGE);
         assert_eq!(range.stride(), 3);
@@ -1878,9 +1805,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "must divide")]
     fn strided_refuses_a_stride_that_does_not_divide_the_span() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
         assert!(
-            header(Fold::strided(Monoid::SUM, b, 3), 0, 10)
+            header(Fold::strided(b(0), b(1), 3), 0, 10)
                 .known_range()
                 .is_some()
         );
@@ -1889,8 +1815,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "nonzero")]
     fn strided_refuses_a_zero_stride() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        assert_eq!(Fold::strided(Monoid::SUM, b, 0).binder(), b);
+        assert_eq!(Fold::strided(b(0), b(1), 0).binder(), b(0));
     }
 
     /// A stride is added to an `f32` counter, so it is capped where an end is:
@@ -1898,10 +1823,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "a fold's stride is at most 16777216 (2^24)")]
     fn a_stride_past_the_exact_bound_is_refused() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
         assert_eq!(
-            Fold::strided(Monoid::SUM, b, Fold::EXACT_BOUND + 1).binder(),
-            b
+            Fold::strided(b(0), b(1), Fold::EXACT_BOUND + 1).binder(),
+            b(0)
         );
     }
 
@@ -1909,8 +1833,7 @@ mod tests {
     /// range they carry: 2²⁴ + 1 divides the span `0` and is still refused.
     #[test]
     fn from_bits_refuses_a_stride_past_the_exact_bound() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let empty = header(Fold::new(Monoid::SUM, b), 0, 0).to_bits();
+        let empty = header(sum(0), 0, 0).to_bits();
         let stride = |s: u64| (empty & !(0xffff_ffffu128 << 80)) | (u128::from(s) << 80);
         assert!(FoldHeader::from_bits(stride(Fold::EXACT_BOUND)).is_some());
         assert_eq!(FoldHeader::from_bits(stride(Fold::EXACT_BOUND + 1)), None);
@@ -1918,8 +1841,7 @@ mod tests {
 
     #[test]
     fn new_is_strided_with_a_stride_of_one() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        assert_eq!(Fold::new(Monoid::SUM, b), Fold::strided(Monoid::SUM, b, 1));
+        assert_eq!(Fold::new(b(0), b(1)), Fold::strided(b(0), b(1), 1));
     }
 
     #[test]
@@ -2030,8 +1952,7 @@ mod tests {
     /// back as the literals the node holds.
     #[test]
     fn over_replaces_the_range_and_nothing_else() {
-        let b = Binder::from_slot(1).expect("slot 1 exists");
-        let fold = Fold::new(Monoid::PRODUCT, b);
+        let fold = Fold::new(b(1), b(2));
         let whole = known(2..9);
         let (same, lo, hi) = fold.over::<()>(whole);
         assert_eq!(same, fold);
@@ -2043,19 +1964,18 @@ mod tests {
         assert_eq!(tail, fold, "a peel leaves the stride alone");
         assert_eq!((lo, hi), (Bound::Lit(3), Bound::Lit(9)));
         assert_eq!(KnownRange::of(tail, lo, hi), Some(rest));
-        assert_eq!(tail.monoid(), Monoid::PRODUCT);
-        assert_eq!(tail.binder(), b);
+        assert_eq!(tail.binder(), b(1));
+        assert_eq!(tail.acc(), b(2));
 
         // A halving moves the stride, and the fold with it.
         let halved = known(2..10).halve().expect("8 is even");
         let (strided, _, _) = fold.over::<()>(halved);
-        assert_eq!(strided, Fold::strided(Monoid::PRODUCT, b, 2));
+        assert_eq!(strided, Fold::strided(b(1), b(2), 2));
     }
 
     #[test]
     fn to_bits_round_trips_a_halved_fold() {
-        let b = Binder::from_slot(2).expect("slot 2 exists");
-        let whole = Fold::new(Monoid::MAX, b);
+        let whole = Fold::new(b(2), b(3));
         let range = known(10..26)
             .halve()
             .expect("16 is even")
@@ -2070,15 +1990,14 @@ mod tests {
         assert_eq!(back, halved);
         let range = back.known_range().expect(KNOWN_RANGE);
         assert_eq!(range.stride(), 4);
-        assert_eq!(back.fold().monoid(), Monoid::MAX);
-        assert_eq!(back.fold().binder(), b);
+        assert_eq!(back.fold().binder(), b(2));
+        assert_eq!(back.fold().acc(), b(3));
         assert_eq!(range.range(), 10..26);
     }
 
     #[test]
     fn from_bits_refuses_a_stride_that_does_not_divide_the_range() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let mut bits = header(Fold::new(Monoid::SUM, b), 0, 5).to_bits();
+        let mut bits = header(sum(0), 0, 5).to_bits();
         // Corrupt the stride field (bits 80..112) to 2, which does not divide
         // `5 - 0`: a fold that claims this would silently drop or duplicate
         // an index, so `from_bits` must refuse it rather than build one.
@@ -2086,19 +2005,13 @@ mod tests {
         assert_eq!(FoldHeader::from_bits(bits), None);
     }
 
-    /// Corpus compatibility, against a literal assembled by hand from the
-    /// layout — nothing above bit 112, stride 1 at bit 80, `Add` (index 2)
-    /// at 72, slot 1 at 64, `lo = 3` at 32, `hi = 11` at 0 — rather than
-    /// against `to_bits`, which would only check the encoder agrees with
-    /// itself. The same literal a fold has written since before the bounds
-    /// left it and before the interval domain came and went, so a corpus
-    /// serialized by any of them decodes unchanged; a bit set above the layout
-    /// names no fold.
+    /// Layout round-trip against a literal assembled by hand:
+    /// nothing above bit 112, stride 1 at bit 80, acc slot 2 at 72,
+    /// index slot 1 at 64, `lo = 3` at 32, `hi = 11` at 0.
     #[test]
     fn a_header_decodes_from_its_layout_assembled_by_hand() {
         let literal: u128 = 0x0000_0000_0001_0201_0000_0003_0000_000b;
-        let b = Binder::from_slot(1).expect("slot 1 exists");
-        let want = header(Fold::new(Monoid::SUM, b), 3, 11);
+        let want = header(Fold::new(b(1), b(2)), 3, 11);
         assert_eq!(FoldHeader::from_bits(literal), Some(want));
         assert_eq!(want.to_bits(), literal, "and a header still writes it");
         for bit in [112, 127] {
@@ -2111,43 +2024,39 @@ mod tests {
     }
 
     /// The same layout with a bound that is a value, assembled by hand: stride 1
-    /// at bit 80, `Add` at 72, slot 0 at 64, `lo = 0`, and `hi` a count field of
-    /// all ones. The mark is a field no count reaches, so a header writes it and
-    /// reads it back as a value, not as a literal.
+    /// at bit 80, acc slot 2 at 72, index slot 0 at 64, `lo = 0`, and `hi` a
+    /// count field of all ones.
     #[test]
     fn a_value_header_decodes_from_its_layout_assembled_by_hand() {
         let marked: u128 = 0x0000_0000_0001_0200_0000_0000_ffff_ffff;
-        let want = FoldHeader::new(sum(0), Bound::Lit(0), Bound::Value(()));
+        let want = FoldHeader::new(Fold::new(b(0), b(2)), Bound::Lit(0), Bound::Value(()));
         assert_eq!(FoldHeader::from_bits(marked), Some(want));
         assert_eq!(want.to_bits(), marked, "and a header still writes it");
         let lo_marked: u128 = 0x0000_0000_0001_0200_ffff_ffff_0000_0003;
-        let want = FoldHeader::new(sum(0), Bound::Value(()), Bound::Lit(3));
+        let want = FoldHeader::new(Fold::new(b(0), b(2)), Bound::Value(()), Bound::Lit(3));
         assert_eq!(FoldHeader::from_bits(lo_marked), Some(want));
         assert_eq!(want.to_bits(), lo_marked);
     }
 
-    /// The same layout at the far end of its domain: stride 2 at bit 80, `Add`
-    /// at 72, slot 0 at 64, `lo = 0`, `hi = 2^24` at 0 — the widest end a fold
-    /// may name, written as the 32-bit field it has always been.
+    /// The same layout at the far end of its domain: stride 2 at bit 80, acc
+    /// slot 2 at 72, index slot 0 at 64, `lo = 0`, `hi = 2^24` at 0.
     #[test]
     fn a_header_at_the_exact_bound_decodes_from_its_layout_assembled_by_hand() {
         let literal: u128 = 0x0000_0000_0002_0200_0000_0000_0100_0000;
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let want = header(Fold::strided(Monoid::SUM, b, 2), 0, Fold::EXACT_BOUND);
+        let want = header(Fold::strided(b(0), b(2), 2), 0, Fold::EXACT_BOUND);
         assert_eq!(FoldHeader::from_bits(literal), Some(want));
         assert_eq!(want.to_bits(), literal);
     }
 
     #[test]
     fn a_header_prints_its_domain() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
         assert_eq!(
-            alloc::format!("{}", header(Fold::new(Monoid::SUM, b), 0, 8)),
-            "add_4[0..8)"
+            alloc::format!("{}", header(Fold::new(b(0), b(1)), 0, 8)),
+            "fold_4,5[0..8)"
         );
         assert_eq!(
-            alloc::format!("{}", header(Fold::strided(Monoid::MAX, b, 2), 0, 8)),
-            "max_4[0..8) step 2"
+            alloc::format!("{}", header(Fold::strided(b(0), b(1), 2), 0, 8)),
+            "fold_4,5[0..8) step 2"
         );
     }
 
@@ -2156,34 +2065,33 @@ mod tests {
     /// children, and the node's display prints the children.
     #[test]
     fn a_header_prints_a_value_bound_as_a_hole() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let fold = Fold::new(Monoid::SUM, b);
+        let fold = Fold::new(b(0), b(1));
         let show = |lo, hi| alloc::format!("{}", FoldHeader::store(fold, lo, hi));
-        assert_eq!(show(Bound::Lit(3), Bound::Value(())), "add_4[3.._)");
-        assert_eq!(show(Bound::Value(()), Bound::Lit(3)), "add_4[_..3)");
-        assert_eq!(show(Bound::Value(()), Bound::Value(())), "add_4[_.._)");
-        let strided = Fold::strided(Monoid::MAX, b, 2);
+        assert_eq!(show(Bound::Lit(3), Bound::Value(())), "fold_4,5[3.._)");
+        assert_eq!(show(Bound::Value(()), Bound::Lit(3)), "fold_4,5[_..3)");
+        assert_eq!(show(Bound::Value(()), Bound::Value(())), "fold_4,5[_.._)");
+        let strided = Fold::strided(b(0), b(1), 2);
         assert_eq!(
             alloc::format!(
                 "{}",
                 FoldHeader::store(strided, Bound::Lit(1), Bound::Value(()))
             ),
-            "max_4[1.._) step 2"
+            "fold_4,5[1.._) step 2"
         );
     }
 
-    /// A fold over an arithmetic algebra takes a bound that is a value at
-    /// stride one: its header holds the mark of a child and knows no range; the algebras whose sorts have no
-    /// out-of-domain answer (`ANY`, `ALL`) take none.
+    /// A fold takes a bound that is a value at stride one: its header holds
+    /// the mark of a child and knows no range; arithmetic monoids take value
+    /// bounds while mask/word monoids do not.
     #[test]
     fn a_value_bound_takes_an_arithmetic_fold_at_stride_one() {
         for monoid in [Monoid::SUM, Monoid::PRODUCT, Monoid::MIN, Monoid::MAX] {
             assert!(monoid.takes_a_value_bound());
-            let value = FoldHeader::new(Fold::new(monoid, b(0)), Bound::Lit(0), Bound::Value(()));
-            assert_eq!(value.arity(), 2);
-            assert_eq!(value.known_range(), None);
-            assert_eq!(value.hi(), Bound::Value(()));
         }
+        let value = FoldHeader::new(sum(0), Bound::Lit(0), Bound::Value(()));
+        assert_eq!(value.arity(), 3);
+        assert_eq!(value.known_range(), None);
+        assert_eq!(value.hi(), Bound::Value(()));
         for monoid in [
             Monoid::ANY,
             Monoid::ALL,
@@ -2196,45 +2104,12 @@ mod tests {
         }
     }
 
-    /// A value bound on a fold of masks is refused by its sort (decision 8).
-    #[test]
-    #[should_panic(expected = "BoundSort")]
-    fn a_value_bound_on_an_any_fold_is_refused() {
-        let _refused = FoldHeader::new(
-            Fold::new(Monoid::ANY, b(0)),
-            Bound::Lit(0),
-            Bound::Value(()),
-        );
-    }
-
-    /// As for `ANY`: a mask has no NaN to answer an out-of-domain bound.
-    #[test]
-    #[should_panic(expected = "BoundSort")]
-    fn a_value_bound_on_an_all_fold_is_refused() {
-        let _refused = FoldHeader::new(
-            Fold::new(Monoid::ALL, b(0)),
-            Bound::Value(()),
-            Bound::Lit(3),
-        );
-    }
-
-    /// As for `ANY`: no word means "no answer".
-    #[test]
-    #[should_panic(expected = "BoundSort")]
-    fn a_value_bound_on_a_word_fold_is_refused() {
-        let _refused = FoldHeader::new(
-            Fold::new(Monoid::XOR, b(0)),
-            Bound::Lit(0),
-            Bound::Value(()),
-        );
-    }
-
     /// A stride other than 1 belongs to a known range it divides.
     #[test]
     #[should_panic(expected = "only over a known range it divides")]
     fn a_value_bound_needs_stride_one() {
         let _refused = FoldHeader::new(
-            Fold::strided(Monoid::SUM, b(0), 2),
+            Fold::strided(b(0), b(1), 2),
             Bound::Lit(0),
             Bound::Value(()),
         );
@@ -2249,19 +2124,21 @@ mod tests {
     }
 
     /// L3, stated once: a fold admits a bound that reads neither a coordinate
-    /// nor its own binder, and an enclosing fold's binder is a bound's to read.
+    /// nor its own binders (index or accumulator), and an enclosing fold's
+    /// binder is a bound's to read.
     #[test]
     fn a_fold_admits_a_bound_reading_neither_a_coordinate_nor_its_own_binder() {
         let fold = sum(0);
         assert_eq!(fold.admits_bound(BoundEnd::Lo, Variance::CONST), Ok(()));
         assert_eq!(
-            fold.admits_bound(BoundEnd::Hi, Variance::from_var(5)),
+            fold.admits_bound(BoundEnd::Hi, Variance::from_var(6)),
             Ok(())
         );
         for (end, reads) in [
             (BoundEnd::Hi, Variance::X),
             (BoundEnd::Lo, Variance::Y),
             (BoundEnd::Hi, Variance::from_var(b(0).var())),
+            (BoundEnd::Hi, Variance::from_var(b(1).var())),
         ] {
             assert_eq!(
                 fold.admits_bound(end, reads),
@@ -2368,39 +2245,28 @@ mod tests {
         );
     }
 
-    /// The mark means a value only where the fold can hold one: not under a fold
-    /// of masks or the lattice's, not at a stride other than 1, and not beside a
-    /// literal past the domain. A field one short of the mark is a count past
-    /// the bound, not the mark.
+    /// The mark means a value only where the fold can hold one: distinct
+    /// index/acc binders, stride 1, and not beside a literal past the domain.
     #[test]
     fn from_bits_refuses_a_marker_its_fold_cannot_take() {
-        let marked = |monoid, stride: u32, lo: u64, hi: Option<u64>| {
+        let marked = |acc_slot: u8, stride: u32, lo: u64, hi: Option<u64>| {
             let fold = u128::from(stride) << 80
-                | u128::from(monoid_byte(monoid)) << 72
+                | u128::from(acc_slot) << 72
                 | u128::from(lo) << 32
                 | hi.map_or(u128::from(u32::MAX), u128::from);
             FoldHeader::from_bits(fold)
         };
-        assert!(marked(Monoid::SUM, 1, 0, None).is_some(), "the control");
-        for monoid in [
-            Monoid::ANY,
-            Monoid::ALL,
-            Monoid::ISUM,
-            Monoid::XOR,
-            Monoid::SATURATING_SUM,
-            Monoid::UMIN,
-        ] {
-            assert_eq!(marked(monoid, 1, 0, None), None, "{monoid:?}");
-        }
-        assert_eq!(marked(Monoid::SUM, 2, 0, None), None, "stride 2");
+        assert!(marked(1, 1, 0, None).is_some(), "the control");
+        assert_eq!(marked(0, 1, 0, None), None, "acc == binder");
+        assert_eq!(marked(1, 2, 0, None), None, "stride 2");
         assert_eq!(
-            marked(Monoid::SUM, 1, Fold::EXACT_BOUND + 1, None),
+            marked(1, 1, Fold::EXACT_BOUND + 1, None),
             None,
             "a literal past the bound"
         );
-        assert!(marked(Monoid::SUM, 1, Fold::EXACT_BOUND, None).is_some());
+        assert!(marked(1, 1, Fold::EXACT_BOUND, None).is_some());
         assert_eq!(
-            marked(Monoid::SUM, 1, 0, Some(u64::from(u32::MAX) - 1)),
+            marked(1, 1, 0, Some(u64::from(u32::MAX) - 1)),
             None,
             "one short of the mark is a count past the bound"
         );
@@ -2408,47 +2274,30 @@ mod tests {
 
     /// What a value bound asks of its fold is stated twice: as one predicate,
     /// which `from_bits` asks, and a part at a time, which `new` asserts to say
-    /// which part failed. They agree on every monoid, stride and pair of
-    /// bounds with a value in it, the literal beside it inside the domain and
-    /// just outside it.
+    /// which part failed.
     #[test]
     fn new_panics_exactly_where_the_predicate_refuses() {
         let past = Fold::EXACT_BOUND + 1;
-        for monoid in [
-            Monoid::SUM,
-            Monoid::PRODUCT,
-            Monoid::MIN,
-            Monoid::MAX,
-            Monoid::ANY,
-            Monoid::ALL,
-            Monoid::ISUM,
-            Monoid::XOR,
-            Monoid::SATURATING_SUM,
-            Monoid::UMIN,
-        ] {
-            for stride in [1, 2] {
-                for (lo, hi) in [
-                    (Bound::Value(()), Bound::Value(())),
-                    (Bound::Lit(0), Bound::Value(())),
-                    (Bound::Value(()), Bound::Lit(Fold::EXACT_BOUND)),
-                    (Bound::Lit(past), Bound::Value(())),
-                    (Bound::Value(()), Bound::Lit(past)),
-                ] {
-                    let fold = Fold::strided(monoid, b(0), stride);
-                    let built = std::panic::catch_unwind(|| FoldHeader::new(fold, lo, hi));
-                    assert_eq!(
-                        built.is_ok(),
-                        admits_a_value(fold, lo, hi),
-                        "{monoid:?} step {stride} from {lo:?} to {hi:?}"
-                    );
-                }
+        for stride in [1, 2] {
+            for (lo, hi) in [
+                (Bound::Value(()), Bound::Value(())),
+                (Bound::Lit(0), Bound::Value(())),
+                (Bound::Value(()), Bound::Lit(Fold::EXACT_BOUND)),
+                (Bound::Lit(past), Bound::Value(())),
+                (Bound::Value(()), Bound::Lit(past)),
+            ] {
+                let fold = Fold::strided(b(0), b(1), stride);
+                let built = std::panic::catch_unwind(|| FoldHeader::new(fold, lo, hi));
+                assert_eq!(
+                    built.is_ok(),
+                    admits_a_value(fold, lo, hi),
+                    "step {stride} from {lo:?} to {hi:?}"
+                );
             }
         }
     }
 
-    /// `from_bits` inverts `to_bits` for every header `FoldHeader::new` admits:
-    /// each monoid that takes a value beside a literal pair, a value at either
-    /// end, and both.
+    /// `from_bits` inverts `to_bits` for every header `FoldHeader::new` admits.
     #[test]
     fn from_bits_inverts_to_bits_on_every_header_shape() {
         let shapes = [
@@ -2460,57 +2309,39 @@ mod tests {
             (Bound::Value(()), Bound::Value(())),
             (Bound::Lit(Fold::EXACT_BOUND), Bound::Value(())),
         ];
-        for monoid in [
-            Monoid::SUM,
-            Monoid::PRODUCT,
-            Monoid::MIN,
-            Monoid::MAX,
-            Monoid::ANY,
-            Monoid::ALL,
-            Monoid::ISUM,
-            Monoid::XOR,
-            Monoid::SATURATING_SUM,
-            Monoid::UMIN,
-        ] {
-            for (lo, hi) in shapes {
-                let holds_a_value = lo.value().is_some() || hi.value().is_some();
-                if holds_a_value && !monoid.takes_a_value_bound() {
-                    continue;
-                }
-                let value = FoldHeader::new(Fold::new(monoid, b(2)), lo, hi);
-                assert_eq!(
-                    FoldHeader::from_bits(value.to_bits()),
-                    Some(value),
-                    "{monoid:?} {value}"
-                );
-            }
+        for (lo, hi) in shapes {
+            let value = FoldHeader::new(Fold::new(b(2), b(3)), lo, hi);
+            assert_eq!(
+                FoldHeader::from_bits(value.to_bits()),
+                Some(value),
+                "{value}"
+            );
         }
     }
 
-    /// Each value bound is handed the next child after the body, `lo`'s before
-    /// `hi`'s, and a literal is handed none.
+    /// Each value bound is handed the next child after init and step, `lo`'s
+    /// before `hi`'s, and a literal is handed none.
     #[test]
     fn attach_hands_each_value_bound_its_child() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let fold = Fold::new(Monoid::SUM, b);
+        let fold = sum(0);
 
         let literal = header(fold, 0, 4);
-        assert_eq!(literal.arity(), 1);
+        assert_eq!(literal.arity(), 2);
         assert_eq!(
             literal.attach(core::iter::empty::<u32>()),
             (Bound::Lit(0), Bound::Lit(4))
         );
 
         let value_hi = FoldHeader::store(fold, Bound::Lit(3), Bound::Value(()));
-        assert_eq!(value_hi.arity(), 2);
+        assert_eq!(value_hi.arity(), 3);
         assert_eq!(value_hi.attach([9u32]), (Bound::Lit(3), Bound::Value(9)));
 
         let value_lo = FoldHeader::store(fold, Bound::Value(()), Bound::Lit(3));
-        assert_eq!(value_lo.arity(), 2);
+        assert_eq!(value_lo.arity(), 3);
         assert_eq!(value_lo.attach([9u32]), (Bound::Value(9), Bound::Lit(3)));
 
         let both = FoldHeader::store(fold, Bound::Value(()), Bound::Value(()));
-        assert_eq!(both.arity(), 3);
+        assert_eq!(both.arity(), 4);
         assert_eq!(
             both.attach([7u32, 9]),
             (Bound::Value(7), Bound::Value(9)),
@@ -2522,16 +2353,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "value bounds was given")]
     fn attach_refuses_a_child_a_literal_header_has_no_bound_for() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let _refused = header(Fold::new(Monoid::SUM, b), 0, 4).attach([9u32]);
+        let _refused = header(sum(0), 0, 4).attach([9u32]);
     }
 
     /// A node whose edges disagree with its header is refused: too few.
     #[test]
     #[should_panic(expected = "value bounds was given")]
     fn attach_refuses_a_value_bound_with_no_child() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let value = FoldHeader::store(Fold::new(Monoid::SUM, b), Bound::Lit(3), Bound::Value(()));
+        let value = FoldHeader::store(sum(0), Bound::Lit(3), Bound::Value(()));
         let _refused = value.attach(core::iter::empty::<u32>());
     }
 
@@ -2540,8 +2369,7 @@ mod tests {
     /// no constructor admits with the constructor's words.
     #[test]
     fn of_reads_a_range_from_two_literal_bounds_only() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let fold = Fold::strided(Monoid::SUM, b, 2);
+        let fold = Fold::strided(b(0), b(1), 2);
         let range = KnownRange::of(fold, Bound::<u8>::Lit(0), Bound::Lit(8)).expect("two literals");
         assert_eq!((range.range(), range.stride()), (0..8, 2));
         assert_eq!(KnownRange::of(fold, Bound::Value(0u8), Bound::Lit(8)), None);
@@ -2555,12 +2383,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "runs forwards")]
     fn of_refuses_a_hand_made_pair_that_runs_backwards() {
-        let b = Binder::from_slot(0).expect("slot 0 exists");
-        let _refused = KnownRange::of(
-            Fold::new(Monoid::SUM, b),
-            Bound::<u8>::Lit(7),
-            Bound::Lit(3),
-        );
+        let _refused = KnownRange::of(sum(0), Bound::<u8>::Lit(7), Bound::Lit(3));
     }
 
     #[test]

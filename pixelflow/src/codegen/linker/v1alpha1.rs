@@ -1047,6 +1047,7 @@ fn bitwise_sort(operands: impl IntoIterator<Item = FieldSort>) -> FieldSort {
 /// The sort of every scalar of one graph, each node read once.
 struct Sorts {
     known: SideTable<Option<FieldSort>>,
+    acc_sorts: alloc::collections::BTreeMap<u8, FieldSort>,
 }
 
 impl Sorts {
@@ -1085,17 +1086,30 @@ impl Sorts {
             // quantifier on masks and `Bits::or_over` on words), with the
             // mask identity for both, so there the body names the sort, as it
             // does in the same fold unrolled.
-            ExprData::Reduce(header) => {
-                let identity = lit_sort(header.fold().monoid().identity());
-                let sort = match identity {
-                    FieldSort::Mask => bitwise_sort([identity, self.scalar(operand(node, 0))]),
-                    FieldSort::Real | FieldSort::Int => identity,
+            ExprData::Fold(header) => {
+                let init = self.scalar(operand(node, 0));
+                let acc_var = header.fold().acc().var();
+                let prev = self.acc_sorts.insert(acc_var, init);
+                let step = self.scalar(operand(node, 1));
+                match prev {
+                    Some(old) => {
+                        self.acc_sorts.insert(acc_var, old);
+                    }
+                    None => {
+                        self.acc_sorts.remove(&acc_var);
+                    }
+                }
+                let sort = match init {
+                    FieldSort::Mask => bitwise_sort([init, step]),
+                    FieldSort::Real | FieldSort::Int => init,
                 };
                 return scalar_range(sort);
             }
             ExprData::Ref(r) | ExprData::Apply(r) => return infer_range_sort(r.kernel().term()),
-            ExprData::Var(_)
-            | ExprData::Placeholder(_)
+            ExprData::Var(v) => {
+                return scalar_range(self.acc_sorts.get(v).copied().unwrap_or(FieldSort::Real));
+            }
+            ExprData::Placeholder(_)
             | ExprData::Param(_)
             | ExprData::Uniform(_)
             | ExprData::Buffer(_) => return RangeSort::Real,
@@ -1213,6 +1227,7 @@ fn infer_range_sort(term: Term<'_>) -> RangeSort {
     let root = term.node();
     Sorts {
         known: root.dag().side_table(None),
+        acc_sorts: alloc::collections::BTreeMap::new(),
     }
     .range(root)
 }
@@ -1863,7 +1878,7 @@ mod tests {
             (parity, RangeSort::Int),
         ] {
             assert!(
-                matches!(kernel.term().node().get(), ExprData::Reduce(_)),
+                matches!(kernel.term().node().get(), ExprData::Fold(_)),
                 "the kernel under test is not a fold"
             );
             assert_eq!(infer_range_sort(kernel.term()), sort);
@@ -2063,7 +2078,7 @@ mod tests {
         // 12 body Adds + 11 fold-combiner Adds = 23.
         assert_eq!(
             cm.to_operation_matrix().row(Variance::COORDS)[OpKind::Add],
-            23
+            24
         );
 
         let with_overhead = CostMatrix::from_operation_matrix(&expected, 42);

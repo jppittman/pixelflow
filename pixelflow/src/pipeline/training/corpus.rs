@@ -286,16 +286,16 @@ pub fn reachable_subtree(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId)
                     (ExprData::Op(op), &[a, b, c]) => {
                         out_arena.push_ternary(*op, map(a), map(b), map(c))
                     }
-                    (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                    (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
                         let (lo, hi) = header.attach(values.iter().map(|&v| map(v)));
-                        out_arena.push_reduce(header.fold(), lo, hi, map(body))
+                        out_arena.push_fold(header.fold(), [lo, hi], [map(init), map(step)])
                     }
                     (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => {
                         let mapped_children: Vec<ExprId> = kids.iter().map(|&c| map(c)).collect();
                         out_arena.push_nary(*op, &mapped_children)
                     }
-                    (ExprData::Reduce(_), kids) => {
-                        panic!("reachable_subtree: a fold with no body: {kids:?}")
+                    (ExprData::Fold(_), kids) => {
+                        panic!("reachable_subtree: a fold with wrong arity: {kids:?}")
                     }
                 };
                 id_map[node] = Some(new_id);
@@ -436,10 +436,11 @@ fn write_node(
         // The fold's header as opaque bits: a literal bound travels in them, a
         // bound that is a value is marked there and its child follows the body,
         // `lo`'s first.
-        (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+        (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
             w.write_all(&[TAG_REDUCE])?;
             w.write_all(&header.to_bits().to_le_bytes())?;
-            w.write_all(&at(body))?;
+            w.write_all(&at(init))?;
+            w.write_all(&at(step))?;
             for &child in values {
                 w.write_all(&at(child))?;
             }
@@ -468,8 +469,8 @@ fn write_node(
                 format!("Ref({k:?}) has no corpus encoding: it names a process-local kernel"),
             ));
         }
-        (ExprData::Reduce(_), children) => {
-            panic!("write_node: a fold with no body: {children:?}")
+        (ExprData::Fold(_), children) => {
+            panic!("write_node: a fold with wrong arity: {children:?}")
         }
     }
     Ok(())
@@ -643,13 +644,13 @@ fn read_node_into(
                     format!("corpus fold bits {bits} name no fold"),
                 )
             })?;
-            let body = resolve_child(id_map, r.read_u32()?)?;
-            // The header says how many children follow the body.
-            let values = (1..header.arity())
+            let init = resolve_child(id_map, r.read_u32()?)?;
+            let step = resolve_child(id_map, r.read_u32()?)?;
+            let values = (2..header.arity())
                 .map(|_| resolve_child(id_map, r.read_u32()?))
                 .collect::<io::Result<Vec<_>>>()?;
             let (lo, hi) = header.attach(values);
-            Ok(arena.push_reduce(header.fold(), lo, hi, body))
+            Ok(arena.push_fold(header.fold(), [lo, hi], [init, step]))
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -865,16 +866,14 @@ mod tests {
         let inner_binder = Binder::from_slot(1).expect("the second binder");
         let i = arena.push_var(outer_binder.var());
         let j = arena.push_var(inner_binder.var());
-        let inner = arena.push_reduce(
-            Fold::new(Monoid::SUM, inner_binder),
-            Bound::Lit(0),
-            Bound::Value(i),
+        let inner = arena.push_monoid_fold(
+            (Monoid::SUM, inner_binder),
+            [Bound::Lit(0), Bound::Value(i)],
             j,
         );
-        let root = arena.push_reduce(
-            Fold::new(Monoid::SUM, outer_binder),
-            Bound::Lit(0),
-            Bound::Lit(4),
+        let root = arena.push_monoid_fold(
+            (Monoid::SUM, outer_binder),
+            [Bound::Lit(0), Bound::Lit(4)],
             inner,
         );
 

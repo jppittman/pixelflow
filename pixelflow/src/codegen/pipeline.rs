@@ -515,12 +515,7 @@ pub(crate) mod tests {
         let mut a = ExprArena::new();
         let index = Binder::from_slot(0).unwrap();
         let i = a.push_var(index.var());
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, index),
-            Bound::Lit(0),
-            Bound::Lit(128),
-            i,
-        );
+        let root = a.push_monoid_fold((Monoid::SUM, index), [Bound::Lit(0), Bound::Lit(128)], i);
         let job = crate::search::runtime::RowSearch::new(a.term(root), LatticeShape::new([64, 8]));
         assert!(!job.can_share_bands(core::num::NonZeroU32::new(4)));
         assert!(job.can_share_bands(None));
@@ -676,7 +671,7 @@ pub(crate) mod tests {
         let mut written = scoped.folds.iter().filter(|fold| {
             sits_in(fold).iter().any(|def| {
                 def.value == fold.reduce
-                    && matches!(def.op, ScheduledOp::Reduce { looping, .. } if looping.accumulation().is_some_and(|fold| fold.monoid() == Monoid::SUM))
+                    && matches!(def.op, ScheduledOp::Reduce { looping, .. } if looping.accumulation().is_some())
             })
         });
         let fold = written.next().expect("the kernel's own fold survives");
@@ -826,7 +821,7 @@ pub(crate) mod tests {
             if std::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            if matches!(*n, ExprData::Reduce(_)) {
+            if matches!(*n, ExprData::Fold(_)) {
                 count += 1;
             }
             stack.extend(n.children());
@@ -849,20 +844,18 @@ pub(crate) mod tests {
         let inner_binder = Binder::from_slot(0).expect("slot 0 exists");
         let i = a.push_var(inner_binder.var());
         let inner_body = a.push_binary(OpKind::Add, x, i);
-        let inner = a.push_reduce(
-            Fold::new(Monoid::SUM, inner_binder),
-            Bound::Lit(0),
-            Bound::Lit(3),
+        let inner = a.push_monoid_fold(
+            (Monoid::SUM, inner_binder),
+            [Bound::Lit(0), Bound::Lit(3)],
             inner_body,
         );
 
-        let outer_binder = Binder::from_slot(1).expect("slot 1 exists");
+        let outer_binder = Binder::from_slot(2).expect("slot 2 exists");
         let j = a.push_var(outer_binder.var());
         let outer_body = a.push_binary(OpKind::Add, inner, j);
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, outer_binder),
-            Bound::Lit(0),
-            Bound::Lit(2),
+        let root = a.push_monoid_fold(
+            (Monoid::SUM, outer_binder),
+            [Bound::Lit(0), Bound::Lit(2)],
             outer_body,
         );
 
@@ -879,23 +872,22 @@ pub(crate) mod tests {
             2,
             "both folds must survive legalization, and the traversal adds none"
         );
-        let ExprData::Reduce(header) = *legalized.at(new_root) else {
+        let ExprData::Fold(_) = *legalized.at(new_root) else {
             panic!("root must be the kernel's outer fold");
         };
-        assert_eq!(header.fold().monoid(), Monoid::SUM);
-        // A fold's range is read through the arena, which panics on any other
-        // node: keep the shape check first.
         let ranges_over = |n: Node<'_, ExprData>, range: std::ops::Range<u64>| {
-            matches!(*n, ExprData::Reduce(_))
-                && n.known_range().expect(KNOWN_RANGE).range() == range
+            matches!(*n, ExprData::Fold(_)) && n.known_range().expect(KNOWN_RANGE).range() == range
         };
         let outer = legalized
             .dag()
             .iter()
             .find(|&n| ranges_over(n, 0..2))
             .expect("the outer kernel fold survives");
-        let (ExprData::Reduce(_), &[body, ..]) = (outer.get(), &*outer.kids()) else {
+        let (ExprData::Fold(_), &[_, step, ..]) = (outer.get(), &*outer.kids()) else {
             unreachable!()
+        };
+        let (ExprData::Op(OpKind::Add), &[body, _]) = (step.get(), &*step.kids()) else {
+            panic!("the outer step must be `(inner + j) + acc`");
         };
         let (ExprData::Op(OpKind::Add), &[lhs, _]) = (body.get(), &*body.kids()) else {
             panic!("the outer body must still be `inner + j`");
@@ -916,12 +908,7 @@ pub(crate) mod tests {
         let u = a.push_uniform(slot);
         let binder = Binder::from_slot(0).expect("slot 0 exists");
         let k = a.push_var(binder.var());
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Value(u),
-            k,
-        );
+        let sum = a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Value(u)], k);
         let x = a.push_var(0);
         let root = a.push_binary(OpKind::Add, x, sum);
 
@@ -947,7 +934,7 @@ pub(crate) mod tests {
         let valued: Vec<Node<'_, ExprData>> = reachable
             .iter()
             .copied()
-            .filter(|n| matches!(**n, ExprData::Reduce(_)))
+            .filter(|n| matches!(**n, ExprData::Fold(_)))
             .collect();
         assert_eq!(
             valued.len(),
@@ -1158,10 +1145,9 @@ pub(crate) mod tests {
         let v = a.push_binary(OpKind::Sub, x, c);
         let mask = a.push_binary(OpKind::Lt, x, i);
         let value = a.push_ternary(OpKind::If, mask, v, c);
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, index),
-            Bound::Lit(0),
-            Bound::Lit(128),
+        let root = a.push_monoid_fold(
+            (Monoid::SUM, index),
+            [Bound::Lit(0), Bound::Lit(128)],
             value,
         );
         let low = a.push_const(9.0);

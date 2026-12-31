@@ -399,21 +399,24 @@ fn hash_cons(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
                 "hash_cons: Ref({k:?}) names a kernel interned in this process; \
                  corpus arenas are self-contained, so expand_refs first"
             ),
-            (&ExprData::Reduce(header), &[body, ref values @ ..]) => {
-                let body = m(body, &map);
+            (&ExprData::Fold(header), &[init, step, ref values @ ..]) => {
+                let init = m(init, &map);
+                let step = m(step, &map);
                 let values: Vec<ExprId> = values.iter().map(|&child| m(child, &map)).collect();
-                // The key is the header's bits and the children's ids.
-                let ids = std::iter::once(body)
+                let ids = [init, step]
+                    .into_iter()
                     .chain(values.iter().copied())
                     .collect();
                 let (lo, hi) = header.attach(values);
                 (
                     Key::Reduce(header.to_bits(), ids),
-                    Box::new(move |a: &mut ExprArena| a.push_reduce(header.fold(), lo, hi, body)),
+                    Box::new(move |a: &mut ExprArena| {
+                        a.push_fold(header.fold(), [lo, hi], [init, step])
+                    }),
                 )
             }
-            (ExprData::Reduce(_), children) => {
-                panic!("hash_cons: a fold with no body: {children:?}")
+            (ExprData::Fold(_), children) => {
+                panic!("hash_cons: a fold with wrong arity: {children:?}")
             }
             (&ExprData::Op(k), &[c]) => {
                 let c = m(c, &map);
@@ -819,10 +822,9 @@ mod tests {
     fn counted_by(arena: &mut ExprArena, count: ExprId) -> ExprId {
         let binder = Binder::from_slot(0).expect("the first binder");
         let index = arena.push_var(binder.var());
-        arena.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Value(count),
+        arena.push_monoid_fold(
+            (Monoid::SUM, binder),
+            [Bound::Lit(0), Bound::Value(count)],
             index,
         )
     }

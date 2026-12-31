@@ -74,7 +74,7 @@ pub struct TilePlan {
 // Tiled traversal still requires a pointwise expression.
 fn pointwise(term: Term<'_>) -> bool {
     linked_all(term, |n| {
-        !matches!(*n, ExprData::Reduce(_) | ExprData::Op(OpKind::Dwrt))
+        !matches!(*n, ExprData::Fold(_) | ExprData::Op(OpKind::Dwrt))
     })
 }
 
@@ -417,7 +417,7 @@ pub fn discover_with_search(
     assert!(
         a.dag().iter().all(|n| !matches!(
             *n,
-            ExprData::Reduce(_) | ExprData::Ref(_) | ExprData::Apply(_)
+            ExprData::Fold(_) | ExprData::Ref(_) | ExprData::Apply(_)
         )),
         "requires a flat pointwise program"
     );

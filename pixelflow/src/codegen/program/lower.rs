@@ -208,8 +208,13 @@ fn mark_reachable<'a>(root: Node<'a, ExprData>, reachable: &mut SideTable<bool>)
             continue;
         }
         reachable[n] = true;
-        // An empty fold is its identity whatever its body says (see `arena_to_schedule`).
+        // An empty fold evaluates to its `init` (child 0), never its `step`.
         if is_empty_fold(n) {
+            if let Some(init) = n.children().next()
+                && !reachable[init]
+            {
+                stack.push(init);
+            }
             continue;
         }
         for child in n.children() {
@@ -224,7 +229,7 @@ fn mark_reachable<'a>(root: Node<'a, ExprData>, reachable: &mut SideTable<bool>)
 /// body says. A range that is not known is not known to be empty, so it is
 /// not one.
 fn is_empty_fold(n: Node<'_, ExprData>) -> bool {
-    matches!(*n, ExprData::Reduce(_)) && n.known_range().is_some_and(KnownRange::is_empty)
+    matches!(*n, ExprData::Fold(_)) && n.known_range().is_some_and(KnownRange::is_empty)
 }
 
 /// What reads a fold whose bound is a value, as far as a schedule has met it.
@@ -474,8 +479,8 @@ pub(crate) fn arena_to_schedule(
     let mut fold_axes = [FoldAxis::Unseen; Binder::COUNT];
     let mut next_axis = FIRST_FOLD_AXIS;
     for n in arena.dag().iter().filter(|&n| reachable[n]) {
-        if let ExprData::Reduce(header) = *n {
-            let (lo, hi) = header.attach(n.children().skip(1));
+        if let ExprData::Fold(header) = *n {
+            let (lo, hi) = header.attach(n.children().skip(2));
             if lo.value().is_some() || hi.value().is_some() {
                 value_folds.push(n);
                 fold_axes[header.fold().binder().slot() as usize] = FoldAxis::Unknown;
@@ -872,20 +877,14 @@ pub(crate) fn arena_to_schedule(
                 "arena_to_schedule: {op:?} has four or more operands, and no op the JIT \
                  emits takes that many"
             ),
-            // Its body was not reached (`mark_reachable`), and the arena's
-            // variance for it is `CONST` already: the identity's.
-            (ExprData::Reduce(header), _) if is_empty_fold(n) => {
-                ScheduledOp::Const(header.fold().monoid().identity())
+            (ExprData::Fold(_), &[init, ..]) if is_empty_fold(n) => {
+                id_map[n] = map_child(init);
+                if let Some(facts) = index_facts.as_mut() {
+                    facts[n] = facts[init];
+                }
+                continue;
             }
-            // A surviving fold: `body` was already walked above (it is an
-            // ordinary child, scheduled before its parent by the arena's own
-            // topological order), so `map_child(body)` is that per-iteration
-            // value's `ValueId` in *this* numbering. `scopes::extract_folds` reads
-            // it back out into the fold's own `ScopeFold`; nothing after
-            // that resolves it as an operand (see `ScheduledOp::Reduce`). A
-            // value bound is an operand of its fold (`operands`): `lo` seeds
-            // the loop and `hi` is read at its latch.
-            (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+            (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
                 let fold = header.fold();
                 let (lo, hi) = header.attach(values.iter().copied());
                 for (end, bound) in [(BoundEnd::Lo, lo), (BoundEnd::Hi, hi)] {
@@ -895,9 +894,6 @@ pub(crate) fn arena_to_schedule(
                         panic!("arena_to_schedule: {refusal}");
                     }
                     assert_off_the_lattice(end, reads, lattice);
-                    // A mask names no count, at either end, in whichever
-                    // file a target keeps it: `is_mask` asks, before
-                    // selection, what the emitter will hold as one.
                     assert!(
                         !masks.is_mask(&schedule, map_child(term)),
                         "arena_to_schedule: {}: the bound is a mask (a comparison, or a \
@@ -908,14 +904,14 @@ pub(crate) fn arena_to_schedule(
                     );
                 }
                 ScheduledOp::Reduce {
-                    looping: Looping::Fold(fold),
+                    looping: Looping::Fold(fold, map_child(init)),
                     lo: lo.map(map_child),
                     hi: hi.map(map_child),
-                    body: map_child(body),
+                    body: map_child(step),
                 }
             }
-            (ExprData::Reduce(_), &[]) => {
-                panic!("arena_to_schedule: a Reduce node has its body as its first child")
+            (ExprData::Fold(_), _) => {
+                panic!("arena_to_schedule: a Fold node has [init, step, ..] as its children")
             }
         };
         // Numbered after the op is built: a `Uniform` may have pushed its
@@ -1047,7 +1043,7 @@ mod tests {
         };
         let binder = Binder::from_slot(0).expect("slot 0 exists");
         let i = a.push_var(binder.var());
-        let fold = a.push_reduce(Fold::new(Monoid::SUM, binder), lo, hi, i);
+        let fold = a.push_monoid_fold((Monoid::SUM, binder), [lo, hi], i);
         let zero = a.push_const(0.0);
         let runs = a.push_binary(OpKind::Lt, zero, count);
         let root = a.push_ternary(OpKind::If, runs, fold, zero);
@@ -1071,7 +1067,13 @@ mod tests {
             .iter()
             .find(|def| matches!(def.op, ScheduledOp::Reduce { .. }))
             .expect("the fold survives");
-        let ScheduledOp::Reduce { lo, hi, .. } = reduce.op else {
+        let ScheduledOp::Reduce {
+            looping: Looping::Fold(_, init),
+            lo,
+            hi,
+            ..
+        } = reduce.op
+        else {
             unreachable!("matched a Reduce above")
         };
         let Bound::Value(count) = hi else {
@@ -1086,7 +1088,7 @@ mod tests {
             matches!(loads, Some(ScheduledOp::Uniform(..))),
             "the end names the uniform's load, not a copy: {loads:?}"
         );
-        assert_eq!(operands(&reduce.op).collect::<Vec<_>>(), [count]);
+        assert_eq!(operands(&reduce.op).collect::<Vec<_>>(), [init, count]);
     }
 
     /// A value-bounded fold read by an `Add` is one nothing guarded, and the
@@ -1194,12 +1196,7 @@ mod tests {
         let mut a = ExprArena::new();
         let index = a.push_var(i.var());
         let rows = a.push_var(row.var());
-        let fold = a.push_reduce(
-            Fold::new(Monoid::SUM, i),
-            Bound::Lit(0),
-            Bound::Value(rows),
-            index,
-        );
+        let fold = a.push_monoid_fold((Monoid::SUM, i), [Bound::Lit(0), Bound::Value(rows)], index);
         let zero = a.push_const(0.0);
         let runs = a.push_binary(OpKind::Lt, zero, rows);
         let root = a.push_ternary(OpKind::If, runs, fold, zero);
@@ -1570,12 +1567,8 @@ mod tests {
             let l = a.push_var(t.lane.var());
             let idx = a.push_binary(OpKind::Add, base, l);
             let read = a.push_binary(OpKind::RawGather, b, idx);
-            let root = a.push_reduce(
-                Fold::new(Monoid::SUM, fold_b),
-                Bound::Lit(0),
-                Bound::Lit(4),
-                read,
-            );
+            let root =
+                a.push_monoid_fold((Monoid::SUM, fold_b), [Bound::Lit(0), Bound::Lit(4)], read);
             let (schedule, _) = arena_to_schedule(
                 &a,
                 root,
@@ -1944,12 +1937,7 @@ mod tests {
         let ga = a.push_ternary(OpKind::Gather, ba, kv, r);
         let gb = a.push_ternary(OpKind::Gather, bb, x, kv);
         let prod = a.push_binary(OpKind::Mul, ga, gb);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, k),
-            Bound::Lit(0),
-            Bound::Lit(8),
-            prod,
-        );
+        let sum = a.push_monoid_fold((Monoid::SUM, k), [Bound::Lit(0), Bound::Lit(8)], prod);
         let lowered = crate::ir::passes::expand_gather(&mut a, sum);
         let (schedule, _) = arena_to_schedule(
             &a,
@@ -1991,12 +1979,7 @@ mod tests {
         let ten = s.push_const(10.0);
         let twenty = s.push_const(20.0);
         let selected = s.push_ternary(OpKind::If, both, ten, twenty);
-        let root = s.push_reduce(
-            Fold::new(Monoid::SUM, k),
-            Bound::Lit(0),
-            Bound::Lit(8),
-            selected,
-        );
+        let root = s.push_monoid_fold((Monoid::SUM, k), [Bound::Lit(0), Bound::Lit(8)], selected);
         let (sched, _) = arena_to_schedule(
             &s,
             root,

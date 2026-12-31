@@ -44,12 +44,12 @@ impl Pr1622OpTrace {
                 ExprData::Op(OpKind::BitMatXor) => trace.bit_mat_xor += 1,
                 ExprData::Op(OpKind::UAddSat) => trace.u_add_sat += 1,
                 ExprData::Op(OpKind::UMin) => trace.u_min += 1,
-                ExprData::Reduce(header) => {
-                    let dbg = format!("{:?}", header.fold().monoid());
-                    if dbg.contains("UMin") {
-                        trace.fold_umin += 1;
-                    } else if dbg.contains("UAddSat") {
-                        trace.fold_saturating_sum += 1;
+                ExprData::Fold(_) => {
+                    let step = node.kids()[1];
+                    match step.get() {
+                        ExprData::Op(OpKind::UMin) => trace.fold_umin += 1,
+                        ExprData::Op(OpKind::UAddSat) => trace.fold_saturating_sum += 1,
+                        _ => {}
                     }
                 }
                 _ => {}

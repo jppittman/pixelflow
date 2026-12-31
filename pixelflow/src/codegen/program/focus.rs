@@ -106,9 +106,9 @@ fn token(op: &ScheduledOp) -> u64 {
         Dot(kind, ..) => arithmetic(kind.op_kind()),
         Gather2D(..) => arithmetic(OpKind::Gather),
         Reduce {
-            looping: Looping::Fold(f),
+            looping: Looping::Fold(..),
             ..
-        } => 0x200 + u64::from(f.combine_op().marshal().to_bytes()[0]),
+        } => 0x200,
         Var(binder) => 0x300 + u64::from(binder.var()),
         Const(Lit::Real(_)) => 1,
         Const(Lit::Int(_)) => 2,

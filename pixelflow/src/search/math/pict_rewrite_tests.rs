@@ -129,7 +129,7 @@ fn expr_to_egraph(
             panic!("{k:?} reached the pict rewrite tests")
         }
         (ExprData::Precision(_), _) => panic!("unresolved precision in exact pict template"),
-        (ExprData::Reduce(_), _) => panic!("a bounded fold reached the pict rewrite tests"),
+        (ExprData::Fold(_), _) => panic!("a bounded fold reached the pict rewrite tests"),
         (ExprData::Op(kind), &[a]) => {
             let ca = expr_to_egraph(arena, id_of(a), egraph);
             egraph.add(ENode::apply(named_op(*kind), &[ca]))

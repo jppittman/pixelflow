@@ -938,12 +938,7 @@ fn const_pack_and_fusions_are_dominance_safe_across_arms_and_loops() {
     let f_arm = a.push_ternary(OpKind::If, inner_cond, f_t1, f_f);
 
     let body = a.push_ternary(OpKind::If, cond, t1, f_arm);
-    let root = a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Lit(6),
-        body,
-    );
+    let root = a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(6)], body);
 
     let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]))
         .expect("compile loop+arms");

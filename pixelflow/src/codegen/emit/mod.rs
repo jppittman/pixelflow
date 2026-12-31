@@ -1335,8 +1335,8 @@ mod tests {
         let x = sum_arena.push_var(0);
         let i = sum_arena.push_var(binder.var());
         let body = sum_arena.push_binary(OpKind::Add, x, i);
-        let sum_fold = Fold::new(Monoid::SUM, binder);
-        let sum_root = sum_arena.push_reduce(sum_fold, Bound::Lit(0), Bound::Lit(4), body);
+        let sum_root =
+            sum_arena.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(4)], body);
         let sum_code =
             compile(&sum_arena, sum_root, POINT).expect("a surviving SUM Reduce compiles");
 
@@ -1351,8 +1351,8 @@ mod tests {
         let x = min_arena.push_var(0);
         let i = min_arena.push_var(binder.var());
         let body = min_arena.push_binary(OpKind::Sub, x, i);
-        let min_fold = Fold::new(Monoid::MIN, binder);
-        let min_root = min_arena.push_reduce(min_fold, Bound::Lit(0), Bound::Lit(4), body);
+        let min_root =
+            min_arena.push_monoid_fold((Monoid::MIN, binder), [Bound::Lit(0), Bound::Lit(4)], body);
         let min_code =
             compile(&min_arena, min_root, POINT).expect("a surviving MIN Reduce compiles");
 
@@ -1388,8 +1388,8 @@ mod tests {
         let binder = Binder::from_slot(0).expect("slot 0 exists");
         let i = a.push_var(binder.var());
         let body = a.push_binary(OpKind::Add, shared, i);
-        let fold = Fold::new(Monoid::SUM, binder);
-        let reduce = a.push_reduce(fold, Bound::Lit(0), Bound::Lit(3), body);
+        let reduce =
+            a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(3)], body);
         let plus_shared = a.push_binary(OpKind::Add, reduce, shared);
         let root = a.push_binary(OpKind::Add, plus_shared, y);
 
@@ -1434,8 +1434,8 @@ mod tests {
         let binder = Binder::from_slot(0).expect("slot 0 exists");
         let i = a.push_var(binder.var());
         let body = a.push_binary(OpKind::Add, shared, i);
-        let fold = Fold::new(Monoid::SUM, binder);
-        let reduce = a.push_reduce(fold, Bound::Lit(0), Bound::Lit(4), body);
+        let reduce =
+            a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(4)], body);
         let root = a.push_binary(OpKind::Add, shared, reduce);
 
         let code = compile(&a, root, POINT).expect("interleaved shared-leaf order compiles");
@@ -1510,12 +1510,8 @@ mod tests {
             })
             .collect();
         let body = tree_sum(&mut a, q);
-        let reduce = a.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Lit(R),
-            body,
-        );
+        let reduce =
+            a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(R)], body);
 
         let joined: alloc::vec::Vec<ExprId> = p
             .iter()
@@ -1565,16 +1561,14 @@ mod tests {
         let j = a.push_var(outer_binder.var());
         let ij = a.push_binary(OpKind::Mul, i, j);
         let inner_body = a.push_binary(OpKind::Add, x, ij);
-        let inner = a.push_reduce(
-            Fold::new(Monoid::SUM, inner_binder),
-            Bound::Lit(0),
-            Bound::Lit(3),
+        let inner = a.push_monoid_fold(
+            (Monoid::SUM, inner_binder),
+            [Bound::Lit(0), Bound::Lit(3)],
             inner_body,
         );
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, outer_binder),
-            Bound::Lit(0),
-            Bound::Lit(2),
+        let root = a.push_monoid_fold(
+            (Monoid::SUM, outer_binder),
+            [Bound::Lit(0), Bound::Lit(2)],
             inner,
         );
 
@@ -1615,26 +1609,11 @@ mod tests {
         let xi = a.push_binary(OpKind::Add, x, i);
         let xij = a.push_binary(OpKind::Add, xi, j);
         let xijk = a.push_binary(OpKind::Add, xij, k);
-        let inner = a.push_reduce(
-            Fold::new(Monoid::SUM, bi),
-            Bound::Lit(0),
-            Bound::Lit(2),
-            xijk,
-        );
+        let inner = a.push_monoid_fold((Monoid::SUM, bi), [Bound::Lit(0), Bound::Lit(2)], xijk);
         let j_inner = a.push_binary(OpKind::Add, j, inner);
-        let middle = a.push_reduce(
-            Fold::new(Monoid::SUM, bj),
-            Bound::Lit(0),
-            Bound::Lit(2),
-            j_inner,
-        );
+        let middle = a.push_monoid_fold((Monoid::SUM, bj), [Bound::Lit(0), Bound::Lit(2)], j_inner);
         let k_middle = a.push_binary(OpKind::Add, k, middle);
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, bk),
-            Bound::Lit(0),
-            Bound::Lit(2),
-            k_middle,
-        );
+        let root = a.push_monoid_fold((Monoid::SUM, bk), [Bound::Lit(0), Bound::Lit(2)], k_middle);
         (a, root)
     }
 
@@ -1666,15 +1645,10 @@ mod tests {
         let bi = Binder::from_slot(0).expect("slot 0 exists");
         let i = a.push_var(bi.var());
         let xi = a.push_binary(OpKind::Add, x, i);
-        let left = a.push_reduce(Fold::new(Monoid::SUM, bi), Bound::Lit(0), Bound::Lit(3), xi);
+        let left = a.push_monoid_fold((Monoid::SUM, bi), [Bound::Lit(0), Bound::Lit(3)], xi);
         let two = a.push_const(2.0);
         let two_i = a.push_binary(OpKind::Mul, two, i);
-        let right = a.push_reduce(
-            Fold::new(Monoid::SUM, bi),
-            Bound::Lit(0),
-            Bound::Lit(2),
-            two_i,
-        );
+        let right = a.push_monoid_fold((Monoid::SUM, bi), [Bound::Lit(0), Bound::Lit(2)], two_i);
         let root = a.push_binary(OpKind::Add, left, right);
 
         let code = compile(&a, root, POINT).expect("sibling folds compile");
@@ -1703,12 +1677,7 @@ mod tests {
         let i = a.push_var(bi.var());
         let two = a.push_const(2.0);
         let two_i = a.push_binary(OpKind::Mul, two, i);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, bi),
-            Bound::Lit(0),
-            Bound::Lit(3),
-            two_i,
-        );
+        let sum = a.push_monoid_fold((Monoid::SUM, bi), [Bound::Lit(0), Bound::Lit(3)], two_i);
         let root = a.push_binary(OpKind::Add, x, sum);
 
         let code = compile(&a, root, POINT).expect("a hoisted fold compiles");
@@ -1750,12 +1719,8 @@ mod tests {
             let body = terms[1..]
                 .iter()
                 .fold(terms[0], |acc, &t| a.push_binary(OpKind::Add, acc, t));
-            let sum = a.push_reduce(
-                Fold::new(Monoid::SUM, b),
-                Bound::Lit(0),
-                Bound::Lit(TRIPS),
-                body,
-            );
+            let sum =
+                a.push_monoid_fold((Monoid::SUM, b), [Bound::Lit(0), Bound::Lit(TRIPS)], body);
             let code = compile(&a, sum, POINT).expect("a fold over roots compiles");
 
             let (px, py) = (0.5f32, 1.5f32);
@@ -1794,15 +1759,10 @@ mod tests {
         let bj = Binder::from_slot(1).expect("slot 1 exists");
         let i = a.push_var(bi.var());
         let xi = a.push_binary(OpKind::Add, x, i);
-        let inner = a.push_reduce(Fold::new(Monoid::SUM, bi), Bound::Lit(0), Bound::Lit(3), xi);
+        let inner = a.push_monoid_fold((Monoid::SUM, bi), [Bound::Lit(0), Bound::Lit(3)], xi);
         let j = a.push_var(bj.var());
         let inner_j = a.push_binary(OpKind::Add, inner, j);
-        let outer = a.push_reduce(
-            Fold::new(Monoid::SUM, bj),
-            Bound::Lit(0),
-            Bound::Lit(2),
-            inner_j,
-        );
+        let outer = a.push_monoid_fold((Monoid::SUM, bj), [Bound::Lit(0), Bound::Lit(2)], inner_j);
         let root = a.push_binary(OpKind::Add, outer, inner);
 
         let code = compile(&a, root, POINT).expect("a hoisted fold compiles");
@@ -1826,13 +1786,8 @@ mod tests {
         let bj = Binder::from_slot(1).expect("slot 1 exists");
         let i = a.push_var(bi.var());
         let xi = a.push_binary(OpKind::Add, x, i);
-        let inner = a.push_reduce(Fold::new(Monoid::SUM, bi), Bound::Lit(0), Bound::Lit(3), xi);
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, bj),
-            Bound::Lit(0),
-            Bound::Lit(2),
-            inner,
-        );
+        let inner = a.push_monoid_fold((Monoid::SUM, bi), [Bound::Lit(0), Bound::Lit(3)], xi);
+        let root = a.push_monoid_fold((Monoid::SUM, bj), [Bound::Lit(0), Bound::Lit(2)], inner);
 
         let code = compile(&a, root, POINT).expect("a fold whose body is a hoisted fold compiles");
         for x in [0.0f32, 2.0, -1.5, 10.0] {
@@ -1892,10 +1847,9 @@ mod tests {
             .map(|k| a.push_binary(OpKind::Add, i, p[k]))
             .collect();
         let inner_body = tree_sum(&mut a, q);
-        let inner = a.push_reduce(
-            Fold::new(Monoid::SUM, bi),
-            Bound::Lit(0),
-            Bound::Lit(R),
+        let inner = a.push_monoid_fold(
+            (Monoid::SUM, bi),
+            [Bound::Lit(0), Bound::Lit(R)],
             inner_body,
         );
         let joined: alloc::vec::Vec<ExprId> = p
@@ -1903,10 +1857,9 @@ mod tests {
             .map(|&pk| a.push_binary(OpKind::Add, pk, inner))
             .collect();
         let outer_body = tree_sum(&mut a, joined);
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, bj),
-            Bound::Lit(0),
-            Bound::Lit(J),
+        let root = a.push_monoid_fold(
+            (Monoid::SUM, bj),
+            [Bound::Lit(0), Bound::Lit(J)],
             outer_body,
         );
 
@@ -2149,16 +2102,11 @@ mod tests {
             let x = a.push_var(0);
             let (i, j) = (a.push_var(outer.var()), a.push_var(inner.var()));
             let body = a.push_binary(OpKind::Add, x, j);
-            let inner_fold = a.push_reduce(
-                Fold::new(Monoid::SUM, inner),
-                Bound::Value(i),
-                Bound::Lit(8),
-                body,
-            );
-            let root = a.push_reduce(
-                Fold::new(Monoid::SUM, outer),
-                Bound::Lit(0),
-                Bound::Lit(8),
+            let inner_fold =
+                a.push_monoid_fold((Monoid::SUM, inner), [Bound::Value(i), Bound::Lit(8)], body);
+            let root = a.push_monoid_fold(
+                (Monoid::SUM, outer),
+                [Bound::Lit(0), Bound::Lit(8)],
                 inner_fold,
             );
             Kernel::from_parts(a, root)
@@ -2438,10 +2386,9 @@ mod tests {
             let j = a.push_var(binder.var());
             let diff = a.push_binary(OpKind::Sub, x, j);
             let term = a.push_unary(OpKind::Abs, diff);
-            let fold = a.push_reduce(
-                Fold::new(Monoid::SUM, binder),
-                Bound::Lit(0),
-                Bound::Lit(ARM_FOLD_TRIPS),
+            let fold = a.push_monoid_fold(
+                (Monoid::SUM, binder),
+                [Bound::Lit(0), Bound::Lit(ARM_FOLD_TRIPS)],
                 term,
             );
             let sel = a.push_ternary(OpKind::If, cond, fold, zero);

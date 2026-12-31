@@ -526,8 +526,8 @@ impl EGraph {
         // `has_a_value_bound`, spelled in place: through the helper this hot
         // call measured 4.5 M more instructions on the 29 programs, for the same
         // predicate.
-        if let ENode::Reduce { header, .. } = &node
-            && header.arity() > 1
+        if let ENode::Fold { header, .. } = &node
+            && header.arity() > 2
         {
             self.refuse_a_varying_bound(&node);
         }
@@ -1341,7 +1341,7 @@ impl core::fmt::Display for VaryingBound {
 /// for. A fold over literals has no bound to read and is not looked at.
 #[inline]
 fn has_a_value_bound(node: &ENode) -> bool {
-    matches!(node, ENode::Reduce { header, .. } if header.arity() > 1)
+    matches!(node, ENode::Fold { header, .. } if header.arity() > 2)
 }
 
 /// The first value bound of the fold `node` that varies with a coordinate or
@@ -1354,11 +1354,12 @@ fn has_a_value_bound(node: &ENode) -> bool {
 /// refuse.
 #[inline(never)]
 fn varying_bound(node: &ENode, fact: impl Fn(EClassId) -> Variance) -> Option<VaryingBound> {
-    let ENode::Reduce { header, children } = node else {
+    let ENode::Fold { header, operands } = node else {
         return None;
     };
     let fold = header.fold();
-    let (lo, hi) = header.attach(children[1..].iter().copied());
+    let arity = header.arity();
+    let (lo, hi) = header.attach(operands[2..arity].iter().copied());
     [(BoundEnd::Lo, lo), (BoundEnd::Hi, hi)]
         .into_iter()
         .find_map(|(end, bound)| {
@@ -1782,15 +1783,14 @@ fn instantiate_template<S: NodeSink>(
         ExprData::Ref(k) | ExprData::Apply(k) => {
             panic!("instantiate_template: {k:?} names a kernel in a rewrite RHS template")
         }
-        ExprData::Reduce(header) => {
+        ExprData::Fold(header) => {
             let mut kids = node
                 .children()
                 .map(|c| instantiate_template(sink, c, bindings));
-            let body = kids
-                .next()
-                .expect("a Reduce template has its body as its first child");
+            let init = kids.next().expect("a Fold template has init");
+            let step = kids.next().expect("a Fold template has step");
             let (lo, hi) = header.attach(kids);
-            sink.make(ENode::reduce(header.fold(), lo, hi, body))
+            sink.make(ENode::fold(header.fold(), [lo, hi], [init, step]))
         }
         ExprData::Op(kind) => {
             let kind = *kind;
@@ -1853,12 +1853,20 @@ fn plan_shape<S: NodeSink>(sink: &mut S, plan: &super::fold_rules::Plan) -> Opti
                     children.iter().map(|c| resolve(*c, &planned)).collect();
                 sink.make(ENode::apply(*op, &operands))
             }
-            HeadNode::Reduce { fold, lo, hi, body } => {
-                let node = ENode::reduce(
+            HeadNode::Fold {
+                fold,
+                lo,
+                hi,
+                init,
+                step,
+            } => {
+                let node = ENode::fold(
                     *fold,
-                    lo.map(|h| resolve(h, &planned)),
-                    hi.map(|h| resolve(h, &planned)),
-                    resolve(*body, &planned),
+                    [
+                        lo.map(|h| resolve(h, &planned)),
+                        hi.map(|h| resolve(h, &planned)),
+                    ],
+                    [resolve(*init, &planned), resolve(*step, &planned)],
                 );
                 if sink.refuses(&node) {
                     return None;
@@ -1947,7 +1955,7 @@ fn derivative_shape<S: NodeSink>(
         // representative that is not one. If a caller does, the second
         // derivative is kept as written, for `lower_dwrt` to resolve
         // innermost first.
-        ENode::Reduce { .. } | ENode::Shift { .. } | ENode::Derivative { .. } => {
+        ENode::Fold { .. } | ENode::Shift { .. } | ENode::Derivative { .. } => {
             let operand = sink.make(*inner);
             return sink.make(ENode::Derivative { axis, operand });
         }
@@ -2297,8 +2305,11 @@ mod tests {
         let kept = eg.add(ENode::Var(0));
         let merged = eg.add(ENode::Var(1));
         let survivor = eg.union(kept, merged);
-        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).expect("a live binder"));
-        let sum_to_four = |body| ENode::reduce(fold, Bound::Lit(0), Bound::Lit(4), body);
+        let fold = Fold::new(
+            Binder::from_slot(0).expect("a live binder"),
+            Binder::from_slot(1).expect("acc binder"),
+        );
+        let sum_to_four = |body| ENode::fold(fold, [Bound::Lit(0), Bound::Lit(4)], [body, body]);
         let shift = |operand| ENode::Shift {
             direction: crate::search::egraph::ShiftDirection::Right,
             count: ShiftCount::from_literal(8.0).expect("in range"),
@@ -3716,14 +3727,15 @@ mod variance_fact_tests {
     fn a_fold_removes_its_binder() {
         let mut eg = EGraph::new();
         let binder = Binder::from_slot(0).expect("a live binder");
+        let acc = Binder::from_slot(1).expect("acc binder");
         let i = eg.add(ENode::Var(binder.var()));
         let x = eg.add(ENode::Var(0));
+        let zero = eg.add(ENode::constant(0.0));
         let body = eg.add(ENode::apply(OpKind::Mul, &[i, x]));
-        let fold = eg.add(ENode::reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Lit(8),
-            body,
+        let fold = eg.add(ENode::fold(
+            Fold::new(binder, acc),
+            [Bound::Lit(0), Bound::Lit(8)],
+            [zero, body],
         ));
         assert_eq!(
             eg.variance(body),
@@ -3735,12 +3747,13 @@ mod variance_fact_tests {
     /// A sum over slot 0 whose body is `i`, with `hi` the class `bound`.
     fn sum_to(eg: &mut EGraph, bound: EClassId) -> ENode {
         let binder = Binder::from_slot(0).expect("a live binder");
+        let acc = Binder::from_slot(2).expect("acc binder");
+        let zero = eg.add(ENode::constant(0.0));
         let body = eg.add(ENode::Var(binder.var()));
-        ENode::reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Value(bound),
-            body,
+        ENode::fold(
+            Fold::new(binder, acc),
+            [Bound::Lit(0), Bound::Value(bound)],
+            [zero, body],
         )
     }
 
@@ -3791,18 +3804,23 @@ mod variance_fact_tests {
     /// A plan of one bound node, `bound`, and the sum `Σ_{j < bound} j`, whose
     /// bound is that node.
     fn a_sum_to_the_bound_built_by(bound: HeadNode, body: EClassId) -> Plan {
-        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).expect("a live binder"));
+        let fold = Fold::new(
+            Binder::from_slot(0).expect("a live binder"),
+            Binder::from_slot(2).expect("acc binder"),
+        );
         Plan {
             nodes: alloc::vec![
                 bound,
-                HeadNode::Reduce {
+                HeadNode::Const(Lit::Real(0.0)),
+                HeadNode::Fold {
                     fold,
                     lo: Bound::Lit(0),
                     hi: Bound::Value(HeadRef::Plan(0)),
-                    body: HeadRef::Class(body),
+                    init: HeadRef::Plan(1),
+                    step: HeadRef::Class(body),
                 },
             ],
-            root: HeadRef::Plan(1),
+            root: HeadRef::Plan(2),
         }
     }
 

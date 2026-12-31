@@ -5,11 +5,6 @@ use crate::ir::arena::{BufferDecl, BufferIdentity, UniformDecl, UniformIdentity}
 use crate::ir::fold::{Binder, Bound, Fold, Monoid};
 use crate::ir::{ExprArena, ExprData, ExprId, OpKind};
 
-/// The `slot`-th binder's sum.
-fn sum(slot: u8) -> Fold {
-    Fold::new(Monoid::SUM, Binder::from_slot(slot).expect("a binder slot"))
-}
-
 fn uniform(arena: &mut ExprArena, default: f32) -> ExprId {
     let slot = arena.declare_uniform(UniformDecl {
         id: UniformIdentity::mint(),
@@ -58,15 +53,23 @@ fn kids_binds_a_binary_op_by_slice_pattern() {
 #[test]
 fn kids_binds_a_fold_body_then_its_value_bounds() {
     let mut a = ExprArena::new();
-    let body = a.push_var(Binder::from_slot(0).expect("a binder slot").var());
+    let i = Binder::from_slot(0).expect("a binder slot");
+    let acc = Binder::from_slot(1).expect("acc binder slot");
+    let init = a.push_const(0.0);
+    let step = a.push_var(i.var());
     let lo = uniform(&mut a, 1.0);
     let hi = uniform(&mut a, 4.0);
-    let fold = a.push_reduce(sum(0), Bound::Value(lo), Bound::Value(hi), body);
+    let fold = a.push_fold(
+        Fold::new(i, acc),
+        [Bound::Value(lo), Bound::Value(hi)],
+        [init, step],
+    );
     let n = a.at(fold);
     match (n.get(), &*n.kids()) {
-        (ExprData::Reduce(h), &[b, ref values @ ..]) => {
-            assert_eq!(h.arity(), 3);
-            assert_eq!(a.id_of(b), body);
+        (ExprData::Fold(h), &[i0, s0, ref values @ ..]) => {
+            assert_eq!(h.arity(), 4);
+            assert_eq!(a.id_of(i0), init);
+            assert_eq!(a.id_of(s0), step);
             let values: Vec<ExprId> = values.iter().map(|v| a.id_of(*v)).collect();
             assert_eq!(values, [lo, hi]);
         }
@@ -104,7 +107,11 @@ fn kind_reads_the_payload() {
     let xc = a.push_binary(OpKind::Mul, x, c);
     let sqrt = a.push_unary(OpKind::Sqrt, xc);
     let body = a.push_var(Binder::from_slot(0).expect("a binder slot").var());
-    let fold = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(u), body);
+    let fold = a.push_monoid_fold(
+        (Monoid::SUM, Binder::from_slot(0).expect("a binder slot")),
+        [Bound::Lit(0), Bound::Value(u)],
+        body,
+    );
     let (tuple, _) = tuple(&mut a, 5);
     let expected = [
         (x, OpKind::Var),

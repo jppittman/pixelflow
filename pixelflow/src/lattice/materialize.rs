@@ -82,7 +82,7 @@ fn continuous(a: &ExprArena, r: ExprId) -> bool {
         let value = match (n.get(), &*n.kids()) {
             (ExprData::Op(OpKind::If), &[_, l, r]) => values[l] && values[r],
             (ExprData::Const(crate::ir::Lit::Mask(_)), _) => false,
-            (ExprData::Reduce(header), _) => !header.fold().combine_op().is_bitwise_domain(),
+            (ExprData::Fold(_), &[init, step, ..]) => values[init] && values[step],
             _ => !n.kind().is_bitwise_domain(),
         };
         values[n] = value;

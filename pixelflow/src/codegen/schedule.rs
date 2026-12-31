@@ -215,7 +215,7 @@ impl Pass for HoistAffine {
                 let kids: Vec<usize> = n.children().map(|c| pos[c]).collect();
                 let kind = match *n.get() {
                     ExprData::Op(op) => NodeKind::Op(op),
-                    ExprData::Reduce(header) => NodeKind::Reduce(header),
+                    ExprData::Fold(header) => NodeKind::Reduce(header),
                     _ => NodeKind::Opaque,
                 };
                 nodes.push((arena.id_of(n), live[n], readers[n], kind, kids));
@@ -269,10 +269,11 @@ impl Pass for HoistAffine {
                 NodeKind::Reduce(header) => {
                     if kid_changed {
                         let new_kids: Vec<ExprId> = kids.iter().map(|&k| mapped[k]).collect();
-                        let mut value_kids = new_kids[1..].iter().copied();
+                        let mut value_kids = new_kids[2..].iter().copied();
                         let lo = header.lo().map(|()| value_kids.next().expect("lo bound"));
                         let hi = header.hi().map(|()| value_kids.next().expect("hi bound"));
-                        mapped[idx] = arena.push_reduce(header.fold(), lo, hi, new_kids[0]);
+                        mapped[idx] =
+                            arena.push_fold(header.fold(), [lo, hi], [new_kids[0], new_kids[1]]);
                         changed = true;
                     }
                     continue;

@@ -1241,12 +1241,8 @@ mod tests {
         let slot = Binder::from_slot(0).unwrap();
         let i = a.push_var(slot.var());
         let body = a.push_binary(OpKind::Mul, i, x);
-        let reduction = a.push_reduce(
-            Fold::new(Monoid::SUM, slot),
-            Bound::Lit(2),
-            Bound::Lit(8),
-            body,
-        );
+        let reduction =
+            a.push_monoid_fold((Monoid::SUM, slot), [Bound::Lit(2), Bound::Lit(8)], body);
         let root = a.push_binary(OpKind::Add, guarded, reduction);
         let profile = SimdProfile::Baseline;
         for abi in [Abi::Directory, Abi::Linear { pages: 1 }] {

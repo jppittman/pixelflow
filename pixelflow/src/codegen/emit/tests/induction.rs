@@ -33,12 +33,7 @@ fn exact_fold_indices_preserve_loads_samples_and_accumulation_order() {
     let body = a.push_binary(OpKind::Add, body, i);
     let x = a.push_var(0);
     let body = a.push_binary(OpKind::Add, body, x);
-    let root = a.push_reduce(
-        Fold::new(Monoid::SUM, slot),
-        Bound::Lit(2),
-        Bound::Lit(8),
-        body,
-    );
+    let root = a.push_monoid_fold((Monoid::SUM, slot), [Bound::Lit(2), Bound::Lit(8)], body);
     let mut codes = Vec::new();
     for index in [false, true] {
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -129,12 +124,8 @@ fn induction_policy_respects_bounds_stride_and_nested_scopes() {
         } else {
             Bound::Lit(hi)
         };
-        let root = a.push_reduce(
-            Fold::strided(Monoid::SUM, binder, stride),
-            Bound::Lit(lo),
-            end,
-            body,
-        );
+        let root =
+            a.push_monoid_strided((Monoid::SUM, binder, stride), [Bound::Lit(lo), end], body);
         log.lock().unwrap().clear();
         let r = compile_term_with_schedule(a.term(root), batch(), &model).unwrap();
         let got = eval_batch(&r.code, &[], &[hi as f32], 0.0, 0.0);

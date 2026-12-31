@@ -356,13 +356,13 @@ impl Exact {
 
     /// All partial sums must be exact even if terms are regrouped.
     /// For extrema only the visited endpoints of an affine form matter.
-    pub(crate) fn closed(self, fold: Fold, r: KnownRange) -> Option<f32> {
+    pub(crate) fn closed(self, monoid: Monoid, r: KnownRange) -> Option<f32> {
         let x = self.0;
         let [a, b] = x.id.1?.map(i128::from);
         let n = i128::from(r.len());
         let first = i128::from(r.range().start);
         let last = i128::from(r.peel_back()?.1);
-        let total = match fold.monoid() {
+        let total = match monoid {
             Monoid::SUM if self.fits_sum(r) => n * a + (n * (first + last) / 2) * b,
             Monoid::MIN => (a + b * first).min(a + b * last),
             Monoid::MAX => (a + b * first).max(a + b * last),
@@ -377,23 +377,38 @@ impl Exact {
             .and_then(|sum| decoding_error(sum.mag, sum.err))
             == Ok(0)
     }
-    pub(crate) fn reduction(self, fold: Fold, r: KnownRange, a: &mut ExprArena) -> Option<ExprId> {
+    pub(crate) fn reduction(self, domain: MonoidRange, a: &mut ExprArena) -> Option<ExprId> {
+        let MonoidRange {
+            fold,
+            monoid,
+            range: r,
+        } = domain;
         let value = self.0;
         let word = value.id.0;
-        if let Some(integer) = fold.integer_sum() {
+        let (f, lo, hi) = fold.over::<ExprId>(r);
+        let acc = a.push_var(f.acc().var());
+        if monoid == Monoid::SUM {
             if !self.fits_sum(r) {
                 return None;
             }
-            let (int, lo, hi) = integer.over::<ExprId>(r);
-            let total = a.push_reduce(int, lo, hi, word);
+            let init = a.push_lit(crate::ir::Lit::Int(0));
+            let step = a.push_binary(O::IAdd, acc, word);
+            let total = a.push_fold(f, [lo, hi], [init, step]);
             return Some(decode(a, total, value.frac));
         }
-        // Other real combiners retain their own algebra and identity.
-        // Only the exact index calculation changes representation.
-        let (real, lo, hi) = fold.over::<ExprId>(r);
         let term = decode(a, word, value.frac);
-        Some(a.push_reduce(real, lo, hi, term))
+        let init = a.push_lit(monoid.identity());
+        let step = a.push_binary(monoid.op(), acc, term);
+        Some(a.push_fold(f, [lo, hi], [init, step]))
     }
+}
+
+/// A monoidal fold over a known range, ready to lower to a word accumulator.
+#[derive(Copy, Clone)]
+pub(crate) struct MonoidRange {
+    pub(crate) fold: Fold,
+    pub(crate) monoid: Monoid,
+    pub(crate) range: KnownRange,
 }
 
 #[cfg(test)]
@@ -418,7 +433,7 @@ mod tests {
         let mut a = ExprArena::new();
         let b = Binder::from_slot(0).unwrap();
         let i = a.push_var(b.var());
-        let sum = a.push_reduce(Fold::new(Monoid::SUM, b), Bound::Lit(0), Bound::Lit(2), i);
+        let sum = a.push_monoid_fold((Monoid::SUM, b), [Bound::Lit(0), Bound::Lit(2)], i);
         let root = a.push_binary(O::Add, sum, i);
         let req = Requirement {
             inputs: vec![],
@@ -442,9 +457,12 @@ mod tests {
         let i = a.push_var(b.var());
         let scale = a.push_const(4096.);
         let product = a.push_binary(O::Mul, i, scale);
-        let fold = Fold::new(Monoid::SUM, b);
-        let near = a.push_reduce(fold, Bound::Lit(0), Bound::Lit(2), i);
-        let far = a.push_reduce(fold, Bound::Lit(1_000_000), Bound::Lit(1_000_001), product);
+        let near = a.push_monoid_fold((Monoid::SUM, b), [Bound::Lit(0), Bound::Lit(2)], i);
+        let far = a.push_monoid_fold(
+            (Monoid::SUM, b),
+            [Bound::Lit(1_000_000), Bound::Lit(1_000_001)],
+            product,
+        );
         let req = Requirement {
             inputs: vec![],
             scheduled: 0,
@@ -473,12 +491,7 @@ mod tests {
         let upper = a.push_uniform(slot);
         let b = Binder::from_slot(0).unwrap();
         let i = a.push_var(b.var());
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, b),
-            Bound::Lit(2),
-            Bound::Value(upper),
-            i,
-        );
+        let root = a.push_monoid_fold((Monoid::SUM, b), [Bound::Lit(2), Bound::Value(upper)], i);
         let mut req = Requirement {
             inputs: vec![Domain::Count([3, 9])],
             scheduled: 1,
@@ -525,10 +538,9 @@ mod tests {
         let mut arena = ExprArena::new();
         let b = Binder::from_slot(0).unwrap();
         let index = arena.push_var(b.var());
-        let root = arena.push_reduce(
-            Fold::strided(Monoid::SUM, b, 4),
-            Bound::Lit(1),
-            Bound::Lit(65537),
+        let root = arena.push_monoid_strided(
+            (Monoid::SUM, b, 4),
+            [Bound::Lit(1), Bound::Lit(65537)],
             index,
         );
         let req = Requirement {
@@ -553,16 +565,10 @@ mod tests {
         let jv = arena.push_var(j.var());
         let c = arena.push_const(4096.);
         let product = arena.push_binary(O::Mul, iv, c);
-        let a = arena.push_reduce(
-            Fold::new(Monoid::SUM, i),
-            Bound::Lit(0),
-            Bound::Lit(3),
-            product,
-        );
-        let b = arena.push_reduce(
-            Fold::new(Monoid::SUM, j),
-            Bound::Lit(1_000_000),
-            Bound::Lit(1_000_001),
+        let a = arena.push_monoid_fold((Monoid::SUM, i), [Bound::Lit(0), Bound::Lit(3)], product);
+        let b = arena.push_monoid_fold(
+            (Monoid::SUM, j),
+            [Bound::Lit(1_000_000), Bound::Lit(1_000_001)],
             jv,
         );
         let root = arena.push_binary(O::Add, a, b);

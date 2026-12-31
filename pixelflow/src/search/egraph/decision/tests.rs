@@ -862,7 +862,7 @@ fn cache_observations_include_setup_and_dominated_reuse() {
 fn dynamic_trip_rows_preserve_full_width_and_never_price_an_exact_range() {
     use crate::ir::fold::{Binder, Bound, Fold, FoldHeader, Monoid};
     use crate::search::egraph::CostFunction;
-    let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).unwrap());
+    let fold = Fold::new(Binder::from_slot(0).unwrap(), Binder::from_slot(1).unwrap());
     let range = |lo, hi| FoldHeader::new(fold, lo, hi);
     let exact = range(Bound::Lit(5), Bound::Lit(14));
     let from_zero = range(Bound::Lit(0), Bound::Value(()));
@@ -1127,7 +1127,8 @@ fn node_token_encodes_every_enode_variant_and_matches_ir_tokens() {
     let c0 = EClassId::from_index(0);
     let c1 = EClassId::from_index(1);
     let binder = Binder::from_slot(0).expect("binder");
-    let fold = Fold::new(Monoid::SUM, binder);
+    let acc = Binder::from_slot(1).expect("acc");
+    let fold = Fold::new(binder, acc);
     let count = ShiftCount::from_literal(3.0).expect("shift count");
     let uniform_decl = UniformDecl {
         id: UniformIdentity::mint(),
@@ -1173,8 +1174,8 @@ fn node_token_encodes_every_enode_variant_and_matches_ir_tokens() {
             0x100 + op_byte(OpKind::Dwrt),
         ),
         (
-            ENode::reduce(fold, Bound::Lit(0), Bound::Lit(4), c0),
-            0x200 + op_byte(OpKind::Add),
+            ENode::fold(fold, [Bound::Lit(0), Bound::Lit(4)], [c0, c0]),
+            0x200,
         ),
         (ENode::Var(0), 0x300),
         (ENode::Var(5), 0x305),
@@ -1233,7 +1234,7 @@ fn node_token_encodes_every_enode_variant_and_matches_ir_tokens() {
     let a_shr = arena.push_binary(OpKind::Shr, ax, a_three);
     let a_axis = arena.push_lit(Lit::Real(0.0));
     let a_dwrt = arena.push_binary(OpKind::Dwrt, ax, a_axis);
-    let a_reduce = arena.push_reduce(fold, Bound::Lit(0), Bound::Lit(4), ax);
+    let a_reduce = arena.push_fold(fold, [Bound::Lit(0), Bound::Lit(4)], [ax, ax]);
     let a_var = arena.push_var(5);
     let a_real = arena.push_lit(Lit::Real(1.5));
     let a_int = arena.push_lit(Lit::Int(7));
@@ -1271,7 +1272,7 @@ fn node_token_encodes_every_enode_variant_and_matches_ir_tokens() {
             a_dwrt,
         ),
         (
-            ENode::reduce(fold, Bound::Lit(0), Bound::Lit(4), c0),
+            ENode::fold(fold, [Bound::Lit(0), Bound::Lit(4)], [c0, c0]),
             a_reduce,
         ),
         (ENode::Var(5), a_var),
@@ -1312,16 +1313,17 @@ fn local_peel_prices_choose_between_ordered_bodies_with_one_application() {
             if scope != "peel" {
                 return vec![];
             }
+            assert_eq!(at(&[]), Some(0x200));
             assert_eq!(
-                at(&[]),
-                Some(0x200 + u64::from(OpKind::Add.marshal().to_bytes()[0]))
+                at(&[1]),
+                Some(0x100 + u64::from(OpKind::Add.marshal().to_bytes()[0]))
             );
             assert_eq!(
-                at(&[0]),
+                at(&[1, 1]),
                 Some(0x100 + u64::from(OpKind::Sub.marshal().to_bytes()[0]))
             );
-            assert_eq!(at(&[1]), None, "literal bounds have no operand ports");
-            let selected = at(&[0, port]) == Some(0x300);
+            assert_eq!(at(&[2]), None, "literal bounds have no operand ports");
+            let selected = at(&[1, 1, port]) == Some(0x300);
             vec![(("exploration.peel.skip", "fixed"), u32::from(selected))]
         });
         let mut opt = Optimizer::production()
@@ -1333,10 +1335,18 @@ fn local_peel_prices_choose_between_ordered_bodies_with_one_application() {
         let binder = Binder::from_slot(0).expect("binder");
         let i = graph.add(ENode::Var(binder.var()));
         let x = graph.add(ENode::Var(0));
+        let acc = Binder::from_slot(1).expect("acc");
+        let acc_v = graph.add(ENode::Var(acc.var()));
+        let zero = graph.add(ENode::constant(0.0));
         let roots = [[x, i], [i, x]].map(|args| {
-            let body = graph.add(ENode::apply(OpKind::Sub, &args));
-            let fold = Fold::new(Monoid::SUM, binder);
-            graph.add(ENode::reduce(fold, Bound::Lit(0), Bound::Lit(8), body))
+            let diff = graph.add(ENode::apply(OpKind::Sub, &args));
+            let step = graph.add(ENode::apply(OpKind::Add, &[acc_v, diff]));
+            let fold = Fold::new(binder, acc);
+            graph.add(ENode::fold(
+                fold,
+                [Bound::Lit(0), Bound::Lit(8)],
+                [zero, step],
+            ))
         });
         assert_eq!(opt.saturate_term(&mut graph).applications, 1);
         roots.map(|root| {
@@ -1378,9 +1388,13 @@ fn even_peel_admission_changes_the_committed_fold_in_both_searches() {
             .budget(Budget::Applications(1));
         let mut graph = opt.egraph();
         let binder = Binder::from_slot(0).expect("binder");
-        let body = graph.add(ENode::Var(binder.var()));
-        let fold = Fold::new(Monoid::SUM, binder);
-        let original = ENode::reduce(fold, Bound::Lit(0), Bound::Lit(8), body);
+        let acc = Binder::from_slot(1).expect("acc");
+        let zero = graph.add(ENode::constant(0.0));
+        let acc_v = graph.add(ENode::Var(acc.var()));
+        let i = graph.add(ENode::Var(binder.var()));
+        let step = graph.add(ENode::apply(OpKind::Add, &[acc_v, i]));
+        let fold = Fold::new(binder, acc);
+        let original = ENode::fold(fold, [Bound::Lit(0), Bound::Lit(8)], [zero, step]);
         let root = graph.add(original);
         let stats = opt.saturate_term(&mut graph);
         assert_eq!(stats.applications, 1);

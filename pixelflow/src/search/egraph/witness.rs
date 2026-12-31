@@ -361,7 +361,7 @@ pub fn induce(
             // that way; reading it would change what the bin reports, which
             // is a decision of its own.
             let key = match node {
-                ENode::Reduce { .. } => *node,
+                ENode::Fold { .. } => *node,
                 _ => egraph.canonical_node(*node),
             };
             table.entry(key).or_insert((canonical, idx));
@@ -456,17 +456,15 @@ pub fn induce(
                     }
                 }
             }
-            ExprData::Reduce(header) => {
+            ExprData::Fold(header) => {
                 let mut children = n.children();
-                let body = children
-                    .next()
-                    .expect("a Reduce node has its body as its first child");
+                let init = children.next().expect("a Fold node has init as child 0");
+                let step = children.next().expect("a Fold node has step as child 1");
                 let (lo, hi) = header.attach(children);
-                ENode::reduce(
+                ENode::fold(
                     header.fold(),
-                    lo.map(class_of),
-                    hi.map(class_of),
-                    class_of(body),
+                    [lo.map(class_of), hi.map(class_of)],
+                    [class_of(init), class_of(step)],
                 )
             }
             // Not a term a witness graph holds: only the runtime tier's
@@ -553,7 +551,7 @@ fn post_order_term(root: Node<'_, ExprData>) -> Vec<Node<'_, ExprData>> {
                     // Missing one would leave it unmapped and the fold
                     // unmatchable. Reverse, as for an op, so they pop in
                     // `children()` order: the body, then `lo`'s, then `hi`'s.
-                    ExprData::Reduce(_) => {
+                    ExprData::Fold(_) => {
                         let children: Vec<_> = n.children().collect();
                         stack.extend(children.into_iter().rev().map(Task::Visit));
                     }

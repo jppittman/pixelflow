@@ -731,9 +731,9 @@ impl Selection {
                     operand_ids.push(arena.push_lit(Lit::Real(axis.literal())));
                     push_op(&mut arena, crate::ir::OpKind::Dwrt, &operand_ids)
                 }
-                ENode::Reduce { header, .. } => {
-                    let (lo, hi) = header.attach(operand_ids[1..].iter().copied());
-                    arena.push_reduce(header.fold(), lo, hi, operand_ids[0])
+                ENode::Fold { header, .. } => {
+                    let (lo, hi) = header.attach(operand_ids[2..].iter().copied());
+                    arena.push_fold(header.fold(), [lo, hi], [operand_ids[0], operand_ids[1]])
                 }
             };
             ids.push(id);
@@ -848,8 +848,9 @@ impl Selection {
             variance.push(node_variance);
             owns.push(own);
             shapes.push(match form {
-                ENode::Reduce { header, .. } => Scoped::Fold {
+                ENode::Fold { header, .. } => Scoped::Fold {
                     index: header.fold().binder().var(),
+                    acc: header.fold().acc().var(),
                     trips: costs.trips(*header),
                 },
                 ENode::Op { op: OpKind::If, .. } if !both_arms(costs, demand) => Scoped::If(demand),
@@ -938,11 +939,14 @@ impl Selection {
                         sets.union(operands.iter().copied().map(Live::from_index));
                     (largest, W::default(), below)
                 }
-                Scoped::Fold { index, trips } => {
+                Scoped::Fold { index, acc, trips } => {
                     let (extra, kept, _) = sets.fold_scope(
                         operands.iter().copied().map(Live::from_index),
                         trips,
-                        |live| variance[live.index()].depends_on(index),
+                        |live| {
+                            let v = variance[live.index()];
+                            v.depends_on(index) || v.depends_on(acc)
+                        },
                     );
                     (None, extra, kept)
                 }
@@ -1750,10 +1754,7 @@ impl Frequency {
             .extraction()
             .own((local(), node), self.variance, (unit, self.evaluations));
         let latency = match node {
-            ENode::Reduce { header, .. } => match costs.trips(*header).saturating_sub(1) {
-                0 => 0,
-                n => unit / n,
-            },
+            ENode::Fold { .. } => 0,
             _ => unit,
         };
         (work, latency)
@@ -1805,13 +1806,11 @@ fn below<W: Work>(
     mut operand: impl Iterator<Item = W>,
 ) -> W {
     match node {
-        ENode::Reduce { header, .. } => {
-            let body = operand.next().expect("a fold has a body");
-            let body = body.repeat(costs.trips(*header));
-            // Each value bound is evaluated once per evaluation of the fold:
-            // `+ cost(lo) + cost(hi)` (docs/language/2026-10-20-a-bound-is-a-value.md
-            // §1.5).
-            operand.fold(body, W::add)
+        ENode::Fold { header, .. } => {
+            let init = operand.next().expect("a fold has init");
+            let step = operand.next().expect("a fold has step");
+            let step = step.repeat(costs.trips(*header));
+            operand.fold(init.add(step), W::add)
         }
         ENode::Op { op: OpKind::If, .. } => {
             let mask = operand.next().expect("an If has a mask");
@@ -1836,10 +1835,11 @@ fn below<W: Work>(
 ///   [`CostModel::critical_path_cost`](super::cost::CostModel::critical_path_cost).
 fn critical_path_below(node: &ENode, mut operand: impl Iterator<Item = u64>) -> u64 {
     match node {
-        ENode::Reduce { .. } => {
-            let body = operand.next().expect("a fold has a body");
+        ENode::Fold { .. } => {
+            let init = operand.next().expect("a fold has init");
+            let step = operand.next().expect("a fold has step");
             let bounds = operand.max().unwrap_or(0);
-            body.saturating_add(bounds)
+            step.saturating_add(init.max(bounds))
         }
         _ => operand.max().unwrap_or(0),
     }
@@ -1870,7 +1870,7 @@ struct Resolved<'a> {
 #[derive(Clone, Copy)]
 enum Scoped {
     Plain,
-    Fold { index: u8, trips: u64 },
+    Fold { index: u8, acc: u8, trips: u64 },
     If(Demand),
 }
 
@@ -2588,7 +2588,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> Settling
             | ENode::Op { .. }
             | ENode::Shift { .. }
             | ENode::Derivative { .. }
-            | ENode::Reduce { .. } => {
+            | ENode::Fold { .. } => {
                 let graph = self.state.problem.graph();
                 let settled = self.state.problem.operands(candidate, node).map(|live| {
                     self.cost[live].expect("a priced candidate's children are settled")
@@ -2814,7 +2814,8 @@ impl<W: Work> ReachSets<W> {
         trips: u64,
         varies: impl Fn(Live) -> bool,
     ) -> (W, W, W) {
-        let body = bounds.next().expect("a fold has a body");
+        let init = bounds.next().expect("a fold has init");
+        let body = bounds.next().expect("a fold has step");
         self.scratch.clear();
         self.epoch += 1;
         let mut kept = W::default();
@@ -2827,7 +2828,7 @@ impl<W: Work> ReachSets<W> {
                 kept = kept.add(self.own[live]);
             }
         };
-        for bound in bounds {
+        for bound in core::iter::once(init).chain(bounds) {
             settled(&self.reach, bound).for_each(&mut keep);
         }
         if trips != 0 {
@@ -2991,24 +2992,21 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
         node: &ENode,
         form: &ENode,
     ) -> Option<(W, W, W)> {
-        let ENode::Reduce { header, .. } = form else {
+        let ENode::Fold { header, .. } = form else {
             return None;
         };
-        let (&body, bounds) = node
-            .children_slice()
-            .split_first()
-            .expect("a fold has a body");
         let entry = |class| self.state.problem.child(candidate, class).live;
-        let index = header.fold().binder().var();
-        Some(
-            self.sets.fold_scope(
-                core::iter::once(body)
-                    .chain(bounds.iter().copied())
-                    .map(entry),
-                self.state.dp.costs.trips(*header),
-                |live| self.state.var(live).depends_on(index),
-            ),
-        )
+        let fold = header.fold();
+        let index = fold.binder().var();
+        let acc = fold.acc().var();
+        Some(self.sets.fold_scope(
+            node.children_slice().iter().copied().map(entry),
+            self.state.dp.costs.trips(*header),
+            |live| {
+                let v = self.state.var(live);
+                v.depends_on(index) || v.depends_on(acc)
+            },
+        ))
     }
 
     /// An `If`'s mask, true arm and false arm, as live classes.
@@ -3517,7 +3515,7 @@ mod tests {
                     ENode::Op { .. }
                     | ENode::Shift { .. }
                     | ENode::Derivative { .. }
-                    | ENode::Reduce { .. } => {
+                    | ENode::Fold { .. } => {
                         let children = node.children_slice();
                         if children.iter().any(|&c| egraph.find(c) == canonical) {
                             CYCLE_COST
@@ -3740,16 +3738,16 @@ mod tests {
         }
 
         let binder = Binder::from_slot(0).expect("a live binder");
-        let fold = Fold::new(Monoid::SUM, binder);
+        let acc = Binder::from_slot(1).expect("an acc binder");
+        let fold = Fold::new(binder, acc);
         let costs = CostModel::latency_prior();
         let body_cost = (costs.cost(OpKind::Sub) + costs.cost(OpKind::Abs)) as u64;
         // The node's own share of the fold over 40 trips: its header is all
-        // the price reads, so any class stands in for the body.
-        let own_share = costs.node_op_cost(&ENode::reduce(
+        // the price reads, so any class stands in for init and step.
+        let own_share = costs.node_op_cost(&ENode::fold(
             fold,
-            Bound::Lit(0),
-            Bound::Lit(40),
-            EClassId::from_index(0),
+            [Bound::Lit(0), Bound::Lit(40)],
+            [EClassId::from_index(0), EClassId::from_index(0)],
         ));
         let whole = own_share + 40 * body_cost;
 
@@ -3761,20 +3759,24 @@ mod tests {
             let j = egraph.add(ENode::Var(binder.var()));
             let diff = egraph.add(ENode::apply(OpKind::Sub, &[x, j]));
             let body = egraph.add(ENode::apply(OpKind::Abs, &[diff]));
+            let init = egraph.add(ENode::constant(0.0));
             let forty = egraph.add(ENode::constant(40.0));
-            let value = egraph.add(ENode::reduce(
+            let value = egraph.add(ENode::fold(
                 fold,
-                Bound::Lit(0),
-                Bound::Value(forty),
-                body,
+                [Bound::Lit(0), Bound::Value(forty)],
+                [init, body],
             ));
             egraph.rebuild();
-            (egraph, value, body)
+            (egraph, value, init, body)
         };
         // The same, with the fold over the literal 40 joined to its class.
         let both_twins = || {
-            let (mut egraph, value, body) = value_twin_only();
-            let literal = egraph.add(ENode::reduce(fold, Bound::Lit(0), Bound::Lit(40), body));
+            let (mut egraph, value, init, body) = value_twin_only();
+            let literal = egraph.add(ENode::fold(
+                fold,
+                [Bound::Lit(0), Bound::Lit(40)],
+                [init, body],
+            ));
             egraph.union(value, literal);
             egraph.rebuild();
             (egraph, value)
@@ -3815,7 +3817,7 @@ mod tests {
             "the DP's claim is the price of the term it names"
         );
 
-        let (alone, value, _) = value_twin_only();
+        let (alone, value, _, _) = value_twin_only();
         assert_eq!(extract_dag(&alone, value, &costs).total_cost, whole);
 
         // The arena holds the twin the price was read off: `embed` reads the
@@ -3837,16 +3839,16 @@ mod tests {
         use crate::ir::fold::{Binder, Bound, Fold, Monoid};
 
         let binder = Binder::from_slot(0).expect("a live binder");
-        let fold = Fold::new(Monoid::SUM, binder);
+        let acc = Binder::from_slot(1).expect("an acc binder");
+        let fold = Fold::new(binder, acc);
         let costs = CostModel::latency_prior();
         let body_cost = (costs.cost(OpKind::Sub) + costs.cost(OpKind::Abs)) as u64;
         // The fold over as many trips as the estimate: its header is all
-        // `node_op_cost` reads, so any class stands in for the body.
-        let estimated = ENode::reduce(
+        // `node_op_cost` reads, so any class stands in for init and step.
+        let estimated = ENode::fold(
             fold,
-            Bound::Lit(0),
-            Bound::Lit(DEFAULT_UNKNOWN_TRIPS),
-            EClassId::from_index(0),
+            [Bound::Lit(0), Bound::Lit(DEFAULT_UNKNOWN_TRIPS)],
+            [EClassId::from_index(0), EClassId::from_index(0)],
         );
         let whole = costs.node_op_cost(&estimated) + DEFAULT_UNKNOWN_TRIPS * body_cost;
 
@@ -3856,12 +3858,12 @@ mod tests {
             let j = egraph.add(ENode::Var(binder.var()));
             let diff = egraph.add(ENode::apply(OpKind::Sub, &[x, j]));
             let body = egraph.add(ENode::apply(OpKind::Abs, &[diff]));
+            let init = egraph.add(ENode::constant(0.0));
             let count = egraph.add(ENode::Const(bound));
-            let class = egraph.add(ENode::reduce(
+            let class = egraph.add(ENode::fold(
                 fold,
-                Bound::Lit(0),
-                Bound::Value(count),
-                body,
+                [Bound::Lit(0), Bound::Value(count)],
+                [init, body],
             ));
             assert_eq!(
                 extract_dag(&egraph, class, &costs).total_cost,
@@ -4504,7 +4506,7 @@ mod tests {
                 ENode::Op { .. }
                 | ENode::Shift { .. }
                 | ENode::Derivative { .. }
-                | ENode::Reduce { .. } => 1,
+                | ENode::Fold { .. } => 1,
                 ENode::Const(_)
                 | ENode::Buffer(_)
                 | ENode::Uniform(_)
@@ -4741,28 +4743,35 @@ mod tests {
         use crate::ir::{ExprArena, OpKind};
 
         let binder = Binder::from_slot(0).expect("a live binder");
-        let fold = Fold::new(Monoid::SUM, binder);
+        let acc = Binder::from_slot(1).expect("an acc binder");
+        let fold = Fold::new(binder, acc);
 
-        // root = Add(Reduce(Shift(x, 3)), three)
+        // root = Add(Fold(0.0, Shift(x, 3)), three)
         let mut eg = EGraph::new();
         let x = eg.add(ENode::Var(0));
+        let zero = eg.add(ENode::constant(0.0));
         let three = eg.add(ENode::constant(3.0));
         let shifted = eg.add(ENode::Shift {
             direction: ShiftDirection::Left,
             count: ShiftCount::from_literal(3.0).expect("3 is a count"),
             operand: x,
         });
-        let reduce = eg.add(ENode::reduce(fold, Bound::Lit(0), Bound::Lit(4), shifted));
+        let reduce = eg.add(ENode::fold(
+            fold,
+            [Bound::Lit(0), Bound::Lit(4)],
+            [zero, shifted],
+        ));
         let root = eg.add(ENode::apply(OpKind::Add, &[reduce, three]));
 
         let extraction = Extraction::from_backfill(&eg, root, alloc::vec![None; eg.num_classes()]);
         let (arena, arena_root) = extraction.to_selection().to_arena(eg.as_frozen());
 
         let mut expected = ExprArena::new();
+        let e0 = expected.push_const(0.0);
         let ex = expected.push_var(0);
         let e3 = expected.push_const(3.0);
         let eshl = expected.push_binary(OpKind::Shl, ex, e3);
-        let ereduce = expected.push_reduce(fold, Bound::Lit(0), Bound::Lit(4), eshl);
+        let ereduce = expected.push_fold(fold, [Bound::Lit(0), Bound::Lit(4)], [e0, eshl]);
         let eroot = expected.push_binary(OpKind::Add, ereduce, e3);
         assert_eq!(arena_root, eroot);
         assert_eq!(
@@ -5061,7 +5070,7 @@ mod tests {
                 ENode::Op { .. }
                 | ENode::Shift { .. }
                 | ENode::Derivative { .. }
-                | ENode::Reduce { .. } => 1,
+                | ENode::Fold { .. } => 1,
                 ENode::Var(_)
                 | ENode::Const(_)
                 | ENode::Buffer(_)
@@ -5639,7 +5648,8 @@ mod tests {
     fn fold_beside_its_subterm(sin_reader: Reader) -> (EGraph, EClassId, FoldPieces) {
         use crate::ir::fold::{Binder, Bound, Fold, Monoid};
         let binder = Binder::from_slot(0).expect("a live binder");
-        let fold = Fold::new(Monoid::SUM, binder);
+        let acc = Binder::from_slot(1).expect("an acc binder");
+        let fold = Fold::new(binder, acc);
         let costs = CostModel::latency_prior();
         let mut egraph = EGraph::new();
         let x = egraph.add(ENode::Var(0));
@@ -5647,17 +5657,21 @@ mod tests {
         let sin = egraph.add(ENode::apply(OpKind::Sin, &[x]));
         let diff = egraph.add(ENode::apply(OpKind::Sub, &[sin, j]));
         let body = egraph.add(ENode::apply(OpKind::Abs, &[diff]));
-        let sum = egraph.add(ENode::reduce(fold, Bound::Lit(0), Bound::Lit(40), body));
+        let init = egraph.add(ENode::constant(0.0));
+        let sum = egraph.add(ENode::fold(
+            fold,
+            [Bound::Lit(0), Bound::Lit(40)],
+            [init, body],
+        ));
         let root = match sin_reader {
             Reader::Beside => egraph.add(ENode::apply(OpKind::Add, &[sum, sin])),
             Reader::FoldOnly => sum,
         };
         egraph.rebuild();
-        let header = costs.node_op_cost(&ENode::reduce(
+        let header = costs.node_op_cost(&ENode::fold(
             fold,
-            Bound::Lit(0),
-            Bound::Lit(40),
-            EClassId::from_index(0),
+            [Bound::Lit(0), Bound::Lit(40)],
+            [EClassId::from_index(0), EClassId::from_index(0)],
         ));
         let pieces = FoldPieces {
             header,
@@ -5719,16 +5733,28 @@ mod tests {
         use crate::ir::{Binder, Bound, Fold, Monoid};
         let prices = CostModel::latency_prior();
         for inner_slot in [0, 1] {
-            let outer = Fold::new(Monoid::SUM, Binder::from_slot(0).unwrap());
-            let inner = Fold::new(Monoid::SUM, Binder::from_slot(inner_slot).unwrap());
+            let outer = Fold::new(Binder::from_slot(0).unwrap(), Binder::from_slot(2).unwrap());
+            let inner = Fold::new(
+                Binder::from_slot(inner_slot).unwrap(),
+                Binder::from_slot(3).unwrap(),
+            );
             let mut g = EGraph::new();
             let i = g.add(ENode::Var(outer.binder().var()));
             let j = g.add(ENode::Var(inner.binder().var()));
+            let zero = g.add(ENode::constant(0.0));
             let sin = g.add(ENode::apply(OpKind::Sin, &[i]));
             let product = g.add(ENode::apply(OpKind::Mul, &[sin, j]));
-            let sub = g.add(ENode::reduce(inner, Bound::Lit(0), Bound::Lit(5), product));
+            let sub = g.add(ENode::fold(
+                inner,
+                [Bound::Lit(0), Bound::Lit(5)],
+                [zero, product],
+            ));
             let sum = g.add(ENode::apply(OpKind::Add, &[i, sub]));
-            let root = g.add(ENode::reduce(outer, Bound::Lit(0), Bound::Lit(3), sum));
+            let root = g.add(ENode::fold(
+                outer,
+                [Bound::Lit(0), Bound::Lit(3)],
+                [zero, sum],
+            ));
             g.rebuild();
             let add = prices.cost(OpKind::Add) as u64;
             let mul = prices.cost(OpKind::Mul) as u64;
@@ -5754,12 +5780,17 @@ mod tests {
         let key = KernelStore::intern(&Kernel::y().sin()).key();
         graph.admit_unit(key, Variance::Y);
         let call = graph.add(ENode::Ref { key });
-        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).unwrap());
+        let fold = Fold::new(Binder::from_slot(0).unwrap(), Binder::from_slot(1).unwrap());
         let i = graph.add(ENode::Var(fold.binder().var()));
         let x = graph.add(ENode::Var(0));
+        let zero = graph.add(ENode::constant(0.0));
         let indexed = graph.add(ENode::apply(OpKind::Add, &[i, x]));
         let body = graph.add(ENode::apply(OpKind::Mul, &[indexed, call]));
-        let root = graph.add(ENode::reduce(fold, Bound::Lit(0), Bound::Lit(8), body));
+        let root = graph.add(ENode::fold(
+            fold,
+            [Bound::Lit(0), Bound::Lit(8)],
+            [zero, body],
+        ));
         graph.rebuild();
         let shape = LatticeShape::new([9, 7]);
         let dag = extract_dag_shared_arm(&graph, root, &costs, shape);

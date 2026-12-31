@@ -84,12 +84,7 @@ pub(crate) fn check(source: impl Fn(&ExprArena, ExprId) -> String) {
     let binder = Binder::from_slot(0).unwrap();
     let i = a.push_var(binder.var());
     let body = a.push_binary(Op::Add, i, x);
-    let sum = a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Lit(12),
-        body,
-    );
+    let sum = a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(12)], body);
     let l = a.push_ternary(Op::If, m, sum, zero);
     let r = a.push_ternary(Op::If, other, sum, zero);
     let result = a.push_binary(Op::Add, l, r);

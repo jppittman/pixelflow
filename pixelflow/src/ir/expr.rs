@@ -49,22 +49,10 @@ pub enum ExprData {
     /// Operator node. Arity (unary, binary, ternary, nary) is a property of the
     /// DAG edge count (`node.child_count()`).
     Op(OpKind),
-    /// A fold. Its children are the body, then each bound that is a value;
-    /// everything else about it — monoid, binder, step, and each bound that
-    /// is a literal — is [`FoldHeader`], and lives here rather than in `Const`
-    /// children.
-    ///
-    /// The alternative encoding is `Op(OpKind::Reduce)` over
-    /// `[Const(combiner), Const(binder), Const(count), body]`, which is what
-    /// this replaced. It costs a reader the question "is this float really a
-    /// small integer, and is that integer really a binder slot?" — a question
-    /// with no type-level answer, asked with `floorf` and a magic range, and
-    /// re-asked by every pass. `FoldHeader` answers it once, by construction,
-    /// and `FoldHeader::to_bits` gives the total order the cache keys need.
-    ///
-    /// "Arity is a property of the edge count" still holds: the header's
-    /// [`arity`](FoldHeader::arity) is that count.
-    Reduce(FoldHeader),
+    /// A total left fold. Its children are `[init, step, lo?, hi?]`; everything
+    /// else — index binder, accumulator binder, stride, and any literal bounds —
+    /// lives in [`FoldHeader`].
+    Fold(FoldHeader),
     /// A kernel named rather than spliced — an owning [`KernelRef`] into
     /// [`KernelStore`](crate::ir::store).
     ///
@@ -130,7 +118,7 @@ impl ExprData {
             Self::Precision(_) => {
                 panic!("resolve precision alternatives before asking for an operation")
             }
-            Self::Reduce(_) => OpKind::Reduce,
+            Self::Fold(_) => OpKind::Reduce,
         }
     }
 
@@ -164,7 +152,7 @@ pub(crate) trait ExprBuilderExt {
     fn push_buffer(&mut self, buf: BufferId) -> Id;
     fn push_uniform(&mut self, uni: UniformId) -> Id;
     fn push_nary(&mut self, op: OpKind, children: &[Id]) -> Id;
-    fn push_reduce(&mut self, header: FoldHeader, children: &[Id]) -> Id;
+    fn push_fold(&mut self, header: FoldHeader, children: &[Id]) -> Id;
     fn push_ref(&mut self, referent: KernelRef) -> Id;
     fn push_apply(&mut self, referent: KernelRef, cx: Id, cy: Id) -> Id;
 }
@@ -205,15 +193,15 @@ impl ExprBuilderExt for Builder<ExprData> {
     }
 
     #[inline]
-    fn push_reduce(&mut self, header: FoldHeader, children: &[Id]) -> Id {
+    fn push_fold(&mut self, header: FoldHeader, children: &[Id]) -> Id {
         assert_eq!(
             children.len(),
             header.arity(),
             "a fold header with {} value bounds was given {} children",
-            header.arity() - 1,
-            children.len().saturating_sub(1)
+            header.arity() - 2,
+            children.len().saturating_sub(2)
         );
-        self.push_unique(ExprData::Reduce(header), children)
+        self.push_unique(ExprData::Fold(header), children)
     }
 
     #[inline]
@@ -422,7 +410,7 @@ pub(crate) fn layout_of(
                     ExprData::Precision(c) => {
                         b.push_unique(ExprData::Precision(c.clone()), &child_ids)
                     }
-                    ExprData::Reduce(header) => b.push_reduce(*header, &child_ids),
+                    ExprData::Fold(header) => b.push_fold(*header, &child_ids),
                     ExprData::Op(op) => b.push_nary(*op, &child_ids),
                 };
                 map[n] = Some(new_id);
@@ -475,9 +463,9 @@ pub(crate) fn arena_of(
                 arena.push_apply(referent.clone(), child_ids[0], child_ids[1])
             }
             ExprData::Precision(c) => arena.push_precision(c.clone(), &child_ids),
-            ExprData::Reduce(header) => {
-                let (lo, hi) = header.attach(child_ids[1..].iter().copied());
-                arena.push_reduce(header.fold(), lo, hi, child_ids[0])
+            ExprData::Fold(header) => {
+                let (lo, hi) = header.attach(child_ids[2..].iter().copied());
+                arena.push_fold(header.fold(), [lo, hi], [child_ids[0], child_ids[1]])
             }
             ExprData::Op(op) => match child_ids.len() {
                 1 => arena.push_unary(*op, child_ids[0]),
@@ -791,9 +779,9 @@ impl<'a> Node<'a, ExprData> {
     /// Panics if this node is not a `Reduce`: only a fold has a header.
     #[must_use]
     pub fn fold_header(self) -> FoldHeader {
-        let ExprData::Reduce(header) = *self else {
+        let ExprData::Fold(header) = *self else {
             panic!(
-                "fold_header: {:?} is not a Reduce — only a fold has a header",
+                "fold_header: {:?} is not a Fold — only a fold has a header",
                 *self
             );
         };
@@ -806,14 +794,14 @@ impl<'a> Node<'a, ExprData> {
     ///
     /// # Panics
     ///
-    /// Panics if this node is not a `Reduce`: only a fold has a range, and
+    /// Panics if this node is not a `Fold`: only a fold has a range, and
     /// asking another node for one is a caller that lost track of which node
     /// it holds.
     #[must_use]
     pub fn known_range(self) -> Option<KnownRange> {
-        let ExprData::Reduce(header) = *self else {
+        let ExprData::Fold(header) = *self else {
             panic!(
-                "known_range: {:?} is not a Reduce — only a fold has a range",
+                "known_range: {:?} is not a Fold — only a fold has a range",
                 *self
             );
         };
@@ -876,16 +864,16 @@ impl<'a> Node<'a, ExprData> {
             let read = |c: Node<'_, ExprData>| free[c.index() as usize];
             free[index] = match *n {
                 ExprData::Var(i) if i >= REDUCE_BINDER_BASE => bit(i),
-                ExprData::Reduce(header) => {
-                    // The body, then each value bound: a bound is outside its
-                    // fold's binding, so what it reads is free in the fold,
-                    // unmasked.
-                    let bound = bit(header.fold().binder().var());
+                ExprData::Fold(header) => {
+                    // `[init, step, lo?, hi?]`: `index` and `acc` are bound in
+                    // `step` only; `init` and any value bounds are outside.
+                    let fold = header.fold();
+                    let bound = union(bit(fold.binder().var()), bit(fold.acc().var()));
                     let mut kids = n.children();
-                    let [low, high] = read(kids.next().expect("a Reduce has its body"));
-                    kids.fold([low & !bound[0], high & !bound[1]], |acc, value| {
-                        union(acc, read(value))
-                    })
+                    let init = read(kids.next().expect("a Fold has init"));
+                    let [low, high] = read(kids.next().expect("a Fold has step"));
+                    let step_free = [low & !bound[0], high & !bound[1]];
+                    kids.fold(union(init, step_free), |acc, value| union(acc, read(value)))
                 }
                 _ => n.children().fold([0; 2], |acc, c| union(acc, read(c))),
             };
@@ -1168,14 +1156,15 @@ mod tests {
     #[should_panic(expected = "value bounds was given")]
     fn a_fold_with_a_child_its_header_has_no_bound_for_is_refused() {
         let binder = crate::ir::fold::Binder::from_slot(0).expect("slot 0");
+        let acc = crate::ir::fold::Binder::from_slot(1).expect("slot 1");
         let header = FoldHeader::new(
-            crate::ir::fold::Fold::new(crate::ir::fold::Monoid::SUM, binder),
+            crate::ir::fold::Fold::new(binder, acc),
             crate::ir::fold::Bound::Lit(0),
             crate::ir::fold::Bound::Lit(4),
         );
         let mut b = Builder::new();
         let x = b.push_var(0);
-        let _refused = b.push_reduce(header, &[x, x]);
+        let _refused = b.push_fold(header, &[x, x, x]);
     }
 
     #[test]

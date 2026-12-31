@@ -492,10 +492,9 @@ fn a_literal_a_rule_made_outside_the_domain_is_nan() {
     let (x, k) = (a.push_var(0), a.push_var(binder.var()));
     let body = a.push_binary(OpKind::Add, x, k);
     let hi = a.push_const(2.5);
-    let root = a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Value(hi),
+    let root = a.push_monoid_fold(
+        (Monoid::SUM, binder),
+        [Bound::Lit(0), Bound::Value(hi)],
         body,
     );
     let (plane, _) = within(move || run_arena(&a, root, SHAPE, &[]));
@@ -601,11 +600,10 @@ fn over_the_outer_index(outer_hi: Bound<Kernel>, inner: InnerRange) -> Kernel {
         InnerRange::BelowTheOuterIndex => (Bound::Lit(0), Bound::Value(i)),
         InnerRange::FromTheOuterIndexTo(hi) => (Bound::Value(i), Bound::Lit(hi)),
     };
-    let inner_fold = a.push_reduce(Fold::new(Monoid::SUM, inner_binder), lo, hi, body);
-    let root = a.push_reduce(
-        Fold::new(Monoid::SUM, outer_binder),
-        Bound::Lit(0),
-        outer_hi,
+    let inner_fold = a.push_monoid_fold((Monoid::SUM, inner_binder), [lo, hi], body);
+    let root = a.push_monoid_fold(
+        (Monoid::SUM, outer_binder),
+        [Bound::Lit(0), outer_hi],
         inner_fold,
     );
     Kernel::from_parts(a, root)
@@ -1242,16 +1240,14 @@ fn a_mask_and_a_number_is_a_count_on_every_tier() {
         let (x, k) = (a.push_var(0), a.push_var(binder.var()));
         let body = a.push_binary(OpKind::Add, x, k);
 
-        let ends = a.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Value(number),
+        let ends = a.push_monoid_fold(
+            (Monoid::SUM, binder),
+            [Bound::Lit(0), Bound::Value(number)],
             body,
         );
-        let starts = a.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Value(number),
-            Bound::Lit(3),
+        let starts = a.push_monoid_fold(
+            (Monoid::SUM, binder),
+            [Bound::Value(number), Bound::Lit(3)],
             body,
         );
         let root = a.push_binary(OpKind::Add, ends, starts);
@@ -1274,10 +1270,9 @@ fn a_fold_that_starts_at_a_mask() -> (ExprArena, ExprId) {
     let binder = Binder::from_slot(0).expect("slot 0 exists");
     let (x, k) = (a.push_var(0), a.push_var(binder.var()));
     let body = a.push_binary(OpKind::Add, x, k);
-    let root = a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Value(positive),
-        Bound::Lit(3),
+    let root = a.push_monoid_fold(
+        (Monoid::SUM, binder),
+        [Bound::Value(positive), Bound::Lit(3)],
         body,
     );
     (a, root)
@@ -1318,10 +1313,9 @@ fn a_select_between_masks_is_read_as_a_float_on_every_tier() {
         let binder = Binder::from_slot(0).expect("slot 0 exists");
         let (x, k) = (a.push_var(0), a.push_var(binder.var()));
         let body = a.push_binary(OpKind::Add, x, k);
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Value(hi),
+        let root = a.push_monoid_fold(
+            (Monoid::SUM, binder),
+            [Bound::Lit(0), Bound::Value(hi)],
             body,
         );
         let (plane, _) = within(move || run_arena(&a, root, SHAPE, &[u]));

@@ -853,12 +853,8 @@ mod tests {
             let y = a.push_var(1);
             let u = a.push_binary(OpKind::Sub, x, v);
             let body = a.push_binary(OpKind::Add, u, y);
-            let r = a.push_reduce(
-                Fold::strided(operator, binder, 3),
-                Bound::Lit(2),
-                Bound::Lit(14),
-                body,
-            );
+            let r =
+                a.push_monoid_strided((operator, binder, 3), [Bound::Lit(2), Bound::Lit(14)], body);
             let field = Kernel::from_parts(a, r);
             let mut prices = SearchModel::default();
             prices.calls.materialize.read = 1;

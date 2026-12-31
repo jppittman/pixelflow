@@ -126,11 +126,12 @@ pub enum HeadNode {
         op: OpKind,
         children: Vec<HeadRef>,
     },
-    Reduce {
+    Fold {
         fold: Fold,
         lo: Bound<HeadRef>,
         hi: Bound<HeadRef>,
-        body: HeadRef,
+        init: HeadRef,
+        step: HeadRef,
     },
     /// A shift, its count carried as the parameter it is.
     Shift {
@@ -162,16 +163,48 @@ pub(crate) struct PlanBuilder {
     nodes: Vec<HeadNode>,
 }
 
-/// A substitution under a binder: which binder, and what each of its leaves
-/// becomes.
+/// A substitution under one or two binders: which binders, what free
+/// variables each replacement introduces, and what each leaf becomes.
 struct Substitution<L> {
-    /// The binder whose leaves are replaced.
-    binder: Binder,
-    /// Free variables introduced by the replacement.
-    introduces: Variance,
-    /// What a leaf becomes, given the builder to push onto and the leaf's
-    /// own class.
+    /// Primary target binder and the free variables its replacement introduces.
+    binder: (u8, Variance),
+    /// Optional accumulator target binder and the free variables its replacement introduces.
+    acc: Option<(u8, Variance)>,
+    /// What a leaf becomes, given the builder to push onto, the matched var
+    /// index, and the leaf's own class.
     leaf: L,
+}
+
+impl<L> Substitution<L> {
+    fn targets(&self) -> Variance {
+        let base = Variance::from_var(self.binder.0);
+        match self.acc {
+            Some((v, _)) => base.union(Variance::from_var(v)),
+            None => base,
+        }
+    }
+
+    fn introduces_for(&self, v: u8) -> Variance {
+        if v == self.binder.0 {
+            self.binder.1
+        } else {
+            self.acc.map_or(Variance::CONST, |(_, iv)| iv)
+        }
+    }
+
+    fn introduces_under(&self, class_var: Variance) -> Variance {
+        let mut out = if class_var.depends_on(self.binder.0) {
+            self.binder.1
+        } else {
+            Variance::CONST
+        };
+        if let Some((v, iv)) = self.acc
+            && class_var.depends_on(v)
+        {
+            out = out.union(iv);
+        }
+        out
+    }
 }
 
 impl PlanBuilder {
@@ -190,16 +223,20 @@ impl PlanBuilder {
         self.push(HeadNode::Op { op, children })
     }
 
-    /// A fold over `body`, from `lo` to `hi`. Four arguments because they
-    /// are the node's four fields, as `ENode::reduce`'s are.
-    fn reduce(
+    /// A fold over `init` and `step`, from `lo` to `hi`.
+    fn fold(
         &mut self,
         fold: Fold,
-        lo: Bound<HeadRef>,
-        hi: Bound<HeadRef>,
-        body: HeadRef,
+        [lo, hi]: [Bound<HeadRef>; 2],
+        [init, step]: [HeadRef; 2],
     ) -> HeadRef {
-        self.push(HeadNode::Reduce { fold, lo, hi, body })
+        self.push(HeadNode::Fold {
+            fold,
+            lo,
+            hi,
+            init,
+            step,
+        })
     }
 
     /// The finished plan, rooted at `root`.
@@ -254,13 +291,13 @@ impl PlanBuilder {
     /// member that keeps L3 and is no fold (a fold under a bound is not
     /// entered: its body would need the law lifted by its own binder).
     /// Declining costs completeness and never soundness.
-    fn substitute<L: FnMut(&mut Self, EClassId) -> HeadRef>(
+    fn substitute<L: FnMut(&mut Self, u8, EClassId) -> HeadRef>(
         &mut self,
         egraph: &EGraph,
         class: EClassId,
         mut substitution: Substitution<L>,
     ) -> Option<HeadRef> {
-        let Substitution { binder, .. } = substitution;
+        let targets = substitution.targets();
         enum Task {
             Visit(EClassId, Site),
             Build(EClassId, Site),
@@ -279,10 +316,10 @@ impl PlanBuilder {
                         built.push(done);
                         continue;
                     }
-                    // The binder provably does not reach this class, so the
-                    // substitution is the identity on it — and on every
-                    // member, not only the one the walk below would read.
-                    if !egraph.variance(class).depends_on(binder.var()) {
+                    // None of the target binders reach this class, so the
+                    // substitution is the identity on it.
+                    let class_var = egraph.variance(class);
+                    if class_var.intersection(targets).is_const() {
                         let done = named(class);
                         memo.insert(class, site, done);
                         built.push(done);
@@ -292,19 +329,24 @@ impl PlanBuilder {
                         return None;
                     }
                     let node = *site.member(egraph, class)?;
-                    if let Some((nested, ..)) = node.as_reduce()
-                        && substitution.introduces.depends_on(nested.binder().var())
-                    {
-                        return None;
-                    }
-                    // The binder itself: the one place the substitution bites.
-                    if matches!(node, ENode::Var(v) if v == binder.var()) {
-                        if let Site::Bound { fold } = site
-                            && !fold.bound_may_read(substitution.introduces)
+                    if let Some((nested, ..)) = node.as_fold() {
+                        let introduced = substitution.introduces_under(class_var);
+                        if introduced.depends_on(nested.binder().var())
+                            || introduced.depends_on(nested.acc().var())
                         {
                             return None;
                         }
-                        let at = (substitution.leaf)(self, class);
+                    }
+                    // One of the target binders: the place the substitution bites.
+                    if let ENode::Var(v) = node
+                        && targets.depends_on(v)
+                    {
+                        if let Site::Bound { fold } = site
+                            && !fold.bound_may_read(substitution.introduces_for(v))
+                        {
+                            return None;
+                        }
+                        let at = (substitution.leaf)(self, v, class);
                         let done = Done { at, varies: true };
                         on_stack.remove(&class);
                         memo.insert(class, site, done);
@@ -382,7 +424,7 @@ impl Site {
         match self {
             Site::Body => egraph.nodes(class).next(),
             Site::Bound { fold } => egraph.nodes(class).find(|node| {
-                !matches!(node, ENode::Reduce { .. })
+                !matches!(node, ENode::Fold { .. })
                     && fold.bound_may_read(node.variance(
                         |key| egraph.ref_variance(key),
                         |child| egraph.variance(child),
@@ -391,15 +433,11 @@ impl Site {
         }
     }
 
-    /// The site of `node`'s child `position`. A fold's body stays where the
-    /// fold is, and its value bounds are bounds; every other node's children
-    /// are where it is.
-    ///
-    /// Total because [`Self::member`] never reads a fold at a bound: a fold
-    /// is only ever asked here from a body.
+    /// The site of `node`'s child `position`. A fold's `init` and `step` stay
+    /// where the fold is, and its value bounds (`2..`) are bounds.
     fn of_child(self, node: &ENode, position: usize) -> Site {
         match (node, position) {
-            (ENode::Reduce { header, .. }, 1..) => Site::Bound {
+            (ENode::Fold { header, .. }, 2..) => Site::Bound {
                 fold: header.fold(),
             },
             _ => self,
@@ -641,7 +679,7 @@ impl Rewrite for PeelFold {
         binding::Member { class: id, node }: binding::Member<'_>,
         order: binding::Order<'_>,
     ) -> Option<RewriteAction> {
-        let (fold, _, _, body) = node.as_reduce()?;
+        let (fold, _, _, init, step) = node.as_fold()?;
         let range = node.known_range()?;
         let (rest, last) = range.peel_back()?;
         let probe = |path: &[u16]| peel_token(egraph, node, path);
@@ -650,20 +688,30 @@ impl Rewrite for PeelFold {
             probe,
             || {
                 let mut plan = PlanBuilder::default();
-                let head = plan.substitute(
+                let (rest_fold, lo, hi) = fold.over(rest);
+                let rest = plan.fold(
+                    rest_fold,
+                    [lo, hi],
+                    [HeadRef::Class(init), HeadRef::Class(step)],
+                );
+                let rest_var = egraph.variance(id);
+                let binder_v = fold.binder().var();
+                let acc_v = fold.acc().var();
+                let root = plan.substitute(
                     egraph,
-                    body,
+                    step,
                     Substitution {
-                        binder: fold.binder(),
-                        introduces: Variance::CONST,
-                        leaf: |plan: &mut PlanBuilder, _class| plan.constant(last as f32),
+                        binder: (binder_v, Variance::CONST),
+                        acc: Some((acc_v, rest_var)),
+                        leaf: |plan: &mut PlanBuilder, v, _class| {
+                            if v == binder_v {
+                                plan.constant(last as f32)
+                            } else {
+                                rest
+                            }
+                        },
                     },
                 )?;
-                let (rest_fold, lo, hi) = fold.over(rest);
-                let rest = plan.reduce(rest_fold, lo, hi, HeadRef::Class(body));
-                // `rest` first: the peel takes the *last* index, so the accumulator
-                // is on the left and the chain leans left.
-                let root = plan.op(fold.combine_op(), alloc::vec![rest, head]);
                 Some(RewriteAction::Plan(plan.finish(root)))
             },
         )
@@ -680,36 +728,36 @@ impl Rewrite for HalveFold {
     }
 
     fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        let (fold, _, _, body) = node.as_reduce()?;
+        let (fold, _, _, init, step) = node.as_fold()?;
         // A range that is not known cannot be halved: decline.
         let range = node.known_range()?;
         let halved = range.halve()?;
         let stride = range.stride();
         let mut plan = PlanBuilder::default();
-        // Every leaf occurrence of the binder is rebuilt as `binder +
-        // stride`, an *expression*, not a literal: unlike a peel, the binder
-        // must stay live in the result, because the doubled body is the new
-        // body of a `Reduce`, not a value that has left one.
-        let shifted = plan.substitute(
+        let binder_v = fold.binder().var();
+        let acc_v = fold.acc().var();
+        let step_var = egraph.variance(step);
+        // `step(i + s, step(i, acc))` — pure function composition, valid for
+        // every `Fold`. The e-graph's existing operator laws (associativity,
+        // distributivity, `FmaFusion`) simplify the composed step directly.
+        let doubled = plan.substitute(
             egraph,
-            body,
+            step,
             Substitution {
-                binder: fold.binder(),
-                introduces: Variance::CONST,
-                leaf: |plan: &mut PlanBuilder, class| {
-                    let amount = plan.constant(stride as f32);
-                    plan.op(OpKind::Add, alloc::vec![HeadRef::Class(class), amount])
+                binder: (binder_v, Variance::from_var(binder_v)),
+                acc: Some((acc_v, step_var)),
+                leaf: |plan: &mut PlanBuilder, v, class| {
+                    if v == binder_v {
+                        let amount = plan.constant(stride as f32);
+                        plan.op(OpKind::Add, alloc::vec![HeadRef::Class(class), amount])
+                    } else {
+                        HeadRef::Class(step)
+                    }
                 },
             },
         )?;
-        // `body` first: `b ⊕ b[binder := binder+s]`, the unshifted (original
-        // left-to-right order) half on the left.
-        let doubled = plan.op(
-            fold.combine_op(),
-            alloc::vec![HeadRef::Class(body), shifted],
-        );
         let (halved_fold, lo, hi) = fold.over(halved);
-        let root = plan.reduce(halved_fold, lo, hi, doubled);
+        let root = plan.fold(halved_fold, [lo, hi], [HeadRef::Class(init), doubled]);
         Some(RewriteAction::Plan(plan.finish(root)))
     }
 }
@@ -724,12 +772,15 @@ impl Rewrite for EmptyFold {
     }
 
     fn apply(&self, _egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        let ENode::Reduce { header, .. } = node else {
-            return None;
-        };
+        let (_, _, _, init, _) = node.as_fold()?;
         node.known_range()
             .is_some_and(KnownRange::is_empty)
-            .then(|| RewriteAction::Create(ENode::Const(header.fold().monoid().identity())))
+            .then(|| {
+                RewriteAction::Plan(Plan {
+                    nodes: Vec::new(),
+                    root: HeadRef::Class(init),
+                })
+            })
     }
 }
 
@@ -743,26 +794,25 @@ impl Rewrite for FactorFold {
     }
 
     fn apply(&self, egraph: &EGraph, _id: EClassId, node: &ENode) -> Option<RewriteAction> {
-        let (fold, lo, hi, body) = node.as_reduce()?;
-        // A range known to be empty is `EmptyFold`'s. One that is not known
-        // factors: at a runtime empty range the factored form is
-        // `c ⊗ identity`, the edge decision 5 accepts (doc above).
+        let (fold, lo, hi, init, step) = node.as_fold()?;
         if node.known_range().is_some_and(KnownRange::is_empty) {
             return None;
         }
-        let distributor = distributor(fold.monoid())?;
+        let (monoid, acc_class, body) = monoid_step(egraph, fold.acc(), [init, step])?;
+        let distributor = distributor(monoid)?;
         let binder = fold.binder();
         let [factor, rest] = egraph
             .nodes(body)
-            .find_map(|spelling| factored(egraph, spelling, distributor, binder))?;
+            .find_map(|spelling| factored(egraph, spelling, distributor, binder, fold.acc()))?;
         let mut plan = PlanBuilder::default();
-        // The factored fold keeps the node's own bounds, each as the class it
-        // is when it is a value.
-        let folded = plan.reduce(
+        let new_step = plan.op(
+            monoid.op(),
+            alloc::vec![HeadRef::Class(acc_class), HeadRef::Class(rest)],
+        );
+        let folded = plan.fold(
             fold,
-            lo.map(HeadRef::Class),
-            hi.map(HeadRef::Class),
-            HeadRef::Class(rest),
+            [lo.map(HeadRef::Class), hi.map(HeadRef::Class)],
+            [HeadRef::Class(init), new_step],
         );
         let root = plan.op(distributor, alloc::vec![HeadRef::Class(factor), folded]);
         Some(RewriteAction::Plan(plan.finish(root)))
@@ -790,14 +840,58 @@ impl Rewrite for KnownBound {
 /// reach, to come out of the fold, and the one to stay in. `None` when
 /// `spelling` is not a `⊗` node, or the binder reaches both operands. Both
 /// canonical.
+/// Recognize a monoidal fold step `op(Var(acc), term)` or `op(term, Var(acc))`
+/// whose `init` is `monoid`'s identity and whose `term` is invariant in `acc`.
+pub(crate) fn monoid_step(
+    egraph: &EGraph,
+    acc: Binder,
+    [init, step]: [EClassId; 2],
+) -> Option<(Monoid, EClassId, EClassId)> {
+    let acc_var = acc.var();
+    let is_acc = |id: EClassId| {
+        egraph
+            .nodes(id)
+            .any(|n| matches!(*n, ENode::Var(v) if v == acc_var))
+    };
+    egraph.nodes(step).find_map(|n| {
+        let &ENode::Op { op, children } = n else {
+            return None;
+        };
+        let monoid = Monoid::of(op)?;
+        let has_id = egraph.nodes(init).any(|c| {
+            c.literal().is_some_and(|lit| {
+                lit == monoid.identity() || (monoid == Monoid::ANY && lit == Lit::Int(0))
+            })
+        });
+        if !has_id {
+            return None;
+        }
+        let [left, right] = children[..] else {
+            return None;
+        };
+        let (acc_c, term) = if is_acc(left) {
+            (left, right)
+        } else if is_acc(right) {
+            (right, left)
+        } else {
+            return None;
+        };
+        (!egraph.variance(term).depends_on(acc_var)).then_some((monoid, acc_c, term))
+    })
+}
+
 fn factored(
     egraph: &EGraph,
     spelling: &ENode,
     distributor: OpKind,
     binder: Binder,
+    acc: Binder,
 ) -> Option<[EClassId; 2]> {
     let [left, right] = binary(spelling, distributor)?.map(|class| egraph.find(class));
-    let reaches = |class: EClassId| egraph.variance(class).depends_on(binder.var());
+    let reaches = |class: EClassId| {
+        let v = egraph.variance(class);
+        v.depends_on(binder.var()) || v.depends_on(acc.var())
+    };
     match (reaches(left), reaches(right)) {
         (false, _) => Some([left, right]),
         (true, false) => Some([right, left]),
@@ -882,16 +976,17 @@ fn rebuild(node: &ENode, kids: &[Done]) -> Option<HeadNode> {
         // descending. "`lowest_free_binder` never reissues a live slot" is
         // not what makes that safe — it is false across a `Ref`, which
         // `Kernel::over` does not see through.
-        ENode::Reduce { header, .. } => {
-            // `substitute` plans every child of the node, so `kids` is the
-            // body and then each value bound.
-            let (body, values) = kids.split_first()?;
+        ENode::Fold { header, .. } => {
+            let [init, step, values @ ..] = kids else {
+                return None;
+            };
             let (lo, hi) = header.attach(values.iter().map(|k| k.at));
-            Some(HeadNode::Reduce {
+            Some(HeadNode::Fold {
                 fold: header.fold(),
                 lo,
                 hi,
-                body: body.at,
+                init: init.at,
+                step: step.at,
             })
         }
         ENode::Op { op, .. } => Some(HeadNode::Op {
@@ -930,6 +1025,37 @@ mod tests {
         Binder::from_slot(slot).expect("a live binder")
     }
 
+    fn fold_on(slot: u8) -> Fold {
+        Fold::new(binder(slot), binder(slot + 4))
+    }
+
+    fn push_sum_fold(
+        a: &mut ExprArena,
+        fold: Fold,
+        lo: Bound<ExprId>,
+        hi: Bound<ExprId>,
+        term: ExprId,
+    ) -> ExprId {
+        let init = a.push_const(0.0);
+        let acc = a.push_var(fold.acc().var());
+        let step = a.push_binary(OpKind::Add, acc, term);
+        a.push_fold(fold, [lo, hi], [init, step])
+    }
+
+    fn add_monoid_fold(
+        eg: &mut EGraph,
+        fold: Fold,
+        monoid: Monoid,
+        lo: Bound<EClassId>,
+        hi: Bound<EClassId>,
+        term: EClassId,
+    ) -> ENode {
+        let init = eg.add(ENode::Const(monoid.identity()));
+        let acc = eg.add(ENode::Var(fold.acc().var()));
+        let step = eg.add(ENode::apply(monoid.op(), &[acc, term]));
+        ENode::fold(fold, [lo, hi], [init, step])
+    }
+
     /// The upper bound of every `fold` reachable from `root`.
     fn nested_bounds(arena: &ExprArena, root: ExprId, fold: Fold) -> Vec<Bound<ExprId>> {
         let mut bounds = Vec::new();
@@ -939,7 +1065,7 @@ mod tests {
                 continue;
             }
             let n = arena.at(id);
-            if let (ExprData::Reduce(h), &[_, ref values @ ..]) = (n.get(), &*n.kids())
+            if let (ExprData::Fold(h), &[_, _, ref values @ ..]) = (n.get(), &*n.kids())
                 && h.fold() == fold
             {
                 let (_, hi) = h.attach(values.iter().map(|&v| arena.id_of(v)));
@@ -950,27 +1076,17 @@ mod tests {
         bounds
     }
 
-    /// `Σ_{i<n} Σ_{j<i} X·j`, built with `push_reduce`: the inner `sum(0)`
-    /// runs over `0..i`, a value bound reading the outer `sum(1)`'s index (L3:
-    /// an enclosing binder is a bound's to read), and the outer over `0..n`.
+    /// `Σ_{i<n} Σ_{j<i} X·j`: the inner `fold_on(0)` runs over `0..i`, a value
+    /// bound reading the outer `fold_on(1)`'s index (L3: an enclosing binder is
+    /// a bound's to read), and the outer over `0..n`.
     fn tri(n: u64) -> (ExprArena, ExprId) {
         let mut a = ExprArena::new();
         let x = a.push_var(0);
         let j = a.push_var(binder(0).var());
         let i = a.push_var(binder(1).var());
         let body = a.push_binary(OpKind::Mul, x, j);
-        let inner = a.push_reduce(
-            Fold::new(Monoid::SUM, binder(0)),
-            Bound::Lit(0),
-            Bound::Value(i),
-            body,
-        );
-        let outer = a.push_reduce(
-            Fold::new(Monoid::SUM, binder(1)),
-            Bound::Lit(0),
-            Bound::Lit(n),
-            inner,
-        );
+        let inner = push_sum_fold(&mut a, fold_on(0), Bound::Lit(0), Bound::Value(i), body);
+        let outer = push_sum_fold(&mut a, fold_on(1), Bound::Lit(0), Bound::Lit(n), inner);
         (a, outer)
     }
 
@@ -984,35 +1100,29 @@ mod tests {
 
     /// The range of `node`, when it is a fold.
     fn reduce_range(node: &ENode) -> Option<KnownRange> {
-        matches!(node, ENode::Reduce { .. }).then(|| node.known_range().expect(KNOWN_RANGE))
+        matches!(node, ENode::Fold { .. }).then(|| node.known_range().expect(KNOWN_RANGE))
     }
 
-    /// The body class of a fold node.
+    /// The step class of a fold node.
     fn body_of(node: &ENode) -> EClassId {
-        let (_, _, _, body) = node.as_reduce().expect("a fold");
-        body
+        let (_, _, _, _, step) = node.as_fold().expect("a fold");
+        step
     }
 
-    /// **A peel moves the range, not the body.** `Σ_{[0,3)} X` has a body
-    /// that ignores the binder, so the peeled head must be *X's own e-class*
-    /// — no copy — and the tail must name the same body class the original
-    /// did. This is the property the range exists for: with an extent the
-    /// tail would have been `Σ_{[0,2)} X(·+1)`, a rebuilt body every time.
+    /// **A peel moves the range, not the step.** `Σ_{[0,3)} X` has a body
+    /// that ignores the binder, so the peeled term must be *X's own e-class*
+    /// — no copy — and the tail must name the same step class the original did.
     #[test]
     fn a_peel_shares_the_body_it_folds() {
         let mut a = ExprArena::new();
         let x = a.push_var(0);
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, binder(0)),
-            Bound::Lit(0),
-            Bound::Lit(3),
-            x,
-        );
+        let root = push_sum_fold(&mut a, fold_on(0), Bound::Lit(0), Bound::Lit(3), x);
 
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
         let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
-        let body_class = match eg.nodes(class).next() {
-            Some(node @ ENode::Reduce { .. }) => eg.find(body_of(node)),
+        let x_class = eg.add(ENode::Var(0));
+        let step_class = match eg.nodes(class).next() {
+            Some(node @ ENode::Fold { .. }) => eg.find(body_of(node)),
             other => panic!("expected a fold, got {other:?}"),
         };
 
@@ -1026,14 +1136,10 @@ mod tests {
                 _ => None,
             })
             .expect("the class must now also hold the peeled sum");
-        // `rest` on the left, the peeled term on the right: the peel takes
-        // the *last* index, so the chain leans left (§9 of the plan — the
-        // other association measured 23–42% worse).
         assert_eq!(
             eg.find(sum[1]),
-            body_class,
-            "the peeled term is the body itself: substituting a binder the \
-             body never reads is the identity, and hash-consing says so"
+            eg.find(x_class),
+            "the peeled term is X itself: substituting a binder it never reads is the identity"
         );
         let rest_class = eg.find(sum[0]);
         match eg.nodes(rest_class).find_map(reduce_range) {
@@ -1041,36 +1147,23 @@ mod tests {
                 assert_eq!(rest.range(), 0..2, "the rest is the shorter range");
                 assert_eq!(
                     eg.find(match eg.nodes(rest_class).next() {
-                        Some(node @ ENode::Reduce { .. }) => body_of(node),
+                        Some(node @ ENode::Fold { .. }) => body_of(node),
                         other => panic!("expected a fold, got {other:?}"),
                     }),
-                    body_class,
-                    "and it folds the same body class, unchanged"
+                    step_class,
+                    "and it folds the same step class, unchanged"
                 );
             }
             None => panic!("the rest must be a fold"),
         }
     }
 
-    /// **Stock `PeelFold` handles the epilogue.** An e-graph applies
-    /// every matching rule every round; without this decline, `PeelFold`
-    /// would independently unroll an even fold one term per application in
-    /// parallel with `HalveFold`'s halving, right back to the `n`
-    /// applications `HalveFold` exists to avoid (see `PeelFold`'s doc). A
-    /// fold `KnownRange::halve` still shrinks must get *no* `PeelFold` action; one
-    /// it declines outright on (odd, or the one-term base case) must still
-    /// get its usual peel.
     #[test]
     fn peel_fold_declines_exactly_when_halve_fold_would_apply() {
         let mut a = ExprArena::new();
         let x = a.push_var(0);
 
-        let even = a.push_reduce(
-            Fold::new(Monoid::SUM, binder(0)),
-            Bound::Lit(0),
-            Bound::Lit(8),
-            x,
-        );
+        let even = push_sum_fold(&mut a, fold_on(0), Bound::Lit(0), Bound::Lit(8), x);
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
         let class = insert(a.term(even), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         let node = eg.nodes(class).next().cloned().expect("a fold");
@@ -1079,12 +1172,7 @@ mod tests {
             "8 is even — HalveFold's job, not PeelFold's"
         );
 
-        let odd = a.push_reduce(
-            Fold::new(Monoid::SUM, binder(0)),
-            Bound::Lit(0),
-            Bound::Lit(7),
-            x,
-        );
+        let odd = push_sum_fold(&mut a, fold_on(0), Bound::Lit(0), Bound::Lit(7), x);
         let mut eg2 = Saturation::over(RuleSet::new(fold_rules()));
         let class2 = insert(a.term(odd), &mut eg2, Vocabulary::Runtime).expect("a fold inserts");
         let node2 = eg2.nodes(class2).next().cloned().expect("a fold");
@@ -1094,41 +1182,27 @@ mod tests {
         );
     }
 
-    /// **Doubling the body, one round.** `Σ_{[0,8)} X` has a body that
-    /// ignores the binder, so — mirroring `a_peel_shares_the_body_it_folds`
-    /// — the shifted half must be *X's own e-class*, no copy, and the
-    /// doubled body must combine the original body with it, original first.
+    /// **Doubling the step, one round.** `Σ_{[0,8)} X` composes `step` with
+    /// itself: `step[i := i+s, acc := step] = Add(step, X)`.
     #[test]
     fn halve_doubles_the_body_sharing_it_when_the_binder_is_unused() {
         let mut a = ExprArena::new();
         let x = a.push_var(0);
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, binder(0)),
-            Bound::Lit(0),
-            Bound::Lit(8),
-            x,
-        );
+        let root = push_sum_fold(&mut a, fold_on(0), Bound::Lit(0), Bound::Lit(8), x);
 
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
         let class = insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
-        let body_class = match eg.nodes(class).next() {
-            Some(node @ ENode::Reduce { .. }) => eg.find(body_of(node)),
+        let step_class = match eg.nodes(class).next() {
+            Some(node @ ENode::Fold { .. }) => eg.find(body_of(node)),
             other => panic!("expected a fold, got {other:?}"),
         };
 
-        // One round: 8 is even, so only `HalveFold` fires on the root (`x`
-        // never reaches the binder, so `PeelFold`'s own gate is moot here —
-        // `HalveFold` is simply the only rule that matches a Reduce at all).
         SaturationConfig::compatibility(1).run(&mut eg);
 
-        // `class` now holds *two* `Reduce` nodes — the original (stride 1)
-        // and the one `HalveFold` just built — so the doubled one has to be
-        // picked out by its stride rather than by the first `Reduce` it
-        // finds, which would just return whichever comes first.
-        let (doubled_range, new_body_class) = eg
+        let (doubled_range, new_step_class) = eg
             .nodes(class)
             .find_map(|n| match n {
-                ENode::Reduce { .. } => reduce_range(n)
+                ENode::Fold { .. } => reduce_range(n)
                     .filter(|range| range.stride() > 1)
                     .map(|range| (range, eg.find(body_of(n)))),
                 _ => None,
@@ -1141,23 +1215,19 @@ mod tests {
             "halve moves the stride, not the bound"
         );
         let sum = eg
-            .nodes(new_body_class)
+            .nodes(new_step_class)
             .find_map(|n| match n {
                 ENode::Op { op, children } if *op == OpKind::Add => Some(*children),
                 _ => None,
             })
-            .expect("the doubled body's class must hold the Add combining it with its shift");
+            .expect("the doubled step's class must hold the Add combining step with its shift");
         assert_eq!(
             eg.find(sum[0]),
-            body_class,
-            "the unshifted half is the body itself: a binder the body never reads shifts to \
-             the identity, and hash-consing says so — `body` first, matching `b ⊕ b[binder:=binder+s]`"
+            step_class,
+            "the first half is the original step class"
         );
     }
 
-    /// **A derivative in a fold body is copied with its axis.** The body reads
-    /// the binder, so a peel and a halving both rebuild the derivative over
-    /// the substituted operand, along the same axis.
     #[test]
     fn a_derivative_in_a_fold_body_is_copied_with_its_axis() {
         use crate::ir::arena::Axis;
@@ -1170,8 +1240,9 @@ mod tests {
             let axis = a.push_const(Axis::Y.literal());
             let product = a.push_binary(OpKind::Mul, y, i);
             let slope = a.push_binary(OpKind::Dwrt, product, axis);
-            let root = a.push_reduce(
-                Fold::new(Monoid::SUM, binder(0)),
+            let root = push_sum_fold(
+                &mut a,
+                fold_on(0),
                 Bound::Lit(range.start),
                 Bound::Lit(range.end),
                 slope,
@@ -1219,8 +1290,9 @@ mod tests {
                 let count = a.push_const(COUNT as f32);
                 let sum = a.push_binary(OpKind::Add, x, i);
                 let shifted = a.push_binary(direction.op(), sum, count);
-                let root = a.push_reduce(
-                    Fold::new(Monoid::SUM, binder(0)),
+                let root = push_sum_fold(
+                    &mut a,
+                    fold_on(0),
                     Bound::Lit(range.start),
                     Bound::Lit(range.end),
                     shifted,
@@ -1281,20 +1353,9 @@ mod tests {
         }
     }
 
-    /// The algebra a word fold folds under. The word monoids are not named
-    /// outside the IR, whose typed folds are the way to one.
-    fn folds_under(word: &Bits) -> Monoid {
-        let kernel = word.clone().into_kernel();
-        let ExprData::Reduce(header) = *kernel.term().node().get() else {
-            panic!("a fold builds a Reduce");
-        };
-        header.fold().monoid()
-    }
-
     /// Every algebra's fold unrolls, combining with the algebra's own op and
-    /// no other: a `Monoid` carries its operation, so there is no list here
-    /// for a new one to be missing from. An even fold halves, an odd one
-    /// peels, and both price below the sentinel an unextractable node has.
+    /// no other: an even fold halves, an odd one peels, and both price below
+    /// the sentinel an unextractable node has.
     #[test]
     fn a_fold_under_every_monoid_unrolls_with_its_own_operation() {
         for (monoid, op) in [
@@ -1304,22 +1365,10 @@ mod tests {
             (Monoid::MAX, OpKind::Max),
             (Monoid::ANY, OpKind::BitOr),
             (Monoid::ALL, OpKind::BitAnd),
-            (
-                folds_under(&Int::sum_over(0..2, |_| Int::constant(1)).bits()),
-                OpKind::IAdd,
-            ),
-            (
-                folds_under(&Bits::xor_over(0..2, |_| Bits::constant(1))),
-                OpKind::BitXor,
-            ),
-            (
-                folds_under(&Cost::sum_over(0..2, |_| Cost::constant(1)).bits()),
-                OpKind::UAddSat,
-            ),
-            (
-                folds_under(&Cost::min_over(0..2, |_| Cost::constant(1)).bits()),
-                OpKind::UMin,
-            ),
+            (Monoid::ISUM, OpKind::IAdd),
+            (Monoid::XOR, OpKind::BitXor),
+            (Monoid::SATURATING_SUM, OpKind::UAddSat),
+            (Monoid::UMIN, OpKind::UMin),
         ] {
             for (range, rule) in [(0..8, &HalveFold as &dyn Rewrite), (0..7, &PeelFold)] {
                 let folded = folded(Vec::new(), over(monoid, range.clone()), |eg, _i| {
@@ -1361,21 +1410,28 @@ mod tests {
         eg.add(ENode::apply(OpKind::Sin, &[phase]))
     }
 
-    /// A fold over slot 0, and the range it runs over.
-    fn over(monoid: Monoid, range: core::ops::Range<u64>) -> (Fold, core::ops::Range<u64>) {
-        (Fold::new(monoid, binder(0)), range)
+    /// A fold over slot 0, its monoid, and the range it runs over.
+    fn over(monoid: Monoid, range: core::ops::Range<u64>) -> (Fold, Monoid, core::ops::Range<u64>) {
+        (fold_on(0), monoid, range)
     }
 
     /// `fold` over `body(i)`, with `rules` installed.
     fn folded(
         rules: Vec<Box<dyn Rewrite>>,
-        (fold, range): (Fold, core::ops::Range<u64>),
+        (fold, monoid, range): (Fold, Monoid, core::ops::Range<u64>),
         body: impl FnOnce(&mut EGraph, EClassId) -> EClassId,
     ) -> Factorable {
         let mut eg = Saturation::over(RuleSet::new(rules));
         let i = eg.add(ENode::Var(fold.binder().var()));
         let body = body(&mut eg, i);
-        let node = ENode::reduce(fold, Bound::Lit(range.start), Bound::Lit(range.end), body);
+        let node = add_monoid_fold(
+            &mut eg,
+            fold,
+            monoid,
+            Bound::Lit(range.start),
+            Bound::Lit(range.end),
+            body,
+        );
         let class = eg.add(node);
         Factorable { eg, class, node }
     }
@@ -1386,14 +1442,16 @@ mod tests {
         let eligible = |outer_end, stride| {
             let Factorable { eg, class, node } =
                 folded(fold_rules(), over(Monoid::SUM, 0..outer_end), |g, i| {
-                    let inner = Fold::strided(Monoid::SUM, binder(1), stride);
+                    let inner = Fold::strided(binder(1), binder(5), stride);
                     let j = g.add(ENode::Var(inner.binder().var()));
                     let x = g.add(ENode::Var(0));
                     let sum = g.add(ENode::apply(OpKind::Add, &[i, j]));
                     let guard = g.add(ENode::apply(OpKind::Eq, &[sum, x]));
                     let zero = g.add(ENode::constant(0.));
                     let term = g.add(ENode::apply(OpKind::If, &[guard, j, zero]));
-                    g.add(ENode::reduce(inner, Bound::Lit(0), Bound::Lit(4), term))
+                    let inner_node =
+                        add_monoid_fold(g, inner, Monoid::SUM, Bound::Lit(0), Bound::Lit(4), term);
+                    g.add(inner_node)
                 });
             fiber::UniqueFiber.apply(&eg, class, &node).is_some()
         };
@@ -1408,14 +1466,15 @@ mod tests {
         let eligible = |query: u8, in_bound| {
             let Factorable { eg, class, node } =
                 folded(fold_rules(), over(Monoid::SUM, 0..19), |g, i| {
-                    let inner = Fold::new(Monoid::SUM, binder(1));
+                    let inner = fold_on(1);
                     let t = g.add(ENode::Var(query));
                     let hi = if in_bound {
                         Bound::Value(i)
                     } else {
                         Bound::Lit(3)
                     };
-                    let nested = g.add(ENode::reduce(inner, Bound::Lit(0), hi, i));
+                    let inner_node = add_monoid_fold(g, inner, Monoid::SUM, Bound::Lit(0), hi, i);
+                    let nested = g.add(inner_node);
                     let mask = g.add(ENode::apply(OpKind::Eq, &[t, i]));
                     let z = g.add(ENode::constant(0.));
                     g.add(ENode::apply(OpKind::If, &[mask, nested, z]))
@@ -1445,8 +1504,8 @@ mod tests {
         rest: EClassId,
     }
 
-    /// Decode a factoring plan: its root is `factor ⊗ reduce`, `reduce` the
-    /// planned fold over the rest.
+    /// Decode a factoring plan: its root is `factor ⊗ fold`, `fold` the
+    /// planned fold over `op(acc, rest)`.
     fn decode(plan: Plan) -> Factoring {
         let planned = |r: HeadRef| match r {
             HeadRef::Plan(i) => plan.nodes[i as usize].clone(),
@@ -1462,8 +1521,25 @@ mod tests {
         let [factor, folded] = children.as_slice() else {
             panic!("a binary distributor: {plan:?}")
         };
-        let HeadNode::Reduce { fold, lo, hi, body } = planned(*folded) else {
+        let HeadNode::Fold {
+            fold,
+            lo,
+            hi,
+            init: _,
+            step,
+        } = planned(*folded)
+        else {
             panic!("the distributor's right operand is the fold: {plan:?}")
+        };
+        let HeadNode::Op {
+            children: step_children,
+            ..
+        } = planned(step)
+        else {
+            panic!("the fold's step is the monoid op: {plan:?}")
+        };
+        let [_acc, rest] = step_children.as_slice() else {
+            panic!("binary monoid step: {plan:?}")
         };
         Factoring {
             distributor: op,
@@ -1471,7 +1547,7 @@ mod tests {
             fold,
             lo: lo.map(class),
             hi: hi.map(class),
-            rest: class(body),
+            rest: class(*rest),
             plan,
         }
     }
@@ -1495,9 +1571,10 @@ mod tests {
     fn holds(eg: &EGraph, class: EClassId, factoring: &Factoring) -> bool {
         let folds_rest = |c: EClassId| {
             eg.nodes(c).any(|n| {
-                n.as_reduce().is_some_and(|(fold, lo, hi, body)| {
+                n.as_fold().is_some_and(|(fold, lo, hi, init, step)| {
                     (fold, lo, hi) == (factoring.fold, factoring.lo, factoring.hi)
-                        && eg.find(body) == eg.find(factoring.rest)
+                        && monoid_step(eg, fold.acc(), [init, step])
+                            .is_some_and(|(_, _, body)| eg.find(body) == eg.find(factoring.rest))
                 })
             })
         };
@@ -1515,7 +1592,7 @@ mod tests {
     /// **`Σ_i (Y · sin(X·0.1 + i)) = Y · Σ_i sin(X·0.1 + i)`.** `Y` is
     /// outside the binder's reach, so the fold's class gains the factored
     /// form — one `Mul` outside a fold over the narrowed body — and the fold
-    /// keeps its algebra, binder and range.
+    /// keeps its binder and range.
     #[test]
     fn factor_fold_moves_an_invariant_factor_out_of_a_sum() {
         let mut built = None;
@@ -1529,11 +1606,11 @@ mod tests {
 
         let fired = factoring(&f).expect("Y is invariant");
         assert_eq!(fired.distributor, OpKind::Mul);
-        let (fold, lo, hi, _) = f.node.as_reduce().expect("the fold's own node is a Reduce");
+        let (fold, lo, hi, _, _) = f.node.as_fold().expect("the fold's own node is a Fold");
         assert_eq!(
             (fired.fold, fired.lo, fired.hi),
             (fold, lo, hi),
-            "the fold is unchanged: its algebra, binder and bounds"
+            "the fold is unchanged: its binder and bounds"
         );
         let growth = f.eg.predicted_growth(
             &RewriteAction::Plan(fired.plan.clone()),
@@ -1543,8 +1620,8 @@ mod tests {
         SaturationConfig::compatibility(1).run(&mut f.eg);
         assert_eq!(
             (growth, f.eg.num_classes() - before),
-            (2, 2),
-            "a narrowed fold and one Mul, predicted exactly"
+            (3, 3),
+            "a narrowed step, a narrowed fold and one Mul, predicted exactly"
         );
         assert!(
             holds(&f.eg, f.class, &fired),
@@ -1673,48 +1750,45 @@ mod tests {
     #[test]
     fn a_peel_names_a_class_the_fact_clears() {
         let mut zeroish = None;
+        let mut term = None;
         let mut f = folded(fold_rules(), over(Monoid::SUM, 0..3), |eg, i| {
             let i_minus_i = eg.add(ENode::apply(OpKind::Sub, &[i, i]));
             let x = eg.add(ENode::Var(0));
             zeroish = Some(i_minus_i);
-            eg.add(ENode::apply(OpKind::Add, &[i_minus_i, x]))
+            let t = eg.add(ENode::apply(OpKind::Add, &[i_minus_i, x]));
+            term = Some(t);
+            t
         });
         let zero = f.eg.add(ENode::constant(0.0));
         f.eg.union(zeroish.expect("built"), zero);
         f.eg.rebuild();
 
-        let body = body_of(&f.node);
+        let term = term.expect("built");
         match PeelFold.apply(&f.eg, f.class, &f.node) {
             Some(RewriteAction::Plan(plan)) => {
                 // Two nodes and nothing copied: the fold over the rest of the
-                // range, and the combiner adding the body's own class to it.
+                // range, and the combiner adding the term's own class to it.
                 assert_eq!(plan.nodes.len(), 2, "nothing to copy: {plan:?}");
                 assert!(
                     matches!(&plan.nodes[1], HeadNode::Op { children, .. }
-                        if children[1] == HeadRef::Class(f.eg.find(body))),
-                    "the peeled term is the body's own class: {plan:?}"
+                        if children[1] == HeadRef::Class(f.eg.find(term))),
+                    "the peeled term is the term's own class: {plan:?}"
                 );
             }
             other => panic!("expected a peel, got {other:?}"),
         }
     }
 
-    /// **A peel stops at a fold that rebinds its slot.** `Σ_{i<3}
-    /// (max_{i<5} i·X + i)`: the inner fold rebinds slot 0 inside a sum over
-    /// slot 0 — the shape `expand_refs` produces when a sum is built over a
-    /// fold named by reference, since `Kernel::over` chooses a slot without
-    /// seeing through a `Ref`. The inner binder shadows: the max does not
-    /// read the sum's index, so peeling names its class and copies nothing of
-    /// it. Rebuilding it would substitute the peeled index for the inner
-    /// fold's own — plausible, wrong pixels.
     #[test]
     fn a_peel_stops_at_a_fold_that_rebinds_its_slot() {
         let mut shadowing = None;
-        let inner = Fold::new(Monoid::MAX, binder(0));
+        let inner = Fold::new(binder(0), binder(6));
         let f = folded(fold_rules(), over(Monoid::SUM, 0..3), |eg, i| {
             let x = eg.add(ENode::Var(0));
             let ix = eg.add(ENode::apply(OpKind::Mul, &[i, x]));
-            let max = eg.add(ENode::reduce(inner, Bound::Lit(0), Bound::Lit(5), ix));
+            let max_node =
+                add_monoid_fold(eg, inner, Monoid::MAX, Bound::Lit(0), Bound::Lit(5), ix);
+            let max = eg.add(max_node);
             shadowing = Some(max);
             eg.add(ENode::apply(OpKind::Add, &[max, i]))
         });
@@ -1725,7 +1799,7 @@ mod tests {
                 assert!(
                     !head
                         .iter()
-                        .any(|n| matches!(n, HeadNode::Reduce { fold, .. } if *fold == inner)),
+                        .any(|n| matches!(n, HeadNode::Fold { fold, .. } if *fold == inner)),
                     "the inner fold must be named, not rebuilt: {head:?}"
                 );
                 assert!(
@@ -1783,14 +1857,21 @@ mod tests {
     /// not need it to be.
     #[test]
     fn factor_fold_factors_under_a_value_bound() {
-        let fold = Fold::new(Monoid::SUM, binder(0));
+        let fold = fold_on(0);
         let mut eg = Saturation::over(RuleSet::new(factor_only()));
         let i = eg.add(ENode::Var(fold.binder().var()));
         let y = eg.add(ENode::Var(1));
         let w = wave(&mut eg, i);
         let body = eg.add(ENode::apply(OpKind::Mul, &[y, w]));
         let u = a_uniform(&mut eg);
-        let node = ENode::reduce(fold, Bound::Lit(0), Bound::Value(u), body);
+        let node = add_monoid_fold(
+            &mut eg,
+            fold,
+            Monoid::SUM,
+            Bound::Lit(0),
+            Bound::Value(u),
+            body,
+        );
         let class = eg.add(node);
         let mut f = Factorable { eg, class, node };
 
@@ -1810,10 +1891,6 @@ mod tests {
         );
     }
 
-    /// **A peel substitutes into a nested fold's bound** (L7). `Σ_{i<3} Σ_{j<i}
-    /// X·j` peels to the sum of `Σ_{i<2} …` and the last term, whose inner
-    /// fold's bound is the peeled index: `Σ_{j<2} X·j`, the body (which never
-    /// reads `i`) named.
     #[test]
     fn a_peel_substitutes_into_a_nested_folds_bound() {
         let (a, root) = tri(3);
@@ -1825,15 +1902,13 @@ mod tests {
             panic!("a fold over 0..3 peels");
         };
         let inner = plan.nodes.iter().find_map(|node| match node {
-            HeadNode::Reduce { fold, lo, hi, body }
-                if *fold == Fold::new(Monoid::SUM, binder(0)) =>
-            {
-                Some((*lo, *hi, *body))
-            }
+            HeadNode::Fold {
+                fold, lo, hi, step, ..
+            } if *fold == fold_on(0) => Some((*lo, *hi, *step)),
             _ => None,
         });
         let Some((Bound::Lit(0), Bound::Value(HeadRef::Plan(k)), HeadRef::Class(_))) = inner else {
-            panic!("the inner fold keeps its slot, its lower bound and its body: {plan:?}");
+            panic!("the inner fold keeps its slot, its lower bound and its step: {plan:?}");
         };
         assert!(
             matches!(plan.nodes[k as usize], HeadNode::Const(Lit::Real(last)) if last == 2.0),
@@ -1841,20 +1916,17 @@ mod tests {
         );
     }
 
-    /// **A peel names a rebinding fold with a value bound** instead of
-    /// entering it (L7). `Σ_{i<3} (max_{i<u} i·X + i)`: the inner fold rebinds
-    /// slot 0 inside a sum over slot 0, and its bound is a uniform. Its fact is
-    /// its body's less its own index, unioned with the bound's (L4), so it lacks
-    /// the slot the peel substitutes, and the walk names its class.
     #[test]
     fn a_peel_names_a_rebinding_fold_with_a_value_bound() {
         let mut shadowing = None;
-        let inner = Fold::new(Monoid::MAX, binder(0));
+        let inner = Fold::new(binder(0), binder(6));
         let f = folded(fold_rules(), over(Monoid::SUM, 0..3), |eg, i| {
             let x = eg.add(ENode::Var(0));
             let ix = eg.add(ENode::apply(OpKind::Mul, &[i, x]));
             let u = a_uniform(eg);
-            let max = eg.add(ENode::reduce(inner, Bound::Lit(0), Bound::Value(u), ix));
+            let max_node =
+                add_monoid_fold(eg, inner, Monoid::MAX, Bound::Lit(0), Bound::Value(u), ix);
+            let max = eg.add(max_node);
             shadowing = Some(max);
             eg.add(ENode::apply(OpKind::Add, &[max, i]))
         });
@@ -1866,7 +1938,7 @@ mod tests {
             !plan
                 .nodes
                 .iter()
-                .any(|n| matches!(n, HeadNode::Reduce { fold, .. } if *fold == inner)),
+                .any(|n| matches!(n, HeadNode::Fold { fold, .. } if *fold == inner)),
             "the inner fold must be named, not rebuilt: {plan:?}"
         );
         assert!(
@@ -1878,10 +1950,6 @@ mod tests {
         );
     }
 
-    /// **A range becomes known by discovery** (L8). After one peel of
-    /// `Σ_{i<3} Σ_{j<i} X·j` the peeled head holds `Σ_{j<k} X·j` with `k` the
-    /// class of the literal 2; `KnownBound` puts the fold over `0..2` in its
-    /// class, where `PeelFold`, `HalveFold` and `EmptyFold` can read it.
     #[test]
     fn a_peel_makes_an_inner_bound_known() {
         let (a, root) = tri(3);
@@ -1889,13 +1957,13 @@ mod tests {
         insert(a.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
         SaturationConfig::compatibility(2).run(&mut eg);
 
-        let inner = Fold::new(Monoid::SUM, binder(0));
+        let inner = fold_on(0);
         let known = eg.class_ids().any(|class| {
             let bounds: Vec<_> = eg
                 .nodes(class)
-                .filter_map(ENode::as_reduce)
+                .filter_map(ENode::as_fold)
                 .filter(|&(fold, ..)| fold == inner)
-                .map(|(_, lo, hi, _)| (lo, hi))
+                .map(|(_, lo, hi, _, _)| (lo, hi))
                 .collect();
             bounds.iter().any(|&(_, hi)| matches!(hi, Bound::Value(_)))
                 && bounds.contains(&(Bound::Lit(0), Bound::Lit(2)))
@@ -1906,24 +1974,27 @@ mod tests {
         );
     }
 
-    /// **A literal joining a bound's class wakes the rule.** `Σ_{j<u}` with `u`
-    /// a uniform is left alone; once the graph learns `u = 4` (a union, which
-    /// is a content change to `u`'s class, one level below the fold's), the
-    /// next round puts the fold over `0..4` in the fold's class. Dirty tracking
-    /// reads the change through the fold's child: the rule's match depth is 1.
     #[test]
     fn a_literal_joining_a_bound_class_makes_the_range_known() {
-        let fold = Fold::new(Monoid::SUM, binder(0));
+        let fold = fold_on(0);
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
         let x = eg.add(ENode::Var(0));
         let j = eg.add(ENode::Var(fold.binder().var()));
         let body = eg.add(ENode::apply(OpKind::Mul, &[x, j]));
         let u = a_uniform(&mut eg);
-        let class = eg.add(ENode::reduce(fold, Bound::Lit(0), Bound::Value(u), body));
+        let node = add_monoid_fold(
+            &mut eg,
+            fold,
+            Monoid::SUM,
+            Bound::Lit(0),
+            Bound::Value(u),
+            body,
+        );
+        let class = eg.add(node);
         let known = |eg: &Saturation| {
             eg.nodes(class)
-                .filter_map(ENode::as_reduce)
-                .any(|(_, lo, hi, _)| (lo, hi) == (Bound::Lit(0), Bound::Lit(4)))
+                .filter_map(ENode::as_fold)
+                .any(|(_, lo, hi, _, _)| (lo, hi) == (Bound::Lit(0), Bound::Lit(4)))
         };
 
         SaturationConfig::compatibility(2).run(&mut eg);
@@ -1936,22 +2007,19 @@ mod tests {
         assert!(known(&eg), "u = 4 makes the fold's range 0..4");
     }
 
-    /// A fold whose bound classes are `lo` and `hi`, over `X·j`, for
-    /// `KnownBound` to be asked of.
     fn bounded_by(lo: Option<Lit>, hi: Lit) -> (Saturation, ENode, EClassId) {
-        let fold = Fold::new(Monoid::SUM, binder(0));
+        let fold = fold_on(0);
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
         let x = eg.add(ENode::Var(0));
         let j = eg.add(ENode::Var(fold.binder().var()));
         let body = eg.add(ENode::apply(OpKind::Mul, &[x, j]));
         let lo = lo.map_or(Bound::Lit(0), |lit| Bound::Value(eg.add(ENode::Const(lit))));
         let hi = Bound::Value(eg.add(ENode::Const(hi)));
-        let node = ENode::reduce(fold, lo, hi, body);
+        let node = add_monoid_fold(&mut eg, fold, Monoid::SUM, lo, hi, body);
         let class = eg.add(node);
         (eg, node, class)
     }
 
-    /// `KnownBound` declines a fold over literals on its header alone.
     #[test]
     fn known_bound_declines_a_literal_fold() {
         let f = folded(fold_rules(), over(Monoid::SUM, 0..4), |eg, i| {
@@ -1961,24 +2029,19 @@ mod tests {
         assert!(KnownBound.apply(&f.eg, f.class, &f.node).is_none());
     }
 
-    /// **A bound whose class holds a count makes the range known.** `Σ_{j<k}`
-    /// over a `k` whose class holds the literal 2 is the fold over `0..2`.
     #[test]
     fn known_bound_makes_a_range_known_from_a_class_holding_a_count() {
         let (eg, node, class) = bounded_by(None, Lit::Real(2.0));
-        let (fold, _, _, body) = node.as_reduce().expect("a fold");
+        let (fold, _, _, init, step) = node.as_fold().expect("a fold");
         match KnownBound.apply(&eg, class, &node) {
             Some(RewriteAction::Create(twin)) => assert_eq!(
                 twin,
-                ENode::reduce(fold, Bound::Lit(0), Bound::Lit(2), body)
+                ENode::fold(fold, [Bound::Lit(0), Bound::Lit(2)], [init, step])
             ),
             other => panic!("expected the fold over 0..2, got {other:?}"),
         }
     }
 
-    /// A literal that is no count is no count: a fraction, and a count past the
-    /// domain, decline (L5: such a fold is NaN, by the guard `passes::legalize_back`
-    /// ends with).
     #[test]
     fn known_bound_declines_a_count_out_of_domain() {
         for no_count in [2.5, 16_777_218.0] {
@@ -1990,43 +2053,46 @@ mod tests {
         }
     }
 
-    /// A mask is no count of any sort.
     #[test]
     fn known_bound_declines_a_mask() {
         let (eg, node, class) = bounded_by(None, Lit::Mask(true));
         assert!(KnownBound.apply(&eg, class, &node).is_none());
     }
 
-    /// **A pair the read makes known runs forwards** (L2): `[5, 3)` is the
-    /// empty range at 5, which `EmptyFold` then closes.
     #[test]
     fn known_bound_runs_a_discovered_pair_forwards() {
         let (eg, node, class) = bounded_by(Some(Lit::Real(5.0)), Lit::Real(3.0));
-        let (fold, _, _, body) = node.as_reduce().expect("a fold");
+        let (fold, _, _, init, step) = node.as_fold().expect("a fold");
         let Some(RewriteAction::Create(twin)) = KnownBound.apply(&eg, class, &node) else {
             panic!("a pair of counts makes the range known");
         };
         assert_eq!(
             twin,
-            ENode::reduce(fold, Bound::Lit(5), Bound::Lit(5), body)
+            ENode::fold(fold, [Bound::Lit(5), Bound::Lit(5)], [init, step])
         );
         assert!(matches!(
             EmptyFold.apply(&eg, class, &twin),
-            Some(RewriteAction::Create(ENode::Const(_)))
+            Some(RewriteAction::Plan(Plan { ref nodes, root }))
+                if nodes.is_empty() && root == HeadRef::Class(init)
         ));
     }
 
-    /// **A range that is not known is not unrolled** (L6): `PeelFold`,
-    /// `HalveFold` and `EmptyFold` decline a fold whose bound is a uniform.
     #[test]
     fn an_unknown_range_is_not_unrolled() {
-        let fold = Fold::new(Monoid::SUM, binder(0));
+        let fold = fold_on(0);
         let mut eg = Saturation::over(RuleSet::new(fold_rules()));
         let x = eg.add(ENode::Var(0));
         let j = eg.add(ENode::Var(fold.binder().var()));
         let body = eg.add(ENode::apply(OpKind::Mul, &[x, j]));
         let u = a_uniform(&mut eg);
-        let node = ENode::reduce(fold, Bound::Lit(0), Bound::Value(u), body);
+        let node = add_monoid_fold(
+            &mut eg,
+            fold,
+            Monoid::SUM,
+            Bound::Lit(0),
+            Bound::Value(u),
+            body,
+        );
         let class = eg.add(node);
         for rule in [&PeelFold as &dyn Rewrite, &HalveFold, &EmptyFold] {
             assert!(
@@ -2038,20 +2104,6 @@ mod tests {
         assert!(KnownBound.apply(&eg, class, &node).is_none());
     }
 
-    /// **The gate's `HalveFold` pin: a triangular fold halves with a bound the
-    /// rule made.** `Σ_{i<4} Σ_{j<i} X·j` halves to a stride-2 sum over `i` of
-    /// `Σ_{j<i} X·j + Σ_{j<i+1} X·j`: the shifted copy's bound is `i + 1`, an
-    /// expression no caller wrote (L7 reaches the nested bound, and `add`'s
-    /// backstop accepts it: it reads the outer index and nothing else). The
-    /// graph saturates, and extraction gives back a closed term.
-    ///
-    /// The expected term, with no `ConstantFold` here, is the triangular fold
-    /// itself. Only the peel's `i := 0` gives an inner bound that is a literal
-    /// (the empty fold `0..0`); a rule-made `0 + 1` stays the arithmetic it is,
-    /// so the other inner folds stay loops priced at the estimate and the
-    /// unrolling is no cheaper. So the term holds an inner fold (slot 0) whose
-    /// bound is a value reading the outer binder alone, or a literal where a
-    /// peel did make one known.
     #[test]
     fn a_triangular_fold_halves_with_a_rule_made_bound() {
         let (a, root) = tri(4);
@@ -2063,9 +2115,9 @@ mod tests {
         let Some(RewriteAction::Plan(plan)) = HalveFold.apply(&eg, class, &outer) else {
             panic!("a fold over 0..4 halves");
         };
-        let inner = Fold::new(Monoid::SUM, binder(0));
+        let inner = fold_on(0);
         let bound = plan.nodes.iter().find_map(|node| match node {
-            HeadNode::Reduce {
+            HeadNode::Fold {
                 fold,
                 hi: Bound::Value(HeadRef::Plan(k)),
                 ..
@@ -2148,18 +2200,24 @@ mod tests {
         eg.rebuild();
         let j = eg.add(ENode::Var(binder(0).var()));
         let body = eg.add(ENode::apply(OpKind::Mul, &[x, j]));
-        let inner = eg.add(ENode::reduce(
-            Fold::new(Monoid::SUM, binder(0)),
+        let inner_node = add_monoid_fold(
+            &mut eg,
+            fold_on(0),
+            Monoid::SUM,
             Bound::Lit(0),
             Bound::Value(bound),
             body,
-        ));
-        let class = eg.add(ENode::reduce(
-            Fold::new(Monoid::SUM, binder(1)),
+        );
+        let inner = eg.add(inner_node);
+        let outer_node = add_monoid_fold(
+            &mut eg,
+            fold_on(1),
+            Monoid::SUM,
             Bound::Lit(0),
             Bound::Lit(n),
             inner,
-        ));
+        );
+        let class = eg.add(outer_node);
         let node = *eg.nodes(class).next().expect("a fold");
         Joined {
             eg,
@@ -2262,8 +2320,8 @@ mod tests {
             let rebuilt: Vec<_> = f
                 .eg
                 .class_ids()
-                .flat_map(|class| f.eg.nodes(class).filter_map(ENode::as_reduce))
-                .filter_map(|(_, _, hi, _)| match hi {
+                .flat_map(|class| f.eg.nodes(class).filter_map(ENode::as_fold))
+                .filter_map(|(_, _, hi, _, _)| match hi {
                     Bound::Value(bound) if f.eg.find(bound) != f.eg.find(f.bound) => Some(bound),
                     _ => None,
                 })
@@ -2291,34 +2349,25 @@ mod tests {
         eg: &mut Saturation,
         [_, _, i, one]: [EClassId; 4],
     ) -> [EClassId; 2] {
-        let fold = eg.add(ENode::reduce(
-            Fold::new(Monoid::SUM, binder(2)),
-            Bound::Lit(0),
-            Bound::Lit(1),
-            i,
-        ));
+        let fold_node =
+            add_monoid_fold(eg, fold_on(2), Monoid::SUM, Bound::Lit(0), Bound::Lit(1), i);
+        let fold = eg.add(fold_node);
         let times_one = eg.add(ENode::apply(OpKind::Mul, &[i, one]));
         [fold, times_one]
     }
 
-    /// **A fold in a bound's class is not a member the walk reads** (L7).
-    /// Saturation can put a fold into a bound's class (the runtime rules derive
-    /// `Σ_{k<1} i = i`), and a fold under a bound would need the law lifted by
-    /// its own binder, so the walk reads the next member that keeps L3: here
-    /// `i · 1`. The plan holds the outer fold and the nested fold's shifted
-    /// copy, and no fold for the bound.
     #[test]
     fn a_fold_in_a_bound_class_is_skipped_for_the_next_member() {
         let mut f = over_a_joined_bound(alone(&HalveFold), 4, a_fold_beside_a_lawful_spelling);
         let (class, outer) = f.outer;
         assert!(
-            matches!(f.eg.nodes(f.bound).next(), Some(ENode::Reduce { .. })),
+            matches!(f.eg.nodes(f.bound).next(), Some(ENode::Fold { .. })),
             "the premise: the bound class's first member is the fold"
         );
         let first = f.eg.nodes(f.bound).next().expect("a member");
         let reads = first.variance(|key| f.eg.ref_variance(key), |child| f.eg.variance(child));
         assert!(
-            Fold::new(Monoid::SUM, binder(0)).bound_may_read(reads),
+            fold_on(0).bound_may_read(reads),
             "the premise: and the fold keeps L3 itself, so only the skip passes it over"
         );
         let Some(RewriteAction::Plan(plan)) = HalveFold.apply(&f.eg, class, &outer) else {
@@ -2327,7 +2376,7 @@ mod tests {
         let folds = plan
             .nodes
             .iter()
-            .filter(|node| matches!(node, HeadNode::Reduce { .. }))
+            .filter(|node| matches!(node, HeadNode::Fold { .. }))
             .count();
         assert_eq!(
             folds, 2,
@@ -2449,22 +2498,12 @@ mod tests {
             TriangularBound::TheIndexPlusOne => a.push_binary(OpKind::Add, i, one),
         };
         let body = a.push_binary(OpKind::Mul, x, j);
-        let nested = a.push_reduce(
-            Fold::new(Monoid::SUM, binder(0)),
-            Bound::Lit(0),
-            Bound::Value(hi),
-            body,
-        );
+        let nested = push_sum_fold(&mut a, fold_on(0), Bound::Lit(0), Bound::Value(hi), body);
         let sum = match junk {
             JunkAt::Before => a.push_binary(OpKind::Add, varying, nested),
             JunkAt::After => a.push_binary(OpKind::Add, nested, varying),
         };
-        let outer = a.push_reduce(
-            Fold::new(Monoid::SUM, binder(1)),
-            Bound::Lit(0),
-            Bound::Lit(8),
-            sum,
-        );
+        let outer = push_sum_fold(&mut a, fold_on(1), Bound::Lit(0), Bound::Lit(8), sum);
         (a, outer)
     }
 
@@ -2480,16 +2519,9 @@ mod tests {
         After,
     }
 
-    /// **The runtime rules saturate a triangular fold that has a coordinate-
-    /// reading spelling in its bound class, and extract a lawful term** (L7). No
-    /// hand-made union: the production rules derive `((i + X) + 1) − X = i + 1`,
-    /// the older spelling becomes the class's first member, and `HalveFold`'s
-    /// second level substituted `i := i + 2` into it, which panicked with
-    /// `BoundVaries`. Every extracted bound reads the outer index and nothing
-    /// else, and the term is closed.
     #[test]
     fn the_runtime_rules_saturate_a_triangular_fold_with_a_varying_spelling() {
-        let inner = Fold::new(Monoid::SUM, binder(0));
+        let inner = fold_on(0);
         let outer_index = Variance::from_var(binder(1).var());
         for bound in [TriangularBound::TheIndex, TriangularBound::TheIndexPlusOne] {
             for junk in [JunkAt::Before, JunkAt::After] {
@@ -2499,8 +2531,8 @@ mod tests {
                 SaturationConfig::compatibility(12).run(&mut eg);
                 let made: usize = eg
                     .class_ids()
-                    .flat_map(|class| eg.nodes(class).filter_map(ENode::as_reduce))
-                    .filter(|&(fold, _, hi, _)| fold == inner && matches!(hi, Bound::Value(_)))
+                    .flat_map(|class| eg.nodes(class).filter_map(ENode::as_fold))
+                    .filter(|&(fold, _, hi, _, _)| fold == inner && matches!(hi, Bound::Value(_)))
                     .count();
                 // The fold the kernel holds, its first shifted copy, and the
                 // second level's copies, whose rebuild was the panic.
@@ -2627,27 +2659,33 @@ mod tests {
         let x = eg.add(ENode::Var(0));
         let j = eg.add(ENode::Var(binder(0).var()));
         let body = eg.add(ENode::apply(OpKind::Mul, &[x, j]));
-        let inner = eg.add(ENode::reduce(
-            Fold::new(Monoid::SUM, binder(0)),
+        let inner_node = add_monoid_fold(
+            eg,
+            fold_on(0),
+            Monoid::SUM,
             Bound::Lit(0),
             Bound::Value(bound),
             body,
-        ));
-        eg.add(ENode::reduce(
-            Fold::new(Monoid::SUM, binder(1)),
+        );
+        let inner = eg.add(inner_node);
+        let outer_node = add_monoid_fold(
+            eg,
+            fold_on(1),
+            Monoid::SUM,
             Bound::Lit(0),
             Bound::Lit(n),
             inner,
-        ))
+        );
+        eg.add(outer_node)
     }
 
     /// How many folds over the nested fold's header the graph holds with a
     /// value upper bound.
     fn value_bounded_inner_folds(eg: &Saturation) -> usize {
-        let inner = Fold::new(Monoid::SUM, binder(0));
+        let inner = fold_on(0);
         eg.class_ids()
-            .flat_map(|class| eg.nodes(class).filter_map(ENode::as_reduce))
-            .filter(|&(fold, _, hi, _)| fold == inner && matches!(hi, Bound::Value(_)))
+            .flat_map(|class| eg.nodes(class).filter_map(ENode::as_fold))
+            .filter(|&(fold, _, hi, _, _)| fold == inner && matches!(hi, Bound::Value(_)))
             .count()
     }
 
@@ -2655,8 +2693,8 @@ mod tests {
     /// class's own fact: the backstop's condition, asked of the whole graph.
     fn every_bound_keeps_l3(eg: &Saturation) -> bool {
         eg.class_ids()
-            .flat_map(|class| eg.nodes(class).filter_map(ENode::as_reduce))
-            .all(|(fold, lo, hi, _)| {
+            .flat_map(|class| eg.nodes(class).filter_map(ENode::as_fold))
+            .all(|(fold, lo, hi, _, _)| {
                 [lo, hi].into_iter().all(|bound| match bound {
                     Bound::Lit(_) => true,
                     Bound::Value(class) => fold.bound_may_read(eg.variance(class)),
@@ -2667,7 +2705,7 @@ mod tests {
     /// Whether some member of `class` keeps L3 for the nested fold's upper
     /// bound, on its own variance over its children's facts.
     fn has_a_member_that_keeps_l3(eg: &Saturation, class: EClassId) -> bool {
-        let inner = Fold::new(Monoid::SUM, binder(0));
+        let inner = fold_on(0);
         eg.nodes(class).any(|node| {
             let reads = node.variance(|key| eg.ref_variance(key), |child| eg.variance(child));
             inner.bound_may_read(reads)
@@ -2800,7 +2838,7 @@ mod tests {
     /// the outer index and nothing else.
     #[test]
     fn the_runtime_rules_saturate_a_graph_with_a_stale_bound_class() {
-        let inner = Fold::new(Monoid::SUM, binder(0));
+        let inner = fold_on(0);
         let outer_index = Variance::from_var(binder(1).var());
         for n in [2, 4, 8] {
             let mut control = Saturation::over(RuleSet::runtime());
@@ -2934,10 +2972,7 @@ mod production_shape_tests {
     }
 
     fn has_fold(arena: &ExprArena) -> bool {
-        arena
-            .dag()
-            .iter()
-            .any(|n| matches!(*n, ExprData::Reduce(_)))
+        arena.dag().iter().any(|n| matches!(*n, ExprData::Fold(_)))
     }
 
     /// A glyph's winding is `Σ_i table[i]`-shaped: the body reads a *bound
@@ -2964,10 +2999,9 @@ mod production_shape_tests {
         let read = a.push_gather(buf, i, zero);
         let x = a.push_var(0);
         let body = a.push_binary(OpKind::Mul, read, x);
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, binder(0)),
-            Bound::Lit(0),
-            Bound::Lit(40),
+        let root = a.push_monoid_fold(
+            (Monoid::SUM, binder(0)),
+            [Bound::Lit(0), Bound::Lit(40)],
             body,
         );
 
@@ -3042,10 +3076,9 @@ mod production_shape_tests {
         let read = a.push_gather(buf, i, zero);
         let x = a.push_var(0);
         let body = a.push_binary(OpKind::Mul, read, x);
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, binder(0)),
-            Bound::Lit(0),
-            Bound::Lit(40),
+        let root = a.push_monoid_fold(
+            (Monoid::SUM, binder(0)),
+            [Bound::Lit(0), Bound::Lit(40)],
             body,
         );
 

@@ -204,8 +204,15 @@ impl Staged {
     /// fold's bits (as `arena::node` carries a `Fold`), its binder the one
     /// `close_fold` chooses, and its known or value bounds.
     fn fold_at(monoid: Monoid, bounds: [FoldBound<Ident>; 2]) -> TokenStream {
-        let first = Binder::from_slot(0).expect("the IR has a binder");
-        let monoid_of = fold_from_bits(crate::ir::Fold::new(monoid, first));
+        let monoid_tokens = match monoid {
+            Monoid::SUM => emitted!(::pixelflow_core::__macro::ir::Monoid::SUM),
+            Monoid::PRODUCT => emitted!(::pixelflow_core::__macro::ir::Monoid::PRODUCT),
+            Monoid::MAX => emitted!(::pixelflow_core::__macro::ir::Monoid::MAX),
+            Monoid::MIN => emitted!(::pixelflow_core::__macro::ir::Monoid::MIN),
+            Monoid::ANY => emitted!(::pixelflow_core::__macro::ir::Monoid::ANY),
+            Monoid::ALL => emitted!(::pixelflow_core::__macro::ir::Monoid::ALL),
+            other => panic!("staged fold_at: unsupported monoid {other:?}"),
+        };
         let bound = |bound| match bound {
             FoldBound::Known(count) => emitted!(::pixelflow_core::__macro::ir::Bound::Lit(#count)),
             FoldBound::Value(term) => emitted!(::pixelflow_core::__macro::ir::Bound::Value(#term)),
@@ -214,7 +221,7 @@ impl Staged {
         let (lo, hi) = (bound(lo), bound(hi));
         emitted! {{
             ::pixelflow_core::__macro::ir::arena::FoldTerms {
-                monoid: (#monoid_of).monoid(),
+                monoid: #monoid_tokens,
                 lo: #lo,
                 hi: #hi,
             }

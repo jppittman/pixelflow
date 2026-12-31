@@ -14,6 +14,7 @@ mod projection;
 pub(crate) mod transfer;
 pub(crate) use indices::Exact;
 pub use indices::IndexExpr;
+pub(crate) use indices::MonoidRange;
 pub use joint::JointKey;
 pub(crate) use joint::Sort as JointSort;
 
@@ -273,13 +274,13 @@ fn endpoint(bound: Bound<Term<'_>>, req: &Requirement) -> Result<[u32; 2]> {
 }
 
 fn range(n: Term<'_>, req: &Requirement) -> Result<KnownRange> {
-    let ExprData::Reduce(h) = *n else {
+    let ExprData::Fold(h) = *n else {
         unreachable!()
     };
     if let Some(range) = n.known_range() {
         return Ok(range);
     }
-    let (lo, hi) = h.attach(n.children().skip(1));
+    let (lo, hi) = h.attach(n.children().skip(2));
     let low = endpoint(lo, req)?[0];
     let high = endpoint(hi, req)?[1];
     // Tighten the binder envelope with the declared schedule counts.
@@ -380,6 +381,23 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
         if std::mem::replace(&mut live[n], true) || bounded_axis(n).is_some() {
             continue;
         }
+        if let ExprData::Fold(h) = *n {
+            let acc_var = h.fold().acc().var();
+            let step = n.kids()[1];
+            match (step.get(), &*step.kids()) {
+                (ExprData::Op(O::Add), &[l, r]) if *l == ExprData::Var(acc_var) => {
+                    stack.push(r);
+                    stack.extend(n.children().skip(2));
+                    continue;
+                }
+                (ExprData::Op(O::Add), &[l, r]) if *r == ExprData::Var(acc_var) => {
+                    stack.push(l);
+                    stack.extend(n.children().skip(2));
+                    continue;
+                }
+                _ => {}
+            }
+        }
         stack.extend(n.children());
     }
     for n in src.dag().iter().filter(|n| live[*n]) {
@@ -446,29 +464,39 @@ fn candidate(source: Source<'_>, req: &Requirement, trial: Trial) -> Result<Sele
                     }
                 }
             }
-            ExprData::Reduce(h) => {
-                let fold = h
-                    .fold()
-                    .integer_sum()
-                    .ok_or("only sums have a certified reduction")?;
+            ExprData::Fold(h) => {
+                let fold = h.fold();
+                let init_node = n.kids()[0];
+                let step_node = n.kids()[1];
+                let acc_var = fold.acc().var();
+                let is_zero = matches!(*init_node, ExprData::Const(Lit::Real(v)) if v == 0.0);
+                let body_node = match (is_zero, step_node.get(), &*step_node.kids()) {
+                    (true, ExprData::Op(O::Add), &[l, r]) if *l == ExprData::Var(acc_var) => r,
+                    (true, ExprData::Op(O::Add), &[l, r]) if *r == ExprData::Var(acc_var) => l,
+                    _ => return Err("only sums have a certified reduction"),
+                };
                 let trips = range(n, req)?.len();
-                let body = term(0);
+                let body = terms[&src.id_of(body_node)];
                 let SumBound { mag, err } = body.sum_bound(trips)?;
                 let (lo, hi) = h.attach(
                     n.children()
-                        .skip(1)
+                        .skip(2)
                         .map(|node| a.splice(src, src.id_of(node))),
                 );
                 let id = if h.known_range().is_some() {
-                    a.push_reduce(fold, lo, hi, body.id)
+                    let init_id = a.push_lit(Lit::Int(0));
+                    let acc_id = a.push_var(acc_var);
+                    let step_id = a.push_binary(O::IAdd, acc_id, body.id);
+                    a.push_fold(fold, [lo, hi], [init_id, step_id])
                 } else {
-                    // A dynamic fold's real accumulator holds integer units exactly
-                    // only when every partial sum is in the consecutive range.
                     if mag > 1 << 24 || body.mag > 1 << 24 {
                         return Err("dynamic sum exceeds the exact accumulator range");
                     }
                     let units = a.push_unary(O::IntToFloat, body.id);
-                    let total = a.push_reduce(h.fold(), lo, hi, units);
+                    let init_id = a.push_lit(Lit::Real(0.0));
+                    let acc_id = a.push_var(acc_var);
+                    let step_id = a.push_binary(O::Add, acc_id, units);
+                    let total = a.push_fold(fold, [lo, hi], [init_id, step_id]);
                     a.push_unary(O::TruncToInt, total)
                 };
                 Encoded {
@@ -534,6 +562,23 @@ fn native(src: &ExprArena, root: ExprId, req: &Requirement) -> Option<Selection>
     while let Some(n) = stack.pop() {
         if std::mem::replace(&mut live[n], true) || bounded_axis(n).is_some() {
             continue;
+        }
+        if let ExprData::Fold(h) = *n {
+            let acc_var = h.fold().acc().var();
+            let step = n.kids()[1];
+            match (step.get(), &*step.kids()) {
+                (ExprData::Op(O::Add), &[l, r]) if *l == ExprData::Var(acc_var) => {
+                    stack.push(r);
+                    stack.extend(n.children().skip(2));
+                    continue;
+                }
+                (ExprData::Op(O::Add), &[l, r]) if *r == ExprData::Var(acc_var) => {
+                    stack.push(l);
+                    stack.extend(n.children().skip(2));
+                    continue;
+                }
+                _ => {}
+            }
         }
         stack.extend(n.children());
     }
@@ -695,7 +740,7 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
     }
     let mut index_max = [None; Binder::COUNT];
     for n in src.at(root).descendants().filter(|n| n.kind() == O::Reduce) {
-        let ExprData::Reduce(h) = *n else {
+        let ExprData::Fold(h) = *n else {
             unreachable!()
         };
         let slot = &mut index_max[h.fold().binder().slot() as usize];
@@ -1138,12 +1183,7 @@ mod tests {
         let i = a.push_var(binder.var());
         let k = a.push_const(8_388_609.);
         let term = a.push_binary(O::Mul, i, k);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Lit(3),
-            term,
-        );
+        let sum = a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(3)], term);
         // Exact sum 25,165,827. The order-independent bound for the word
         // accumulator is 3 × 16,777,218. Its largest decode ulp is four.
         let mut req = Requirement {

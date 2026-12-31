@@ -18,7 +18,7 @@ impl<'a> Work<'a> {
         let loops = arena
             .dag()
             .iter()
-            .any(|n| matches!(*n, ExprData::Reduce(_)))
+            .any(|n| matches!(*n, ExprData::Fold(_)))
             .then(|| loop_costs(arena, &scopes, costs));
         Self {
             shape,
@@ -50,7 +50,7 @@ impl<'a> Work<'a> {
             return 0;
         }
         let unit = match *n {
-            ExprData::Reduce(_) => self.loops.as_ref().expect("missing loop prices")[n],
+            ExprData::Fold(_) => self.loops.as_ref().expect("missing loop prices")[n],
             _ => self.costs.cost(n.kind()) as u128,
         };
         unit.checked_mul(u128::from(shape.evals(scope)))
@@ -235,7 +235,7 @@ impl<'a, F: Fn(crate::ir::KernelKey) -> Option<OperationMatrix>> Inventory<'a, F
         let mut live_folds = None;
 
         for n in arena.at(root).descendants() {
-            if let ExprData::Reduce(_) = n.get() {
+            if let ExprData::Fold(_) = n.get() {
                 live_folds.get_or_insert_with(|| arena.dag().side_table(false))[n] = true;
                 continue;
             }
@@ -285,7 +285,7 @@ impl<'a, F: Fn(crate::ir::KernelKey) -> Option<OperationMatrix>> Inventory<'a, F
                     };
                     for &b in body {
                         match b.get() {
-                            ExprData::Reduce(_) => {
+                            ExprData::Fold(_) => {
                                 if let Some(child_m) = fold_matrices.get(&arena.id_of(b)) {
                                     add_matrix(&mut local, child_m, target);
                                 }
@@ -306,11 +306,6 @@ impl<'a, F: Fn(crate::ir::KernelKey) -> Option<OperationMatrix>> Inventory<'a, F
                                     .expect("operation count exceeds u128");
                             }
                         }
-                    }
-                    if trips > 1 {
-                        local
-                            .record(axes, header.fold().combine_op(), u128::from(trips - 1))
-                            .expect("operation count exceeds u128");
                     }
                 }
                 if !scopes[node].depends_on_binder() {
@@ -617,7 +612,7 @@ mod tests {
         let c = CostModel::latency_prior();
         let row = Kernel::y().sin();
         let sum = Kernel::sum_over(7, |i| Kernel::x().mul(i).add(&row));
-        let body = (c.cost(OpKind::Mul) + c.cost(OpKind::Add)) as u64;
+        let body = (c.cost(OpKind::Mul) + 2 * c.cost(OpKind::Add)) as u64;
         let price = c.fold_cost(sum.root().fold_header().fold(), 7, body);
         let grid = [31, 3];
         let expected = 3 * c.cost(OpKind::Sin) as u64 + 31 * 3 * (price + 1);
@@ -636,7 +631,7 @@ mod tests {
         let fixed = Kernel::y().sin();
         let sum = Kernel::sum_over(5, |i| fixed.add(i).abs());
         let field = sum.add(&fixed);
-        let body = (c.cost(OpKind::Add) + c.cost(OpKind::Abs)) as u64;
+        let body = (2 * c.cost(OpKind::Add) + c.cost(OpKind::Abs)) as u64;
         let loop_price = c.fold_cost(sum.root().fold_header().fold(), 5, body);
         assert_eq!(
             measure(&field, &c),
@@ -650,7 +645,7 @@ mod tests {
         let body = |i: &Kernel| Kernel::x().add(i).abs();
         let first = Kernel::sum_over(3, body);
         let second = Kernel::sum_over(5, body);
-        let inner = (c.cost(OpKind::Add) + c.cost(OpKind::Abs)) as u64;
+        let inner = (2 * c.cost(OpKind::Add) + c.cost(OpKind::Abs)) as u64;
         let price = |k: &Kernel, t| c.fold_cost(k.root().fold_header().fold(), t, inner);
         let plus = c.cost(OpKind::Add) as u64;
         assert_eq!(
@@ -671,8 +666,8 @@ mod tests {
             Kernel::sum_over(5, |j| a.mul(j)).add(&a)
         });
         let fold = k.root().fold_header().fold();
-        let inner = c.fold_cost(fold, 5, c.cost(OpKind::Mul) as u64);
-        let outer = c.fold_cost(fold, 3, 2 * c.cost(OpKind::Add) as u64 + inner);
+        let inner = c.fold_cost(fold, 5, (c.cost(OpKind::Mul) + c.cost(OpKind::Add)) as u64);
+        let outer = c.fold_cost(fold, 3, 3 * c.cost(OpKind::Add) as u64 + inner);
         assert_eq!(measure(&k, &c), 21 * u128::from(outer));
     }
 
@@ -800,7 +795,7 @@ mod tests {
         assert_eq!(split.row(Variance::X)[OpKind::Sin], 5);
         assert_eq!(split.row(Variance::Y)[OpKind::Cos], 5);
         assert_eq!(split.row(Variance::CONST)[OpKind::Abs], 5);
-        assert_eq!(split.row(Variance::COORDS)[OpKind::Add], 5 * 2 + 4);
+        assert_eq!(split.row(Variance::COORDS)[OpKind::Add], 5 * 2 + 5);
         for shape in [LatticeShape::POINT, LatticeShape::new([31, 3])] {
             let scheduled = Frequencies::rows(shape).price(&inline, &prices);
             assert_eq!(scheduled, total(&field, shape, &prices));
@@ -819,7 +814,7 @@ mod tests {
             .matrix_for(FoldSchedule::Projected, |h| prices.trips(h));
         assert_eq!(split.row(Variance::X)[OpKind::Sin], 21);
         assert_eq!(split.row(Variance::X)[OpKind::Add], 3);
-        assert_eq!(split.row(Variance::COORDS)[OpKind::Add], 21 + 3 * 6 + 2);
+        assert_eq!(split.row(Variance::COORDS)[OpKind::Add], 21 + 3 * 7 + 3);
     }
 
     #[test]

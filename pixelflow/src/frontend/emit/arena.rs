@@ -247,8 +247,9 @@ fn node(
         // precisely so no caller can assemble one that means nothing —
         // so it travels the way the two cache keys carry it, as bits
         // with a total inverse on the far side.
-        (ExprData::Reduce(header), &[body, ref values @ ..]) => {
-            let body = var_of(body);
+        (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
+            let init = var_of(init);
+            let step = var_of(step);
             let decoded = fold_from_bits(header.fold());
             let bound = |bound| match bound {
                 Bound::Lit(count) => emitted!(::pixelflow_core::__macro::ir::Bound::Lit(#count)),
@@ -259,9 +260,9 @@ fn node(
             };
             let (lo, hi) = header.attach(values.iter().copied());
             let (lo, hi) = (bound(lo), bound(hi));
-            emitted! { __arena.push_reduce(#decoded, #lo, #hi, #body) }
+            emitted! { __arena.push_fold(#decoded, [#lo, #hi], [#init, #step]) }
         }
-        (ExprData::Reduce(_), kids) => panic!(
+        (ExprData::Fold(_), kids) => panic!(
             "emit: {:?} has {} children, which no node of its kind has",
             *n,
             kids.len()

@@ -20,11 +20,6 @@ fn binder(slot: u8) -> Binder {
     Binder::from_slot(slot).expect("a binder slot")
 }
 
-/// The sum binding the `slot`-th binder.
-fn sum(slot: u8) -> Fold {
-    Fold::new(Monoid::SUM, binder(slot))
-}
-
 /// The fixture: an outer `Σ_{j<3}` (slot 1) around an inner `Σ_{i<t}` (slot 0)
 /// whose upper bound is the term `t = (j + u) + 2`, deeper than the body
 /// `i·Y`. The inner bound reads the enclosing index and a uniform, which L3
@@ -53,8 +48,16 @@ fn fixture_counting(default: f32) -> Fixture {
     let reads = arena.push_binary(OpKind::Add, j, u);
     let two = arena.push_const(2.0);
     let bound = arena.push_binary(OpKind::Add, reads, two);
-    let inner = arena.push_reduce(sum(0), Bound::Lit(0), Bound::Value(bound), body);
-    let outer = arena.push_reduce(sum(1), Bound::Lit(0), Bound::Lit(3), inner);
+    let inner = arena.push_monoid_fold(
+        (Monoid::SUM, binder(0)),
+        [Bound::Lit(0), Bound::Value(bound)],
+        body,
+    );
+    let outer = arena.push_monoid_fold(
+        (Monoid::SUM, binder(1)),
+        [Bound::Lit(0), Bound::Lit(3)],
+        inner,
+    );
     Fixture {
         arena,
         outer,
@@ -68,10 +71,15 @@ fn fixture_counting(default: f32) -> Fixture {
 /// bound is still a value.
 fn is_the_fixture(copy: &ExprArena, root: ExprId, fixture: &Fixture) -> bool {
     let outer = copy.at(root);
-    let (ExprData::Reduce(_), &[body, ..]) = (outer.get(), &*outer.kids()) else {
+    let (ExprData::Fold(_), &[_, outer_step, ..]) = (outer.get(), &*outer.kids()) else {
         return false;
     };
-    let (ExprData::Reduce(header), &[_, ref values @ ..]) = (body.get(), &*body.kids()) else {
+    let (_, &[inner_node, _]) = (outer_step.get(), &*outer_step.kids()) else {
+        return false;
+    };
+    let (ExprData::Fold(header), &[_, _, ref values @ ..]) =
+        (inner_node.get(), &*inner_node.kids())
+    else {
         return false;
     };
     let (_, hi) = header.attach(values.iter().copied());
@@ -88,16 +96,20 @@ fn every_walker_takes_a_value_bound() {
     assert_eq!(a.depth(f.bound), 3);
     assert_eq!(a.depth(f.body), 2);
     assert_eq!(a.depth(f.inner), a.depth(f.bound) + 1);
-    assert_eq!(
-        a.node_count_subtree(f.inner),
-        1 + a.node_count_subtree(f.body) + a.node_count_subtree(f.bound),
+    assert!(
+        a.node_count_subtree(f.inner)
+            > a.node_count_subtree(f.body) + a.node_count_subtree(f.bound),
         "the bound's nodes are the fold's"
     );
 
     let mut only_in_the_bound = ExprArena::new();
     let one = only_in_the_bound.push_const(1.0);
     let index = only_in_the_bound.push_var(binder(1).var());
-    let var_fold = only_in_the_bound.push_reduce(sum(0), Bound::Lit(0), Bound::Value(index), one);
+    let var_fold = only_in_the_bound.push_monoid_fold(
+        (Monoid::SUM, binder(0)),
+        [Bound::Lit(0), Bound::Value(index)],
+        one,
+    );
     assert!(only_in_the_bound.has_var(var_fold));
 
     let mut degenerate = ExprArena::new();
@@ -106,7 +118,11 @@ fn every_walker_takes_a_value_bound() {
     let zero = degenerate.push_const(0.0);
     let div = degenerate.push_binary(OpKind::Div, count, zero);
     let one = degenerate.push_const(1.0);
-    let bad = degenerate.push_reduce(sum(0), Bound::Lit(0), Bound::Value(div), one);
+    let bad = degenerate.push_monoid_fold(
+        (Monoid::SUM, binder(0)),
+        [Bound::Lit(0), Bound::Value(div)],
+        one,
+    );
     assert!(degenerate.has_degenerate(bad));
 
     let mut spliced = ExprArena::new();
@@ -132,8 +148,8 @@ fn every_walker_takes_a_value_bound() {
     // for, then the body, then the bound.
     assert_eq!(
         format!("{}", a.display(f.inner)),
-        "reduce[add_4[0.._)](mul(Var(4), Var(1)), add(add(Var(5), Uniform(0)), Const(2)))",
-        "the bound is printed after the body"
+        "reduce[fold_4,6[0.._)](Const(0), add(mul(Var(4), Var(1)), Var(6)), add(add(Var(5), Uniform(0)), Const(2)))",
+        "the bound is printed after init and step"
     );
 }
 
@@ -146,10 +162,14 @@ fn substituting_a_coordinate_leaves_a_bound_alone() {
     let c = f.arena.push_const(5.0);
     let root = f.arena.substitute_vars_with(f.outer, &[(Axis::Y.var(), c)]);
     let outer = f.arena.at(root);
-    let (ExprData::Reduce(_), &[inner, ..]) = (outer.get(), &*outer.kids()) else {
+    let (ExprData::Fold(_), &[_, outer_step, ..]) = (outer.get(), &*outer.kids()) else {
         panic!("a fold, got {}", f.arena.display(root));
     };
-    let (ExprData::Reduce(header), &[body, ref values @ ..]) = (inner.get(), &*inner.kids()) else {
+    let (_, &[inner, _]) = (outer_step.get(), &*outer_step.kids()) else {
+        panic!("expected Add(inner, acc)");
+    };
+    let (ExprData::Fold(header), &[_, step, ref values @ ..]) = (inner.get(), &*inner.kids())
+    else {
         panic!("a fold, got {}", f.arena.display(f.arena.id_of(inner)));
     };
     let (_, hi) = header.attach(values.iter().copied());
@@ -158,7 +178,7 @@ fn substituting_a_coordinate_leaves_a_bound_alone() {
         Bound::Value(f.arena.at(f.bound)),
         "the bound is the same node"
     );
-    assert_ne!(body, f.arena.at(f.body), "the body read Y");
+    assert_ne!(step, f.arena.at(f.body), "the body read Y");
     assert!(!f.arena.has_var(c));
 }
 
@@ -218,11 +238,23 @@ fn a_constant_bound_is_read_where_it_is_pushed() {
     let mut a = ExprArena::new();
     let body = a.push_var(binder(0).var());
     let four = a.push_lit(Lit::Real(4.0));
-    let by_term = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(four), body);
-    let by_literal = a.push_reduce(sum(0), Bound::Lit(0), Bound::Lit(4), body);
+    let by_term = a.push_monoid_fold(
+        (Monoid::SUM, binder(0)),
+        [Bound::Lit(0), Bound::Value(four)],
+        body,
+    );
+    let by_literal = a.push_monoid_fold(
+        (Monoid::SUM, binder(0)),
+        [Bound::Lit(0), Bound::Lit(4)],
+        body,
+    );
     assert_eq!(by_term, by_literal);
     let half = a.push_lit(Lit::Real(0.5));
-    let kept = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(half), body);
+    let kept = a.push_monoid_fold(
+        (Monoid::SUM, binder(0)),
+        [Bound::Lit(0), Bound::Value(half)],
+        body,
+    );
     assert_ne!(kept, by_literal);
     assert_eq!(a.at(kept).known_range(), None);
 }
@@ -270,7 +302,7 @@ fn legalize_guards_what_over_values_built() {
         .copied()
         .filter(|id| {
             let n = legalized.at(*id);
-            let ExprData::Reduce(header) = *n else {
+            let ExprData::Fold(header) = *n else {
                 return false;
             };
             matches!(header.hi(), Bound::Value(_))

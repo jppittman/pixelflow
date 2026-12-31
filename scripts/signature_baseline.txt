@@ -189,7 +189,6 @@ pixelflow/src/codegen/wgsl.rs select like
 pixelflow/src/codegen/wgsl_compute.rs compute arguments
 pixelflow/src/frontend/emit/host.rs entry_arena arguments
 pixelflow/src/frontend/lower/walk.rs lower_with arguments
-pixelflow/src/ir/arena.rs push_reduce arguments
 pixelflow/src/ir/arena.rs push_ternary arguments
 pixelflow/src/ir/arena.rs push_ternary like
 pixelflow/src/ir/arena.rs splice_with arguments
@@ -367,7 +366,6 @@ pixelflow/src/search/egraph/extract.rs price_selection arguments
 pixelflow/src/search/egraph/extract.rs priced arguments
 pixelflow/src/search/egraph/extract/fixed_point.rs improve arguments
 pixelflow/src/search/egraph/fold_rules.rs factored arguments
-pixelflow/src/search/egraph/fold_rules.rs reduce arguments
 pixelflow/src/search/egraph/fold_rules/fiber.rs inverse arguments
 pixelflow/src/search/egraph/graph.rs associate_shape arguments
 pixelflow/src/search/egraph/graph.rs associate_shape like
@@ -382,7 +380,6 @@ pixelflow/src/search/egraph/graph.rs reverse_associate_shape like
 pixelflow/src/search/egraph/guided.rs advance arguments
 pixelflow/src/search/egraph/insert.rs budget_expansions arguments
 pixelflow/src/search/egraph/insert.rs insert_root arguments
-pixelflow/src/search/egraph/node.rs reduce arguments
 pixelflow/src/search/egraph/optimizer.rs product_price arguments
 pixelflow/src/search/egraph/provenance.rs derivation_ancestors arguments
 pixelflow/src/search/egraph/quotient.rs select arguments

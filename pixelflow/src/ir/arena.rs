@@ -69,7 +69,7 @@ pub const COORD_AXES: usize = 2;
 pub const COLLAPSE_BINDERS: usize = 3;
 
 /// Maximum number of user folds that may be live when a kernel is collapsed.
-pub const KERNEL_BINDER_CAPACITY: usize = Binder::COUNT - COLLAPSE_BINDERS;
+pub const KERNEL_BINDER_CAPACITY: usize = (Binder::COUNT - COLLAPSE_BINDERS) / 2;
 
 const _: () = assert!(Binder::COUNT >= COLLAPSE_BINDERS);
 
@@ -160,6 +160,22 @@ pub struct FoldTerms {
     pub lo: Bound<ExprId>,
     /// The last bound.
     pub hi: Bound<ExprId>,
+}
+
+/// Parts of a general fold `Fold { init, lo..hi, |i, acc| step }` to close
+/// over its two placeholders via [`ExprArena::close_over_fold`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FoldClosure {
+    /// Initial accumulator value.
+    pub init: ExprId,
+    /// Step body reading `index` and `acc`.
+    pub step: ExprId,
+    /// Placeholder standing for the loop index.
+    pub index: Placeholder,
+    /// Placeholder standing for the loop-carried accumulator.
+    pub acc: Placeholder,
+    /// Half-open `[lo, hi)` bounds.
+    pub bounds: [Bound<ExprId>; 2],
 }
 
 /// The `Var` indices Z and W had. Reserved, never reissued: a reduction
@@ -848,9 +864,9 @@ impl ExprArena {
                     self.push_apply(referent.clone(), children[0], children[1])
                 }
                 ExprData::Precision(c) => self.push_precision(c.clone(), &children),
-                ExprData::Reduce(header) => {
-                    let (lo, hi) = header.attach(children[1..].iter().copied());
-                    self.push_reduce(header.fold(), lo, hi, children[0])
+                ExprData::Fold(header) => {
+                    let (lo, hi) = header.attach(children[2..].iter().copied());
+                    self.push_fold(header.fold(), [lo, hi], [children[0], children[1]])
                 }
                 ExprData::Op(op) => match *children.as_slice() {
                     [a] => self.push_unary(*op, a),
@@ -1137,12 +1153,11 @@ impl ExprArena {
     /// that varies with a coordinate or with this fold's own binder
     /// ([`BoundRefusal::BoundVaries`](crate::ir::fold::BoundRefusal::BoundVaries),
     /// L3), computed from the bound's term alone.
-    pub fn push_reduce(
+    pub fn push_fold(
         &mut self,
         fold: Fold,
-        lo: Bound<ExprId>,
-        hi: Bound<ExprId>,
-        body: ExprId,
+        [lo, hi]: [Bound<ExprId>; 2],
+        [init, step]: [ExprId; 2],
     ) -> ExprId {
         let (lo, hi) = Bound::discover(lo, hi, |id| self.literal_at(id))
             .unwrap_or_else(|refusal| panic!("{refusal}: {fold:?}"));
@@ -1157,13 +1172,87 @@ impl ExprArena {
                 panic!("{refusal}: {fold:?}");
             }
         }
-        let mut children = [body; 3];
-        let mut len = 1;
+        let init_var = crate::ir::variance::variance_from(self, init);
+        assert!(
+            fold.init_may_read(init_var),
+            "a fold's init may not read its own index or accumulator binder: {fold:?} (reads {init_var:?})"
+        );
+        let mut children = [init, step, init, init];
+        let mut len = 2;
         for value in [lo.value(), hi.value()].into_iter().flatten() {
             children[len] = value;
             len += 1;
         }
-        self.intern(ExprData::Reduce(header), &children[..len])
+        self.intern(ExprData::Fold(header), &children[..len])
+    }
+
+    /// Test helper: construct a monoidal fold (`init = monoid.identity()`,
+    /// `step = monoid.op()(acc, body)`) with an unused accumulator binder.
+    #[cfg(test)]
+    pub(crate) fn push_monoid_fold(
+        &mut self,
+        spec: (crate::ir::fold::Monoid, Binder),
+        bounds: [Bound<ExprId>; 2],
+        body: ExprId,
+    ) -> ExprId {
+        let (monoid, binder) = spec;
+        self.push_monoid_strided((monoid, binder, 1), bounds, body)
+    }
+
+    /// Test helper: construct a strided monoidal fold.
+    #[cfg(test)]
+    pub(crate) fn push_monoid_strided(
+        &mut self,
+        spec: (crate::ir::fold::Monoid, Binder, u64),
+        [lo, hi]: [Bound<ExprId>; 2],
+        body: ExprId,
+    ) -> ExprId {
+        let (monoid, binder, stride) = spec;
+        let (lo, hi) = Bound::discover(lo, hi, |id| self.literal_at(id))
+            .unwrap_or_else(|refusal| panic!("{refusal}: a {monoid:?} fold"));
+        if let Some(end) = match (lo, hi) {
+            (Bound::Value(_), _) => Some(BoundEnd::Lo),
+            (_, Bound::Value(_)) => Some(BoundEnd::Hi),
+            _ => None,
+        } {
+            assert!(
+                monoid.takes_a_value_bound(),
+                "{}: a {monoid:?} fold",
+                crate::ir::fold::BoundRefusal::BoundSort { end }
+            );
+        }
+        let mut roots = alloc::vec![body];
+        roots.extend(lo.value());
+        roots.extend(hi.value());
+        let mut taken = [false; Binder::COUNT];
+        taken[usize::from(binder.slot())] = true;
+        let mut seen = self.dag().side_table(false);
+        let mut stack: Vec<Node<'_, ExprData>> = roots.iter().map(|&r| self.at(r)).collect();
+        while let Some(n) = stack.pop() {
+            if core::mem::replace(&mut seen[n], true) {
+                continue;
+            }
+            match *n {
+                ExprData::Fold(header) => {
+                    taken[usize::from(header.fold().binder().slot())] = true;
+                    taken[usize::from(header.fold().acc().slot())] = true;
+                }
+                ExprData::Var(index) => {
+                    if let Some(b) = Binder::from_var(index) {
+                        taken[usize::from(b.slot())] = true;
+                    }
+                }
+                _ => {}
+            }
+            stack.extend(n.children());
+        }
+        let acc = Binder::all()
+            .find(|b| !taken[usize::from(b.slot())])
+            .expect("free acc binder for test fold");
+        let init = self.push_lit(monoid.identity());
+        let acc_var = self.push_var(acc.var());
+        let step = self.push_binary(monoid.op(), body, acc_var);
+        self.push_fold(Fold::strided(binder, acc, stride), [lo, hi], [init, step])
     }
 
     /// The literal at `id`, when the node there is a `Const`: what discovery
@@ -1291,7 +1380,7 @@ impl ExprArena {
                         }
                     }
                 }
-                (ExprData::Reduce(_) | ExprData::Precision(_), kids) => {
+                (ExprData::Fold(_) | ExprData::Precision(_), kids) => {
                     for child in kids {
                         stack.push((*child, d + 1));
                     }
@@ -1349,7 +1438,7 @@ impl ExprArena {
                         stack.push(*child);
                     }
                 }
-                (ExprData::Reduce(_) | ExprData::Precision(_), kids) => {
+                (ExprData::Fold(_) | ExprData::Precision(_), kids) => {
                     stack.extend(kids.iter().copied())
                 }
                 (data, kids) => panic!(
@@ -1412,7 +1501,7 @@ impl ExprArena {
                         stack.push(*child);
                     }
                 }
-                (ExprData::Reduce(_) | ExprData::Precision(_), kids) => {
+                (ExprData::Fold(_) | ExprData::Precision(_), kids) => {
                     stack.extend(kids.iter().copied())
                 }
                 (data, kids) => panic!(
@@ -1463,7 +1552,7 @@ impl ExprArena {
                         stack.push(*child);
                     }
                 }
-                (ExprData::Reduce(_) | ExprData::Precision(_), kids) => {
+                (ExprData::Fold(_) | ExprData::Precision(_), kids) => {
                     stack.extend(kids.iter().copied())
                 }
                 (data, kids) => panic!(
@@ -1655,10 +1744,10 @@ impl ExprArena {
                             let mapped: Vec<_> = kids.iter().copied().map(m).collect();
                             self.push_precision(p.clone(), &mapped)
                         }
-                        (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                        (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
                             let (lo, hi) = header.attach(values.iter().copied());
-                            let (lo, hi, body) = (lo.map(m), hi.map(m), m(body));
-                            self.push_reduce(header.fold(), lo, hi, body)
+                            let (lo, hi, init, step) = (lo.map(m), hi.map(m), m(init), m(step));
+                            self.push_fold(header.fold(), [lo, hi], [init, step])
                         }
                         (data, kids) => panic!(
                             "ExprArena::splice: {data:?} has {} children, which no node of its kind has",
@@ -1732,19 +1821,27 @@ impl ExprArena {
         // for node (L1).
         let (lo, hi) = Bound::discover(lo, hi, |id| self.literal_at(id))
             .unwrap_or_else(|refusal| panic!("{refusal}: a {monoid:?} fold"));
+        if let Some(end) = match (lo, hi) {
+            (Bound::Value(_), _) => Some(BoundEnd::Lo),
+            (_, Bound::Value(_)) => Some(BoundEnd::Hi),
+            _ => None,
+        } {
+            assert!(
+                monoid.takes_a_value_bound(),
+                "{}: a {monoid:?} fold",
+                crate::ir::fold::BoundRefusal::BoundSort { end }
+            );
+        }
         let mut roots = alloc::vec![body];
         roots.extend(lo.value());
         roots.extend(hi.value());
-        let binder = self.lowest_free_binder(&roots).ok_or(IndexSpaceFull)?;
-        let fold = Fold::new(monoid, binder);
+        let (binder, acc) = self.lowest_two_free_binders(&roots).ok_or(IndexSpaceFull)?;
+        let fold = Fold::new(binder, acc);
 
         use crate::ir::expr::{ExprBuilderExt, arena_of, close_placeholder, layout_of};
         let (open, tables) = layout_of(self, &roots);
         let mut closed = Builder::new();
         let index = closed.push_var(binder.var());
-        // Every root renamed, the body first: a bound that reads this fold's own
-        // placeholder reads its binder after the rename, and `push_reduce`
-        // refuses it (L3). An enclosing fold's placeholder is left as it is.
         let renamed: Vec<Id> = open
             .entries()
             .map(|root| close_placeholder(&mut closed, root, placeholder.identity(), index))
@@ -1752,12 +1849,59 @@ impl ExprArena {
         let closed = closed.finish(&renamed);
         let entries: Vec<_> = closed.entries().collect();
         let (mut arena, ids) = arena_of(&closed, &entries, &tables);
-        // The value bounds' ids follow the body's, `lo`'s before `hi`'s, as the
-        // roots did.
         let mut values = ids[1..].iter().copied();
         let mut next = |_| values.next().expect("one closed root per value bound");
         let (lo, hi) = (lo.map(&mut next), hi.map(&mut next));
-        let root = arena.push_reduce(fold, lo, hi, ids[0]);
+        let init = arena.push_lit(monoid.identity());
+        let acc_var = arena.push_var(acc.var());
+        let step = arena.push_binary(monoid.op(), ids[0], acc_var);
+        let root = arena.push_fold(fold, [lo, hi], [init, step]);
+        Ok((arena, root))
+    }
+
+    /// Close a general fold `Fold { init, lo..hi, |i, acc| step }` built
+    /// against `index` and `acc` placeholders.
+    pub fn close_over_fold(
+        &self,
+        closure: FoldClosure,
+    ) -> Result<(ExprArena, ExprId), IndexSpaceFull> {
+        let FoldClosure {
+            init,
+            step,
+            index: index_ph,
+            acc: acc_ph,
+            bounds: [lo, hi],
+        } = closure;
+        let (lo, hi) = Bound::discover(lo, hi, |id| self.literal_at(id))
+            .unwrap_or_else(|refusal| panic!("{refusal}: a fold"));
+        let mut roots = alloc::vec![init, step];
+        roots.extend(lo.value());
+        roots.extend(hi.value());
+        let (binder, acc) = self.lowest_two_free_binders(&roots).ok_or(IndexSpaceFull)?;
+        let fold = Fold::new(binder, acc);
+
+        use crate::ir::expr::{ExprBuilderExt, arena_of, close_placeholder, layout_of};
+        let (open, tables) = layout_of(self, &roots);
+        let mut b1 = Builder::new();
+        let idx_id = b1.push_var(binder.var());
+        let r1: Vec<Id> = open
+            .entries()
+            .map(|root| close_placeholder(&mut b1, root, index_ph.identity(), idx_id))
+            .collect();
+        let mid = b1.finish(&r1);
+        let mut b2 = Builder::new();
+        let acc_id = b2.push_var(acc.var());
+        let r2: Vec<Id> = mid
+            .entries()
+            .map(|root| close_placeholder(&mut b2, root, acc_ph.identity(), acc_id))
+            .collect();
+        let closed = b2.finish(&r2);
+        let entries: Vec<_> = closed.entries().collect();
+        let (mut arena, ids) = arena_of(&closed, &entries, &tables);
+        let mut values = ids[2..].iter().copied();
+        let mut next = |_| values.next().expect("one closed root per value bound");
+        let (lo, hi) = (lo.map(&mut next), hi.map(&mut next));
+        let root = arena.push_fold(fold, [lo, hi], [ids[0], ids[1]]);
         Ok((arena, root))
     }
 
@@ -1863,7 +2007,7 @@ impl ExprArena {
     /// not one the fold may take (L3 forbids a fold rebinding a slot its bounds
     /// read), and a body that reads a slot it does not bind — a term open in a
     /// binder — is not captured either.
-    fn lowest_free_binder(&self, roots: &[ExprId]) -> Option<Binder> {
+    fn lowest_two_free_binders(&self, roots: &[ExprId]) -> Option<(Binder, Binder)> {
         let mut taken = [false; Binder::COUNT];
         let mut seen = self.dag().side_table(false);
         let mut stack: Vec<Node<'_, ExprData>> = roots.iter().map(|&root| self.at(root)).collect();
@@ -1871,15 +2015,10 @@ impl ExprArena {
             if core::mem::replace(&mut seen[n], true) {
                 continue;
             }
-            // `ExprData::Reduce`'s `Fold` is why a fold's binder needs no
-            // decode. Read off a `Const` child it was a float, tested against
-            // `floorf` and a magic range, and asked again by every pass that
-            // wanted a binder. A `Var` is taken too, bound or free: the fold
-            // may neither rebind a slot its bounds read nor capture one an open
-            // body reads.
             match *n {
-                ExprData::Reduce(header) => {
+                ExprData::Fold(header) => {
                     taken[usize::from(header.fold().binder().slot())] = true;
+                    taken[usize::from(header.fold().acc().slot())] = true;
                 }
                 ExprData::Var(index) => {
                     if let Some(binder) = Binder::from_var(index) {
@@ -1890,7 +2029,8 @@ impl ExprArena {
             }
             stack.extend(n.children());
         }
-        Binder::all().find(|binder| !taken[usize::from(binder.slot())])
+        let mut free = Binder::all().filter(|binder| !taken[usize::from(binder.slot())]);
+        Some((free.next()?, free.next()?))
     }
 
     /// The field at `root` observed at `(u, v)`: contramap,
@@ -2087,10 +2227,10 @@ impl ExprArena {
                     let mapped: Vec<_> = kids.iter().copied().map(m).collect();
                     out.push_precision(p.clone(), &mapped)
                 }
-                (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
                     let (lo, hi) = header.attach(values.iter().copied());
-                    let (lo, hi, body) = (lo.map(m), hi.map(m), m(body));
-                    out.push_reduce(header.fold(), lo, hi, body)
+                    let (lo, hi, init, step) = (lo.map(m), hi.map(m), m(init), m(step));
+                    out.push_fold(header.fold(), [lo, hi], [init, step])
                 }
                 (data, kids) => panic!(
                     "ExprArena::relink: {data:?} has {} children, which no node of its kind has",
@@ -2173,14 +2313,16 @@ impl ExprArena {
                         f.write_str(op.name())?;
                         f.write_str("(")?;
                     }
-                    (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                    (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
                         let (lo, hi) = header.attach(values.iter().copied());
                         stack.push(Task::WriteStr(")"));
                         for value in [hi.value(), lo.value()].into_iter().flatten() {
                             stack.push(Task::Visit(value));
                             stack.push(Task::WriteStr(", "));
                         }
-                        stack.push(Task::Visit(body));
+                        stack.push(Task::Visit(step));
+                        stack.push(Task::WriteStr(", "));
+                        stack.push(Task::Visit(init));
                         write!(f, "{}[{}](", OpKind::Reduce.name(), header)?;
                     }
                     (data, kids) => panic!(
@@ -2294,20 +2436,19 @@ impl ExprArena {
                     stack.extend(x.iter().copied().zip(y.iter().copied()));
                 }
                 (
-                    (ExprData::Reduce(s_header), &[s_body, ref s_values @ ..]),
-                    (ExprData::Reduce(o_header), &[o_body, ref o_values @ ..]),
+                    (ExprData::Fold(s_header), &[s_init, s_step, ref s_values @ ..]),
+                    (ExprData::Fold(o_header), &[o_init, o_step, ref o_values @ ..]),
                 ) => {
                     let (s_lo, s_hi) = s_header.attach(s_values.iter().copied());
                     let (o_lo, o_hi) = o_header.attach(o_values.iter().copied());
-                    // A known bound compares by its value; a child bound
-                    // compares as a child, so only the shape is checked here.
                     if s_header.fold() != o_header.fold()
                         || s_lo.erased() != o_lo.erased()
                         || s_hi.erased() != o_hi.erased()
                     {
                         return false;
                     }
-                    stack.push((s_body, o_body));
+                    stack.push((s_init, o_init));
+                    stack.push((s_step, o_step));
                     for (s_value, o_value) in
                         [(s_lo.value(), o_lo.value()), (s_hi.value(), o_hi.value())]
                     {
@@ -2389,9 +2530,9 @@ mod tests {
         Binder::from_slot(slot).expect("a binder slot")
     }
 
-    /// The sum binding the `slot`-th binder.
+    /// The fold binding the `slot`-th binder with `slot + 1` as accumulator.
     fn sum(slot: u8) -> Fold {
-        Fold::new(Monoid::SUM, b(slot))
+        Fold::new(b(slot), b(slot + 1))
     }
 
     /// What a builder closes a fold over.
@@ -2408,12 +2549,7 @@ mod tests {
         let mut a = ExprArena::new();
         let x = a.push_var(Axis::X.var());
         let slot0 = Binder::from_slot(0).expect("slot 0");
-        let inner = a.push_reduce(
-            Fold::new(Monoid::SUM, slot0),
-            Bound::Lit(0),
-            Bound::Lit(3),
-            x,
-        );
+        let inner = a.push_monoid_fold((Monoid::SUM, slot0), [Bound::Lit(0), Bound::Lit(3)], x);
         let p = a.push_placeholder(placeholder.identity());
         let body = a.push_binary(OpKind::Mul, inner, p);
 
@@ -2425,13 +2561,16 @@ mod tests {
             )
             .expect("a free binder");
         let n = closed.at(root);
-        let (ExprData::Reduce(header), &[body, ..]) = (n.get(), &*n.kids()) else {
+        let (ExprData::Fold(header), &[_init, step, ..]) = (n.get(), &*n.kids()) else {
             panic!("a fold, got {}", closed.display(root));
         };
         let fold = header.fold();
-        assert_eq!(fold.binder().slot(), 1, "slot 0 is bound inside");
-        let (ExprData::Op(OpKind::Mul), &[_, index]) = (body.get(), &*body.kids()) else {
-            panic!("the product, got {}", closed.display(closed.id_of(body)));
+        assert_eq!(fold.binder().slot(), 2, "slots 0..=1 are bound inside");
+        let (ExprData::Op(OpKind::Add), &[prod, _acc]) = (step.get(), &*step.kids()) else {
+            panic!("the sum step, got {}", closed.display(closed.id_of(step)));
+        };
+        let (ExprData::Op(OpKind::Mul), &[_, index]) = (prod.get(), &*prod.kids()) else {
+            panic!("the product, got {}", closed.display(closed.id_of(prod)));
         };
         assert_eq!(*index, ExprData::Var(fold.binder().var()));
         assert!(!holds_a_placeholder(&closed), "{}", closed.display(root));
@@ -2463,12 +2602,13 @@ mod tests {
     #[test]
     fn close_over_refuses_a_body_that_binds_every_binder() {
         let (mut a, mut body, placeholder) = open_body(0);
-        for binder in Binder::all() {
-            body = a.push_reduce(
-                Fold::new(Monoid::SUM, binder),
-                Bound::Lit(0),
-                Bound::Lit(1),
-                body,
+        let init = a.push_const(0.0);
+        let mut binders = Binder::all();
+        while let (Some(idx), Some(acc)) = (binders.next(), binders.next()) {
+            body = a.push_fold(
+                Fold::new(idx, acc),
+                [Bound::Lit(0), Bound::Lit(1)],
+                [init, body],
             );
         }
         let unclosed = a.close_over(
@@ -2651,31 +2791,35 @@ mod tests {
     #[test]
     fn a_fold_carries_its_own_metadata() {
         let mut arena = ExprArena::new();
+        let init = arena.push_const(0.0);
         let body = arena.push_var(REDUCE_BINDER_BASE);
         let binder = Binder::from_var(REDUCE_BINDER_BASE).expect("the first binder");
-        let fold = Fold::new(Monoid::SUM, binder);
-        let red = arena.push_reduce(fold, Bound::Lit(0), Bound::Lit(4), body);
+        let acc = Binder::from_slot(1).expect("the second binder");
+        let fold = Fold::new(binder, acc);
+        let red = arena.push_fold(fold, [Bound::Lit(0), Bound::Lit(4)], [init, body]);
 
         assert_eq!(arena.at(red).kind(), OpKind::Reduce);
-        // One child — the body. The combiner, the binder and the extent are
+        // Two children — init and step. The binders and extent are
         // not expressions, so nothing that walks children can reach them.
         let children = child_ids(&arena, red);
-        assert_eq!(children, alloc::vec![body]);
-        assert!(matches!(*arena.at(red), ExprData::Reduce(h) if h.fold() == fold));
+        assert_eq!(children, alloc::vec![init, body]);
+        assert!(matches!(*arena.at(red), ExprData::Fold(h) if h.fold() == fold));
     }
 
     /// A known bound is the node's data and not a node: a literal pushed after
     /// the fold, equal to its bound, is a fresh node after it, since there is
     /// nothing the fold holds for it to intern to (docs/language/2026-10-20-a-bound-is-a-value.md,
-    /// L1). The fold's one child is its body, and the node reads back what it
-    /// was pushed with.
+    /// L1). The fold's children are its init and step, and the node reads back
+    /// what it was pushed with.
     #[test]
     fn a_literal_bound_is_the_nodes_data() {
         let mut arena = ExprArena::new();
+        let init = arena.push_const(0.0);
         let body = arena.push_var(REDUCE_BINDER_BASE);
         let binder = Binder::from_var(REDUCE_BINDER_BASE).expect("the first binder");
-        let fold = Fold::new(Monoid::SUM, binder);
-        let red = arena.push_reduce(fold, Bound::Lit(0), Bound::Lit(7), body);
+        let acc = Binder::from_slot(1).expect("the second binder");
+        let fold = Fold::new(binder, acc);
+        let red = arena.push_fold(fold, [Bound::Lit(0), Bound::Lit(7)], [init, body]);
         let seven = arena.push_const(7.0);
         let position = |id: ExprId| {
             arena
@@ -2690,13 +2834,13 @@ mod tests {
             "the literal follows the fold"
         );
 
-        assert_eq!(child_ids(&arena, red), [body]);
+        assert_eq!(child_ids(&arena, red), [init, body]);
         let n = arena.at(red);
         assert_eq!(
             *n,
-            ExprData::Reduce(FoldHeader::new(fold, Bound::Lit(0), Bound::Lit(7)))
+            ExprData::Fold(FoldHeader::new(fold, Bound::Lit(0), Bound::Lit(7)))
         );
-        assert_eq!(&*n.kids(), &[arena.at(body)]);
+        assert_eq!(&*n.kids(), &[arena.at(init), arena.at(body)]);
         assert_eq!(
             arena.at(red).fold_header(),
             FoldHeader::new(fold, Bound::Lit(0), Bound::Lit(7))
@@ -2706,16 +2850,17 @@ mod tests {
 
     /// Constness is discovered where a fold is pushed: a value bound whose
     /// term is a constant naming a count is that count. The fold is the one
-    /// over the literal, the same node, with the body its only child (L1).
+    /// over the literal, the same node, with init and step its only children (L1).
     #[test]
     fn push_reduce_reads_a_literal_bound_into_the_node() {
         let mut a = ExprArena::new();
+        let init = a.push_const(0.0);
         let body = a.push_var(b(0).var());
         let seven = a.push_const(7.0);
-        let discovered = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(seven), body);
-        let literal = a.push_reduce(sum(0), Bound::Lit(0), Bound::Lit(7), body);
+        let discovered = a.push_fold(sum(0), [Bound::Lit(0), Bound::Value(seven)], [init, body]);
+        let literal = a.push_fold(sum(0), [Bound::Lit(0), Bound::Lit(7)], [init, body]);
         assert_eq!(discovered, literal);
-        assert_eq!(child_ids(&a, discovered), [body]);
+        assert_eq!(child_ids(&a, discovered), [init, body]);
         assert_eq!(a.at(discovered).known_range().expect("known").range(), 0..7);
     }
 
@@ -2727,16 +2872,17 @@ mod tests {
     fn push_reduce_keeps_a_literal_naming_no_count_as_a_value() {
         for no_count in [2.5, -1.0, 16_777_218.0, f32::NAN, f32::INFINITY] {
             let mut a = ExprArena::new();
+            let init = a.push_const(0.0);
             let body = a.push_var(b(0).var());
             let c = a.push_const(no_count);
-            let fold = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(c), body);
+            let fold = a.push_fold(sum(0), [Bound::Lit(0), Bound::Value(c)], [init, body]);
             let n = a.at(fold);
-            let (ExprData::Reduce(header), &[_, ref values @ ..]) = (n.get(), &*n.kids()) else {
+            let (ExprData::Fold(header), &[_, _, ref values @ ..]) = (n.get(), &*n.kids()) else {
                 panic!("a fold, got {}", a.display(fold));
             };
             let (_, hi) = header.attach(values.iter().copied());
             assert_eq!(hi, Bound::Value(a.at(c)), "{no_count} stays a value");
-            assert_eq!(child_ids(&a, fold), [body, c]);
+            assert_eq!(child_ids(&a, fold), [init, body, c]);
             assert_eq!(a.at(fold).known_range(), None);
         }
     }
@@ -2746,9 +2892,10 @@ mod tests {
     #[should_panic(expected = "BoundSort")]
     fn push_reduce_refuses_a_mask_bound() {
         let mut a = ExprArena::new();
+        let init = a.push_const(0.0);
         let body = a.push_var(b(0).var());
         let mask = a.push_lit(Lit::Mask(true));
-        let _refused = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(mask), body);
+        let _refused = a.push_fold(sum(0), [Bound::Lit(0), Bound::Value(mask)], [init, body]);
     }
 
     /// L3: a bound that reads X would make the trip count a function of the
@@ -2757,9 +2904,10 @@ mod tests {
     #[should_panic(expected = "BoundVaries")]
     fn push_reduce_refuses_a_bound_reading_x() {
         let mut a = ExprArena::new();
+        let init = a.push_const(0.0);
         let body = a.push_var(b(0).var());
         let x = a.push_var(Axis::X.var());
-        let _refused = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(x), body);
+        let _refused = a.push_fold(sum(0), [Bound::Lit(0), Bound::Value(x)], [init, body]);
     }
 
     /// L3, for Y.
@@ -2767,9 +2915,10 @@ mod tests {
     #[should_panic(expected = "BoundVaries")]
     fn push_reduce_refuses_a_bound_reading_y() {
         let mut a = ExprArena::new();
+        let init = a.push_const(0.0);
         let body = a.push_var(b(0).var());
         let y = a.push_var(Axis::Y.var());
-        let _refused = a.push_reduce(sum(0), Bound::Value(y), Bound::Lit(3), body);
+        let _refused = a.push_fold(sum(0), [Bound::Value(y), Bound::Lit(3)], [init, body]);
     }
 
     /// L3: nor its own binder, which would make the trip count a function of
@@ -2778,9 +2927,10 @@ mod tests {
     #[should_panic(expected = "BoundVaries")]
     fn push_reduce_refuses_a_bound_reading_its_own_binder() {
         let mut a = ExprArena::new();
+        let init = a.push_const(0.0);
         let body = a.push_var(b(0).var());
         let own = a.push_var(b(0).var());
-        let _refused = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(own), body);
+        let _refused = a.push_fold(sum(0), [Bound::Lit(0), Bound::Value(own)], [init, body]);
     }
 
     /// L3 sees through a name: a `Ref` to an X-varying kernel varies as its
@@ -2791,10 +2941,11 @@ mod tests {
         use crate::ir::{Kernel, KernelStore};
 
         let mut a = ExprArena::new();
+        let init = a.push_const(0.0);
         let body = a.push_var(b(0).var());
         let key = KernelStore::intern(&Kernel::x().add(&Kernel::constant(1.0)));
         let named = a.push_ref(key);
-        let _refused = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(named), body);
+        let _refused = a.push_fold(sum(0), [Bound::Lit(0), Bound::Value(named)], [init, body]);
     }
 
     /// What L3 admits: an enclosing fold's index (a triangular `0..i`), a
@@ -2803,19 +2954,20 @@ mod tests {
     #[test]
     fn push_reduce_takes_a_bound_reading_an_enclosing_binder_a_uniform_or_a_placeholder() {
         let mut a = ExprArena::new();
+        let init = a.push_const(0.0);
         let body = a.push_var(b(0).var());
         let decl = a.declare_uniform(UniformDecl {
             id: UniformIdentity::mint(),
             default: Some(3.0),
         });
-        let enclosing = a.push_var(b(1).var());
+        let enclosing = a.push_var(b(2).var());
         let uniform = a.push_uniform(decl);
         let placeholder =
             a.push_placeholder(Placeholder::nth(0).expect("a placeholder").identity());
         for bound in [enclosing, uniform, placeholder] {
-            let fold = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(bound), body);
+            let fold = a.push_fold(sum(0), [Bound::Lit(0), Bound::Value(bound)], [init, body]);
             let n = a.at(fold);
-            let (ExprData::Reduce(header), &[_, ref values @ ..]) = (n.get(), &*n.kids()) else {
+            let (ExprData::Fold(header), &[_, _, ref values @ ..]) = (n.get(), &*n.kids()) else {
                 panic!("a fold, got {}", a.display(fold));
             };
             let (_, hi) = header.attach(values.iter().copied());
@@ -2825,18 +2977,16 @@ mod tests {
 
     /// The sort is refused before the variance: a mask fold with a value bound
     /// that also reads X is a sort error (the plan's §1.4), not a variance
-    /// error, because `push_reduce` makes the cheap check first.
+    /// error, because `close_over` makes the cheap check first.
     #[test]
     #[should_panic(expected = "BoundSort")]
     fn the_sort_is_refused_before_the_variance() {
-        let mut a = ExprArena::new();
-        let body = a.push_var(b(0).var());
+        let (mut a, body, placeholder) = open_body(0);
         let x = a.push_var(Axis::X.var());
-        let _refused = a.push_reduce(
-            Fold::new(Monoid::ANY, b(0)),
-            Bound::Lit(0),
-            Bound::Value(x),
+        let _refused = a.close_over(
             body,
+            placeholder,
+            terms(Monoid::ANY, Bound::Lit(0), Bound::Value(x)),
         );
     }
 
@@ -2845,11 +2995,16 @@ mod tests {
     #[test]
     fn free_index_reads_a_value_bound_unmasked() {
         let mut a = ExprArena::new();
+        let init = a.push_const(0.0);
         let body = a.push_var(b(0).var());
-        let enclosing = a.push_var(b(1).var());
-        let inner = a.push_reduce(sum(0), Bound::Lit(0), Bound::Value(enclosing), body);
-        assert_eq!(a.free_index(inner), Some(b(1).var()));
-        let outer = a.push_reduce(sum(1), Bound::Lit(0), Bound::Lit(3), inner);
+        let enclosing = a.push_var(b(2).var());
+        let inner = a.push_fold(
+            sum(0),
+            [Bound::Lit(0), Bound::Value(enclosing)],
+            [init, body],
+        );
+        assert_eq!(a.free_index(inner), Some(b(2).var()));
+        let outer = a.push_fold(sum(2), [Bound::Lit(0), Bound::Lit(3)], [init, inner]);
         assert_eq!(a.free_index(outer), None);
     }
 
@@ -2874,11 +3029,8 @@ mod tests {
 
         let nodes: Vec<Node<'_, ExprData>> = closed.dag().iter().collect();
         assert_eq!(*nodes[0], ExprData::Var(b(0).var()), "the binder's Var");
-        let [.., uniform, fold] = nodes.as_slice() else {
-            panic!("a fold last, got {}", closed.display(root));
-        };
-        assert_eq!(**uniform, ExprData::Uniform(UniformId(0)));
-        let (ExprData::Reduce(header), &[_, ref values @ ..]) = (fold.get(), &*fold.kids()) else {
+        let fold = closed.at(root);
+        let (ExprData::Fold(header), &[_, _, ref values @ ..]) = (fold.get(), &*fold.kids()) else {
             panic!("a fold last, got {}", closed.display(root));
         };
         let (_, hi) = header.attach(values.iter().copied());
@@ -2891,7 +3043,7 @@ mod tests {
 
     /// A bound whose term is a constant naming a count is the fold's data and
     /// copies nothing: closed over that constant, the arena is the one closed
-    /// over the literal, node for node, and holds no `Const` (L1).
+    /// over the literal, node for node, and holds no `Const(4.0)` (L1).
     #[test]
     fn close_over_reads_a_literal_bound_and_copies_nothing_for_it() {
         let (mut a, body, placeholder) = open_body(0);
@@ -2921,12 +3073,12 @@ mod tests {
         assert!(
             !nodes(&by_term)
                 .iter()
-                .any(|(data, _)| matches!(data, ExprData::Const(_))),
-            "the constant was read into the header, not copied"
+                .any(|(data, _)| matches!(data, ExprData::Const(Lit::Real(v)) if *v == 4.0)),
+            "the constant 4.0 was read into the header, not copied"
         );
     }
 
-    /// A fold may not take a slot its bound reads (L3), so `lowest_free_binder`
+    /// A fold may not take a slot its bound reads (L3), so `lowest_two_free_binders`
     /// sees the bound: here `hi` reads slot 0 free, and the fold binds slot 1.
     #[test]
     fn close_over_binds_past_a_slot_its_bound_reads() {
@@ -2939,7 +3091,7 @@ mod tests {
                 terms(Monoid::SUM, Bound::Lit(0), Bound::Value(free)),
             )
             .expect("a free binder");
-        let ExprData::Reduce(header) = *closed.at(root) else {
+        let ExprData::Fold(header) = *closed.at(root) else {
             panic!("a fold, got {}", closed.display(root));
         };
         assert_eq!(header.fold().binder(), b(1));
@@ -2960,21 +3112,20 @@ mod tests {
         );
     }
 
-    /// A fold prints its header, then its body, as it always has.
+    /// A fold prints its header, then its init and step.
     #[test]
     fn a_fold_displays_its_header_then_its_body() {
         let mut arena = ExprArena::new();
         let binder = Binder::from_slot(0).expect("slot 0");
         let body = arena.push_var(binder.var());
-        let fold = arena.push_reduce(
-            Fold::strided(Monoid::MAX, binder, 2),
-            Bound::Lit(0),
-            Bound::Lit(8),
+        let fold = arena.push_monoid_strided(
+            (Monoid::MAX, binder, 2),
+            [Bound::Lit(0), Bound::Lit(8)],
             body,
         );
         assert_eq!(
             format!("{}", arena.display(fold)),
-            "reduce[max_4[0..8) step 2](Var(4))"
+            "reduce[fold_4,5[0..8) step 2](Const(-inf), max(Var(4), Var(5)))"
         );
     }
 
@@ -2984,12 +3135,13 @@ mod tests {
     #[test]
     fn subtree_eq_compares_a_folds_bounds() {
         let mut arena = ExprArena::new();
+        let init = arena.push_const(0.0);
         let binder = Binder::from_slot(0).expect("slot 0");
         let body = arena.push_var(binder.var());
-        let fold = Fold::new(Monoid::SUM, binder);
-        let to_four = arena.push_reduce(fold, Bound::Lit(0), Bound::Lit(4), body);
-        let to_five = arena.push_reduce(fold, Bound::Lit(0), Bound::Lit(5), body);
-        let from_one = arena.push_reduce(fold, Bound::Lit(1), Bound::Lit(4), body);
+        let fold = sum(0);
+        let to_four = arena.push_fold(fold, [Bound::Lit(0), Bound::Lit(4)], [init, body]);
+        let to_five = arena.push_fold(fold, [Bound::Lit(0), Bound::Lit(5)], [init, body]);
+        let from_one = arena.push_fold(fold, [Bound::Lit(1), Bound::Lit(4)], [init, body]);
         assert!(arena.subtree_eq(to_four, &arena, to_four));
         assert!(!arena.subtree_eq(to_four, &arena, to_five), "hi differs");
         assert!(!arena.subtree_eq(to_four, &arena, from_one), "lo differs");
@@ -3052,12 +3204,7 @@ mod tests {
         let i = a.push_var(binder.var());
         assert_eq!(a.free_index(i), Some(binder.var()));
         let body = a.push_binary(OpKind::Mul, x, i);
-        let fold = a.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Lit(4),
-            body,
-        );
+        let fold = a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(4)], body);
         assert_eq!(a.free_index(fold), None, "bound under its fold");
 
         // The same binder read beside the fold, outside it, is free: a
@@ -3095,23 +3242,25 @@ mod tests {
             .close_fold(open, body, terms(Monoid::SUM, Bound::Lit(0), Bound::Lit(4)))
             .expect("one fold binds one binder");
 
-        let (range, body) = {
+        let (range, step) = {
             let n = a.at(fold);
-            let (ExprData::Reduce(header), &[body, ..]) = (n.get(), &*n.kids()) else {
+            let (ExprData::Fold(header), &[_init, step, ..]) = (n.get(), &*n.kids()) else {
                 panic!("a fold, got {}", a.display(fold));
             };
-            (header.fold(), a.id_of(body))
+            (header.fold(), a.id_of(step))
         };
         assert_eq!(range.binder().slot(), 0);
         let index = a.push_var(range.binder().var());
-        let product = a.at(body);
+        let step_node = a.at(step);
+        assert_eq!(*step_node, ExprData::Op(OpKind::Add));
+        let product = step_node.kids()[0];
         assert_eq!(*product, ExprData::Op(OpKind::Mul));
         assert_eq!(&*product.kids(), &[a.at(x), a.at(index)]);
         assert_eq!(a.free_index(fold), None);
         assert_eq!(
             a.len(),
-            before + 3,
-            "the binder's Var, the body and the fold; no placeholder"
+            before + 6,
+            "the binder's Var, the product, init, acc Var, step Add and the fold; no placeholder"
         );
     }
 

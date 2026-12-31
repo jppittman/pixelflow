@@ -1201,7 +1201,7 @@ impl FrameInput<'_> {
             if !exact_enabled
                 || dynamic[n]
                 || !matches!(v, Variance::X | Variance::Y | Variance::COORDS)
-                || !matches!(n.get(), ExprData::Op(_) | ExprData::Reduce(_))
+                || !matches!(n.get(), ExprData::Op(_) | ExprData::Fold(_))
                 || n.kind().is_bitwise_domain()
                 || n.free_index().is_some()
             {

@@ -288,15 +288,21 @@ pub fn encode(kernel: &CollapseKernel) -> String {
             // so it travels as one field rather than as three serialized
             // nodes. A bound that is a value is marked in those bits and its
             // child follows the body, `lo`'s first.
-            (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+            (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
                 let values: String = values
                     .iter()
                     .map(|&child| format!(" {}", d(&dense, child)))
                     .collect();
-                writeln!(out, "R {} {}{values}", header.to_bits(), d(&dense, body))
+                writeln!(
+                    out,
+                    "R {} {} {}{values}",
+                    header.to_bits(),
+                    d(&dense, init),
+                    d(&dense, step)
+                )
             }
-            (ExprData::Reduce(_), children) => {
-                panic!("{}: a fold with no body: {children:?}", kernel.name)
+            (ExprData::Fold(_), children) => {
+                panic!("{}: a fold with wrong arity: {children:?}", kernel.name)
             }
             (ExprData::Param(i), _) => panic!(
                 "{}: corpus kernels must be bakeable, but this one holds Param({i}) — a \
@@ -538,23 +544,26 @@ fn decode_text(path: &Path, text: &str) -> CollapseKernel {
                 let children: Vec<ExprId> = children.iter().map(|c| id(&pushed_ids, c)).collect();
                 arena.push_nary(op(k), &children)
             }
-            ["R", bits, body, values @ ..] => {
+            ["R", bits, init, step, values @ ..] => {
                 let bits: u128 = bits
                     .parse()
                     .unwrap_or_else(|e| panic!("{}: bad fold bits {bits:?}: {e}", path.display()));
                 let header = FoldHeader::from_bits(bits)
                     .unwrap_or_else(|| panic!("{}: {bits} names no fold", path.display()));
-                // The header says how many children follow the body.
                 assert_eq!(
                     values.len(),
-                    header.arity() - 1,
+                    header.arity() - 2,
                     "{}: fold bits {bits} name {} value bounds and the line gives {}",
                     path.display(),
-                    header.arity() - 1,
+                    header.arity() - 2,
                     values.len()
                 );
                 let (lo, hi) = header.attach(values.iter().map(|v| id(&pushed_ids, v)));
-                arena.push_reduce(header.fold(), lo, hi, id(&pushed_ids, body))
+                arena.push_fold(
+                    header.fold(),
+                    [lo, hi],
+                    [id(&pushed_ids, init), id(&pushed_ids, step)],
+                )
             }
             other => panic!("{}: unparseable line {other:?}", path.display()),
         };
@@ -935,10 +944,9 @@ mod tests {
         let index = arena.push_var(binder.var());
         let x = arena.push_var(0);
         let body = arena.push_binary(OpKind::Mul, x, index);
-        let root = arena.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Value(hi),
+        let root = arena.push_monoid_fold(
+            (Monoid::SUM, binder),
+            [Bound::Lit(0), Bound::Value(hi)],
             body,
         );
         CollapseKernel {

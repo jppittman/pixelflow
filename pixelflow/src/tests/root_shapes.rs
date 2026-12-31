@@ -257,39 +257,34 @@ fn terms(a: &mut ExprArena) -> Vec<ExprId> {
     // The only possible contributing element has the query's index.
     let same = bin(a, OpKind::Eq, x, i);
     let selected = a.push_ternary(OpKind::If, same, read, zero);
-    roots.push(a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Lit(4),
+    roots.push(a.push_monoid_fold(
+        (Monoid::SUM, binder),
+        [Bound::Lit(0), Bound::Lit(4)],
         selected,
     ));
     let weighted = bin(a, OpKind::Mul, read, x);
-    roots.push(a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Lit(4),
+    roots.push(a.push_monoid_fold(
+        (Monoid::SUM, binder),
+        [Bound::Lit(0), Bound::Lit(4)],
         weighted,
     ));
     let constant_body = a.push_const(1.0);
-    roots.push(a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Lit(0),
+    roots.push(a.push_monoid_fold(
+        (Monoid::SUM, binder),
+        [Bound::Lit(0), Bound::Lit(0)],
         constant_body,
     ));
     let outer = Binder::from_slot(1).expect("a live binder");
     let outer_index = a.push_var(outer.var());
     let triangle_body = bin(a, OpKind::Mul, x, i);
-    let triangle = a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Value(outer_index),
+    let triangle = a.push_monoid_fold(
+        (Monoid::SUM, binder),
+        [Bound::Lit(0), Bound::Value(outer_index)],
         triangle_body,
     );
-    roots.push(a.push_reduce(
-        Fold::new(Monoid::SUM, outer),
-        Bound::Lit(0),
-        Bound::Lit(3),
+    roots.push(a.push_monoid_fold(
+        (Monoid::SUM, outer),
+        [Bound::Lit(0), Bound::Lit(3)],
         triangle,
     ));
     roots

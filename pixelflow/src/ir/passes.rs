@@ -569,9 +569,9 @@ fn copy_node(arena: &mut ExprArena, data: ExprData, kids: &[ExprId]) -> ExprId {
         (ExprData::Op(op), &[a, b]) => arena.push_binary(op, a, b),
         (ExprData::Op(op), &[a, b, c]) => arena.push_ternary(op, a, b, c),
         (ExprData::Op(op), kids @ ([] | [_, _, _, _, ..])) => arena.push_nary(op, kids),
-        (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+        (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
             let (lo, hi) = header.attach(values.iter().copied());
-            arena.push_reduce(header.fold(), lo, hi, body)
+            arena.push_fold(header.fold(), [lo, hi], [init, step])
         }
         (data, kids) => panic!(
             "copy_node: {data:?} has {} children, which no node of its kind has",
@@ -1219,10 +1219,16 @@ fn discrete_word(arena: &ExprArena, root: ExprId) -> bool {
             ExprData::Const(Lit::Int(_)) | ExprData::Op(OpKind::TruncToInt) => {}
             // Summing a fixed number of discrete terms is discrete. The
             // accumulator is a word until the enclosing numeric conversion.
-            ExprData::Reduce(header)
-                if header.fold().monoid() == Monoid::ISUM && header.known_range().is_some() =>
-            {
-                stack.push(arena.id_of(n.kids()[0]));
+            ExprData::Fold(header) if header.known_range().is_some() => {
+                let kids = n.kids();
+                let init = arena.id_of(kids[0]);
+                let step = arena.id_of(kids[1]);
+                let Some(term) = linear_fold_term(arena, (OpKind::IAdd, header.fold().acc()), step)
+                else {
+                    return false;
+                };
+                stack.push(init);
+                stack.push(term);
             }
             ExprData::Op(
                 OpKind::IAdd
@@ -1324,22 +1330,30 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
             _ => {}
         },
         (ExprData::Op(_), [] | [_, _, _, _, ..]) => {}
-        // Sum-fold linearity (`DENOTATION.md` §3): `d(Σ_{i ∈ [lo, hi)} f) = Σ_{i ∈ [lo, hi)} d(f)`.
-        // Only the body is differentiated; bounds are constant w.r.t. coordinates
-        // and never differentiated. Shadowed binders (`binder == var`), empty
-        // literal folds, non-`SUM` monoids, and folds whose bound depends on
-        // `var` push nothing so `diff_node` resolves or refuses the fold itself.
-        (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+        // Sum-fold linearity (`DENOTATION.md` §3): `d(Fold(init, |i, a| a + f)) = Fold(d(init), |i, a| a + d(f))`,
+        // including FMA-fused `MulAdd(a, b, acc)` and `NegMulAdd(a, b, acc)`.
+        (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
             let fold = header.fold();
-            if fold.monoid() == Monoid::SUM
-                && fold.binder().var() != var
-                && !header.known_range().is_some_and(KnownRange::is_empty)
+            if fold.binder().var() != var
+                && fold.acc().var() != var
                 && values.iter().all(|v| v.variance().is_invariant_in(var))
             {
-                stack.push(arena.id_of(body));
+                if header.known_range().is_some_and(KnownRange::is_empty) {
+                    stack.push(arena.id_of(init));
+                } else if let Some(kind) = additive_fold_step(arena, fold.acc(), arena.id_of(step))
+                {
+                    stack.push(arena.id_of(init));
+                    match kind {
+                        AdditiveStep::Add(term) => stack.push(term),
+                        AdditiveStep::MulAdd(a, b) | AdditiveStep::NegMulAdd(a, b) => {
+                            stack.push(a);
+                            stack.push(b);
+                        }
+                    }
+                }
             }
         }
-        (ExprData::Reduce(_), _) => {}
+        (ExprData::Fold(_), _) => {}
     }
 }
 
@@ -1649,14 +1663,9 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
         (ExprData::Op(_), [] | [_, _, _, _, ..]) => {
             Err("lower_dwrt: cannot differentiate an Nary op (Tuple)")
         }
-        // Linearity (`DENOTATION.md` §3): `d(Σ_{i ∈ [lo, hi)} f) = Σ_{i ∈ [lo, hi)} d(f)`.
-        // Holds for `Monoid::SUM` only: `PRODUCT` needs the product rule, and
-        // `MIN`/`MAX`/`ANY`/`ALL` are selections/quantifiers, not sums.
-        (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+        // Linearity (`DENOTATION.md` §3): `d(Fold(init, |i, a| a + f)) = Fold(d(init), |i, a| a + d(f))`.
+        (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
             let fold = header.fold();
-            if fold.monoid() != Monoid::SUM {
-                return Err("lower_dwrt: no derivative rule for a bounded fold");
-            }
             if values
                 .iter()
                 .any(|&v| !arena.at(v).variance().is_invariant_in(var))
@@ -1665,19 +1674,105 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
                     "lower_dwrt: cannot differentiate a fold whose bound varies with the variable",
                 );
             }
-            if fold.binder().var() == var || header.known_range().is_some_and(KnownRange::is_empty)
-            {
+            if fold.binder().var() == var || fold.acc().var() == var {
                 return Ok(arena.push_const(0.0));
             }
-            let d_body = dchild(memo, body);
-            if is_const_zero(arena, d_body) {
-                return Ok(d_body);
+            if header.known_range().is_some_and(KnownRange::is_empty) {
+                return Ok(dchild(memo, init));
             }
+            let Some(kind) = additive_fold_step(arena, fold.acc(), step) else {
+                return Err("lower_dwrt: no derivative rule for a bounded fold");
+            };
+            let d_init = dchild(memo, init);
+            let (d_term, negate) = match kind {
+                AdditiveStep::Add(term) => (dchild(memo, term), false),
+                AdditiveStep::MulAdd(a, b) => {
+                    let t1 = d_mul(arena, dchild(memo, a), b);
+                    let t2 = d_mul(arena, a, dchild(memo, b));
+                    (d_add(arena, t1, t2), false)
+                }
+                AdditiveStep::NegMulAdd(a, b) => {
+                    let t1 = d_mul(arena, dchild(memo, a), b);
+                    let t2 = d_mul(arena, a, dchild(memo, b));
+                    (d_add(arena, t1, t2), true)
+                }
+            };
+            if is_const_zero(arena, d_term) {
+                return Ok(d_init);
+            }
+            let acc_var = arena.push_var(fold.acc().var());
+            let op = if negate { OpKind::Sub } else { OpKind::Add };
+            let d_step = arena.push_binary(op, acc_var, d_term);
             let (lo, hi) = header.attach(values.iter().copied());
-            Ok(arena.push_reduce(fold, lo, hi, d_body))
+            Ok(arena.push_fold(fold, [lo, hi], [d_init, d_step]))
         }
-        (ExprData::Reduce(_), _) => Err("lower_dwrt: no derivative rule for a bounded fold"),
+        (ExprData::Fold(_), _) => Err("lower_dwrt: no derivative rule for a bounded fold"),
     }
+}
+
+enum AdditiveStep {
+    Add(ExprId),
+    MulAdd(ExprId, ExprId),
+    NegMulAdd(ExprId, ExprId),
+}
+
+fn additive_fold_step(
+    arena: &ExprArena,
+    acc: crate::ir::fold::Binder,
+    step: ExprId,
+) -> Option<AdditiveStep> {
+    if let Some(term) = linear_fold_term(arena, (OpKind::Add, acc), step) {
+        return Some(AdditiveStep::Add(term));
+    }
+    let n = arena.at(step);
+    let acc_var = acc.var();
+    match (n.get(), &*n.kids()) {
+        (ExprData::Op(OpKind::MulAdd), &[a, b, c])
+            if *c == ExprData::Var(acc_var)
+                && a.variance().is_invariant_in(acc_var)
+                && b.variance().is_invariant_in(acc_var) =>
+        {
+            Some(AdditiveStep::MulAdd(arena.id_of(a), arena.id_of(b)))
+        }
+        (ExprData::Op(OpKind::NegMulAdd), &[a, b, c])
+            if *c == ExprData::Var(acc_var)
+                && a.variance().is_invariant_in(acc_var)
+                && b.variance().is_invariant_in(acc_var) =>
+        {
+            Some(AdditiveStep::NegMulAdd(arena.id_of(a), arena.id_of(b)))
+        }
+        _ => None,
+    }
+}
+
+/// If `step` is `op(Var(acc), term)` or `op(term, Var(acc))` with `term`
+/// invariant in `acc`, return `term`.
+fn linear_fold_term(
+    arena: &ExprArena,
+    spec: (OpKind, crate::ir::fold::Binder),
+    step: ExprId,
+) -> Option<ExprId> {
+    let (op, acc) = spec;
+    let n = arena.at(step);
+    let ExprData::Op(kind) = *n else {
+        return None;
+    };
+    if kind != op {
+        return None;
+    }
+    let kids = n.kids();
+    let [a, b] = [kids[0], kids[1]];
+    let is_acc = |node: crate::ir::dag::Node<'_, ExprData>| *node == ExprData::Var(acc.var());
+    let term = if is_acc(a) {
+        b
+    } else if is_acc(b) {
+        a
+    } else {
+        return None;
+    };
+    term.variance()
+        .is_invariant_in(acc.var())
+        .then(|| arena.id_of(term))
 }
 
 /// Read a child's already-computed derivative. Pass 1 marks exactly the
@@ -2415,12 +2510,7 @@ mod dwrt_tests {
             let x = a.push_var(0);
             let i = a.push_var(4);
             let body = a.push_binary(OpKind::Add, x, i);
-            let red = a.push_reduce(
-                Fold::new(monoid, binder()),
-                Bound::Lit(0),
-                Bound::Lit(4),
-                body,
-            );
+            let red = a.push_monoid_fold((monoid, binder()), [Bound::Lit(0), Bound::Lit(4)], body);
             let v0 = a.push_const(0.0);
             let root = a.push_binary(OpKind::Dwrt, red, v0);
             match lower_dwrt_owned(&a, root) {
@@ -2472,9 +2562,8 @@ mod dwrt_tests {
                     .and_then(Lit::real)
                     .unwrap_or_else(|| panic!("unsupported ternary op {op:?}"))
             }
-            (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+            (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
                 let fold = header.fold();
-                assert_eq!(fold.monoid(), Monoid::SUM, "test evaluator handles SUM");
                 let (lo_b, hi_b) = header.attach(values.iter().copied());
                 let eval_bound = |b: Bound<ExprId>, vars: &mut BTreeMap<u8, f32>| match b {
                     Bound::Lit(n) => n as i64,
@@ -2483,20 +2572,31 @@ mod dwrt_tests {
                 let lo = eval_bound(lo_b, vars);
                 let hi = eval_bound(hi_b, vars);
                 let bvar = fold.binder().var();
-                let prev = vars.get(&bvar).copied();
-                let mut acc = 0.0f32;
+                let avar = fold.acc().var();
+                let prev_b = vars.get(&bvar).copied();
+                let prev_a = vars.get(&avar).copied();
+                let mut acc = eval_arena(arena, init, vars, uniforms);
                 let mut k = lo;
                 while k < hi {
                     vars.insert(bvar, k as f32);
-                    acc += eval_arena(arena, body, vars, uniforms);
+                    vars.insert(avar, acc);
+                    acc = eval_arena(arena, step, vars, uniforms);
                     k += 1;
                 }
-                match prev {
+                match prev_b {
                     Some(v) => {
                         vars.insert(bvar, v);
                     }
                     None => {
                         vars.remove(&bvar);
+                    }
+                }
+                match prev_a {
+                    Some(v) => {
+                        vars.insert(avar, v);
+                    }
+                    None => {
+                        vars.remove(&avar);
                     }
                 }
                 acc
@@ -2590,10 +2690,9 @@ mod dwrt_tests {
         let ip1 = a.push_binary(OpKind::Add, i, one);
         let arg = a.push_binary(OpKind::Mul, x, ip1);
         let body = a.push_unary(OpKind::Sin, arg);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, binder()),
-            Bound::Lit(0),
-            Bound::Lit(5),
+        let sum = a.push_monoid_fold(
+            (Monoid::SUM, binder()),
+            [Bound::Lit(0), Bound::Lit(5)],
             body,
         );
         let v0 = a.push_const(0.0);
@@ -2601,8 +2700,8 @@ mod dwrt_tests {
 
         let (out, out_root) = lower_dwrt_owned(&a, root).expect("sum fold differentiates");
         assert!(
-            matches!(*out.at(out_root), ExprData::Reduce(h) if h.fold().monoid() == Monoid::SUM),
-            "derivative of a sum fold stays a sum fold"
+            matches!(*out.at(out_root), ExprData::Fold(_)),
+            "derivative of a sum fold stays a fold"
         );
         for &xv in &[-1.25f32, 0.0, 0.37, 2.5] {
             let mut vars = BTreeMap::from([(0, xv)]);
@@ -2632,10 +2731,9 @@ mod dwrt_tests {
         let body = a.push_unary(OpKind::Sin, arg);
         let n_decl = a.declare_uniform(crate::ir::Uniform::new(4.0).decl());
         let n = a.push_uniform(n_decl);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, binder()),
-            Bound::Lit(0),
-            Bound::Value(n),
+        let sum = a.push_monoid_fold(
+            (Monoid::SUM, binder()),
+            [Bound::Lit(0), Bound::Value(n)],
             body,
         );
         let v0 = a.push_const(0.0);
@@ -2645,10 +2743,9 @@ mod dwrt_tests {
             lower_dwrt_owned(&a, root).expect("uniform-bounded sum differentiates");
         // Verify the upper bound child is preserved as the same Uniform.
         let red_node = out.at(out_root);
-        let (ExprData::Reduce(header), &[_, hi_child]) = (red_node.get(), &*red_node.kids()) else {
-            panic!("expected value-bounded Reduce, got {:?}", *red_node);
+        let (ExprData::Fold(_), &[_, _, hi_child]) = (red_node.get(), &*red_node.kids()) else {
+            panic!("expected value-bounded Fold, got {:?}", *red_node);
         };
-        assert_eq!(header.fold().monoid(), Monoid::SUM);
         assert_eq!(*hi_child, ExprData::Uniform(n_decl));
 
         for &(n_val, xv) in &[(0.0f32, 0.7), (3.0, 0.7), (6.0, -0.4)] {
@@ -2689,16 +2786,11 @@ mod dwrt_tests {
             let x2 = a.push_binary(OpKind::Mul, x, x);
             let x2y = a.push_binary(OpKind::Mul, x2, y);
             let term = a.push_binary(OpKind::Mul, coeff, x2y);
-            let inner = a.push_reduce(
-                Fold::new(Monoid::SUM, b_inner),
-                Bound::Lit(0),
-                Bound::Lit(4),
-                term,
-            );
-            let outer = a.push_reduce(
-                Fold::new(Monoid::SUM, b_outer),
-                Bound::Lit(0),
-                Bound::Lit(3),
+            let inner =
+                a.push_monoid_fold((Monoid::SUM, b_inner), [Bound::Lit(0), Bound::Lit(4)], term);
+            let outer = a.push_monoid_fold(
+                (Monoid::SUM, b_outer),
+                [Bound::Lit(0), Bound::Lit(3)],
                 inner,
             );
             (a, outer)
@@ -2755,10 +2847,9 @@ mod dwrt_tests {
         let term = a.push_binary(OpKind::Mul, x3, ip1);
         let vx = a.push_const(0.0);
         let inner_dx = a.push_binary(OpKind::Dwrt, term, vx);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, binder()),
-            Bound::Lit(0),
-            Bound::Lit(4),
+        let sum = a.push_monoid_fold(
+            (Monoid::SUM, binder()),
+            [Bound::Lit(0), Bound::Lit(4)],
             inner_dx,
         );
         let outer_dx = a.push_binary(OpKind::Dwrt, sum, vx);
@@ -2784,10 +2875,9 @@ mod dwrt_tests {
         let bvar = binder().var();
         let i = a.push_var(bvar);
         let body = a.push_unary(OpKind::Bits, i);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, binder()),
-            Bound::Lit(0),
-            Bound::Lit(5),
+        let sum = a.push_monoid_fold(
+            (Monoid::SUM, binder()),
+            [Bound::Lit(0), Bound::Lit(5)],
             body,
         );
         let v_binder = a.push_const(f32::from(bvar));
@@ -2808,10 +2898,9 @@ mod dwrt_tests {
         let y = a.push_var(1);
         let i = a.push_var(binder().var());
         let body = a.push_binary(OpKind::Add, y, i);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, binder()),
-            Bound::Lit(0),
-            Bound::Lit(8),
+        let sum = a.push_monoid_fold(
+            (Monoid::SUM, binder()),
+            [Bound::Lit(0), Bound::Lit(8)],
             body,
         );
         let vx = a.push_const(0.0);
@@ -2827,12 +2916,7 @@ mod dwrt_tests {
         // Empty range [3, 3) collapses to 0.0 directly.
         let mut a = ExprArena::new();
         let x = a.push_var(0);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, binder()),
-            Bound::Lit(3),
-            Bound::Lit(3),
-            x,
-        );
+        let sum = a.push_monoid_fold((Monoid::SUM, binder()), [Bound::Lit(3), Bound::Lit(3)], x);
         let vx = a.push_const(0.0);
         let root = a.push_binary(OpKind::Dwrt, sum, vx);
 
@@ -2859,24 +2943,25 @@ mod dwrt_tests {
         let i = a.push_var(binder().var());
         let g = a.push_gather(b, zero, i);
         let body = a.push_binary(OpKind::Mul, x, g);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, binder()),
-            Bound::Lit(0),
-            Bound::Lit(4),
+        let sum = a.push_monoid_fold(
+            (Monoid::SUM, binder()),
+            [Bound::Lit(0), Bound::Lit(4)],
             body,
         );
         let root = a.push_binary(OpKind::Dwrt, sum, zero);
 
         let (out, out_root) = lower_dwrt_owned(&a, root).expect("binder-indexed gather in sum");
         let red = out.at(out_root);
-        let (ExprData::Reduce(header), &[d_body]) = (red.get(), &*red.kids()) else {
-            panic!("expected literal SUM Reduce, got {:?}", *red);
+        let (ExprData::Fold(_), &[_, d_step]) = (red.get(), &*red.kids()) else {
+            panic!("expected literal Fold, got {:?}", *red);
         };
-        assert_eq!(header.fold().monoid(), Monoid::SUM);
         assert!(
-            matches!(*d_body, ExprData::Op(OpKind::Gather)),
-            "d(X * Gather(b, 0, i))/dX should simplify to Gather(b, 0, i), got {:?}",
-            *d_body
+            d_step
+                .kids()
+                .iter()
+                .any(|k| matches!(**k, ExprData::Op(OpKind::Gather))),
+            "d(X * Gather(b, 0, i))/dX should simplify to Add(acc, Gather(b, 0, i)), got {:?}",
+            *d_step
         );
     }
 
@@ -2893,37 +2978,37 @@ mod dwrt_tests {
     fn an_extent_is_not_an_expression() {
         let mut a = ExprArena::new();
         let body = a.push_var(4);
-        let red = a.push_reduce(
-            Fold::new(Monoid::SUM, binder()),
-            Bound::Lit(0),
-            Bound::Lit(4),
+        let red = a.push_monoid_fold(
+            (Monoid::SUM, binder()),
+            [Bound::Lit(0), Bound::Lit(4)],
             body,
         );
-        let ExprData::Reduce(_) = *a.at(red) else {
+        let ExprData::Fold(_) = *a.at(red) else {
             panic!("expected a range fold");
         };
         assert_eq!(a.at(red).known_range().expect(KNOWN_RANGE).len(), 4);
-        // The trip count is not reachable from the node's children, so no
-        // rewrite can substitute anything for it.
-        assert_eq!(a.at(red).children().count(), 1);
+        // The trip count is not reachable from the node's children (only init and step),
+        // so no rewrite can substitute anything for it.
+        assert_eq!(a.at(red).children().count(), 2);
     }
 
-    /// A bound that is a value *is* a child, after the body: the term a rewrite
+    /// A bound that is a value *is* a child, after init and step: the term a rewrite
     /// can reach, so a uniform count is substitutable where a literal one is
     /// not. The fold's range is then not known.
     #[test]
     fn a_value_bound_is_a_child_after_the_body() {
         let mut a = ExprArena::new();
+        let init = a.push_const(0.0);
         let body = a.push_var(4);
         let decl = a.declare_uniform(crate::ir::Uniform::new(4.0).decl());
         let count = a.push_uniform(decl);
-        let red = a.push_reduce(
-            Fold::new(Monoid::SUM, binder()),
-            Bound::Lit(0),
-            Bound::Value(count),
-            body,
+        let acc = Binder::from_slot(1).expect("slot 1");
+        let red = a.push_fold(
+            Fold::new(binder(), acc),
+            [Bound::Lit(0), Bound::Value(count)],
+            [init, body],
         );
-        assert_eq!(&*a.at(red).kids(), &[a.at(body), a.at(count)]);
+        assert_eq!(&*a.at(red).kids(), &[a.at(init), a.at(body), a.at(count)]);
         assert_eq!(a.at(red).known_range(), None);
     }
 
@@ -2938,10 +3023,9 @@ mod dwrt_tests {
         let bits = a.push_binary(OpKind::Shl, exp, shift);
         let power = a.push_unary(OpKind::Float, bits);
         let zero = a.push_const(0.);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::ISUM, binder()),
-            Bound::Lit(0),
-            Bound::Lit(5),
+        let sum = a.push_monoid_fold(
+            (Monoid::ISUM, binder()),
+            [Bound::Lit(0), Bound::Lit(5)],
             idx,
         );
         let total = a.push_unary(OpKind::IntToFloat, sum);

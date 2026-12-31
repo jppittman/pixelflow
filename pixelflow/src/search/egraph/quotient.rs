@@ -231,24 +231,37 @@ impl Family {
         // Product discovery has only traversal prices. Leave an unresolved
         // field intact for the row selector, including obligations nested in
         // the predicate or either arm. Exact insertion requires a settled DAG.
-        if !matches!(linked.root().get(), ExprData::Reduce(_)) || linked.term().has_precision() {
+        if !matches!(linked.root().get(), ExprData::Fold(_)) || linked.term().has_precision() {
             return None;
         }
         let mut arena = ExprArena::new();
         let root = arena.splice_term(linked.term());
-        let ExprData::Reduce(header) = *arena.at(root) else {
+        let ExprData::Fold(header) = *arena.at(root) else {
             return None;
         };
         let range = header.known_range()?;
         let fold = header.fold();
-        let op = fold.monoid();
+        let init_node = arena.at(root).kids()[0];
+        let step_node = arena.at(root).kids()[1];
+        let acc_var = fold.acc().var();
+        let (op, body) = match (step_node.get(), &*step_node.kids()) {
+            (ExprData::Op(kind), &[l, r]) if *l == ExprData::Var(acc_var) => {
+                (crate::ir::Monoid::of(*kind)?, r)
+            }
+            (ExprData::Op(kind), &[l, r]) if *r == ExprData::Var(acc_var) => {
+                (crate::ir::Monoid::of(*kind)?, l)
+            }
+            _ => return None,
+        };
+        if *init_node != ExprData::Const(op.identity()) {
+            return None;
+        }
         let unit = op.identity().real()?;
         let binder = fold.binder().var();
         let bounds = range.range();
         if range.stride() != 1 || range.is_empty() || bounds.end > Fold::EXACT_BOUND {
             return None;
         }
-        let body = arena.at(root).children().next()?;
         if body.kind() != OpKind::If {
             return None;
         }
@@ -267,18 +280,20 @@ impl Family {
         if value.descendants().any(|n| {
             matches!(
                 *n,
-                ExprData::Reduce(_) | ExprData::Var(0 | 1) | ExprData::Param(_)
+                ExprData::Fold(_) | ExprData::Var(0 | 1) | ExprData::Param(_)
             )
         }) {
             return None;
         }
         let mut graph = Products::graph();
         let scalar = insert(arena.term(root), &mut graph, Vocabulary::Runtime).ok()?;
-        let (_, _, _, body) = graph
+        let (_, _, _, init_c, step_c) = graph
             .nodes(scalar)
             .next()
             .expect("inserted fold")
-            .as_reduce()?;
+            .as_fold()?;
+        let (_, _, body) =
+            crate::search::egraph::fold_rules::monoid_step(&graph, fold.acc(), [init_c, step_c])?;
         let mask = graph
             .nodes(body)
             .next()
