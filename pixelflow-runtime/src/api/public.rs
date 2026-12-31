@@ -626,3 +626,14 @@ impl EngineHandle {
         self.inner.send(msg)
     }
 }
+
+/// An actor on a [`RunQueue`](actor_scheduler::RunQueue) delivers to the engine from its wiring,
+/// because [`EngineHandle::send`] can wait.
+impl<T> actor_scheduler::mealy::PortTarget<T> for EngineHandle
+where
+    crate::api::private::EngineActorHandle: actor_scheduler::mealy::PortTarget<T>,
+{
+    fn try_deliver(&self, msg: T) -> Result<(), actor_scheduler::TrySendError<T>> {
+        self.inner.try_deliver(msg)
+    }
+}

@@ -1,10 +1,8 @@
-//! Message types for App thread ↔ Engine communication.
-//!
-//! The terminal application runs in a worker thread and receives events from
-//! the rendering engine and PTY stream as [`TerminalData`] messages.
+//! What the terminal app is sent, by the engine and by the PTY.
 
 use crate::ansi::AnsiBatch;
-use pixelflow_runtime::EngineEventData;
+use actor_scheduler::{ActorHandle, Message};
+use pixelflow_runtime::{EngineEventControl, EngineEventData, EngineEventManagement};
 
 /// Unified data message for TerminalApp (combines Engine and PTY streams).
 #[derive(Debug, Clone)]
@@ -16,3 +14,9 @@ pub enum TerminalData {
     /// The PTY child process exited (EOF on the master FD).
     ChildExited,
 }
+
+/// Anything the terminal app can be sent.
+pub type AppMessage = Message<TerminalData, EngineEventControl, EngineEventManagement>;
+
+/// One producer's way to the terminal app.
+pub type TerminalAppHandle = ActorHandle<TerminalData, EngineEventControl, EngineEventManagement>;

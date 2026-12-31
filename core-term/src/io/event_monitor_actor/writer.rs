@@ -11,24 +11,13 @@
 //! large paste), the unwritten tail is queued in `pending` and `handle_os()` waits
 //! for `EPOLLOUT` — with the waker registered alongside, so Resize and
 //! Shutdown still get through while the queue drains.
-//!
-//! # Pre-bind buffering
-//!
-//! The app holds the writer handle before the troupe's `Bind` lands, and a
-//! `Resize` (Control) actually outranks `Bind` (Management) in a scheduler
-//! wake. So the writer accepts Data and Control while unbound: writes queue in
-//! `pending`, and a resize is coalesced into `pending_resize` and applied when
-//! `Bind` arrives. (The PTY is already sized at spawn, so a pre-bind resize is
-//! only ever a refinement.)
 
-use super::{Directory, WriterControl, WriterManagement};
+use super::WriterControl;
 use crate::io::Resize;
 use crate::io::event::{Event, EventFlags, EventMonitor};
 use crate::io::pty::{NixPty, PtyChannel};
 use crate::io::waker::FdWaker;
-use actor_scheduler::{
-    Actor, ActorStatus, ActorTypes, HandlerError, HandlerResult, SystemStatus, TroupeActor,
-};
+use actor_scheduler::{Actor, ActorStatus, HandlerError, HandlerResult, SystemStatus};
 use log::*;
 use std::collections::VecDeque;
 use std::io::Write;
@@ -38,27 +27,20 @@ const TOKEN_PTY: u64 = 0;
 const TOKEN_WAKER: u64 = 1;
 
 pub(super) struct PtyWriter {
-    /// PTY + monitor + waker, present once `Bind` has been handled.
-    bound: Option<BoundWriter>,
-    /// Bytes accepted but not yet written. Accumulates even while unbound.
-    pending: VecDeque<Vec<u8>>,
-    /// Offset of the first unwritten byte in `pending.front()`.
-    cursor: usize,
-    /// Latest resize requested while unbound, applied at `Bind`.
-    pending_resize: Option<Resize>,
-    /// Set on unrecoverable write errors (child gone); further writes drop.
-    broken: bool,
-}
-
-struct BoundWriter {
     pty: NixPty,
     monitor: EventMonitor,
     waker: Arc<FdWaker>,
     events: Vec<Event>,
+    /// Bytes accepted but not yet written.
+    pending: VecDeque<Vec<u8>>,
+    /// Offset of the first unwritten byte in `pending.front()`.
+    cursor: usize,
+    /// Set on unrecoverable write errors (child gone); further writes drop.
+    broken: bool,
 }
 
-impl BoundWriter {
-    fn bind(pty: NixPty, waker: Arc<FdWaker>) -> anyhow::Result<Self> {
+impl PtyWriter {
+    pub(super) fn new(pty: NixPty, waker: Arc<FdWaker>) -> anyhow::Result<Self> {
         let monitor = EventMonitor::new()?;
         // Registered permanently; handle_os() only polls while `pending` is
         // non-empty, so level-triggered "always writable" costs nothing.
@@ -69,19 +51,16 @@ impl BoundWriter {
             monitor,
             waker,
             events: Vec::with_capacity(16),
+            pending: VecDeque::new(),
+            cursor: 0,
+            broken: false,
         })
     }
-}
 
-impl PtyWriter {
-    /// Write queued bytes until done or the kernel buffer is full. No-op while
-    /// unbound (bytes stay queued for the post-`Bind` flush).
+    /// Write queued bytes until done or the kernel buffer is full.
     fn flush_pending(&mut self) {
-        let Some(bound) = self.bound.as_mut() else {
-            return;
-        };
         while let Some(front) = self.pending.front() {
-            match bound.pty.write(&front[self.cursor..]) {
+            match self.pty.write(&front[self.cursor..]) {
                 Ok(n) => {
                     self.cursor += n;
                     if self.cursor == front.len() {
@@ -106,13 +85,8 @@ impl PtyWriter {
     }
 
     fn apply_resize(&mut self, resize: Resize) {
-        let Some(bound) = self.bound.as_ref() else {
-            // Not bound yet: remember the latest requested size.
-            self.pending_resize = Some(resize);
-            return;
-        };
         // Resize failures are non-fatal (child may have exited).
-        if let Err(e) = bound.pty.resize(resize.cols, resize.rows) {
+        if let Err(e) = self.pty.resize(resize.cols, resize.rows) {
             warn!(
                 "Failed to resize PTY to {}x{}: {}",
                 resize.cols, resize.rows, e
@@ -123,32 +97,14 @@ impl PtyWriter {
     }
 }
 
-impl ActorTypes for PtyWriter {
-    type Data = Vec<u8>;
-    type Control = WriterControl;
-    type Management = WriterManagement;
-}
-
-impl TroupeActor<Directory> for PtyWriter {
-    fn new(_dir: Directory) -> Self {
-        Self {
-            bound: None,
-            pending: VecDeque::new(),
-            cursor: 0,
-            pending_resize: None,
-            broken: false,
-        }
-    }
-}
-
-impl Actor<Vec<u8>, WriterControl, WriterManagement> for PtyWriter {
+impl Actor<Vec<u8>, WriterControl, !> for PtyWriter {
     fn handle_data(&mut self, bytes: Vec<u8>) -> HandlerResult {
         if self.broken || bytes.is_empty() {
             return Ok(());
         }
         self.pending.push_back(bytes);
-        // Common case (bound, queue was empty, PTY writable): flushes inline
-        // and handle_os() never needs to poll. Unbound: stays queued.
+        // Common case (queue was empty, PTY writable): flushes inline and
+        // handle_os() never needs to poll.
         self.flush_pending();
         Ok(())
     }
@@ -159,20 +115,8 @@ impl Actor<Vec<u8>, WriterControl, WriterManagement> for PtyWriter {
         Ok(())
     }
 
-    fn handle_management(&mut self, msg: WriterManagement) -> HandlerResult {
-        let WriterManagement::Bind { pty, waker } = msg;
-        match BoundWriter::bind(pty, waker) {
-            Ok(bound) => self.bound = Some(bound),
-            Err(e) => {
-                return Err(HandlerError::new(format!("PTY writer bind failed: {e}")));
-            }
-        }
-        // Apply anything queued before the bind.
-        if let Some(resize) = self.pending_resize.take() {
-            self.apply_resize(resize);
-        }
-        self.flush_pending();
-        Ok(())
+    fn handle_management(&mut self, msg: !) -> HandlerResult {
+        msg
     }
 
     fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
@@ -182,21 +126,18 @@ impl Actor<Vec<u8>, WriterControl, WriterManagement> for PtyWriter {
             // this is the common state (keystrokes flush inline).
             return Ok(ActorStatus::Idle);
         }
-        let Some(bound) = self.bound.as_mut() else {
-            return Ok(ActorStatus::Idle); // unbound: nothing to poll on yet
-        };
 
         // Kernel buffer was full; wait until it drains or a message arrives.
-        if !bound.waker.arm() {
+        if !self.waker.arm() {
             return Ok(ActorStatus::Busy); // raced-in messages: drain first
         }
 
-        let poll = bound.monitor.events(&mut bound.events, -1);
-        bound.waker.disarm();
+        let poll = self.monitor.events(&mut self.events, -1);
+        self.waker.disarm();
         poll.map_err(|e| HandlerError::new(format!("PTY writer poll failed: {e}")))?;
 
         let mut pty_writable = false;
-        for event in &bound.events {
+        for event in &self.events {
             match event.token {
                 TOKEN_WAKER => {} // already drained by disarm()
                 TOKEN_PTY => pty_writable = true,
@@ -211,8 +152,3 @@ impl Actor<Vec<u8>, WriterControl, WriterManagement> for PtyWriter {
         Ok(ActorStatus::Busy)
     }
 }
-
-// Coverage for pre-bind write queueing, pre-bind resize coalescing, and
-// bound writes/resizes lives in `event_monitor_actor::tests`, exercised
-// through the real actor message-passing surface (`PtyTroupe`/`writer_handle`)
-// rather than by constructing this private struct directly.

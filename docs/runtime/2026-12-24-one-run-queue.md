@@ -33,6 +33,22 @@ Two actors that can each wait for room at the other can stop each other for good
 can fill must form a DAG. An edge that closes a cycle has a bound its ring cannot exceed, and the
 wiring says what the bound is.
 
+The terminal and the PTY parser are on the queue. The cycles through them are these.
+
+- **Reader and parser.** The reader sends filled buffers and the parser sends them back. There are
+  eight buffers and each ring holds all eight, so neither ring can fill.
+- **Terminal and engine.** The engine sends input and frame requests. The terminal sends frames,
+  titles, bells and clipboard requests. The engine's side can fill. The terminal's cannot: its
+  messages wait in an outbox, and a courier, a mailbox that sends nothing to the terminal, takes
+  them to the engine. Past 128 waiting messages, a new title, bell, copy or untargeted frame
+  replaces the older ones it makes pointless, and the shell may have 64 clipboard reads
+  unanswered. Whatever else is waiting answers a message the engine sent.
+- **Terminal and courier.** The outbox takes every message. The courier only wakes on it.
+- **Terminal, writer, child, reader and parser.** The shell can stop reading its input while its
+  output waits for the terminal. The writer takes every write into memory and waits for the shell
+  only when it has nothing to receive, so the terminal's edge to it always drains. That memory is
+  not bounded: it holds what the shell has been sent and has not read.
+
 ## Drawing in bands
 
 Nobody waits for a frame. The renderer is a mailbox, and so is each of its helpers.

@@ -1,63 +1,65 @@
 // src/io/event_monitor_actor/mod.rs
 
-//! # PTY Actor Troupe
+//! # PTY actors
 //!
-//! The PTY pipeline is an [`actor_scheduler`] troupe of three actors, wired by
-//! the [`troupe!`](actor_scheduler::troupe) macro:
+//! Three actors carry bytes between the PTY and the app:
 //!
 //! ```text
 //!                    recycled buffers (Data lane)
 //!            ┌──────────────────────────────────────┐
 //!            ▼                                      │
-//!      ┌───────────┐   FilledBuf (Data)    ┌────────┴───┐   AnsiCommands
+//!      ┌───────────┐   FilledBuf (Data)    ┌────────┴───┐   AnsiBatch
 //!      │ PtyReader │──────────────────────▶│ PtyParser  │───────────────▶ app
-//!      │ [main]    │                       │ (message-  │
-//!      │ epoll/kq  │── ChildExited ──────▶ │  driven)   │
-//!      └───────────┘              (to app) └────────────┘
+//!      │ thread    │                       │ mailbox    │
+//!      │ epoll/kq  │                       └────────────┘
+//!      │           │── ChildExited ──────────────────────────────────▶ app
+//!      └───────────┘
 //!
-//!      ┌───────────┐   Data: Write(bytes)
+//!      ┌───────────┐   Data: bytes for the shell
 //!      │ PtyWriter │◀─────────────────────  app
-//!      │ [expose]  │   Control: Resize      (resize preempts queued writes)
+//!      │ thread    │   Control: Resize      (resize preempts queued writes)
 //!      └───────────┘
 //! ```
 //!
-//! **Cross-actor wiring** (reader→parser bytes, parser→reader recycle) comes
-//! from the generated `Directory`. **External resources** — the `NixPty`, the
-//! per-actor [`FdWaker`], and the app-facing [`PtySender`]s — can't ride the
-//! `Directory` (which only knows troupe-internal handles), so they arrive via
-//! a `Bind` management message once the troupe is running. This mirrors how
-//! pixelflow-runtime's vsync green node receives its engine/clock edges post-construction.
-//! Management drains before Data in every scheduler wake, so an actor is always bound before
-//! it handles its first byte.
+//! **Blocking.** The reader and writer have a thread each, because they block
+//! in `epoll_wait`/`kevent` on `{pty, waker}` inside `handle_os()`. Their
+//! [`FdWaker`]s let a send interrupt that poll. The parser blocks on nothing,
+//! so it is a mailbox on [`RunQueue::shared`].
 //!
-//! **Blocking model.** The reader and writer bridge to the OS inside `handle_os()`,
-//! blocking in `epoll_wait`/`kevent` on `{pty, waker}`; each is a `[waker]`
-//! slot so a send interrupts the poll. The parser is message-driven.
+//! **Backpressure.** The reader has a fixed pool of buffers and stops reading
+//! when all are with the parser. Both rings between the two hold the whole
+//! pool, so neither can fill.
 //!
-//! **Lifecycle.** [`PtyTroupe::new`] wires channels and wakers (no threads),
-//! [`PtyTroupe::writer_handle`] mints the app's handle to the writer, and
-//! [`PtyTroupe::spawn`] sends the `Bind`s and runs `play()` on a dedicated
-//! thread. Dropping the returned [`PtyTroupeHandle`] sends `Shutdown` to each
-//! actor (the waker interrupts any in-flight poll) and joins the thread.
+//! **Lifecycle.** [`PtyTroupe::writer_handle`] mints the app's handle to the
+//! writer, and [`PtyTroupe::spawn`] starts all three, once the app exists to
+//! receive from them. What the app sent the writer before then waits in its
+//! lanes. Dropping the returned [`PtyTroupeHandle`] stops both threads, joins
+//! them, and then evicts the parser.
 
 mod parser;
 mod reader;
 mod writer;
 
+use crate::ansi::AnsiProcessor;
 use crate::io::Resize;
 use crate::io::pty::NixPty;
-use crate::io::traits::PtySender;
 use crate::io::waker::FdWaker;
-use actor_scheduler::{ActorHandle, Message, WakeHandler};
+use crate::messages::AppMessage;
+use actor_scheduler::mealy::PortTarget;
+use actor_scheduler::{
+    Actor, ActorBuilder, ActorHandle, ActorScheduler, MailboxBuilder, Message, RunQueue,
+    SchedulerParams, Seat, Stateful,
+};
 use anyhow::{Context, Result};
 use log::*;
-use parser::PtyParser;
-use reader::PtyReader;
+use parser::{ParserWiring, PtyParser};
+use reader::{POOL_SIZE, PtyReader, ReaderPorts};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use writer::PtyWriter;
 
-// ── Lane message types ──────────────────────────────────────────────────────
+/// How many writes the app can have waiting before the writer takes them.
+const WRITER_CAPACITY: usize = 1024;
 
 /// A read result flowing reader → parser: `data[..len]` holds PTY output.
 ///
@@ -77,13 +79,6 @@ impl FilledBuf {
     }
 }
 
-/// Control messages for the PTY parser.
-#[derive(Debug, Clone)]
-pub enum ParserControl {
-    /// Discard any half-parsed escape-sequence state.
-    Reset,
-}
-
 /// Control messages for the PTY writer. Drained before queued Data (writes),
 /// which is exactly the priority a resize wants.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,168 +87,142 @@ pub enum WriterControl {
     Resize(Resize),
 }
 
-// ── Bind (management) messages: deliver post-construction resources ──────────
+/// Tells the reader that the parser's mailbox has left the queue.
+#[derive(Debug)]
+pub(crate) struct ParserGone;
 
-/// Reader management lane: resource delivery.
-pub enum ReaderManagement {
-    /// Hand the reader its PTY (a read clone), waker, and app sink. Builds the
-    /// event monitor and seeds the buffer pool.
-    Bind {
-        pty: NixPty,
-        waker: Arc<FdWaker>,
-        app_tx: Box<dyn PtySender>,
-    },
-}
-
-/// Parser management lane: resource delivery.
-pub enum ParserManagement {
-    /// Hand the parser its app sink for parsed commands.
-    Bind { app_tx: Box<dyn PtySender> },
-}
-
-/// Writer management lane: resource delivery.
-pub enum WriterManagement {
-    /// Hand the writer its primary PTY and waker. Builds the event monitor and
-    /// flushes anything the app queued before the bind landed.
-    Bind { pty: NixPty, waker: Arc<FdWaker> },
-}
-
-// Manual Debug: the payloads (NixPty, FdWaker, Box<dyn PtySender>) aren't all
-// Debug, and the scheduler never formats these anyway.
-impl std::fmt::Debug for ReaderManagement {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ReaderManagement::Bind")
-    }
-}
-impl std::fmt::Debug for ParserManagement {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ParserManagement::Bind")
-    }
-}
-impl std::fmt::Debug for WriterManagement {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WriterManagement::Bind")
-    }
-}
+/// A way to the reader: `Data` = drained buffers.
+type ReaderHandle = ActorHandle<Vec<u8>, ParserGone, !>;
 
 /// The app's handle to the PTY writer: `Data` = bytes for the shell,
 /// `Control` = resize.
-pub type PtyWriterHandle = ActorHandle<Vec<u8>, WriterControl, WriterManagement>;
+pub type PtyWriterHandle = ActorHandle<Vec<u8>, WriterControl, !>;
 
-// ── Troupe declaration ──────────────────────────────────────────────────────
-
-// All three are [expose] so `PtyTroupe` can mint handles to send Bind and
-// Shutdown. Reader and writer are [waker] because they block in handle_os().
-actor_scheduler::troupe! {
-    reader: PtyReader [main, expose, waker],
-    parser: PtyParser [expose],
-    writer: PtyWriter [expose, waker],
-}
-
-// ── Public wrapper ──────────────────────────────────────────────────────────
-
-/// Phase 1 of PTY pipeline construction: channels and wakers exist, no threads.
+/// A PTY and the way to its writer, before anything runs.
 ///
-/// Two-phase so the app can be handed its writer handle before the pipeline
-/// starts (the pipeline in turn needs `PtySender`s minted by the app's builder
-/// — a cycle two-phase construction breaks).
+/// Two-phase because the app is built with a handle to the writer, and the
+/// parser and reader are built with handles to the app.
 pub struct PtyTroupe {
-    troupe: Option<Troupe>,
-    pty: Option<NixPty>,
-    reader_waker: Arc<FdWaker>,
+    pty: NixPty,
+    writer: ActorBuilder<Vec<u8>, WriterControl, !>,
     writer_waker: Arc<FdWaker>,
 }
 
 impl PtyTroupe {
-    /// Create the troupe scaffolding around a freshly spawned PTY.
+    /// Prepare the pipeline around a freshly spawned PTY.
     ///
     /// `pty` is the primary master handle; the writer actor takes ownership of
     /// it (RAII: closing it hangs up the child).
     pub fn new(pty: NixPty) -> Result<Self> {
-        let reader_waker = Arc::new(FdWaker::new().context("Failed to create reader waker")?);
         let writer_waker = Arc::new(FdWaker::new().context("Failed to create writer waker")?);
-
-        let troupe = Troupe::new_with_wakers(Wakers {
-            reader: Some(reader_waker.clone() as Arc<dyn WakeHandler>),
-            writer: Some(writer_waker.clone() as Arc<dyn WakeHandler>),
-        });
-
         Ok(Self {
-            troupe: Some(troupe),
-            pty: Some(pty),
-            reader_waker,
+            pty,
+            writer: ActorBuilder::new(WRITER_CAPACITY, Some(writer_waker.clone())),
             writer_waker,
         })
     }
 
     /// Mint a handle to the PTY writer for the app.
     pub fn writer_handle(&mut self) -> PtyWriterHandle {
-        self.troupe
-            .as_mut()
-            .expect("PtyTroupe already spawned")
-            .exposed()
-            .writer
+        self.writer.add_producer()
     }
 
-    /// Bind the actors to their resources and run the troupe on a dedicated
-    /// thread.
+    /// Start the reader, the parser and the writer.
     ///
-    /// * `parser_sink` - the parser's route to the app (parsed `AnsiCommand`s)
+    /// * `parser_sink` - the parser's route to the app (parsed output)
     /// * `reader_sink` - the reader's route to the app (`ChildExited`)
+    ///
+    /// Both must outlive the returned handle. A sink that closes earlier is a
+    /// crashed app, and panics whoever finds out.
     pub fn spawn(
         mut self,
-        parser_sink: Box<dyn PtySender>,
-        reader_sink: Box<dyn PtySender>,
+        parser_sink: impl PortTarget<AppMessage> + Send + 'static,
+        reader_sink: impl PortTarget<AppMessage> + Send + 'static,
     ) -> Result<PtyTroupeHandle> {
-        let mut troupe = self.troupe.take().expect("PtyTroupe already spawned");
-        let pty = self.pty.take().expect("PtyTroupe already spawned");
-        let pty_read = pty.try_clone().context("Failed to clone PTY for reader")?;
+        let pty_read = self
+            .pty
+            .try_clone()
+            .context("Failed to clone PTY for reader")?;
+        let reader_waker = Arc::new(FdWaker::new().context("Failed to create reader waker")?);
+        let mut to_reader = ActorBuilder::new(POOL_SIZE, Some(reader_waker.clone()));
+        let mut to_parser = MailboxBuilder::new(
+            RunQueue::shared().place(),
+            POOL_SIZE,
+            SchedulerParams::DEFAULT,
+        );
 
-        // One handle set for both Bind delivery and later Shutdown.
-        let ctl = troupe.exposed();
+        let reader = PtyReader::new(
+            pty_read,
+            reader_waker,
+            ReaderPorts {
+                parser: to_parser.add_producer(),
+                app: Box::new(reader_sink),
+            },
+        )
+        .context("Failed to set up the PTY reader")?;
+        let writer = PtyWriter::new(self.pty, self.writer_waker)
+            .context("Failed to set up the PTY writer")?;
+        let parser = to_parser.start(
+            Stateful::new(PtyParser, AnsiProcessor::new()),
+            ParserWiring {
+                reader: to_reader.add_producer(),
+                app: parser_sink,
+            },
+        );
 
-        // Bind lands on the Management lane, drained before any Data, so each
-        // actor is fully configured before it processes its first byte.
-        ctl.reader
-            .send(Message::Management(ReaderManagement::Bind {
-                pty: pty_read,
-                waker: self.reader_waker.clone(),
-                app_tx: reader_sink,
-            }))
-            .context("Failed to bind PTY reader")?;
-        ctl.parser
-            .send(Message::Management(ParserManagement::Bind {
-                app_tx: parser_sink,
-            }))
-            .context("Failed to bind PTY parser")?;
-        ctl.writer
-            .send(Message::Management(WriterManagement::Bind {
-                pty,
-                waker: self.writer_waker.clone(),
-            }))
-            .context("Failed to bind PTY writer")?;
+        let writer_handle = self.writer.add_producer();
+        let reader_handle = to_reader.add_producer();
+        let threads = vec![
+            run("pty-writer", self.writer.build(), writer)?,
+            run("pty-reader", to_reader.build(), reader)?,
+        ];
+        // The reader has no message to wait for, only the PTY. A scheduler
+        // looks at its doorbell before it first calls `handle_os`.
+        reader_handle.waker().wake();
 
-        let join = std::thread::Builder::new()
-            .name("pty-troupe".to_string())
-            .spawn(move || {
-                if let Err(e) = troupe.play() {
-                    error!("PTY troupe exited with error: {}", e);
-                }
-            })
-            .context("Failed to spawn PTY troupe thread")?;
-
-        info!("PTY troupe spawned: reader, parser, writer");
+        info!("PTY actors started: reader, parser, writer");
         Ok(PtyTroupeHandle {
-            ctl,
-            join: Some(join),
+            writer: writer_handle,
+            reader: reader_handle,
+            threads,
+            _parser: parser,
         })
     }
 }
 
-/// Running PTY troupe. Dropping it shuts the actors down and joins the thread.
+/// Run an actor that blocks in the OS on a thread of its own.
+fn run<D, C, M>(
+    name: &str,
+    mut scheduler: ActorScheduler<D, C, M>,
+    mut actor: impl Actor<D, C, M> + Send + 'static,
+) -> Result<JoinHandle<()>>
+where
+    D: Send + 'static,
+    C: Send + 'static,
+    M: Send + 'static,
+{
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || scheduler.run(&mut actor))
+        .with_context(|| format!("Failed to spawn the {name} thread"))
+}
+
+/// Running PTY actors. Dropping it shuts them down and joins the two threads.
 pub struct PtyTroupeHandle {
-    ctl: ExposedHandles,
-    join: Option<JoinHandle<()>>,
+    writer: PtyWriterHandle,
+    reader: ReaderHandle,
+    threads: Vec<JoinHandle<()>>,
+    /// Dropped after the threads are joined, so that a reader never finds the
+    /// parser gone unless the parser crashed.
+    _parser: Seat,
+}
+
+#[cfg(test)]
+impl PtyTroupeHandle {
+    /// Whether either thread has ended.
+    pub(crate) fn has_stopped(&self) -> bool {
+        self.threads.iter().any(JoinHandle::is_finished)
+    }
 }
 
 impl Drop for PtyTroupeHandle {
@@ -263,38 +232,39 @@ impl Drop for PtyTroupeHandle {
         // Each Shutdown also rings that actor's waker, interrupting any poll.
         // Errors mean the actor already exited.
         for (name, result) in [
-            ("writer", self.ctl.writer.send(Message::Shutdown)),
-            ("reader", self.ctl.reader.send(Message::Shutdown)),
-            ("parser", self.ctl.parser.send(Message::Shutdown)),
+            ("writer", self.writer.send(Message::Shutdown)),
+            ("reader", self.reader.send(Message::Shutdown)),
         ] {
             if let Err(e) = result {
                 debug!("PTY {} already gone at shutdown: {}", name, e);
             }
         }
 
-        if let Some(join) = self.join.take()
-            && let Err(panic_payload) = join.join()
-        {
+        let panics: Vec<_> = self
+            .threads
+            .drain(..)
+            .filter_map(|thread| thread.join().err())
+            .collect();
+        for panic_payload in panics {
             if std::thread::panicking() {
-                eprintln!(
-                    "PTY troupe thread panicked (during unwind): {:?}",
-                    panic_payload
-                );
+                eprintln!("PTY thread panicked (during unwind): {:?}", panic_payload);
             } else {
                 std::panic::resume_unwind(panic_payload);
             }
         }
 
-        debug!("PTY troupe cleanup complete");
+        debug!("PTY cleanup complete");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ansi::AnsiSink;
     use crate::ansi::commands::AnsiCommand;
-    use crate::ansi::{AnsiBatch, AnsiSink};
     use crate::io::pty::PtyConfig;
+    use crate::messages::TerminalData;
+    use actor_scheduler::TrySendError;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -302,21 +272,34 @@ mod tests {
     /// Long enough for `/bin/sh -c printf` to write its output and finish.
     const CHILD_HEAD_START: Duration = Duration::from_millis(200);
 
-    /// PtySender double that records parsed output and the child-exit signal.
+    /// An app that records parsed output and the child-exit signal.
     #[derive(Clone, Default)]
     struct CaptureSink {
         text: Arc<Mutex<String>>,
         child_exited: Arc<AtomicBool>,
     }
 
-    impl PtySender for CaptureSink {
-        fn send(&self, mut batch: AnsiBatch) -> Result<(), anyhow::Error> {
-            batch.drain_into(&mut Record(&mut self.text.lock().unwrap()));
+    impl PortTarget<AppMessage> for CaptureSink {
+        fn try_deliver(&self, msg: AppMessage) -> Result<(), TrySendError<AppMessage>> {
+            match msg {
+                Message::Data(TerminalData::Pty(mut batch)) => {
+                    batch.drain_into(&mut Record(&mut self.text.lock().unwrap()));
+                }
+                Message::Data(TerminalData::ChildExited) => {
+                    self.child_exited.store(true, Ordering::SeqCst);
+                }
+                other => panic!("the PTY never sends the app {other:?}"),
+            }
             Ok(())
         }
-        fn send_child_exited(&self) -> Result<(), anyhow::Error> {
-            self.child_exited.store(true, Ordering::SeqCst);
-            Ok(())
+    }
+
+    /// An app that has crashed.
+    struct GoneApp;
+
+    impl PortTarget<AppMessage> for GoneApp {
+        fn try_deliver(&self, msg: AppMessage) -> Result<(), TrySendError<AppMessage>> {
+            Err(TrySendError::Disconnected(msg))
         }
     }
 
@@ -365,7 +348,7 @@ mod tests {
         let mut troupe = PtyTroupe::new(pty).expect("troupe");
         let writer = troupe.writer_handle();
         let handle = troupe
-            .spawn(Box::new(sink.clone()), Box::new(sink.clone()))
+            .spawn(sink.clone(), sink.clone())
             .expect("spawn troupe");
         (sink, writer, handle)
     }
@@ -410,9 +393,7 @@ mod tests {
         let sink = CaptureSink::default();
         let mut troupe = PtyTroupe::new(pty).expect("troupe");
         let writer = troupe.writer_handle();
-        let handle = troupe
-            .spawn(Box::new(sink.clone()), Box::new(sink.clone()))
-            .expect("spawn");
+        let handle = troupe.spawn(sink.clone(), sink.clone()).expect("spawn");
 
         assert!(
             sink.wait_for(Duration::from_secs(5), |s| s
@@ -469,9 +450,9 @@ mod tests {
     }
 
     #[test]
-    fn it_should_flush_writes_queued_before_bind_once_bound() {
-        // Data sent on the writer handle before spawn() (before Bind lands)
-        // must queue and flush once bound, not be dropped.
+    fn it_should_flush_writes_queued_before_the_writer_started() {
+        // Data sent on the writer handle before spawn() must be written once
+        // the writer runs, not be dropped.
         let pty = NixPty::spawn_with_config(&PtyConfig {
             command_executable: "/bin/cat",
             args: &[],
@@ -485,18 +466,16 @@ mod tests {
         let writer = troupe.writer_handle();
 
         writer
-            .send(Message::Data(b"queued-before-bind".to_vec()))
+            .send(Message::Data(b"queued-early".to_vec()))
             .expect("early write");
 
-        let handle = troupe
-            .spawn(Box::new(sink.clone()), Box::new(sink.clone()))
-            .expect("spawn");
+        let handle = troupe.spawn(sink.clone(), sink.clone()).expect("spawn");
 
         assert!(
             sink.wait_for(Duration::from_secs(5), |s| s
                 .printed_text()
-                .contains("queued-before-bind")),
-            "writer should flush data queued before bind"
+                .contains("queued-early")),
+            "the writer should flush what was queued before it started"
         );
 
         drop(writer);
@@ -504,10 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn it_should_apply_a_resize_that_arrives_before_bind() {
-        // A resize sent on the writer handle immediately (likely before the
-        // Bind lands, since Control outranks Management) must not be lost or
-        // panic — the writer coalesces it and applies it at Bind.
+    fn it_should_apply_a_resize_that_arrives_before_the_writer_started() {
         let pty = NixPty::spawn_with_config(&PtyConfig {
             command_executable: "/bin/cat",
             args: &[],
@@ -520,7 +496,7 @@ mod tests {
         let mut troupe = PtyTroupe::new(pty).expect("troupe");
         let writer = troupe.writer_handle();
 
-        // Fire a resize before spawn() even sends the Bind.
+        // Fire a resize before spawn() starts the writer.
         writer
             .send(Message::Control(WriterControl::Resize(Resize {
                 cols: 100,
@@ -528,12 +504,10 @@ mod tests {
             })))
             .expect("early resize");
 
-        let handle = troupe
-            .spawn(Box::new(sink.clone()), Box::new(sink.clone()))
-            .expect("spawn");
+        let handle = troupe.spawn(sink.clone(), sink.clone()).expect("spawn");
 
         // If the early resize wedged the writer, a subsequent echo wouldn't
-        // round-trip. It does, so the writer survived the pre-bind resize.
+        // round-trip. It does, so the writer survived the early resize.
         writer
             .send(Message::Data(b"after-resize".to_vec()))
             .expect("write");
@@ -541,10 +515,80 @@ mod tests {
             sink.wait_for(Duration::from_secs(5), |s| s
                 .printed_text()
                 .contains("after-resize")),
-            "writer should work after a pre-bind resize"
+            "writer should work after an early resize"
         );
 
         drop(writer);
         drop(handle);
+    }
+
+    #[test]
+    fn it_should_leave_no_parser_on_the_queue_after_shutdown() {
+        let pty = NixPty::spawn_with_config(&PtyConfig {
+            command_executable: "/bin/cat",
+            args: &[],
+            initial_cols: 80,
+            initial_rows: 24,
+            working_directory: None,
+        })
+        .expect("pty");
+        let sink = CaptureSink::default();
+        let handle = PtyTroupe::new(pty)
+            .expect("troupe")
+            .spawn(sink.clone(), sink.clone())
+            .expect("spawn");
+        assert_eq!(Arc::strong_count(&sink.text), 3);
+        drop(handle);
+        assert!(
+            sink.wait_for(Duration::from_secs(5), |s| Arc::strong_count(&s.text) == 1),
+            "the parser's mailbox is still on the shared queue"
+        );
+    }
+
+    /// Runs a child that prints and then waits, with one of the app's ends
+    /// gone, and checks that the reader's panic comes out of the handle.
+    fn assert_a_gone_app_is_loud(
+        script: &str,
+        spawn: impl FnOnce(PtyTroupe) -> Result<PtyTroupeHandle>,
+    ) {
+        let pty = NixPty::spawn_with_config(&PtyConfig {
+            command_executable: "/bin/sh",
+            args: &["-c", script],
+            initial_cols: 80,
+            initial_rows: 24,
+            working_directory: None,
+        })
+        .expect("pty");
+        let handle = spawn(PtyTroupe::new(pty).expect("troupe")).expect("spawn");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.has_stopped() {
+            assert!(Instant::now() < deadline, "the reader went on in silence");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(handle)));
+        assert!(stopped.is_err());
+    }
+
+    #[test]
+    fn it_should_panic_when_the_parser_dies_under_the_reader() {
+        // The parser finds the app gone and panics, and the queue drops it.
+        // The shell says nothing more, so the reader has to be told.
+        assert_a_gone_app_is_loud("echo once; exec cat", |troupe| {
+            troupe.spawn(GoneApp, CaptureSink::default())
+        });
+    }
+
+    #[test]
+    fn it_should_panic_when_the_parser_dies_with_every_buffer() {
+        assert_a_gone_app_is_loud("yes", |troupe| {
+            troupe.spawn(GoneApp, CaptureSink::default())
+        });
+    }
+
+    #[test]
+    fn it_should_panic_when_nobody_can_be_told_the_child_exited() {
+        assert_a_gone_app_is_loud("exit 0", |troupe| {
+            troupe.spawn(CaptureSink::default(), GoneApp)
+        });
     }
 }

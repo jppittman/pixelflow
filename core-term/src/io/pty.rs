@@ -112,9 +112,8 @@ impl NixPty {
     /// on 12 cores, versus 0 when serialized.
     ///
     /// The terminal satisfies this structurally rather than by locking:
-    /// `main` spawns the single PTY before the troupe's threads exist and
-    /// hands it to `PtyTroupe::new`, which delivers it to the actors as a
-    /// `Bind` message. If a second PTY is ever needed (tabs, splits), give
+    /// `main` spawns the single PTY before the PTY actors exist and
+    /// hands it to `PtyTroupe::new`. If a second PTY is ever needed (tabs, splits), give
     /// spawning a single owner rather than making this function reentrant.
     ///
     /// # Parameters

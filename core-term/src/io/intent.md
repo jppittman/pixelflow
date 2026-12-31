@@ -31,8 +31,7 @@ interrupting blocked descriptor polls.
 
 ## Contract
 Use `NixPty::spawn_with_config` with `PtyConfig` and `PtyChannel` for
-size and pid operations. [Traits](traits.rs) defines `EventSource` and
-`PtySender`. The [PTY troupe](event_monitor_actor/intent.md) carries
+size and pid operations. [Traits](traits.rs) defines `EventSource`. The [PTY actors](event_monitor_actor/intent.md) carries
 `Resize`, byte buffers, parsed batches and child-exit notification.
 
 ## Enforced by
