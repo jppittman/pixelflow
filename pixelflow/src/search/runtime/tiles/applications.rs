@@ -454,16 +454,7 @@ fn search(
     extent: [u32; 2],
     factor: impl for<'a> Fn(Node<'a, ExprData>, Variance, [u32; 2]) -> Option<Partition<'a>>,
 ) -> Result<Vec<ApplicationPlan>, OptimizationError> {
-    search_with_model(term, extent, factor, SearchModel::production())
-}
-
-pub(super) fn search_with_model(
-    term: Term<'_>,
-    extent: [u32; 2],
-    factor: impl for<'a> Fn(Node<'a, ExprData>, Variance, [u32; 2]) -> Option<Partition<'a>>,
-    model: &SearchModel,
-) -> Result<Vec<ApplicationPlan>, OptimizationError> {
-    Callees::new(model).search_applications(term, extent, factor)
+    Callees::new(SearchModel::production()).search_applications(term, extent, factor)
 }
 
 impl Callees<'_> {
@@ -2208,7 +2199,8 @@ mod tests {
             (composed, &hold_coordinate, &hold_parent),
         ] {
             let graph = |model: &SearchModel| {
-                let plan = search_with_model(field.term(), [13, 7], |_, _, _| None, model)
+                let plan = Callees::new(model)
+                    .search_applications(field.term(), [13, 7], |_, _, _| None)
                     .expect("legal nested application")
                     .pop()
                     .expect("frame plan");

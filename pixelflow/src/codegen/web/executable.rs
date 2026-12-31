@@ -21,23 +21,6 @@ pub struct CompileResult {
 }
 
 impl crate::codegen::jit_cache::Cpu {
-    // Web entries use independent rows and cannot reuse a native band witness.
-    pub(crate) fn compile_band(
-        &self,
-        kernel: &crate::ir::Kernel,
-        shape: LatticeShape,
-        crate::codegen::jit_cache::Band { model, witness }: crate::codegen::jit_cache::Band<'_>,
-    ) -> Result<CompiledKernel, CompileError> {
-        assert!(
-            witness.is_none(),
-            "native row witness supplied to the web compiler"
-        );
-        let result = match model {
-            Some(model) => self.scheduled_rows(kernel, shape, model)?,
-            None => self.compile_rows(kernel, shape)?,
-        };
-        Ok(result.code)
-    }
     pub(crate) fn scheduled_rows(
         &self,
         kernel: &crate::ir::Kernel,

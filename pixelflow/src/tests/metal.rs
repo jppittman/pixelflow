@@ -63,7 +63,6 @@ fn pixel_runs_preserve_coordinates_and_caller_uniforms() {
         .into_kernel();
     for height in [24, 23] {
         let mut gpu = Program::pixels(&field, LatticeShape::new([37, height])).unwrap();
-        assert_eq!(gpu.tile(), (height == 24).then_some([37, 8]));
         for v in [3u32, 17] {
             gpu.set(offset, v as f32).unwrap();
             let pixels = gpu.collapse().unwrap();
@@ -73,19 +72,6 @@ fn pixel_runs_preserve_coordinates_and_caller_uniforms() {
                 }
             }
         }
-    }
-}
-
-#[test]
-fn vertical_runs_require_a_matching_y_partition() {
-    let shape = LatticeShape::new([40, 24]);
-    for field in [
-        Kernel::x().mul(&Kernel::constant(0.125)).floor(),
-        Kernel::y().mul(&Kernel::constant(1. / 6.)).floor(),
-    ] {
-        let field = field.trunc_to_int().into_kernel();
-        let gpu = Program::pixels(&field, shape).unwrap();
-        assert_eq!(gpu.tile(), None);
     }
 }
 
@@ -712,7 +698,6 @@ mod table_bindings {
         let pixels = field.add(&cell).trunc_to_int().into_kernel();
         for height in [24, 23] {
             let mut gpu = Program::pixels(&pixels, LatticeShape::new([8, height])).unwrap();
-            assert_eq!(gpu.tile(), (height == 24).then_some([8, 8]));
             let (rows, remainder) = gpu.collapse().unwrap().as_chunks::<8>();
             assert!(remainder.is_empty());
             assert_eq!(rows.len(), height as usize);

@@ -163,7 +163,6 @@ pixelflow/src/codegen/emit/x86_64.rs vsib like
 pixelflow/src/codegen/emit/x86_64.rs vsib_scaled4 like
 pixelflow/src/codegen/emit/x86_64.rs vsib_scaled4_masked arguments
 pixelflow/src/codegen/emit/x86_64.rs vsib_scaled4_masked like
-pixelflow/src/codegen/metal/mod.rs emit_grid arguments
 pixelflow/src/codegen/metal/mod.rs link arguments
 pixelflow/src/codegen/metal/mod.rs select like
 pixelflow/src/codegen/program/demand.rs of arguments
@@ -214,8 +213,6 @@ pixelflow/src/lattice/manifold.rs at_index arguments
 pixelflow/src/lattice/manifold.rs at_index like
 pixelflow/src/lattice/manifold.rs check arguments
 pixelflow/src/lattice/manifold.rs from_entries arguments
-pixelflow/src/lattice/manifold.rs from_link arguments
-pixelflow/src/lattice/manifold.rs pixel_bands arguments
 pixelflow/src/lattice/manifold.rs pixels arguments
 pixelflow/src/lattice/manifold.rs pixels like
 pixelflow/src/lattice/manifold.rs regions_with arguments
@@ -419,13 +416,11 @@ pixelflow/src/search/runtime.rs products arguments
 pixelflow/src/search/runtime/temporal.rs extract_with_search arguments
 pixelflow/src/search/runtime/temporal.rs plane_horizon arguments
 pixelflow/src/search/runtime/tiles.rs discover_with_search arguments
-pixelflow/src/search/runtime/tiles.rs pixel_tile_with_search arguments
 pixelflow/src/search/runtime/tiles/applications.rs applications_with_search arguments
 pixelflow/src/search/runtime/tiles/applications.rs exact arguments
 pixelflow/src/search/runtime/tiles/applications.rs measured arguments
 pixelflow/src/search/runtime/tiles/applications.rs repeated_with_model arguments
 pixelflow/src/search/runtime/tiles/applications.rs repeated_with_search arguments
-pixelflow/src/search/runtime/tiles/applications.rs search_with_model arguments
 pixelflow/src/search/runtime/tiles/frontier.rs frontiers arguments
 pixelflow/src/search/runtime/tiles/frontier.rs shared_factors arguments
 pixelflow/src/search/runtime/tiles/sweep.rs for_work arguments

@@ -23,10 +23,7 @@ use crate::ir::{
     arena::{UniformDecl, UniformIdentity},
     variance,
 };
-use crate::search::egraph::{
-    CostModel,
-    decision::{SearchModel, Site},
-};
+use crate::search::egraph::{CostModel, decision::SearchModel};
 pub(super) use applications::frame;
 pub use applications::{
     Application, ApplicationPlan, ApplicationSearch, Bake, applications, applications_with_search,
@@ -71,13 +68,6 @@ pub struct TilePlan {
     pub cost: u128,
 }
 
-// Tiled traversal still requires a pointwise expression.
-fn pointwise(term: Term<'_>) -> bool {
-    linked_all(term, |n| {
-        !matches!(*n, ExprData::Reduce(_) | ExprData::Op(OpKind::Dwrt))
-    })
-}
-
 // A table read has no derivative along its index, so no node a `Dwrt`
 // reaches may become one, including through a second user outside it.
 fn differentiated(dag: &Dag<ExprData>) -> SideTable<bool> {
@@ -90,10 +80,6 @@ fn differentiated(dag: &Dag<ExprData>) -> SideTable<bool> {
         }
     }
     under
-}
-
-fn linked_all(term: Term<'_>, predicate: impl Fn(Node<'_, ExprData>) -> bool) -> bool {
-    linked_all_with_oracle(term, None, predicate)
 }
 
 pub(super) fn linked_all_with_oracle(
@@ -129,147 +115,6 @@ pub(super) fn linked_all_with_oracle(
     let root = linked.splice_term(term);
     let root = crate::ir::passes::expand_refs(&mut linked, root);
     flat(linked.term(root))
-}
-
-/// Backend pricing for a complete pixel domain. The frame is always legal.
-pub trait PixelCost {
-    /// Price the ordinary full-frame traversal.
-    fn frame_cost(&self, frame: &TilePlan) -> u128;
-    /// Return no price for tilings this backend cannot execute.
-    fn tile_cost(&self, tile: &TilePlan) -> Option<u128>;
-}
-
-/// Select a cheaper complete factorization of a pixel-center domain, read
-/// from `term` where it is (docs/compiler/2026-12-14-one-term-two-phases.md
-/// §2): the early exits — no `Floor`, not pointwise — copy nothing, and only
-/// a term with a plan to search is built in an arena of the search's own.
-/// No candidate is legal outside this domain. A tie keeps the row traversal.
-///
-/// # Errors
-///
-/// [`OptimizationError`](super::OptimizationError) when the e-graph declines
-/// a term the search saturates.
-pub fn pixel_tile(
-    target: &impl PixelCost,
-    term: Term<'_>,
-    extent: [u32; 2],
-) -> Result<Option<TilePlan>, super::OptimizationError> {
-    pixel_tile_with_search(target, term, extent, SearchModel::production())
-}
-
-/// Select a traversal with explicit exploration, expression, call and
-/// schedule prices. All alternatives use the same model, including
-/// referenced kernels. The backend still determines executability.
-///
-/// # Errors
-/// Propagates an optimization refusal for an admitted term.
-pub fn pixel_tile_with_search(
-    target: &impl PixelCost,
-    term: Term<'_>,
-    extent: [u32; 2],
-    model: &SearchModel,
-) -> Result<Option<TilePlan>, super::OptimizationError> {
-    super::RowPricing {
-        lanes: core::num::NonZeroU32::MIN,
-        model,
-    }
-    .pixel_tile(target, term, extent)
-}
-
-impl super::RowPricing<'_> {
-    /// Select pixel tilings on a target with a known row width.
-    ///
-    /// # Errors
-    /// Propagates precision and ordinary extraction errors.
-    pub fn pixel_tile(
-        self,
-        target: &impl PixelCost,
-        term: Term<'_>,
-        extent: [u32; 2],
-    ) -> Result<Option<TilePlan>, super::OptimizationError> {
-        let model = self.model;
-        if !extent.iter().all(|n| (1..=1 << 23).contains(n))
-            || !term
-                .node()
-                .descendants()
-                .any(|n| matches!(*n.get(), ExprData::Op(OpKind::Floor)))
-        {
-            return Ok(None);
-        }
-        // Preserve the fast negative floor check. An admitted tile job must
-        // never offer approximate branches as ordinary exact alternatives.
-        let selected = term
-            .has_precision()
-            .then(|| self.optimize(term, LatticeShape::new(extent)))
-            .transpose()?;
-        let source = selected
-            .as_deref()
-            .map_or(Frame::Source(term), Frame::Selected);
-        let term = source.term();
-        if !pointwise(term) {
-            return Ok(None);
-        }
-        let plans = if term.node().names_a_kernel() {
-            let table = variance::table(term.node().dag());
-            let candidate = term.node().descendants().any(|n| {
-                let ExprData::Apply(_) = *n.get() else {
-                    return false;
-                };
-                n.children()
-                    .any(|arg| applications::partition(arg, table[arg], extent).is_some())
-            });
-            if !candidate {
-                return Ok(None);
-            }
-            applications::search_with_model(term, extent, applications::partition, model)?
-                .into_iter()
-                .map(|c| c.plan)
-                .collect()
-        } else {
-            flat(source, extent, model)?
-        };
-        if plans.len() == 1 {
-            return Ok(None);
-        }
-        // The original frame is first and wins ties. Only supported plans enter
-        // the matrix, so a learned traversal cannot select an illegal tile.
-        let mut legal = Vec::new();
-        let mut rows = Vec::new();
-        for (i, plan) in plans.into_iter().enumerate() {
-            let (site, backend, weights) = if i == 0 {
-                (
-                    Site::Frame(plan.tile),
-                    target.frame_cost(&plan),
-                    model.traversal.frame,
-                )
-            } else {
-                if plan.axes.is_empty() {
-                    continue;
-                }
-                let Some(price) = target.tile_cost(&plan) else {
-                    continue;
-                };
-                (Site::Tile(plan.tile), price, model.traversal.tile)
-            };
-            let input = traversal::Inputs::new(&plan, extent, backend);
-            let local = model.evaluator().local("traversal", &|path| {
-                crate::search::egraph::decision::focus::token(plan.arena.term(plan.root), path)
-            });
-            rows.push((
-                site,
-                input.row(),
-                local.row(site, traversal::COLUMNS, weights.row()),
-            ));
-            legal.push((i != 0).then_some(plan));
-        }
-        let ranks = model.evaluator().schedule(traversal::COLUMNS, &rows);
-        let (_, winner) = ranks
-            .into_iter()
-            .zip(legal)
-            .min_by_key(|(rank, _)| *rank)
-            .expect("the original frame is always legal");
-        Ok(winner)
-    }
 }
 
 /// Recognize floor(axis * scale). Verify every coordinate instead of

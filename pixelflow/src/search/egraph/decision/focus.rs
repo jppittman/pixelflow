@@ -275,12 +275,6 @@ impl SearchModel {
         self
     }
 
-    /// Only deterministic policies can make a joint extraction decision.
-    pub(crate) fn fixed_row_policy(&self) -> bool {
-        let e = self.evaluator();
-        e.scheduler.is_none() && e.binding_rank.is_none() && (e.focus.is_none() || e.stable_focus)
-    }
-
     /// Whether the current policy reads ordered subgraph paths.
     #[must_use]
     pub fn has_focus(&self) -> bool {
@@ -456,7 +450,6 @@ fn observation_preserves_batches_and_reports_only_consumed_rows() {
                 log.lock().unwrap().push((scope, left, row))
             }))
         });
-    assert!(model.fixed_row_policy());
     let scalar = model.evaluator().local("frame", &|_| None);
     let batch = model
         .evaluator()

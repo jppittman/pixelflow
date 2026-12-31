@@ -11,7 +11,7 @@ use actor_scheduler::mealy::{PortTarget, Step};
 use actor_scheduler::spsc::spsc_channel;
 use actor_scheduler::{Handler, Message, Run, RunQueue, Seat, TrySendError, WorkerSpawner};
 use pixelflow::Parameter;
-use pixelflow_core::{Kernel, Manifold, Uniform};
+use pixelflow_core::{Kernel, Uniform};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -602,7 +602,7 @@ fn unbound(extent: [u32; 2]) -> Scene {
     let open = Uniform::open(&ABSENT).kernel();
     let color = Rgba::from(&[(); 4].map(|()| open.clone()));
     let words = color.packed_for::<Rgba8>();
-    let program = Manifold::compile_pixel_bands(&words, extent, 8);
+    let program = pixelflow_core::Lattice::new(extent).compile_pixels(&words);
     let shifts = Rgba8::packed_shifts().expect("a packed format");
     Scene::Packed(PackedFrame::from_bound(program, shifts))
 }
