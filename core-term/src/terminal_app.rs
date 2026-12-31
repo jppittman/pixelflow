@@ -13,10 +13,9 @@ use actor_scheduler::{
     Handler, HandlerError, MailboxBuilder, Message, RunQueue, SchedulerParams, Stateful,
     TrySendError,
 };
-use pixelflow_graphics::render::cell_grid::{
-    CellGridMetrics, CellGridShape, CellGridSnapshot, CellGridView, GridCell,
-};
-use pixelflow_graphics::render::scene::{Scene, constant_platform_scene};
+use pixelflow_graphics::render::cell_grid::{CellGridLayout, CellGridSource};
+use pixelflow_graphics::render::cell_grid::{CellGridMetrics, CellGridShape, GridCell};
+use pixelflow_graphics::render::scene::Scene;
 use pixelflow_runtime::display::messages::{FrameTarget, Generation};
 use pixelflow_runtime::geometry::{LogicalPoint, LogicalSize, PhysicalSize};
 
@@ -130,14 +129,8 @@ pub struct TerminalApp {
     /// Persistent packed cell buffer patched in place for dirty rows via
     /// copy-on-write (`Arc::make_mut`).
     cell_buffer: Option<CachedCellBuffer>,
-    /// Reuses the grid program until a frame, grid or atlas extent changes.
-    scene: CellGridView,
-    /// The solid-background scene and the device-pixel frame it was compiled
-    /// for. Only ever drawn before anything has been presented (see
-    /// [`TerminalApp::build_scene`]); cached because a `Scene` is a compiled
-    /// kernel and compiling one per frame request would be absurd for four
-    /// constants.
-    background: Option<(PhysicalSize, Scene)>,
+    /// The layout of the last scene, which a clean frame repeats.
+    layout: Option<CellGridLayout>,
     /// Whether any scene has been submitted yet. Synchronized output holds
     /// the last frame, which only exists once this is true; before that, the
     /// solid background is the only honest thing to show.
@@ -352,8 +345,7 @@ impl TerminalApp {
             atlas,
             atlas_generation: 0,
             cell_buffer: None,
-            scene: CellGridView::default(),
-            background: None,
+            layout: None,
             has_presented: false,
             frame_px: None,
             last_drawable: Generation::NONE,
@@ -367,9 +359,8 @@ impl TerminalApp {
         }
     }
 
-    /// Adopt a new display density (device pixels per point). The atlas
-    /// rebuild and the scene-program recompile both happen lazily in
-    /// `build_scene`, which sizes them from the snapshot's actual cell
+    /// Adopt a new display density (device pixels per point). `build_scene`
+    /// rebuilds the atlas, which it sizes from the snapshot's actual cell
     /// geometry.
     fn set_density(&mut self, scale: f64) {
         assert!(
@@ -399,28 +390,57 @@ impl TerminalApp {
         self.frame_px.filter(|s| !s.is_empty())
     }
 
-    /// A solid `rgba` over the whole frame, compiled once per frame size.
+    /// The border color over the whole frame, as a grid of no cells.
     ///
     /// `None` when no window has been sized yet: there is nothing to present
     /// into.
-    fn background_scene(&mut self, rgba: [f32; 4]) -> Option<Scene> {
-        let frame = self.device_frame()?;
-        let hit = self.background.as_ref().filter(|(at, _)| *at == frame);
-        if hit.is_none() {
-            self.background = Some((frame, constant_platform_scene(rgba, frame.as_array())));
-        }
-        self.background.as_ref().map(|(_, scene)| scene.clone())
+    fn background_scene(&self, border: [f32; 4]) -> Option<Scene> {
+        let [frame_w, frame_h] = self.device_frame()?.as_array();
+        let layout = CellGridLayout {
+            shape: CellGridShape {
+                cols: 0,
+                rows: 0,
+                frame_w,
+                frame_h,
+                atlas_width: self.atlas.width() as u32,
+                atlas_height: self.atlas.height() as u32,
+            },
+            metrics: self.metrics([self.atlas.size_pt(); 2]),
+            border,
+        };
+        Some(self.scene(layout, Arc::default()))
     }
 
-    /// Build the frame scene: the JIT cell-grid program over the glyph
-    /// atlas and this snapshot's per-cell data.
+    /// The metrics of cells of `[width, height]` points.
+    fn metrics(&self, [cell_w, cell_h]: [f32; 2]) -> CellGridMetrics {
+        let tile = self.atlas.tile_px() as u32;
+        CellGridMetrics {
+            cell_w,
+            cell_h,
+            density: self.density,
+            scale: self.density,
+            tile_w: tile,
+            tile_h: tile,
+        }
+    }
+
+    fn scene(&self, layout: CellGridLayout, cells: Arc<Vec<f32>>) -> Scene {
+        let atlas = self.atlas.table().into();
+        CellGridSource {
+            layout,
+            cells,
+            atlas,
+        }
+        .into()
+    }
+
+    /// Build the frame scene: this snapshot's per-cell data over the glyph
+    /// atlas, and where the cells go.
     ///
-    /// The per-frame work is filling one flat `f32` buffer (10 floats per
-    /// cell); the compiled program is reused until an EXTENT changes — the
-    /// grid's dimensions, the atlas's, or the window's. A change of *metric*
-    /// (font size, display scale, tile size) rewrites the uniform block and
-    /// keeps the program, so only a window resize or an atlas growth is a
-    /// recompile — four channel kernels, sized independently of the grid.
+    /// The work is filling one flat `f32` buffer (10 floats per cell).
+    /// Nothing is compiled here, since keys and output wait for this to
+    /// return. The renderer compiles a layout when it first draws one, so a
+    /// layout that is replaced before it is drawn costs nothing.
     /// `None` means nothing has changed since the last frame. An engine that
     /// asked for one is answered with [`AppData::Skipped`] rather than a scene.
     pub fn build_scene(&mut self) -> Option<Scene> {
@@ -446,10 +466,7 @@ impl TerminalApp {
                     return None;
                 }
                 // Nothing was ever presented: there is no frame to hold, so
-                // paint the default background over the whole frame. Four
-                // constant channel kernels compiled at the frame's own shape
-                // — a packed scene like every other, cached because its
-                // extents are what it was compiled for.
+                // paint the default background over the whole frame.
                 return self.background_scene([dbg_r, dbg_g, dbg_b, dbg_a]);
             }
         };
@@ -480,14 +497,7 @@ impl TerminalApp {
             PhysicalSize::as_array,
         );
         self.ensure_atlas(cell_height);
-        let metrics = CellGridMetrics {
-            cell_w: cell_width,
-            cell_h: cell_height,
-            density: self.density,
-            scale: self.density,
-            tile_w: self.atlas.tile_px() as u32,
-            tile_h: self.atlas.tile_px() as u32,
-        };
+        let metrics = self.metrics([cell_width, cell_height]);
         let shape = |atlas: &GlyphAtlas| CellGridShape {
             cols: cols as u32,
             rows: rows as u32,
@@ -496,9 +506,14 @@ impl TerminalApp {
             atlas_width: atlas.width() as u32,
             atlas_height: atlas.height() as u32,
         };
+        let layout = |atlas: &GlyphAtlas| CellGridLayout {
+            shape: shape(atlas),
+            metrics,
+            border,
+        };
         if generation == self.last_drawable
             && nothing_drawn_changed
-            && self.scene.matches(shape(&self.atlas), metrics, border)
+            && self.layout == Some(layout(&self.atlas))
         {
             return None;
         }
@@ -509,8 +524,8 @@ impl TerminalApp {
         let default_bg_rgb = [dbg_r, dbg_g, dbg_b];
 
         // Fill or patch the cell buffer FIRST: a slot for a previously unseen
-        // glyph may grow the atlas, and the program must be compiled against
-        // the atlas extents the frame actually binds.
+        // glyph may grow the atlas, and the layout must have the extents of
+        // the atlas the frame actually binds.
         let font = self.loaded_font.font();
         let blank = self.atlas.blank_uv();
         let mut packer = RowPacker {
@@ -550,20 +565,10 @@ impl TerminalApp {
                 }
             }
         }
-        // New glyphs may have grown the atlas while preparing these rows.
-        Some(
-            self.scene
-                .frame(
-                    shape(&self.atlas),
-                    metrics,
-                    CellGridSnapshot {
-                        cells: Arc::clone(&cache.cells),
-                        atlas: self.atlas.table().into(),
-                        border,
-                    },
-                )
-                .into(),
-        )
+        let cells = Arc::clone(&cache.cells);
+        let layout = layout(&self.atlas);
+        self.layout = Some(layout);
+        Some(self.scene(layout, cells))
     }
 
     /// Send a frame the engine did not ask for, if there is a new one to show.
