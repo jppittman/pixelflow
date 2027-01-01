@@ -1,6 +1,9 @@
 # Common Bazel settings
 common --enable_bzlmod
 common --enable_platform_specific_config
+# Share action and repo caches across worktrees; /tmp lets macOS prune unused data automatically.
+common --disk_cache=/tmp/pixelflow-bazel-cache/actions
+common --repo_contents_cache=/tmp/pixelflow-bazel-cache/repos
 
 # Hermeticity & reproducibility
 build --incompatible_strict_action_env

@@ -5,16 +5,15 @@ version from `.bazelversion`. Bzlmod provisions Rust and the crate sources.
 The first build needs network access and a native C/C++ toolchain.
 
 Direct Cargo builds with separate target directories can recompile local
-crates in every worktree. To reuse Bazel actions and extracted dependencies,
-point each worktree at the same private, absolute cache directories. For
-example, in Bash or Zsh run
+crates in every worktree. `.bazelrc` configures shared `--disk_cache`
+(`/tmp/pixelflow-bazel-cache/actions`) and `--repo_contents_cache`
+(`/tmp/pixelflow-bazel-cache/repos`) directories by default so every
+worktree reuses Bazel actions and extracted dependencies automatically, while
+keeping the cache in `/tmp` so macOS clears unused data.
 
 ```bash
-cache="$HOME/.cache/pixelflow"
-mkdir -p "$cache/actions" "$cache/repos"
-shared=(--disk_cache="$cache/actions" --repo_contents_cache="$cache/repos")
-bazel build "${shared[@]}" //pixelflow:pixelflow
-bazel test "${shared[@]}" //pixelflow:pixelflow_test
+bazel build //pixelflow:pixelflow
+bazel test //pixelflow:pixelflow_test
 ```
 
 ## Compiler diagnostics

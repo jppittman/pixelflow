@@ -448,18 +448,18 @@ terminal output when the UI or runtime behavior changed.
 
 ### Build Commands
 
-Use Bazel for building and testing. Share a local cache as described in
-[BAZEL.md](BAZEL.md).
+Use Bazel for building and testing. `.bazelrc` sets `--disk_cache` and
+`--repo_contents_cache` under `/tmp/pixelflow-bazel-cache` by default, so
+worktrees share action and repository caches automatically and macOS prunes
+unused data from `/tmp` (see [BAZEL.md](BAZEL.md)).
 
 ```bash
-cache="$HOME/.cache/pixelflow"
-shared=(--disk_cache="$cache/actions" --repo_contents_cache="$cache/repos")
-bazel test "${shared[@]}" //... --config=unit     # Default while iterating
-bazel test "${shared[@]}" //...                   # Once, before pushing
-bazel build "${shared[@]}" //:pixelflow_codegen
-bazel test "${shared[@]}" //:jit_cache_sharing
-bazel build "${shared[@]}" --config=clippy //...  # Clippy lints
-bazel build "${shared[@]}" --config=rustfmt //... # Formatting checks
+bazel test //... --config=unit     # Default while iterating
+bazel test //...                   # Once, before pushing
+bazel build //:pixelflow_codegen
+bazel test //:jit_cache_sharing
+bazel build --config=clippy //...  # Clippy lints
+bazel build --config=rustfmt //... # Formatting checks
 bash scripts/setup-git-hooks.sh                   # Once per clone: activate .githooks/
 bash scripts/check-pre-commit.sh                  # Fast checks on the index; --all for the whole tree
 ```
