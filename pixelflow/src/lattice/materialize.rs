@@ -7,14 +7,12 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 
-pub use crate::ir::operations::OperationMatrix;
 use crate::ir::{ExprArena, ExprData, ExprId, KernelKey, KernelRef, Node, OpKind, Variance};
 pub use crate::search::runtime::tiles::{
-    BindingGuard, Candidate, Estimate, Order, Quote,
-    cache_cost::{COLUMNS, CacheModel, DecisionMatrix, Inputs, Scores, Weights},
+    BindingGuard, Candidate, Estimate, Quote,
+    cache_cost::{CacheModel, Inputs},
 };
 use crate::search::runtime::tiles::{FrameInput, FramePrices, Frontier};
-pub use crate::search::runtime::tiles::{Frequencies, operation_matrix};
 
 /// Bilinear reconstruction is permitted for continuous local applications on
 /// this pixel-center grid. Samples beyond the rectangle clamp to its edge.
@@ -159,6 +157,7 @@ pub struct Frame<'a> {
     pub model: &'a SearchModel,
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 enum Placement {
     Filtered,
     Frame,
@@ -173,6 +172,7 @@ pub type FrameSelection = (
 type PlacementResult = (Kernel, Decisions, u128, Vec<(BindingGuard, Kernel)>);
 
 /// Static sampling choices for a field on the pixel-center lattice.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 pub struct Plan<'a>(Frontier<'a>);
 
 /// Application decisions surviving extraction.
@@ -197,9 +197,11 @@ pub struct Decisions {
     pub planes: Vec<crate::ir::KernelKey>,
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 impl Decisions {
     /// Transfer the selected producers into a build-local scene image.
     #[must_use]
+    #[expect(dead_code, reason = "unused since CellGrid extraction")]
     pub fn into_recipes(self) -> Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])> {
         assert!(
             self.indices.is_empty(),
@@ -250,6 +252,7 @@ impl Decisions {
 
     /// The arguments the selected planes read when they bake, which the
     /// residual field need not.
+    #[expect(dead_code, reason = "unused since CellGrid extraction")]
     pub fn uniforms(&self) -> impl Iterator<Item = &crate::ir::arena::UniformDecl> {
         self.recipes
             .iter()
@@ -259,6 +262,7 @@ impl Decisions {
     }
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 impl<'a> Plan<'a> {
     /// Extract before coordinate substitution erases application boundaries.
     /// The caller grants the sampling contract and names every changing input.
@@ -649,6 +653,7 @@ impl<'a> Plan<'a> {
 
     /// Static frontier, highest expected savings first.
     #[must_use]
+    #[expect(dead_code, reason = "unused since CellGrid extraction")]
     pub fn candidates(&self) -> &[Candidate] {
         self.0.candidates()
     }
@@ -805,6 +810,7 @@ pub fn producer(callee: &Kernel, grid: [u32; 2], span: [f32; 2]) -> Kernel {
 mod tests {
     use super::*;
     use crate::ir::{ExprData, OpKind};
+    use crate::search::runtime::tiles::cache_cost::DecisionMatrix;
     use crate::{Lattice, PlaneRegion};
 
     #[test]

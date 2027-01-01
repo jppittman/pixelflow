@@ -11,7 +11,7 @@
 
 use crate::colors::Rgba;
 use crate::render::Pixel;
-use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold};
+use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold, CellGridShape};
 use crate::render::color::PlatformPixel;
 use crate::render::frame::Frame;
 use crate::render::packed::{PackedFrame, PackedManifold};
@@ -119,7 +119,7 @@ pub fn constant_platform_scene(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
 /// into, and silently packing RGBA into it would be garbage.
 #[must_use]
 pub fn compile_cell_grid_for<P: Pixel>(
-    shape: pixelflow_core::CellGridShape,
+    shape: CellGridShape,
     default_bg: [f32; 4],
 ) -> CellGridPackedManifold {
     CellGridPackedManifold::compile(
@@ -133,7 +133,7 @@ pub fn compile_cell_grid_for<P: Pixel>(
 /// order, which [`PlatformPixel`] is the single statement of.
 #[must_use]
 pub fn compile_platform_cell_grid(
-    shape: pixelflow_core::CellGridShape,
+    shape: CellGridShape,
     default_bg: [f32; 4],
 ) -> CellGridPackedManifold {
     compile_cell_grid_for::<PlatformPixel>(shape, default_bg)
@@ -218,9 +218,10 @@ const STRIPE_ROWS: usize = 8;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod tests {
     use super::*;
+    use crate::render::cell_grid::{CELL_STRIDE, CellGridMetrics, CellGridShape};
     use crate::render::color::Rgba8;
     use crate::render::renderer::tests::drawn_by;
-    use pixelflow_core::{CellGridMetrics, Kernel};
+    use pixelflow_core::Kernel;
     use std::sync::Arc;
 
     /// A 2×2 grid of solid/half tiles; oracle is the scalar blend math.
@@ -233,7 +234,7 @@ mod tests {
                 atlas[(1 + r) * aw + slot + 1 + c] = 0.5; // tile 1: half
             }
         }
-        let shape = pixelflow_core::CellGridShape {
+        let shape = CellGridShape {
             cols: 2,
             rows: 2,
             atlas_width: aw as u32,
@@ -319,7 +320,7 @@ mod tests {
     fn platform_wrapper_needs_no_shifts_from_the_caller() {
         let (aw, ah) = (12usize, 6usize);
         let atlas = vec![0.0f32; aw * ah];
-        let shape = pixelflow_core::CellGridShape {
+        let shape = CellGridShape {
             cols: 2,
             rows: 2,
             atlas_width: aw as u32,
@@ -339,7 +340,7 @@ mod tests {
         // Zero coverage everywhere, so every in-grid pixel shows its cell's
         // BACKGROUND — which must be opaque for the alpha assertion to hold.
         let mut cells = vec![0.0f32; shape.cells_len()];
-        for cell in cells.chunks_mut(pixelflow_core::CELL_STRIDE) {
+        for cell in cells.chunks_mut(CELL_STRIDE) {
             cell[9] = 1.0; // bg_a
         }
         let frame_data = program.frame(&program.params(&metrics), Arc::new(cells), Arc::new(atlas));
@@ -511,8 +512,8 @@ mod tests {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod pixel_format_tests {
     use super::*;
+    use crate::render::cell_grid::{CELL_STRIDE, CellGridMetrics, CellGridShape};
     use crate::render::color::{Bgra8, Rgba8};
-    use pixelflow_core::{CellGridMetrics, CellGridShape};
     use std::sync::Arc;
 
     /// The kernel packs for one byte order and the frame stores raw words,
@@ -573,7 +574,7 @@ mod pixel_format_tests {
         // Opaque red background everywhere: coverage is zero (empty atlas),
         // so every in-grid pixel is its cell's background.
         let mut cells = vec![0.0f32; shape.cells_len()];
-        for cell in cells.chunks_mut(pixelflow_core::CELL_STRIDE) {
+        for cell in cells.chunks_mut(CELL_STRIDE) {
             cell[6] = 1.0; // bg_r
             cell[9] = 1.0; // bg_a
         }

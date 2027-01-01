@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 //! The same closed expression can fill different input slots in successive
 //! schedules. Keep the slot local. Share only a matching physical plane.
 //! Weak references let the last owner reclaim it without a global flush.

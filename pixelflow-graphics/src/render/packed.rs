@@ -227,7 +227,7 @@ impl PackedManifold {
             "this program has {user_uniforms} argument(s); supply a uniform block",
         );
         PackedFrame {
-            shifts: self.shifts,
+            shifts: self.shifts.map(|s| s as u8),
             frame: self.program.with_inputs(inputs),
             origins: self.origins.clone(),
         }
@@ -247,7 +247,7 @@ impl PackedManifold {
         block: &UniformBlock,
     ) -> PackedFrame {
         PackedFrame {
-            shifts: self.shifts,
+            shifts: self.shifts.map(|s| s as u8),
             frame: self.program.with_inputs(inputs).with_uniforms(block),
             origins: self.origins.clone(),
         }
@@ -259,7 +259,7 @@ impl PackedManifold {
 #[derive(Clone)]
 pub struct PackedFrame {
     pub(crate) frame: Manifold,
-    shifts: [u32; 4],
+    shifts: [u8; 4],
     origins: Option<std::sync::Arc<BandOrigins>>,
 }
 
@@ -268,7 +268,7 @@ impl PackedFrame {
     pub(super) fn from_bound(frame: Manifold, shifts: [u32; 4]) -> Self {
         Self {
             frame,
-            shifts,
+            shifts: shifts.map(|s| s as u8),
             origins: None,
         }
     }
@@ -281,7 +281,7 @@ impl PackedFrame {
     /// The byte lanes these words are packed into.
     #[must_use]
     pub fn shifts(&self) -> [u32; 4] {
-        self.shifts
+        self.shifts.map(u32::from)
     }
 
     /// The row-offset uniform for multi-band rendering, if any.

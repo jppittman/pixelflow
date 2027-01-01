@@ -52,6 +52,7 @@ pub(super) struct Patch<'a> {
 
 impl Tiles {
     /// Every tile is wanted and cold.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     pub(super) fn cold(extent: [usize; 2], tile: [usize; 2]) -> Self {
         Self::reserve(extent, tile, COLD)
     }
