@@ -110,6 +110,11 @@ impl Page {
 
     /// The pixels of this page over an atlas baked with `Lattice::bake_pixels`.
     fn eager(self, font: &Font) -> Vec<u32> {
+        self.eager_bands(font, 16)
+    }
+
+    /// The pixels of this page over an eager atlas, collapsed in bands of `rows`.
+    fn eager_bands(self, font: &Font, rows: usize) -> Vec<u32> {
         let mut atlas = self.atlas();
         let cells = self.cells(&mut atlas, font);
         let (width, tile) = (atlas.width(), atlas.tile_px());
@@ -133,7 +138,7 @@ impl Page {
                 atlas: atlas_table,
             },
         );
-        drawable.bands(16)
+        drawable.bands(rows)
     }
 }
 
@@ -209,8 +214,8 @@ fn any_band_fills_the_cells_it_samples(font: &Font) {
             scale,
             ..PAGE
         };
-        let expected = page.eager(font);
         for rows in [1, 7] {
+            let expected = page.eager_bands(font, rows);
             assert!(
                 page.cold(font).bands(rows) == expected,
                 "{rows} rows at a time, cells of {cell:?} at {scale}"
