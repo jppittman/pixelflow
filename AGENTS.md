@@ -239,7 +239,7 @@ Workspace with 16 member crates:
 
 | Crate | Purpose |
 |-------|---------|
-| `pixelflow-core` | Lattices, the compiled `Manifold`, `collapse`, and the cell grid. No portable/scalar fallback, and no vector code of its own: the ISA tier is the JIT's, decided at startup. `no_std`. Edition 2024. |
+| `pixelflow-core` | Lattices, the compiled `Manifold`, `collapse`, and the cell grid. No portable/scalar fallback, and no vector code of its own: the ISA tier is the JIT's, decided at startup. Its `#![no_std]` is nominal since #1760: its one dependency, `pixelflow`, is not `no_std`, and no CI job holds either to `core` + `alloc`. Edition 2024. |
 | `pixelflow-frontend` | Standalone PixelFlow (`.pf`) language front end: parser, sema, arena lowering, macro-tier optimization, Rust token emission, and direct `.pf` AOT compilation (`compile_pf_source`). Edition 2024. |
 | `pixelflow-compiler` | Thin `proc-macro = true` crate exposing `kernel!` and `kernel_raw!` by delegating to `pixelflow-frontend`. Edition 2024. |
 | `pfc` | Standalone ahead-of-time compiler CLI wiring `pixelflow-frontend` into `pixelflow-codegen::linker` to emit `.o`, `.dylib`, and `.so` artifacts. Edition 2024. |
@@ -612,7 +612,7 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 ## Cost Model and the Guide (offline, supervised)
 
 - The static latency prior (`CostModel::latency_prior()`) is the extraction cost model.
-  `pixelflow-pipeline`'s `measure_latency_prior` example and `jit_bench` (`BenchSession`,
+  `pixelflow`'s `measure_latency_prior` tool (`--features pipeline --bin pipeline`) and `jit_bench` (`BenchSession`,
   median-of-samples, sentinel drift normalization) are how the table is re-derived.
 - There is no corpus generator for the Guide's research bins. One needs an
   acceptance criterion that does not depend on a scalar interpreter.

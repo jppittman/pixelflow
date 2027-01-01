@@ -344,7 +344,6 @@ impl<B: IsaBackend> core::fmt::Debug for Lent<'_, B> {
 pub(super) struct EntryLeases<'m, B: IsaBackend> {
     pub(super) ctx: Lease<'m, B, GeneralFile>,
     pub(super) out: Lease<'m, B, GeneralFile>,
-    pub(super) pitch: Lease<'m, B, GeneralFile>,
 }
 
 /// One allocation's leases. The entry's three are handed out already bound,
@@ -379,7 +378,6 @@ impl<'m, B: IsaBackend> Leases<'m, B> {
         let entry = EntryLeases {
             ctx: take(&mut general, abi.ctx),
             out: take(&mut general, abi.out),
-            pitch: take(&mut general, abi.pitch),
         };
         Self {
             vector: all(&pool.vector),

@@ -13,6 +13,7 @@ mod gen_strict_labels;
 mod guide_coverage_table;
 mod guide_headroom;
 mod guide_scope_saturation_delta;
+mod measure_latency_prior;
 mod phase3_at_budget_eval;
 mod phase3_bilinear_eval;
 mod phase3_bisect_eval;
@@ -42,6 +43,7 @@ const TOOLS: &[&str] = &[
     "guide_coverage_table",
     "guide_headroom",
     "guide_scope_saturation_delta",
+    "measure_latency_prior",
     "phase3_at_budget_eval",
     "phase3_bilinear_eval",
     "phase3_bisect_eval",
@@ -92,6 +94,10 @@ pub fn run(argv: Vec<String>) {
         "guide_coverage_table" => guide_coverage_table::run(argv),
         "guide_headroom" => guide_headroom::run(argv),
         "guide_scope_saturation_delta" => guide_scope_saturation_delta::run(argv),
+        "measure_latency_prior" => {
+            refuse_arguments(&argv);
+            measure_latency_prior::run()
+        }
         "phase3_at_budget_eval" => phase3_at_budget_eval::run(argv),
         "phase3_bilinear_eval" => phase3_bilinear_eval::run(argv),
         "phase3_bisect_eval" => phase3_bisect_eval::run(argv),

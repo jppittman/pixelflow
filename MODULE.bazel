@@ -47,6 +47,11 @@ crate.spec(
     version = "1.6.0",
 )
 crate.spec(
+    features = ["derive"],
+    package = "clap",
+    version = "4.5.0",
+)
+crate.spec(
     package = "pprof",
     version = "0.15.0",
 )

@@ -34,7 +34,7 @@
 //!
 //! **Not idempotent.** Run twice, the pass wraps the already-guarded fold
 //! again, which is correct and redundant (the outer guard passes exactly when
-//! the inner does). [`super::legalize`] runs it once.
+//! the inner does). `super::legalize` runs it once.
 
 use super::rebuild_arena;
 use crate::ir::arena::{ExprArena, ExprId};
@@ -42,7 +42,7 @@ use crate::ir::expr::ExprData;
 use crate::ir::fold::{Bound, Fold};
 use crate::ir::kind::OpKind;
 
-/// The last pass of [`super::legalize`]: every reachable fold with a value
+/// The last pass of `super::legalize`: every reachable fold with a value
 /// bound, in its guard (L5, L2). Takes the arena by value, so the identity (no
 /// node of the arena is such a fold) moves it back untouched, with no clone and
 /// no rebuild to re-order its nodes.

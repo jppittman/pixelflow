@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# The emit boundary: pixelflow-codegen's emitter (`emit/`, the register
+# The emit boundary: the code generator's emitter (`emit/`, the register
 # allocator included) names nothing upstream of it -- no optimizer, no
 # lowering, no scoping, no driver -- and `program/` names nothing downstream.
 # See docs/archive/plans/2026-09-12-emit-should-just-emit.md, and

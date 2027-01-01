@@ -345,7 +345,7 @@ fn run(g: &Generated, root: usize) -> Vec<f32> {
     // SAFETY: the kernel declares no buffer and `uniforms` supplies each
     // declared origin uniform in link order; `out` holds `WIDTH * HEIGHT`
     // samples at pitch `WIDTH`.
-    unsafe { linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+    unsafe { linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr()) };
     out
 }
 

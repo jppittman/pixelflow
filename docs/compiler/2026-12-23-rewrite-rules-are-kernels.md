@@ -1,6 +1,6 @@
 # Rewrite rules are kernels
 
-**Status:** `Proposed` for the compiler. The [two-moons experiment](#two-moons-with-no-weight-sweep) runs in Python and [native PixelFlow](#native-packed-training).
+**Status:** `Proposed` for the compiler (**no rule families in production yet**). The [two-moons experiment](#two-moons-with-no-weight-sweep) runs in Python and [native PixelFlow](#native-packed-training). The wiring matrices below describe per-match port edits for point rules, not matrix rule families over an algebraic normal form; see [Rule families from algebraic normal forms](2027-01-01-rule-families-from-anf.md).
 
 **Created:** 2026-12-23
 

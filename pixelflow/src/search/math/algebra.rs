@@ -646,7 +646,7 @@ impl Factor {
 }
 
 /// Each port is one-hot in the basis of canonical operand classes.
-/// Bit (2*i+j) is (L R^T)[i,j] over GF(2). The sparse dot product of two
+/// Bit `2*i+j` is `(L R^T)[i,j]` over GF(2). The sparse dot product of two
 /// one-hot rows is just equality of their column indices. Keep all four
 /// bits until selection: equal operands can yield multiple matches.
 #[inline]

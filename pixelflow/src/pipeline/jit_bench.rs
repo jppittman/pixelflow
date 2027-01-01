@@ -902,20 +902,19 @@ impl BenchProgram {
     #[inline(always)]
     pub fn call_at(&self, origin: &[f32; 2], out: &mut [f32]) {
         assert_eq!(out.len(), self.pixels(), "wrong benchmark output extent");
-        let width = self.shape.extent()[0] as usize;
         if !self.has_origin {
             let ctx = [self.uniforms.as_ptr()];
             // SAFETY: preparation rejects external buffers and owns all uniform
-            // values. Checked storage covers every row at `width`.
-            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr(), width) }
+            // values. Checked storage covers every sample densely.
+            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr()) }
             return;
         }
         let n = self.uniforms.len();
         if n == 2 {
             let ctx = [origin.as_ptr()];
             // SAFETY: preparation rejects external buffers and appends only the
-            // two origin uniforms. Checked storage covers every row at `width`.
-            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr(), width) }
+            // two origin uniforms. Checked storage covers every sample densely.
+            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr()) }
             return;
         }
         if n <= 32 {
@@ -925,14 +924,14 @@ impl BenchProgram {
             stack[n - 1] = origin[1];
             let ctx = [stack.as_ptr()];
             // SAFETY: `stack[..n]` holds every uniform followed by `(ox, oy)`.
-            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr(), width) }
+            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr()) }
         } else {
             let mut buf = self.uniforms.clone();
             buf[n - 2] = origin[0];
             buf[n - 1] = origin[1];
             let ctx = [buf.as_ptr()];
             // SAFETY: `buf` holds every uniform followed by `(ox, oy)`.
-            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr(), width) }
+            unsafe { self.image.code.call(ctx.as_ptr(), out.as_mut_ptr()) }
         }
     }
 }

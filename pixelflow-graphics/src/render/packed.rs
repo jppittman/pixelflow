@@ -314,8 +314,7 @@ mod cpu_comparison {
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 mod comparison {
     use super::*;
-    use pixelflow_core::Metal;
-    use pixelflow_core::Uniform;
+    use pixelflow_core::{Lattice, Metal, Uniform};
 
     #[test]
     fn psychedelic_matches_metal() -> Result<(), Box<dyn std::error::Error>> {

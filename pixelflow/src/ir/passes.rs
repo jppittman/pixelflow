@@ -57,6 +57,13 @@
 //! regardless: it blends the branch derivatives on the primal mask.)
 //!
 //! Nothing re-fuses `mul`+`add` into `MulAdd` afterwards — see `horner_step`.
+//!
+//! [`legalize_front`]: crate::ir::passes::legalize_front
+//! [`legalize_back`]: crate::ir::passes::legalize_back
+//! [`expand_refs`]: crate::ir::passes::expand_refs
+//! [`lower_dwrt`]: crate::ir::passes::lower_dwrt
+//! [`expand_gather`]: crate::ir::passes::expand_gather
+//! [`expand_transcendentals`]: crate::ir::passes::expand_transcendentals
 
 use crate::ir::arena::{Axis, ExprArena, ExprId};
 use crate::ir::dag::SideTable;

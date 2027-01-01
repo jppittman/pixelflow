@@ -1,8 +1,11 @@
 # Rewrite declarations as sparse GF(2) matrices
 
-**Status** The ordinary optimizer compiles the paired declarations once.
-The nine computed runtime rules retain their actions. All rules use
-the same proposal, legality, budget and commit path.
+**Status** The ordinary optimizer compiles each paired declaration once into
+per-rule port index vectors (`P = DS`, `RS`). The nine computed runtime rules
+retain their actions. All rules use the same proposal, legality, budget and
+commit path. **No rule families, no matrix operations on expressions, and no
+algebraic normal form exist in production yet** — see
+[Rule families from algebraic normal forms](2027-01-01-rule-families-from-anf.md).
 
 [Factoring as a port projection](2026-12-23-factoring-as-a-port-projection.md)
 generalizes to every rule with a pair of templates. A template tells us
