@@ -1009,7 +1009,7 @@ impl crate::Lattice {
     }
 
     /// Compile a row of `width` samples for
-    /// [`collapse_row`](Self::collapse_row). The powers of two below `width`
+    /// [`collapse`](Self::collapse). The powers of two below `width`
     /// stay resident and cover any shorter block. All of them share one
     /// extraction, the exported one if there is an `image`, so a sample does
     /// not depend on the block it is pulled in.
