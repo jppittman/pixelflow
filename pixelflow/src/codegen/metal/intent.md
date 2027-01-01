@@ -6,18 +6,13 @@
 · [Metal programs](mod.rs) · [Metal lattice client](../../../../pixelflow/src/lattice/backend/metal.rs)
 
 ## Owns
-- The Metal dialect of [shared shader selection](../shader.rs), grid coordinates, plane and texture
-  stores, table bindings and dispatch. It lowers with `LoweringTarget::GPU` for domain-guarded native
-  SFU transcendentals and direct 2D clamped gathers. The [Objective-C bridge](device.m) manages the device,
-  buffers, command completion and GPU execution timing behind the Rust handles.
+- The [portable compiler](../msl.rs) binds inputs and maps coordinates to a grid.
+  The [generic selector](../emit/select.rs) builds virtual instructions for the
+  [shader emitter](../emit/shader.rs). The result is MSL source paired with the
+  grid the device must dispatch.
+- The [Objective-C bridge](device.m) installs the source and manages buffers,
+  command completion and GPU execution timing behind the Rust handles.
 - Input tables are bound as words (`uint`). A real read reinterprets the word it loaded.
-- `PixelCost` prices the frame and candidate tiles from [search](../../../../pixelflow/src/search/runtime/tiles.rs).
-  `TilePlan::work` supplies the live operation inventory. The target prices the visits
-  for its schedule before the [traversal comparison](../../../../pixelflow/src/search/runtime/tiles/traversal.rs).
-  The [run-height row](../../../../pixelflow/src/search/egraph/decision/runs.rs) prices four or eight
-  samples per thread only when the run divides a proved Y partition. The default keeps four.
-  The selected grid supplies the same height to the shader and dispatch. The frame stays at one
-  sample per thread. `Program<u32>::pixels_with_run_model` varies only this run preference.
 
 ## Never
 - [Lattice evaluation](../../../../pixelflow/src/lattice/backend/intent.md) decides what planes are needed.

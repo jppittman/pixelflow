@@ -7,6 +7,11 @@
 
 ## Owns
 
+- [definitions.rs](definitions.rs) binds named applications after costed extraction,
+  resolves retained definitions recursively under the caller's model, and visits
+  the shared graph in dependency order against one entry environment. Every
+  emitter receives the selected graph. A sweep quote may expand a copy.
+
 - [v1alpha1.rs](v1alpha1.rs): pre-release versioned ABI (`ABI_MAGIC`, `ABI_VERSION = v1alpha4`,
   `AbiStage::{Alpha, Stable}`), `KernelFn`, `PortableKey`, `ParamBinding`, `ExportBinding`,
   `Contract` (`KernelSignature`, `Variance`, `CostMatrix` unified over

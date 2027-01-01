@@ -181,8 +181,8 @@ mod static_text {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use super::super::CodePage;
     use super::UnixCodePage;
-    use crate::codegen::emit::executable::CodePage;
 
     /// `CompiledKernel`'s `Drop` (not this file's `UnixCodePage::drop` —
     /// `finish` wraps `self` in `ManuallyDrop` before that impl ever runs) is

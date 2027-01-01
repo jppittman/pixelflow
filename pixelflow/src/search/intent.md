@@ -65,9 +65,9 @@
   The separation experiment tests a proof before consulting its oracle.
 
 ## Behind
-- An opaque call limits which work enters the caller's saturation. A selected closed site
-  can survive to an actual call through the [NEON row ABI](../../../docs/COMPILER_PATHS.md#what-competes-at-a-native-boundary).
-  Flat paths still link their residual definitions.
+- An opaque call limits which work enters the caller's saturation. A retained site
+  reaches the [shared linker](../../../docs/COMPILER_PATHS.md#what-competes-at-a-kernel-boundary).
+  Each backend emits the resulting graph in dependency order.
 
 ## Decided in
 [Search decisions](../../../docs/compiler/2026-12-22-search-decision-matrices.md) · Replayable example ·

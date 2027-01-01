@@ -248,7 +248,7 @@ budget or exhausts applicable matches. Extraction can keep the incumbent.
 
 [JoinGuards](../pixelflow/src/codegen/program/join.rs) compares two schedules for one selected expression. A second test of the same mask and polarity can be removed if its arm can move to the earlier test without crossing an input or effect. The [two loss rows](../pixelflow/src/search/egraph/decision.rs) see the repeated test, the gap, the moved definitions and their product as a bound on extra live ranges. The [native test](../pixelflow/src/codegen/emit/tests/guard_join.rs) forces both choices on all-true, mixed and all-false batches. This decision is distinct from deriving a new guard expression during exploration and from computing shared demand before scheduling.
 
-### What competes at a native boundary
+### What competes at a kernel boundary
 
 [Application planning](../pixelflow/src/search/runtime/tiles/applications.rs)
 has one caller graph for closed calls. Free-index applications and symbolic
@@ -256,7 +256,7 @@ derivatives retain the unit walk. A bare identity alias can use its body
 directly. A body being present in memory says nothing about whether it will
 run as a separate function.
 
-1. Check vocabulary, captures and scope. For eligible native sites,
+1. Check vocabulary, captures and scope. For eligible sites,
    `calls.open` and `calls.hold` supply the `deferred` input to
    `exploration.expansion`. [Insertion](../pixelflow/src/search/egraph/insert.rs)
    charges the marginal class budget and unites each admitted body with its name.
@@ -266,18 +266,23 @@ run as a separate function.
    fits the budget can use shared templates. Each implementation has its own
    root. Every binding keeps its own captures and two distinct alternatives.
 3. Extraction prices the inline DAG at its actual demand. A retained call
-   pays for the closed body and ABI work per invocation. The
+   pays for the body and ABI work per invocation. The
    [invocation profile](../pixelflow/src/search/runtime/tiles/invocation.rs)
    provides a packed inventory of operations by dependency and seven
    invocation inputs. The integer dot product uses `boundary.invoke`.
    Its ten-instruction allowance for saves and restores is a prior.
    Actual register traffic becomes known during allocation.
-4. The NEON row backend can emit an in-image direct call for a surviving
-   closed site in JIT and AOT. Other backends retain flat linking.
-   The flat work estimate must never replace a selected native residual.
+4. The [linker](../pixelflow/src/codegen/linker/definitions.rs) restores the
+   arguments of retained applications and recursively selects their definitions
+   with the same model. A shared definition is resolved once per graph. The
+   sweep estimate may expand a copy. The scheduler receives the selected graph
+   in dependency order with one binding layout for the entire entry.
+5. NEON and x86 patch direct calls after assigning addresses in one image.
+   Wasm assigns function indices. Metal and WebGPU emit functions before
+   their callers. Each backend lowers the same selected edges to its own ABI.
    [Native tests](../pixelflow/src/codegen/pipeline/tests/native_calls.rs)
-   change just the call coefficient, check both directions and exercise
-   repeated bindings and rebinding of captures.
+   check both directions of the inline decision and reuse of extracted images.
+   The nested fixture exercises distinct warps and rebinding on each backend.
 
 See [measured decision credit](compiler/2026-12-22-search-decision-matrices.md#measured-decision-credit)
 for the difference between a score, a committed edit and a terminal timing.

@@ -155,12 +155,11 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     // (a) Dynamic link test: `load_shared_object_global` installed the loaded
     // `.dylib`/`.so` entry into `LinkRegistry::global()`, served by `jit_cache::compile`.
     let uniforms = [2.25f32, -1.75f32];
-    let origin = [-3.0f32, 1.5f32];
-    let ctx = [uniforms.as_ptr(), origin.as_ptr()];
+    let ctx = [uniforms.as_ptr()];
 
     let linked_cached = jit_cache::compile(&kernel, shape).expect("jit_cache::compile");
     let mut out_cached = vec![0.0f32; width * height];
-    // SAFETY: `ctx` holds `[uniforms, origin]` and `out_cached` has `width * height` elements.
+    // SAFETY: `ctx` holds `[uniforms]` and `out_cached` has `width * height` elements.
     unsafe {
         linked_cached
             .kernel
@@ -232,7 +231,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
         .enumerate()
         .map(|(idx, u)| u.default.unwrap_or(0.0) + (idx as f32) * 0.5)
         .collect();
-    let ctx_inlined = [inlined_uniforms.as_ptr(), origin.as_ptr()];
+    let ctx_inlined = [inlined_uniforms.as_ptr()];
     let mut out_inlined = vec![0.0f32; width * height];
     let mut out_ref = vec![0.0f32; width * height];
     // SAFETY: uniform blocks match declared uniform counts and buffers match `shape`.

@@ -452,7 +452,7 @@ impl X86 for Avx2 {
     /// A full batch is one `vmovups`; a remainder is `vextractps` per lane,
     /// the low four straight out of the value and the rest out of its high
     /// half.
-    fn store(b: &mut Builder<Self>, store: Store<Self>) {
+    fn store(b: &mut Builder<Self>, store: Store<Self::Held>) {
         let Store { base, value, lanes } = store;
         let value = value.value();
         if u64::from(lanes) == Self::VECTOR_BYTES / 4 {

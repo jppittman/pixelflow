@@ -13,7 +13,7 @@
 
 use super::policy::{Prices, SlotPool};
 use crate::codegen::emit::{
-    Class, File, FileId, FlagsFile, GeneralFile, IsaBackend, OpmaskFile, VectorFile,
+    Class, File, FileId, FlagsFile, GeneralFile, OpmaskFile, Physical, VectorFile,
 };
 use crate::codegen::error::CompileError;
 use alloc::boxed::Box;
@@ -89,7 +89,7 @@ impl CalleeSavedTable {
 ///
 /// Branded by backend, so an AVX-512 token cannot reach an AVX2 encoder, whose
 /// VEX prefix would drop bit 4 and encode `zmm20` as `ymm12`.
-pub(in crate::codegen::emit) struct Reg<B: IsaBackend, F: File> {
+pub(in crate::codegen::emit) struct Reg<B: Physical, F: File> {
     number: u8,
     written: Cell<bool>,
     extended: bool,
@@ -97,7 +97,7 @@ pub(in crate::codegen::emit) struct Reg<B: IsaBackend, F: File> {
     _brand: PhantomData<fn() -> (B, F)>,
 }
 
-impl<B: IsaBackend, F: File> Reg<B, F> {
+impl<B: Physical, F: File> Reg<B, F> {
     /// The number the encoding's register fields take (`ModRM`, `VEX.vvvv`,
     /// `Rd`/`Rn`/`Rm`): a width the ISA dictates. The one way a number leaves
     /// this module, and it is reached only through an [`In`], [`Out`] or
@@ -108,7 +108,7 @@ impl<B: IsaBackend, F: File> Reg<B, F> {
 }
 
 /// Every member of the active register file, minted. One per compile.
-pub(in crate::codegen::emit) struct Pool<B: IsaBackend> {
+pub(in crate::codegen::emit) struct Pool<B: Physical> {
     pub(super) file: super::super::RegisterFile,
     callee_saved: CalleeSavedTable,
     vector: Box<[Reg<B, VectorFile>]>,
@@ -117,7 +117,7 @@ pub(in crate::codegen::emit) struct Pool<B: IsaBackend> {
     flags: Box<[Reg<B, FlagsFile>]>,
 }
 
-impl<B: IsaBackend> Pool<B> {
+impl<B: Physical> Pool<B> {
     /// The only constructor of a [`Reg`].
     pub(in crate::codegen::emit) fn mint() -> Self {
         Self::with_file(B::FILE)
@@ -125,7 +125,7 @@ impl<B: IsaBackend> Pool<B> {
 
     pub(in crate::codegen::emit) fn with_file(bank: super::super::RegisterFile) -> Self {
         let callee_saved = CalleeSavedTable::from_file(bank);
-        fn file<B: IsaBackend, F: File>(
+        fn file<B: Physical, F: File>(
             bank: super::super::RegisterFile,
             callee_saved: CalleeSavedTable,
         ) -> Box<[Reg<B, F>]> {
@@ -156,7 +156,7 @@ impl<B: IsaBackend> Pool<B> {
 
     /// Include tied writes, copies, rematerialization and late spill addresses.
     pub(super) fn writes(&self) -> super::super::RegisterMask {
-        fn mask<B: IsaBackend, F: File>(file: &[Reg<B, F>]) -> u64 {
+        fn mask<B: Physical, F: File>(file: &[Reg<B, F>]) -> u64 {
             file.iter()
                 .filter(|reg| reg.written.get())
                 .fold(0, |m, r| m | 1u64 << r.number)
@@ -194,7 +194,7 @@ pub(in crate::codegen::emit) struct Pressure {
 }
 
 impl Pressure {
-    pub(super) fn at_entry<B: IsaBackend>(pool: &Pool<B>, free: &[Vec<Lent<'_, B>>; 4]) -> Self {
+    pub(super) fn at_entry<B: Physical>(pool: &Pool<B>, free: &[Vec<Lent<'_, B>>; 4]) -> Self {
         let capacity = [
             FileId::Vector,
             FileId::General,
@@ -256,9 +256,9 @@ fn late_addresses_count_at_the_store_and_release_between_stores() {
 /// owns a lease, binding a value moves the lease into the value's state, and
 /// eviction and death move it back. So two live values in one register is
 /// unrepresentable in the scan's state.
-pub(in crate::codegen::emit) struct Lease<'m, B: IsaBackend, F: File>(&'m Reg<B, F>);
+pub(in crate::codegen::emit) struct Lease<'m, B: Physical, F: File>(&'m Reg<B, F>);
 
-impl<'m, B: IsaBackend, F: File> Lease<'m, B, F> {
+impl<'m, B: Physical, F: File> Lease<'m, B, F> {
     fn number(&self) -> u8 {
         self.0.number
     }
@@ -284,14 +284,14 @@ impl<'m, B: IsaBackend, F: File> Lease<'m, B, F> {
 /// A lease whose file is a run-time fact: what the scan, which meets values of
 /// every class, holds. [`File::lease`] gets the typed lease back where an
 /// instruction field has a class.
-pub(in crate::codegen::emit) enum Lent<'m, B: IsaBackend> {
+pub(in crate::codegen::emit) enum Lent<'m, B: Physical> {
     Vector(Lease<'m, B, VectorFile>),
     General(Lease<'m, B, GeneralFile>),
     Opmask(Lease<'m, B, OpmaskFile>),
     Flags(Lease<'m, B, FlagsFile>),
 }
 
-impl<B: IsaBackend> Lent<'_, B> {
+impl<B: Physical> Lent<'_, B> {
     pub(super) fn file(&self) -> FileId {
         match self {
             Lent::Vector(_) => FileId::Vector,
@@ -332,7 +332,7 @@ impl<B: IsaBackend> Lent<'_, B> {
     }
 }
 
-impl<B: IsaBackend> core::fmt::Debug for Lent<'_, B> {
+impl<B: Physical> core::fmt::Debug for Lent<'_, B> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{:?} register {}", self.file(), self.number())
     }
@@ -341,14 +341,14 @@ impl<B: IsaBackend> core::fmt::Debug for Lent<'_, B> {
 /// The registers the ABI hands the entry block, already bound: initial
 /// ownership, not a reservation, so once a parameter is dead or spilled its
 /// register is free.
-pub(super) struct EntryLeases<'m, B: IsaBackend> {
+pub(super) struct EntryLeases<'m, B: Physical> {
     pub(super) ctx: Lease<'m, B, GeneralFile>,
     pub(super) out: Lease<'m, B, GeneralFile>,
 }
 
 /// One allocation's leases. The entry's three are handed out already bound,
 /// so the allocator never looks a register up by number.
-pub(super) struct Leases<'m, B: IsaBackend> {
+pub(super) struct Leases<'m, B: Physical> {
     pub(super) vector: Vec<Lease<'m, B, VectorFile>>,
     pub(super) general: Vec<Lease<'m, B, GeneralFile>>,
     pub(super) opmask: Vec<Lease<'m, B, OpmaskFile>>,
@@ -356,14 +356,14 @@ pub(super) struct Leases<'m, B: IsaBackend> {
     pub(super) entry: EntryLeases<'m, B>,
 }
 
-impl<'m, B: IsaBackend> Leases<'m, B> {
+impl<'m, B: Physical> Leases<'m, B> {
     /// `pub(super)`: `regalloc` only. Selection, the backends and the
     /// assembler cannot obtain a lease.
     pub(super) fn new(pool: &'m Pool<B>) -> Self {
-        fn all<'m, B: IsaBackend, F: File>(regs: &'m [Reg<B, F>]) -> Vec<Lease<'m, B, F>> {
+        fn all<'m, B: Physical, F: File>(regs: &'m [Reg<B, F>]) -> Vec<Lease<'m, B, F>> {
             regs.iter().map(Lease).collect()
         }
-        fn take<'m, B: IsaBackend>(
+        fn take<'m, B: Physical>(
             general: &mut Vec<Lease<'m, B, GeneralFile>>,
             number: u8,
         ) -> Lease<'m, B, GeneralFile> {
@@ -394,24 +394,24 @@ impl<'m, B: IsaBackend> Leases<'m, B> {
 /// at that instruction. Three types, so that `walk` cannot put a read where a
 /// write belongs. Each is made only from a [`Lease`], and none is `Copy`:
 /// each is produced for exactly one operand.
-pub(in crate::codegen::emit) struct In<'m, B: IsaBackend, C: Class>(
+pub(in crate::codegen::emit) struct In<'m, B: Physical, C: Class>(
     &'m Reg<B, C::File>,
     PhantomData<C>,
 );
 /// See [`In`].
-pub(in crate::codegen::emit) struct Out<'m, B: IsaBackend, C: Class>(
+pub(in crate::codegen::emit) struct Out<'m, B: Physical, C: Class>(
     &'m Reg<B, C::File>,
     PhantomData<C>,
 );
 /// See [`In`].
-pub(in crate::codegen::emit) struct InOut<'m, B: IsaBackend, C: Class>(
+pub(in crate::codegen::emit) struct InOut<'m, B: Physical, C: Class>(
     &'m Reg<B, C::File>,
     PhantomData<C>,
 );
 
 macro_rules! deref_to_reg {
     ($($operand:ident),*) => {$(
-        impl<'m, B: IsaBackend, C: Class> Deref for $operand<'m, B, C> {
+        impl<'m, B: Physical, C: Class> Deref for $operand<'m, B, C> {
             type Target = Reg<B, C::File>;
             fn deref(&self) -> &Reg<B, C::File> {
                 self.0

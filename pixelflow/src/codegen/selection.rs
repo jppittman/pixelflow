@@ -127,6 +127,93 @@ pub(crate) enum LaneOp<L, P> {
         element: u64,
     },
 }
+impl<L: Copy, P: Copy> LaneOp<L, P> {
+    /// Rebind the operands without changing the operation or immediates.
+    pub(crate) fn map<C, V, A>(
+        &self,
+        ctx: &mut C,
+        lane: impl Fn(&mut C, L) -> V,
+        ptr: impl Fn(&mut C, P) -> A,
+    ) -> LaneOp<V, A> {
+        use LaneOp::*;
+        match *self {
+            Const(a) => Const(a),
+            Lanes => Lanes,
+            Unary(a, b) => Unary(a, lane(ctx, b)),
+            UnaryTranscendental(a, b) => UnaryTranscendental(a, lane(ctx, b)),
+            Binary(a, b, c) => Binary(a, lane(ctx, b), lane(ctx, c)),
+            BinaryTranscendental(a, b, c) => BinaryTranscendental(a, lane(ctx, b), lane(ctx, c)),
+            Compare(a, b, c) => Compare(a, lane(ctx, b), lane(ctx, c)),
+            MulAdd(a, b, c) => MulAdd(lane(ctx, a), lane(ctx, b), lane(ctx, c)),
+            NegMulAdd(a, b, c) => NegMulAdd(lane(ctx, a), lane(ctx, b), lane(ctx, c)),
+            BitAndNot(a, b) => BitAndNot(lane(ctx, a), lane(ctx, b)),
+            BitOrNot(a, b) => BitOrNot(lane(ctx, a), lane(ctx, b)),
+            Blend {
+                cond,
+                if_true,
+                if_false,
+            } => Blend {
+                cond: lane(ctx, cond),
+                if_true: lane(ctx, if_true),
+                if_false: lane(ctx, if_false),
+            },
+            Shift(a, b, c) => Shift(a, lane(ctx, b), c),
+            Gather { base, index } => Gather {
+                base: ptr(ctx, base),
+                index: lane(ctx, index),
+            },
+            Gather2D { base, x, y } => Gather2D {
+                base: ptr(ctx, base),
+                x: lane(ctx, x),
+                y: lane(ctx, y),
+            },
+            Broadcast { base, index } => Broadcast {
+                base: ptr(ctx, base),
+                index: lane(ctx, index),
+            },
+            LoadContiguous { base, index } => LoadContiguous {
+                base: ptr(ctx, base),
+                index: lane(ctx, index),
+            },
+            TableRow { base, index } => TableRow {
+                base: ptr(ctx, base),
+                index: lane(ctx, index),
+            },
+            Shuffle { table, x } => Shuffle {
+                table: lane(ctx, table),
+                x: lane(ctx, x),
+            },
+            Popcount(a) => Popcount(lane(ctx, a)),
+            SaturatingAdd(a, b) => SaturatingAdd(lane(ctx, a), lane(ctx, b)),
+            Dot(a, b, c, d) => Dot(a, lane(ctx, b), lane(ctx, c), lane(ctx, d)),
+            MatrixRows { pair, m0, m1 } => MatrixRows {
+                pair,
+                m0: lane(ctx, m0),
+                m1: lane(ctx, m1),
+            },
+            MatrixProduct { rows, x } => MatrixProduct {
+                rows: lane(ctx, rows),
+                x: lane(ctx, x),
+            },
+            LanewiseMatrixProduct { low, high, x } => LanewiseMatrixProduct {
+                low: lane(ctx, low),
+                high: lane(ctx, high),
+                x: lane(ctx, x),
+            },
+            NibbleColumns(a, b) => NibbleColumns(a, lane(ctx, b)),
+            NibbleProduct { join, low, high, x } => NibbleProduct {
+                join,
+                low: lane(ctx, low),
+                high: lane(ctx, high),
+                x: lane(ctx, x),
+            },
+            Uniform { base, element } => Uniform {
+                base: ptr(ctx, base),
+                element,
+            },
+        }
+    }
+}
 
 /// An optional word op handed to a target with no instruction for it.
 /// `passes::legalize_back` writes every such node in word arithmetic for a
@@ -242,15 +329,11 @@ pub(crate) trait Selection: Sized {
     }
     fn call(
         &mut self,
-        _key: crate::ir::KernelKey,
-        _x: Self::Lane,
-        _y: Self::Lane,
-    ) -> Result<Self::Lane, CompileError> {
-        panic!("backend has no batch call ABI")
-    }
-    fn argument(&mut self, _axis: u8) -> Self::Lane {
-        panic!("backend has no batch argument ABI")
-    }
+        key: crate::ir::KernelKey,
+        x: Self::Lane,
+        y: Self::Lane,
+    ) -> Result<Self::Lane, CompileError>;
+    fn argument(&mut self, axis: u8) -> Self::Lane;
     fn constant_is_rematerializable(&self) -> bool;
     fn open_arm(
         &mut self,

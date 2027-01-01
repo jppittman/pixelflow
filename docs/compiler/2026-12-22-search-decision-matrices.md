@@ -458,7 +458,7 @@ keeps discovery separate from the choice of a representative. The
 [call matrix](../../pixelflow-search/src/runtime/tiles/cache_cost.rs)
 prices the option of exposing a closed definition to saturation. An offered
 expansion still needs room in the graph. An exposed definition still has
-a reference alternative during extraction. The [native boundary](../COMPILER_PATHS.md#what-competes-at-a-native-boundary)
+a reference alternative during extraction. The [kernel boundary](../COMPILER_PATHS.md#what-competes-at-a-kernel-boundary)
 preserves selected closed calls on NEON. Other paths link survivors.
 
 A [mixed primal and derivative](../../pixelflow-core/src/lattice/materialize.rs)

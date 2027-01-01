@@ -99,8 +99,7 @@ impl crate::codegen::jit_cache::Cpu {
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
         let link = &kernel.link_signature().expanded;
-        let mut search = crate::search::runtime::RowSearch::for_kernel(kernel, shape)
-            .with_oracle(crate::codegen::linker::LinkRegistry::global());
+        let mut search = crate::search::runtime::RowSearch::for_kernel(kernel, shape);
         let (machine, tables) = rows_machine(isa::target(), &mut search, link)?;
         let mut result = machine.load()?;
         result.code.tables = tables;
@@ -189,8 +188,7 @@ impl LatticeEntry<'_> {
         scope: RowScope<'_>,
     ) -> Result<CompileResult, CompileError> {
         let Self { term, abi } = self;
-        let search = crate::search::runtime::RowSearch::new(term, shape)
-            .with_oracle(crate::codegen::linker::LinkRegistry::global());
+        let search = crate::search::runtime::RowSearch::new(term, shape);
         let local = model.focused("row", term);
         let model = local.as_ref();
         let rows = model.for_rows(search.row_kind());
@@ -272,14 +270,13 @@ fn row_target(target: Target, shape: LatticeShape) -> crate::search::runtime::Ro
     crate::search::runtime::RowTarget {
         lanes,
         product: shape.extent()[0].is_multiple_of(2 * lanes.get()),
-        calls: Some(isa::BATCH_CALL),
     }
 }
 
 impl Prepared<'_> {
     fn emit(self, target: Target) -> Result<(emit::Machine, usize), CompileError> {
         let mut definitions = alloc::collections::BTreeMap::new();
-        for (key, schedule, model) in self.definitions {
+        for (key, (schedule, model)) in self.definitions {
             let body =
                 emit::Link::Definition(&definitions).machine(target, schedule, model.as_ref())?;
             assert!(
@@ -1040,8 +1037,7 @@ pub(crate) mod tests {
             .machine(arena.term(*root), shape, None)
             .unwrap()
             .0;
-            let mut tier_search = crate::search::runtime::RowSearch::for_kernel(&kernel, shape)
-                .with_oracle(crate::codegen::linker::LinkRegistry::global());
+            let mut tier_search = crate::search::runtime::RowSearch::for_kernel(&kernel, shape);
             let tier_linked =
                 rows_machine(target, &mut tier_search, &kernel.link_signature().expanded)
                     .unwrap()

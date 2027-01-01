@@ -325,7 +325,6 @@ impl RowPricing<'_> {
             .extract_for_target(RowTarget {
                 lanes: self.lanes,
                 product: false,
-                calls: None,
             })
             .map(|p| p.term)
     }
@@ -338,15 +337,6 @@ pub struct RowTarget {
     pub lanes: NonZeroU32,
     /// Whether the backend can issue product folds at this width and shape.
     pub product: bool,
-    /// Calling convention for retained definitions, when supported.
-    pub calls: Option<tiles::invocation::Protocol>,
-}
-
-// The caller owns one extraction. Callee bodies are candidates in that job.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Linkage {
-    Flat,
-    Calls(tiles::invocation::Protocol),
 }
 
 // Only this module can attach a cached canonical form to a term. Every
@@ -411,7 +401,6 @@ mod bound {
 use bound::{BoundTerm, Prepared};
 
 struct Callees<'a> {
-    linkage: Linkage,
     model: &'a SearchModel,
     oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
 }
@@ -426,7 +415,7 @@ impl<'a> Callees<'a> {
     fn new(model: &'a SearchModel) -> Self {
         Self {
             model,
-            linkage: Linkage::Flat,
+
             oracle: None,
         }
     }
@@ -796,23 +785,6 @@ impl<'a> RowSearch<'a> {
         self.model
     }
 
-    /// A target with a native batch-call ABI can keep the named leaves
-    /// chosen by exact extraction. This result never enters the flat cache.
-    ///
-    /// # Errors
-    /// Propagates failures during admission, differentiation and extraction.
-    pub fn extract_with_calls(
-        &mut self,
-        abi: tiles::invocation::Protocol,
-        lanes: Option<NonZeroU32>,
-    ) -> Result<ColumnProgram, OptimizationError> {
-        self.extract_for_target(RowTarget {
-            lanes: lanes.unwrap_or(NonZeroU32::MIN),
-            product: lanes.is_some(),
-            calls: Some(abi),
-        })
-    }
-
     /// A target can issue vectors even if it does not support product reductions.
     /// AOT tiers may share ordinary work, but never an unpriced precision choice.
     ///
@@ -875,26 +847,11 @@ impl<'a> RowSearch<'a> {
         self.extract_for_target(RowTarget {
             lanes: lanes.unwrap_or(NonZeroU32::MIN),
             product: lanes.is_some(),
-            calls: None,
         })
     }
 
     fn extract_ordinary(&mut self, target: RowTarget) -> Result<ColumnProgram, OptimizationError> {
         let model = self.model;
-        if let Some(abi) = target.calls
-            && self.row_kind() == interactions::RowKind::Named
-        {
-            let mut callees = Callees {
-                model,
-                linkage: Linkage::Calls(abi),
-                oracle: self.oracle,
-            };
-            let term = callees.optimize_bound(self.input, self.shape)?;
-            return Ok(ColumnProgram {
-                term: Arc::new(term),
-                product: None,
-            });
-        }
         let lanes = target.lanes;
         if target.product
             && let Some(trips) = product_trips(self.input.term())

@@ -1,4 +1,4 @@
-//! Native implementation of structured selection. Only this adapter names
+//! Structured selection for every ISA. Only this adapter names
 //! the allocator's block arguments, labels and loop traffic.
 use super::build::{Builder, Pending};
 use super::{
@@ -13,7 +13,7 @@ use crate::codegen::{
 use crate::ir::kind::OpSet;
 use alloc::vec::Vec;
 
-pub(super) struct Native<'m, B: IsaBackend, M> {
+pub(super) struct Selector<'m, B: IsaBackend, M> {
     b: Builder<B>,
     entry: Entry,
     width: u32,
@@ -38,8 +38,8 @@ impl Loop {
     }
 }
 
-impl<'m, B: IsaBackend, M: Prices> Native<'m, B, M> {
-    pub(super) fn new(prices: &'m M, width: u32) -> Self {
+impl<'m, B: IsaBackend, M: Prices> Selector<'m, B, M> {
+    pub(super) fn new(prices: &'m M, width:u32) -> Self {
         let (mut b, entry) = Builder::new();
         B::enter(&mut b);
         Self {
@@ -88,7 +88,12 @@ impl<'m, B: IsaBackend, M: Prices> Native<'m, B, M> {
         let label = head.label();
         let params = head.params().to_vec();
         let parent = self.loops.last().map(|&(index, _)| index);
-        let index = self.b.open_loop(label, parent, trips);
+        let index = self.b.open_loop(super::Loop {
+            head: label,
+            parent,
+            count,
+            trips,
+        });
         self.loops.push((index, trips));
         B::jump(&mut self.b, Target { label, args: seeds }, label);
         self.b.enter(head);
@@ -101,7 +106,7 @@ impl<'m, B: IsaBackend, M: Prices> Native<'m, B, M> {
     }
 }
 
-impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B, M> {
+impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Selector<'_, B, M> {
     type Output = Function<B>;
     type Index = Value<Integer>;
     type Pointer = Value<Pointer>;
@@ -221,7 +226,7 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         values: &[Self::Lane],
         lanes: u32,
     ) -> Result<Self::Pointer, CompileError> {
-        B::store(&mut self.b, p, values, lanes)
+        B::store(&mut self.b, super::Store::new(p, values, lanes))
     }
     fn repeat(
         &mut self,
@@ -237,7 +242,7 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         if let Some(next) = self.induction.take() {
             args.push(B::materialize(&mut self.b, next)?);
         }
-        B::repeat(&mut self.b, step, end, head.edges(args));
+        B::repeat(&mut self.b, step..end, head.edges(args));
         self.end_loop(head);
         Ok(())
     }
@@ -270,12 +275,7 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         for &sum in sums {
             args.push(B::materialize(&mut self.b, sum)?);
         }
-        B::repeat(
-            &mut self.b,
-            remaining.start,
-            remaining.end,
-            head.edges(args),
-        );
+        B::repeat(&mut self.b, remaining, head.edges(args));
         self.end_loop(head);
         Ok(())
     }

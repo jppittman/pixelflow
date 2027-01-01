@@ -1,6 +1,6 @@
 //! Row extraction, layout pricing, and scheduling of the winning entry and its callees.
 use super::{CompileError, Native, Pass, Ready, schedule_for_batches};
-use crate::ir::{ExprArena, ExprData, ExprId, LatticeShape, Term};
+use crate::ir::{ExprArena, ExprId, LatticeShape, Term};
 use crate::search::runtime::ProductFold;
 use crate::search::{
     egraph::decision::SearchModel,
@@ -19,8 +19,7 @@ pub(crate) struct Prepared<'m> {
     pub schedule: Ready,
     pub model: std::borrow::Cow<'m, crate::search::egraph::decision::SearchModel>,
     pub tables: usize,
-    /// Batch callee definitions in topological order (callees before callers).
-    pub definitions: Vec<(u64, Ready, std::borrow::Cow<'m, SearchModel>)>,
+    pub definitions: Vec<(u64, (Ready, std::borrow::Cow<'m, SearchModel>))>,
 }
 
 pub(crate) struct Choice<'m> {
@@ -60,13 +59,12 @@ impl<'m> Narrow<'m> {
 }
 
 impl<'m> Rows<'m> {
-    /// Independent samples have no cross-batch calls or packed projections.
+    /// Independent samples use no packed projections or product folds.
     pub(crate) fn independent(lanes: core::num::NonZeroU32, model: &'m SearchModel) -> Self {
         Self {
             target: RowTarget {
                 lanes,
                 product: false,
-                calls: None,
             },
             model,
             projections: None,
@@ -97,6 +95,7 @@ impl<'m> Rows<'m> {
         origin: Option<[f32; 2]>,
         link: crate::codegen::backend::Slots<'_>,
     ) -> Result<Choice<'m>, CompileError> {
+        search.bind_oracle(Some(&crate::codegen::linker::Resolver));
         let shape = search.shape();
         let selection = search.select_rows(self.target, |candidate, _| {
             self.layouts(candidate, shape, link)
@@ -104,7 +103,8 @@ impl<'m> Rows<'m> {
         let key = origin
             .filter(|_| link.uniforms.is_empty() && link.buffers.is_empty())
             .and_then(|origin| selection.joint_key(origin, self.model));
-        let (program, narrow) = selection.into_parts();
+        let (mut program, narrow) = selection.into_parts();
+        crate::codegen::linker::Resolver.resolve(&mut program, search.model(), shape)?;
         let prepared = narrow.map(Narrow::finish);
         Ok(Choice {
             program,
@@ -176,27 +176,27 @@ impl<'m> Rows<'m> {
             shape.extent()
         );
         let lanes = self.target.lanes.get();
+        let linked = term.node().names_a_kernel();
         let mut definitions = Vec::new();
-        let linked = term.node().names_a_kernel() && self.target.calls.is_some();
         let model = self
             .model
             .focused(if linked { "caller" } else { "emit" }, term);
         let entry = schedule_for_batches(shape, lanes, native, model.as_ref());
         let schedule = if linked {
             assert!(product.is_none(), "a retained call cannot carry a product");
-            let mut collector = DefinitionCollector {
-                rows: self,
-                buffers: &term.env().buffers,
-                uniforms: &term.env().uniforms,
-                lanes,
-                native,
-                seen: alloc::collections::BTreeSet::new(),
-                visiting: alloc::collections::BTreeSet::new(),
-                definitions,
-            };
-            collector.collect(term)?;
-            definitions = collector.definitions;
-            assert!(!definitions.is_empty(), "missing batch definitions");
+            crate::codegen::linker::Resolver.visit(term, |key, body| {
+                let local = self.model.focused("definition", body);
+                let callee = schedule_for_batches(
+                    LatticeShape::new([lanes, 1]),
+                    lanes,
+                    native,
+                    local.as_ref(),
+                )
+                .definition()
+                .run(body)?;
+                definitions.push((key, (callee, local)));
+                Ok(())
+            })?;
             entry.caller().run(term)?
         } else {
             entry.product(product).run(term)?

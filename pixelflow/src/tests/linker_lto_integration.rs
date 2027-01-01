@@ -303,11 +303,11 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
     );
 
     // 3. `RowSearch::with_oracle` with native calls keeps the opaque Ref intact.
-    let protocol = oracle.protocol(opaque_key).expect("host call protocol");
+    oracle.protocol(opaque_key).expect("host call protocol");
     let program = RowSearch::new(caller_arena.term(root), shape)
         .with_search(&expensive_calls)
         .with_oracle(&oracle)
-        .extract_with_calls(protocol, None)
+        .extract(None)
         .expect("RowSearch preserves opaque Ref cleanly");
     assert!(
         program.term.0.at(program.term.1).names_a_kernel(),
@@ -391,7 +391,6 @@ fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
         calls: 1,
         ..Weights::ZERO
     };
-    let protocol = collapse_protocol();
 
     let build_caller = |kref: crate::ir::KernelRef| {
         let mut a = ExprArena::new();
@@ -416,7 +415,7 @@ fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
     let cheap_row = RowSearch::new(cheap_arena.term(cheap_root), shape)
         .with_search(&model)
         .with_oracle(&reg_cheap)
-        .extract_with_calls(protocol, None)
+        .extract(None)
         .expect("cheap RowSearch");
     assert!(
         cheap_row.term.0.at(cheap_row.term.1).names_a_kernel(),
@@ -438,7 +437,7 @@ fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
     let exp_row = RowSearch::new(exp_arena.term(exp_root), shape)
         .with_search(&model)
         .with_oracle(&reg_expensive)
-        .extract_with_calls(protocol, None)
+        .extract(None)
         .expect("expensive RowSearch");
     assert!(
         !exp_row.term.0.at(exp_row.term.1).names_a_kernel(),

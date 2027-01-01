@@ -15,6 +15,10 @@
 //! - [`loader`]: POSIX `dlopen`/`dlsym` (`RTLD_NODELETE`) loader registering
 //!   `v1alpha5` manifests into [`LinkRegistry`].
 
+mod definitions;
+pub(crate) use definitions::Resolver;
+#[cfg(test)]
+pub(crate) use definitions::tests::{held, nested};
 pub mod dynamic_link;
 #[doc(hidden)]
 pub mod factored;

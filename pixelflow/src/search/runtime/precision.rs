@@ -146,10 +146,7 @@ impl Problem<'_> {
         for n in term.node().descendants() {
             if let ExprData::Ref(name) = n.get() {
                 let contract = self.oracle.and_then(|o| o.contract(name.key()));
-                let abi = self
-                    .oracle
-                    .and_then(|o| o.protocol(name.key()))
-                    .or(self.target.calls);
+                let abi = self.oracle.and_then(|o| o.protocol(name.key()));
                 let scope = contract
                     .as_ref()
                     .map_or_else(|| name.variance(), |c| c.variance);

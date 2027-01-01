@@ -111,7 +111,7 @@ In the order worth doing.
 
 ### Inlining
 
-[Closed application search](../COMPILER_PATHS.md#what-competes-at-a-native-boundary)
+[Closed application search](../COMPILER_PATHS.md#what-competes-at-a-kernel-boundary)
 offers exact bodies beside names, shares repeated definitions where eligible,
 and prices the retained invocation at its demand. Native admission uses
 `calls.open` and `calls.hold` as a priority input. Flat compilation can

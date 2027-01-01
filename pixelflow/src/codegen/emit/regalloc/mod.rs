@@ -15,7 +15,7 @@ pub(crate) use policy::{
 };
 
 use crate::codegen::emit::asm::{AsmProgram, Item, Label, Labels};
-use crate::codegen::emit::{Block, Bound, CONST_POOL_ALIGN, Constants, Function, IsaBackend, Loop};
+use crate::codegen::emit::{Block, Bound, CONST_POOL_ALIGN, Constants, Function, Loop, Physical};
 use crate::codegen::error::CompileError;
 use alloc::vec::Vec;
 
@@ -24,19 +24,19 @@ use alloc::vec::Vec;
 pub(in crate::codegen::emit) enum Origin {
     Selected,
     /// A definition the backend can recompute, placed again where a read needs
-    /// its value in a register ([`IsaBackend::rematerializable`]):
+    /// its value in a register ([`Physical::rematerializable`]):
     /// `EmitTraffic`'s remats when it reads the constant pool
-    /// ([`IsaBackend::reads_pool`]).
+    /// ([`Physical::reads_pool`]).
     Remat,
     Spill,
     Reload,
-    /// A register copy ([`IsaBackend::copy`]): an operand the instruction
+    /// A register copy ([`Physical::copy`]): an operand the instruction
     /// overwrites in place, which is read again later.
     Copy,
 }
 
 /// An allocated instruction, and why it is there.
-pub(in crate::codegen::emit) struct Emitted<'m, B: IsaBackend> {
+pub(in crate::codegen::emit) struct Emitted<'m, B: Physical> {
     pub(in crate::codegen::emit) inst: B::Inst<Bound<'m, B>>,
     pub(in crate::codegen::emit) origin: Origin,
 }
@@ -44,7 +44,7 @@ pub(in crate::codegen::emit) struct Emitted<'m, B: IsaBackend> {
 /// An allocated kernel: every register a borrowed token, every slot a
 /// borrowed slot, every block argument a placed move. A block has no
 /// parameters: they are slots.
-pub(in crate::codegen::emit) struct Allocated<'m, B: IsaBackend> {
+pub(in crate::codegen::emit) struct Allocated<'m, B: Physical> {
     pub(in crate::codegen::emit) blocks: Vec<Block<Emitted<'m, B>>>,
     pub(in crate::codegen::emit) loops: Vec<Loop>,
     constants: Constants<B::Constant>,
@@ -64,7 +64,7 @@ pub(in crate::codegen::emit) struct Allocated<'m, B: IsaBackend> {
     pub(in crate::codegen::emit) scheduled: Vec<u64>,
 }
 
-impl<'m, B: IsaBackend> Allocated<'m, B> {
+impl<'m, B: Physical> Allocated<'m, B> {
     /// The kernel as a program for the assembler: its code, then its pool.
     /// The program owns the label mint from here on.
     pub(in crate::codegen::emit) fn program(&mut self) -> AsmProgram<&Emitted<'m, B>> {
@@ -98,7 +98,7 @@ impl<'m, B: IsaBackend> Allocated<'m, B> {
 }
 
 /// Binds every value of a selected function to a register or a frame slot.
-pub(in crate::codegen::emit) trait RegisterAllocator<'m, B: IsaBackend> {
+pub(in crate::codegen::emit) trait RegisterAllocator<'m, B: Physical> {
     /// # Errors
     /// [`CompileError::BudgetExceeded`] when the frame cannot hold the spills.
     fn allocate(self, function: Function<B>) -> Result<Allocated<'m, B>, CompileError>;

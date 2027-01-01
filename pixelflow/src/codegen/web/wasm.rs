@@ -171,7 +171,11 @@ const END: u32 = 1;
 const TABLES: u32 = 2;
 const ARGS: u32 = 3;
 const OUT: u32 = 4;
-const PARAMS: u32 = 5;
+const ENTRY_PARAMETERS: [ValType; 5] = [ValType::I32; 5];
+// Definitions consume the two coordinates directly and share the entry's
+// table and argument slots. They return one vector without an output pointer.
+const DEFINITION_PARAMETERS: [ValType; 4] =
+    [ValType::V128, ValType::V128, ValType::I32, ValType::I32];
 
 #[derive(Clone, Copy)]
 pub(super) enum Abi {
@@ -272,15 +276,32 @@ const fn column_selector(col: u8) -> [u8; 16] {
 
 #[derive(Default)]
 struct Code {
+    destination: Destination,
     locals: Vec<ValType>,
     instructions: Vec<Instruction<'static>>,
 }
 impl Code {
+    fn parameters(&self) -> u32 {
+        match self.destination {
+            Destination::Pixels => ENTRY_PARAMETERS.len() as u32,
+            Destination::Return => DEFINITION_PARAMETERS.len() as u32,
+        }
+    }
+    fn function(mut self) -> Function {
+        self.compact_locals();
+        self.push(End);
+        let mut function = Function::new_with_locals_types(self.locals);
+        for op in &self.instructions {
+            function.instruction(op);
+        }
+        function
+    }
     // Each virtual value has its own name during selection. A browser's
     // baseline compiler can reserve a stack slot per name, even for dead
     // values. Reuse slots of the same Wasm type after the final use, and
     // elide unread locals produced by `LocalSet(v); LocalGet(v)` folding.
     fn compact_locals(&mut self) {
+        let parameters = self.parameters();
         let mut first = vec![usize::MAX; self.locals.len()];
         let mut last = vec![0; self.locals.len()];
         let mut reads = vec![false; self.locals.len()];
@@ -295,8 +316,8 @@ impl Code {
                         loops.push((pc, end));
                     }
                 }
-                LocalGet(i) | LocalSet(i) | LocalTee(i) if *i >= PARAMS => {
-                    let v = (*i - PARAMS) as usize;
+                LocalGet(i) | LocalSet(i) | LocalTee(i) if *i >= parameters => {
+                    let v = (*i - parameters) as usize;
                     first[v] = pc;
                     last[v] = last[v].max(pc);
                     if matches!(op, LocalGet(_)) {
@@ -325,8 +346,8 @@ impl Code {
                 }
             }
             if let Some(v) = match self.instructions[pc] {
-                LocalGet(i) | LocalSet(i) | LocalTee(i) if i >= PARAMS => {
-                    Some((i - PARAMS) as usize)
+                LocalGet(i) | LocalSet(i) | LocalTee(i) if i >= parameters => {
+                    Some((i - parameters) as usize)
                 }
                 _ => None,
             } {
@@ -349,7 +370,8 @@ impl Code {
                     let pool = &mut free[kind];
                     if first[v] == pc {
                         names[v] = pool.pop().unwrap_or_else(|| {
-                            let slot = PARAMS + u32::try_from(slots.len()).expect("local overflow");
+                            let slot =
+                                parameters + u32::try_from(slots.len()).expect("local overflow");
                             slots.push(ty);
                             slot
                         });
@@ -394,7 +416,8 @@ impl Code {
         matches!(self.instructions.last(), Some(LocalSet(last)) if *last == local)
     }
     fn save(&mut self, ty: ValType) -> u32 {
-        let id = PARAMS + u32::try_from(self.locals.len()).expect("too many wasm locals");
+        let id =
+            self.parameters() + u32::try_from(self.locals.len()).expect("too many wasm locals");
         self.locals.push(ty);
         self.push(LocalSet(id));
         id
@@ -599,7 +622,16 @@ impl Code {
     }
 }
 
+#[derive(Default)]
+enum Destination {
+    #[default]
+    Pixels,
+    Return,
+}
+type Symbols = alloc::collections::BTreeMap<u64, u32>;
+
 struct Simd<'a> {
+    symbols: &'a Symbols,
     costs: &'a crate::ir::PlatformCostVector,
     code: &'a mut Code,
     abi: Abi,
@@ -896,6 +928,18 @@ impl Selection for Simd<'_> {
         }
         Ok(c.lane())
     }
+    fn argument(&mut self, axis: u8) -> Lane {
+        assert!(axis < 2);
+        Lane::Vector(axis.into())
+    }
+    fn call(&mut self, key: crate::ir::KernelKey, x: Lane, y: Lane) -> Result<Lane, CompileError> {
+        let c = &mut self.code;
+        for slot in [x.local(), y.local(), TABLES, ARGS] {
+            c.push(LocalGet(slot));
+        }
+        c.push(Call(self.symbols[&key.bits()]));
+        Ok(c.lane())
+    }
     fn constant_is_rematerializable(&self) -> bool {
         false
     }
@@ -934,6 +978,9 @@ impl Selection for Simd<'_> {
     }
     fn output(&mut self, row: Index, seed: Index) -> Address {
         let c = &mut self.code;
+        if matches!(c.destination, Destination::Return) {
+            return Address::Cursor(seed.0);
+        }
         c.push(LocalGet(OUT));
         c.push(LocalGet(row.0));
         c.push(I32Const(self.width as i32));
@@ -976,6 +1023,11 @@ impl Selection for Simd<'_> {
             panic!("expected one SIMD batch")
         };
         let c = &mut self.code;
+        if matches!(c.destination, Destination::Return) {
+            c.push(LocalGet(value.local()));
+            c.push(Return);
+            return Ok(address);
+        }
         if lanes == LANES {
             c.push(LocalGet(ptr));
             c.push(LocalGet(value.local()));
@@ -1167,11 +1219,34 @@ pub(super) fn pixels(
         "SIMD schedule width mismatch"
     );
     assert_eq!(ready.tables, tables.len(), "SIMD table ABI mismatch");
-    assert!(
-        ready.definitions.is_empty(),
-        "unexpected SIMD batch definitions"
-    );
+    let mut symbols = Symbols::new();
+    let mut functions = Vec::new();
+    for (key, (schedule, prices)) in ready.definitions {
+        let mut body = Code {
+            destination: Destination::Return,
+            ..Code::default()
+        };
+        Select(Simd {
+            symbols: &symbols,
+            costs: prices.costs.platform_vector(),
+            code: &mut body,
+            abi,
+            profile,
+            tables,
+            width: LANES,
+            linear_row_slot: None,
+        })
+        .run(schedule)?;
+        body.push(Unreachable);
+        functions.push(body.function());
+        let index = u32::try_from(functions.len()).expect("function index overflow");
+        assert!(
+            symbols.insert(key, index).is_none(),
+            "duplicate Wasm definition"
+        );
+    }
     let target = Simd {
+        symbols: &symbols,
         costs: ready.model.costs.platform_vector(),
         code: &mut code,
         abi,
@@ -1197,11 +1272,12 @@ pub(super) fn pixels(
             End,
         ]);
     }
-    code.compact_locals();
-    code.push(End);
     let mut module = Module::new();
     let mut types = TypeSection::new();
-    types.ty().function([ValType::I32; 5], []);
+    types.ty().function(ENTRY_PARAMETERS, []);
+    if !functions.is_empty() {
+        types.ty().function(DEFINITION_PARAMETERS, [ValType::V128]);
+    }
     module.section(&types);
     module.section(ImportSection::new().import(
         "env",
@@ -1214,13 +1290,19 @@ pub(super) fn pixels(
             page_size_log2: None,
         },
     ));
-    module.section(FunctionSection::new().function(0));
-    module.section(ExportSection::new().export(ENTRY, ExportKind::Func, 0));
-    let mut function = Function::new_with_locals_types(code.locals);
-    for op in &code.instructions {
-        function.instruction(op);
+    let mut signatures = FunctionSection::new();
+    signatures.function(0);
+    for _ in &functions {
+        signatures.function(1);
     }
-    module.section(CodeSection::new().function(&function));
+    module.section(&signatures);
+    module.section(ExportSection::new().export(ENTRY, ExportKind::Func, 0));
+    let mut bodies = CodeSection::new();
+    bodies.function(&code.function());
+    for f in functions {
+        bodies.function(&f);
+    }
+    module.section(&bodies);
     Ok(module.finish())
 }
 
@@ -1399,7 +1481,7 @@ mod tests {
         code.push(End);
         code.push(LocalGet(from_if.local()));
         code.push(Drop);
-        // Parameter `< PARAMS` folds to `LocalTee` and is never elided.
+        // An entry parameter folds to `LocalTee` and is never elided.
         code.push(I32Const(1));
         code.push(LocalSet(FIRST));
         code.push(LocalGet(FIRST));
@@ -1421,7 +1503,7 @@ mod tests {
             .instructions
             .iter()
             .find_map(|op| match *op {
-                LocalTee(slot) if slot >= PARAMS => Some(slot),
+                LocalTee(slot) if slot >= ENTRY_PARAMETERS.len() as u32 => Some(slot),
                 _ => None,
             })
             .expect("multi-use outer value should use LocalTee");
@@ -1429,7 +1511,7 @@ mod tests {
             .instructions
             .iter()
             .find_map(|op| match *op {
-                LocalSet(slot) if slot >= PARAMS => Some(slot),
+                LocalSet(slot) if slot >= ENTRY_PARAMETERS.len() as u32 => Some(slot),
                 _ => None,
             })
             .expect("cross-If value should keep its LocalSet");
@@ -1482,6 +1564,7 @@ mod tests {
         for profile in SimdProfile::ALL {
             let mut code = Code::default();
             let target = Simd {
+                symbols: &Symbols::new(),
                 costs: profile.cost_vector(),
                 code: &mut code,
                 abi: Abi::Directory,
@@ -1530,6 +1613,7 @@ mod tests {
         for profile in SimdProfile::ALL {
             let mut code = Code::default();
             let target = Simd {
+                symbols: &Symbols::new(),
                 costs: profile.cost_vector(),
                 code: &mut code,
                 abi: Abi::Directory,
@@ -1586,6 +1670,7 @@ mod tests {
         for profile in SimdProfile::ALL {
             let mut code = Code::default();
             let target = Simd {
+                symbols: &Symbols::new(),
                 costs: profile.cost_vector(),
                 code: &mut code,
                 abi: Abi::Directory,
