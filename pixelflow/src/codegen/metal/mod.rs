@@ -2,7 +2,7 @@
 //! The grid covers either single samples or complete vertical runs within tiles.
 use super::{
     backend::Backend,
-    msl::{Destination, Grid, Input, Linked, Metal, Sampling, metal_search_model},
+    msl::{Destination, Input, Linked, Metal, Sampling, metal_search_model},
     shader::Sort,
 };
 pub use crate::codegen::metal_cost::{cost_model, cost_vector};
@@ -44,7 +44,7 @@ use crate::search::egraph::decision::SearchModel;
 
 struct Pipeline(
     NonNull<c_void>,
-    Grid,
+    ([u32; 2], u32),
     #[cfg(feature = "schedule-experiment")] CString,
 );
 // SAFETY: Metal resources are thread-portable and dispatch is exclusive and synchronous.
@@ -272,8 +272,7 @@ pub struct Program<T = f32> {
     output: std::marker::PhantomData<T>,
     pipeline: Pipeline,
     extent: [u32; 2],
-    identities: Vec<crate::ir::arena::UniformIdentity>,
-    args: crate::ir::Bindings,
+    args: crate::UniformBlock,
 }
 impl Program {
     /// Demand one complete plane, keeping its shared storage immutable.
@@ -352,11 +351,7 @@ impl Program<u32> {
         Self::link(
             kernel,
             shape,
-            Metal {
-                sort: Sort::Word,
-                destination: Destination::Plane,
-                sampling: Sampling::Pixels,
-            },
+            Metal::pixels(Destination::Plane),
             None,
             prices,
         )
@@ -381,11 +376,7 @@ impl Program<Surface> {
         Self::build(
             kernel,
             LatticeShape::new(extent),
-            Metal {
-                sort: Sort::Word,
-                sampling: Sampling::Pixels,
-                destination: Destination::Texture,
-            },
+            Metal::pixels(Destination::Texture),
         )
     }
 
@@ -422,10 +413,21 @@ impl<T> Program<T> {
         if w == 0 || h == 0 || w.checked_mul(h).is_none() {
             return Err("invalid Metal grid for 32-bit output indices".into());
         }
-        let plan = &kernel.link_signature().expanded;
         let linked = Linked::new(kernel, &metal, slots)?;
-        let pipeline =
-            Pipeline::install(linked.compile_with_search(kernel, shape, prices.frame)?)?;
+        use crate::codegen::linker::{DeviceTarget, LinkRegistry};
+        let target = match (&metal.sampling, &metal.sort, &metal.destination) {
+            (Sampling::Indices, Sort::Real, Destination::Plane) => Some(DeviceTarget::Samples),
+            (Sampling::Pixels, Sort::Word, Destination::Plane) => Some(DeviceTarget::Pixels),
+            (Sampling::Pixels, Sort::Word, Destination::Texture) => Some(DeviceTarget::Surface),
+            _ => None,
+        };
+        let image = target.and_then(|t| LinkRegistry::global().device(kernel, shape, t));
+        let pipeline = if let Some((source, tile, lanes)) = image {
+            Pipeline::install((source.to_owned(), (tile, lanes)))?
+        } else {
+            let (source, grid) = linked.compile_with_search(kernel, shape, prices.frame)?;
+            Pipeline::install((source, grid.dispatch_geometry()))?
+        };
         for (slot, binding) in linked.inputs.iter().enumerate() {
             match binding {
                 Input::Plane(decl) => {
@@ -454,24 +456,24 @@ impl<T> Program<T> {
                 }
             }
         }
-        let args = crate::ir::Bindings::new(&plan.uniforms);
+        let args = crate::UniformBlock::for_kernel(kernel);
         Ok(Self {
             output: std::marker::PhantomData,
             pipeline,
             extent,
             args,
-            identities: plan.uniforms.iter().map(|u| u.id).collect(),
         })
     }
 
     /// Rebind a linked argument by identity without recompiling.
     pub fn set(&mut self, uniform: crate::ir::Uniform, value: f32) -> Result<(), Error> {
-        let index = self
-            .identities
-            .iter()
-            .position(|id| *id == uniform.identity())
-            .ok_or("unknown Metal uniform")?;
-        self.args.set(index, value)?;
+        self.args.set(uniform, value)?;
+        Ok(())
+    }
+
+    /// Bind a plan count without rebuilding the linked program.
+    pub fn set_schedule(&mut self, param: crate::ScheduleParam, count: u32) -> Result<(), Error> {
+        self.args.set_schedule(param, count)?;
         Ok(())
     }
 
@@ -488,7 +490,7 @@ impl<T> Program<T> {
             [] => &[0.],
             args => args,
         };
-        let ([tile_w, tile_h], lanes) = self.pipeline.1.dispatch_geometry();
+        let ([tile_w, tile_h], lanes) = self.pipeline.1;
         // SAFETY: the synchronous call borrows the pipeline and both slices
         // until completion. The checked grid product sizes the output exactly.
         let ok = unsafe {
@@ -546,7 +548,7 @@ impl<T: Copy> Program<T> {
 }
 
 impl Pipeline {
-    fn install((code, grid): (String, Grid)) -> Result<Self, Error> {
+    fn install((code, grid): (String, ([u32; 2], u32))) -> Result<Self, Error> {
         let source = CString::new(code)?;
         let mut message = [0u8; DIAGNOSTIC_BYTES];
         // SAFETY: source is terminated and message is writable for its stated length.

@@ -187,6 +187,14 @@ impl Backend for Linked<'_> {
 }
 
 impl Metal {
+    pub(super) fn pixels(destination: Destination) -> Self {
+        Self {
+            sort: Sort::Word,
+            sampling: Sampling::Pixels,
+            destination,
+        }
+    }
+
     pub(super) fn words() -> Self {
         Self {
             sort: Sort::Word,

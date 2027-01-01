@@ -629,7 +629,7 @@ pub fn expand_refs(arena: &mut ExprArena, mut root: ExprId) -> ExprId {
 /// arena. Shared coordinates and named bodies are linked once across roots.
 pub fn expand_refs_many(arena: &mut ExprArena, roots: &mut [ExprId]) {
     link_roots(arena, roots, Names::All, |referent| {
-        let (body, body_root) = expanded_referent(referent);
+        let (body, body_root) = expanded_referent(referent.body()?);
         Some((Cow::Owned(body), body_root))
     })
 }
@@ -703,9 +703,10 @@ pub fn open_calls(
             ExprData::Apply(r) | ExprData::Ref(r) => r,
             _ => return None,
         };
+        let definition = referent.body()?;
         let body = *bodies
             .entry(referent.key())
-            .or_insert_with(|| a.splice_term(referent.kernel().term()));
+            .or_insert_with(|| a.splice_term(definition.term()));
         let (ExprData::Apply(_), &[x, y]) = (data, kids) else {
             return Some(body);
         };
@@ -815,18 +816,15 @@ fn link_roots<'b>(
 /// construction before the choice was deferred.
 pub fn expand_applies(arena: &mut ExprArena, root: ExprId) -> ExprId {
     link_with(arena, root, Names::Applied, |referent| {
-        let (body, body_root) = expanded_referent(referent);
+        let (body, body_root) = expanded_referent(referent.body()?);
         Some((Cow::Owned(body), body_root))
     })
 }
 
-/// Expand one owning reference to its body, itself expanded.
-///
-/// Infallible: `KernelRef` owns its interned kernel directly under `std` and
-/// is uninhabited under `no_std`, so a dangling reference cannot exist.
-fn expanded_referent(referent: &crate::ir::KernelRef) -> (ExprArena, ExprId) {
+/// Expand reachable local definitions, preserving external symbols.
+fn expanded_referent(referent: &crate::ir::Kernel) -> (ExprArena, ExprId) {
     let mut open = ExprArena::new();
-    let root = open.splice_term(referent.kernel().term());
+    let root = open.splice_term(referent.term());
     if !open.names_a_kernel() {
         return (open, root);
     }

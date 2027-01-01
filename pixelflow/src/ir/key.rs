@@ -241,6 +241,11 @@ impl Term<'_> {
     #[must_use]
     pub(crate) fn composition_key(self) -> Vec<u8> {
         fn encode(referent: &KernelRef, out: &mut Vec<u8>) {
+            if let Some(symbol) = referent.import() {
+                out.extend_from_slice(&u64::MAX.to_le_bytes());
+                out.extend_from_slice(&symbol.to_le_bytes());
+                return;
+            }
             let bytes = referent.kernel().term().composition_key();
             out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
             out.extend_from_slice(&bytes);

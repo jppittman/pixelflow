@@ -2,7 +2,6 @@
 //! `dlopen`/`dlsym` (`RTLD_NODELETE`) loading, dynamic execution, static
 //! inlining, version-mismatch rejection, opaque units, and cross-format headers.
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -107,7 +106,10 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     let arch = target.arch;
 
     let kernel = make_uniform_kernel();
-    let aot_artifact = aot::compile(&kernel, extent).expect("aot::compile succeeds");
+    let aot_artifact = crate::Lattice::new(extent)
+        .on(aot::Targets)
+        .compile(&kernel)
+        .expect("aot::compile succeeds");
     let static_artifact = aot_artifact.to_static_artifact(&kernel);
     let unit_spec = ObjectUnit::from_static_artifact(
         static_artifact.clone(),
@@ -150,7 +152,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
         static_artifact.contract.portable_key
     );
     assert!(unit.body.is_some());
-    assert!(unit.kernel_ref.is_some());
+    assert!(unit.kernel_ref.body().is_some());
 
     // (a) Dynamic link test: `load_shared_object_global` installed the loaded
     // `.dylib`/`.so` entry into `LinkRegistry::global()`, served by `jit_cache::compile`.
@@ -188,7 +190,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     // (b) Static link (inlining) test: compose the loaded unit's decoded WireIr
     // (`KernelRef`) into a larger kernel, inline with `InliningLinker`, JIT-run,
     // and assert bit-exact parity with an equivalent direct kernel.
-    let loaded_ref = unit.kernel_ref.clone().expect("decoded KernelRef present");
+    let loaded_ref = unit.kernel_ref.clone();
     let mut composed_arena = ExprArena::new();
     let x = composed_arena.push_var(0);
     let y = composed_arena.push_var(1);
@@ -254,11 +256,59 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
 }
 
 #[test]
+fn linker_rebinds_a_schedule_over_a_compiled_child() {
+    let count = crate::ScheduleParam::new(3);
+    let child = Kernel::x().add(&crate::Uniform::new(7.).kernel()).by_ref();
+    let kernel = Kernel::over_schedule(crate::Monoid::SUM, count, |i| child.add(i));
+    let extent = [16, 2];
+    let target = host_target();
+    let artifact = crate::Lattice::new(extent)
+        .on(aot::Targets)
+        .compile(&kernel)
+        .unwrap();
+    assert_eq!(artifact.contract().signature.uniforms.len(), 2);
+    assert!(artifact.wasm.starts_with(b"\0asm"));
+    let unit = ObjectUnit::opaque(
+        artifact.contract().clone(),
+        artifact.digest,
+        artifact.code_entries(target.arch),
+    );
+    let dir = TempDir::new("scheduled");
+    let obj = dir.path.join("scheduled.o");
+    let lib = dir
+        .path
+        .join(format!("libscheduled.{}", shared_ext(target.format)));
+    write_object(&obj, target, &[unit]).unwrap();
+    link_shared_object(target, &obj, &lib).unwrap();
+    let registry = LinkRegistry::global();
+    // SAFETY: this test built the image from the local compiler above.
+    unsafe { load_shared_object(&lib, registry) }.unwrap();
+    let program = crate::Lattice::new(extent).compile(&kernel);
+    registry
+        .unregister(artifact.contract().portable_key)
+        .unwrap();
+    let code = program.resident_entries().next().unwrap();
+    for n in [0, 3, 5] {
+        let bound = program.with_schedule_params(&[(count, n)]);
+        assert!(core::ptr::eq(
+            code.as_bytes().as_ptr(),
+            bound.resident_entries().next().unwrap().as_bytes().as_ptr()
+        ));
+        let mut out = [0.; 32];
+        bound.collapse_rows(crate::PlaneRegion::new(16, 2), &mut out, 16);
+        for (index, value) in out.into_iter().enumerate() {
+            let expected: u32 = (0..n).map(|i| i + (index % 16) as u32 + 7).sum();
+            assert_eq!(value, expected as f32);
+        }
+    }
+}
+
+#[test]
 fn version_mismatch_and_opaque_unit_behavior() {
     let extent = [8u32, 4u32];
-    let _shape = LatticeShape::new(extent);
+    let shape = LatticeShape::new(extent);
     let width = extent[0] as usize;
-    let _height = extent[1] as usize;
+    let height = extent[1] as usize;
     let _pitch = width;
 
     let target = host_target();
@@ -270,7 +320,10 @@ fn version_mismatch_and_opaque_unit_behavior() {
         .mul(&Kernel::constant(1.5))
         .sub(&Kernel::y().mul(&Kernel::constant(0.75)))
         .add(&Kernel::constant(4.0));
-    let aot_artifact = aot::compile(&kernel, extent).expect("aot::compile");
+    let aot_artifact = crate::Lattice::new(extent)
+        .on(aot::Targets)
+        .compile(&kernel)
+        .expect("aot::compile");
     let static_artifact = aot_artifact.to_static_artifact(&kernel);
     let entries = aot_artifact.code_entries(arch);
 
@@ -304,9 +357,7 @@ fn version_mismatch_and_opaque_unit_behavior() {
         }
     );
 
-    // 2. Opaque unit (`body: None`): executes natively with bit-exact parity,
-    // while `LinkRegistry::resolve_ref` and `InliningLinker` refuse inlining
-    // with `LinkerError::OpaqueRefCannotInline`.
+    // A body-free unit resolves and executes. Inlining alone needs IR.
     let opaque_unit = ObjectUnit::opaque(
         static_artifact.contract.clone(),
         aot_artifact.digest,
@@ -323,21 +374,57 @@ fn version_mismatch_and_opaque_unit_behavior() {
     assert_eq!(loaded.len(), 1);
     let unit = &loaded[0].unit;
     assert!(unit.body.is_none());
-    assert!(unit.kernel_ref.is_none());
+    assert!(unit.kernel_ref.body().is_none());
     let key = unit.contract.portable_key;
 
-    assert_eq!(
-        registry.resolve_ref(key),
-        Err(LinkerError::OpaqueRefCannotInline { key })
-    );
+    let resolved = registry.resolve_ref(key).expect("registered import");
+    assert_eq!(resolved.import(), Some(key.bits()));
+    assert!(resolved.body().is_none());
 
-    // `InliningLinker` refuses to inline a reference tagged as this opaque unit.
-    let stub_ref = KernelStore::intern(&kernel);
-    let mut opaque_map = BTreeMap::new();
-    opaque_map.insert(stub_ref.key(), key);
-    let inliner = InliningLinker::refusing_opaque(opaque_map);
+    let resident = registry
+        .lookup_compiled_kernel(&kernel, shape)
+        .expect("linked program");
+    assert!(
+        registry
+            .lookup_compiled_kernel(&kernel, LatticeShape::new([9, 4]))
+            .is_none()
+    );
+    let global = LinkRegistry::global();
+    // SAFETY: the fixture owns code emitted by this build for this host.
+    unsafe { load_shared_object(&opaque_dylib, global) }.expect("install opaque image");
+    let grid = crate::Lattice::new(extent);
+    let program = grid.compile(&kernel);
+    let entry = program
+        .resident_entries()
+        .next()
+        .expect("a linked entry must remain resident");
+    assert_eq!(entry.as_bytes(), resident.as_bytes());
+    let mut samples = vec![0.; width * height];
+    program.collapse_rows(crate::PlaneRegion::new(width, height), &mut samples, width);
+    for (index, value) in samples.iter().enumerate() {
+        assert_eq!(
+            *value,
+            (index % width) as f32 * 1.5 - (index / width) as f32 * 0.75 + 4.
+        );
+    }
+    let mut refs = ExprArena::new();
+    let root = refs.push_ref(resolved.clone());
+    let imported = grid.compile(&Kernel::from_parts(refs, root));
+    assert_eq!(
+        imported.resident_entries().next().unwrap().as_bytes(),
+        resident.as_bytes()
+    );
+    let mut actual = vec![0.; samples.len()];
+    imported.collapse_rows(crate::PlaneRegion::new(width, height), &mut actual, width);
+    assert_eq!(actual, samples);
+    global.unregister(key).expect("remove test image");
+
+    let inliner = InliningLinker::new();
     let mut arena = ExprArena::new();
-    let r = arena.push_ref(stub_ref);
+    let r = arena.push_ref(resolved);
+    let wire = crate::codegen::linker::encode_term(arena.term(r));
+    let (mut arena, r) = crate::codegen::linker::decode_term(&wire, |pk| registry.resolve_ref(pk))
+        .expect("a retained imported symbol survives a wire round trip");
     assert_eq!(
         inliner.link(&mut arena, r, StaticLinkScope::All),
         Err(LinkerError::OpaqueRefCannotInline { key })
@@ -348,7 +435,10 @@ fn version_mismatch_and_opaque_unit_behavior() {
 fn cross_format_emit_produces_valid_elf_and_macho_magic_headers() {
     let kernel = make_uniform_kernel();
     let extent = [8u32, 8u32];
-    let aot_artifact = aot::compile(&kernel, extent).expect("aot::compile");
+    let aot_artifact = crate::Lattice::new(extent)
+        .on(aot::Targets)
+        .compile(&kernel)
+        .expect("aot::compile");
     let static_artifact = aot_artifact.to_static_artifact(&kernel);
 
     // Emit ELF64 (both x86-64 and AArch64).
@@ -422,7 +512,10 @@ fn failed_loads_reject_foreign_tier_bad_digest_and_tampered_key_atomically() {
     let kernel = Kernel::x()
         .mul(&Kernel::constant(2.25))
         .add(&Kernel::y().mul(&Kernel::constant(1.75)));
-    let aot_artifact = aot::compile(&kernel, extent).expect("aot::compile");
+    let aot_artifact = crate::Lattice::new(extent)
+        .on(aot::Targets)
+        .compile(&kernel)
+        .expect("aot::compile");
     let static_artifact = aot_artifact.to_static_artifact(&kernel);
     let key = static_artifact.contract.portable_key;
     let entries = aot_artifact.code_entries(target.arch);
@@ -545,7 +638,10 @@ fn object_and_dylib_round_trip_preserves_factorization_and_rejects_flag_mismatch
     let target = host_target();
     let extent = [16u32, 4u32];
     let kernel = Kernel::x().sin().add(&Kernel::y().cos());
-    let aot_artifact = aot::compile(&kernel, extent).expect("aot::compile factored kernel");
+    let aot_artifact = crate::Lattice::new(extent)
+        .on(aot::Targets)
+        .compile(&kernel)
+        .expect("aot::compile factored kernel");
     let static_artifact = aot_artifact.to_static_artifact(&kernel);
     assert_eq!(static_artifact.contract.factorization.cuts.len(), 2);
     assert_eq!(

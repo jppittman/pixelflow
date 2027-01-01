@@ -141,6 +141,7 @@ pub const PIXEL_CENTER: f32 = 0.5;
 pub struct Cpu;
 
 mod backend;
+pub(crate) use backend::sample_centers;
 mod record;
 pub use record::{Record, RecordField, RecordKernel, RecordTable};
 pub(crate) mod materialize;
@@ -468,15 +469,15 @@ mod native_exports;
 /// Platform-specific exports for the crate root.
 #[doc(hidden)]
 pub mod exports {
-    #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
-    pub use super::{Metal, Metal as PlatformGpu};
-    #[cfg(target_arch = "wasm32")] // cfg-encapsulation: device export
-    pub use super::{WebGpu, WebGpu as PlatformGpu};
     pub use super::native_exports::*;
     pub use super::uniform::{
         ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments,
     };
     pub use super::union::IndexRange;
+    #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
+    pub use super::{Metal, Metal as PlatformGpu};
+    #[cfg(target_arch = "wasm32")] // cfg-encapsulation: device export
+    pub use super::{WebGpu, WebGpu as PlatformGpu};
     pub use crate::ir::arena::{Admits, Parameter};
     pub use crate::ir::{Inadmissible, OpenArguments};
 }

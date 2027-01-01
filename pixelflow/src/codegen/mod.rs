@@ -278,7 +278,11 @@ mod program;
 mod schedule;
 mod selection;
 mod shader;
+#[cfg(target_arch = "wasm32")]
+#[path = "webgpu/device.rs"]
 pub mod webgpu;
+#[path = "webgpu/mod.rs"]
+mod wgsl_program;
 
 /// Device comparison entry point for the opt-in schedule benchmarks.
 #[cfg(all(feature = "metal", feature = "schedule-experiment"))]

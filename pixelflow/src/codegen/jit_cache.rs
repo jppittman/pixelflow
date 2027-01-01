@@ -325,6 +325,11 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
 /// the lattice emitter, because that is the boundary every route to machine code
 /// passes through and this is only one of them.
 pub fn compile(kernel: &crate::ir::Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
+    if let Some(code) =
+        crate::codegen::linker::LinkRegistry::global().lookup_compiled_kernel(kernel, shape)
+    {
+        return Ok(explicit(kernel, code));
+    }
     rows(lookup(kernel, shape), kernel, shape)
 }
 
@@ -344,7 +349,7 @@ pub fn optimize_precision_rows(
     .optimize(term, shape)
 }
 // Sharing an image never shares the request's input identities.
-fn explicit<T>(kernel: &Kernel, program: T) -> Linked<T> {
+pub(crate) fn explicit<T>(kernel: &Kernel, program: T) -> Linked<T> {
     let abi = &kernel.link_signature().expanded;
     Linked {
         kernel: program,
@@ -879,7 +884,9 @@ mod tests {
                     named.row_checkpoint.is_some(),
                     option_env!("PF_PRICING") == Some("learned")
                 );
-                let artifact = crate::codegen::aot::compile(&first, SHAPE.extent())
+                let artifact = crate::Lattice::new(SHAPE.extent())
+                    .on(crate::codegen::aot::Targets)
+                    .compile(&first)
                     .expect("compile all tiers");
                 assert_eq!(artifact.digest, key_digest(&second, SHAPE));
                 assert_ne!(artifact.digest, key_digest(&flat, SHAPE));

@@ -1,7 +1,8 @@
 //! Browser device installation and dispatch.
-use super::{
-    BufferDecl, Compilation, ComputeKind, Error, Kernel, LatticeShape, Shader, Target, WgslCaps,
-};
+use super::wgsl_program::{Compilation, Shader, Target};
+use crate::codegen::{wgsl::WgslCaps, wgsl_compute::ComputeKind};
+use crate::ir::{Kernel, LatticeShape, arena::BufferDecl};
+type Error = Box<dyn std::error::Error>;
 use crate::codegen::wgsl_compute::decode_device_caps;
 use std::ffi::CStr;
 
@@ -168,8 +169,7 @@ pub struct Program<T = f32> {
     handle: u32,
     extent: [u32; 2],
     workgroups: [u32; 2],
-    identities: Vec<crate::ir::arena::UniformIdentity>,
-    args: crate::ir::Bindings,
+    args: crate::UniformBlock,
     out: Vec<T>,
 }
 
@@ -278,8 +278,7 @@ impl Staged {
         let mut slots = Vec::new();
         let program = Program::link(
             kernel,
-            shape,
-            Target::Compute(ComputeKind::RealIndices),
+            Compilation::on_device(shape, Target::Compute(ComputeKind::RealIndices))?,
             Some(&mut slots),
         )?;
         Ok(Self { program, slots })
@@ -402,43 +401,55 @@ fn execute<T>(steps: &[Dispatch<'_>], out: &mut [T]) -> Result<(), Error> {
     Ok(())
 }
 
-impl<T> Program<T> {
-    fn build(kernel: &Kernel, shape: LatticeShape, target: Target) -> Result<Self, Error> {
-        Self::link(kernel, shape, target, None)
-    }
-    fn link(
-        kernel: &Kernel,
-        shape: LatticeShape,
-        target: Target,
-        open: Option<&mut Vec<BufferDecl>>,
-    ) -> Result<Self, Error> {
-        let shader = Compilation {
+impl Compilation {
+    fn on_device(shape: LatticeShape, target: Target) -> Result<Self, Error> {
+        Ok(Self {
             shape,
             target,
             caps: device_caps()?,
-        }
-        .prepare(kernel, open)?;
+        })
+    }
+}
+
+impl<T> Program<T> {
+    fn build(kernel: &Kernel, shape: LatticeShape, target: Target) -> Result<Self, Error> {
+        Self::link(kernel, Compilation::on_device(shape, target)?, None)
+    }
+    fn link(
+        kernel: &Kernel,
+        compilation: Compilation,
+        open: Option<&mut Vec<BufferDecl>>,
+    ) -> Result<Self, Error> {
+        use crate::codegen::linker::{DeviceTarget, LinkRegistry};
+        let shape = compilation.shape;
+        let output = match compilation.target {
+            Target::Compute(ComputeKind::RealIndices) => Some(DeviceTarget::Samples),
+            Target::Compute(ComputeKind::WordPixels) => Some(DeviceTarget::Pixels),
+            Target::Surface => Some(DeviceTarget::Surface),
+            Target::Compute(ComputeKind::WordIndices) => None,
+        };
+        let image = output.and_then(|t| LinkRegistry::global().device(kernel, shape, t));
+        let shader = compilation.prepare(kernel, open, image)?;
         let handle = shader.install()?;
-        let plan = &kernel.link_signature().expanded;
         Ok(Self {
             output: std::marker::PhantomData,
             handle,
             extent: shape.extent(),
             workgroups: shader.workgroups,
-            identities: plan.uniforms.iter().map(|u| u.id).collect(),
-            args: crate::ir::Bindings::new(&plan.uniforms),
+            args: crate::UniformBlock::for_kernel(kernel),
             out: Vec::new(),
         })
     }
 
     /// Rebind a linked argument by identity without recompiling.
     pub fn set(&mut self, uniform: crate::ir::Uniform, value: f32) -> Result<(), Error> {
-        let index = self
-            .identities
-            .iter()
-            .position(|id| *id == uniform.identity())
-            .ok_or("unknown WebGPU uniform")?;
-        self.args.set(index, value)?;
+        self.args.set(uniform, value)?;
+        Ok(())
+    }
+
+    /// Bind a plan count without rebuilding the linked program.
+    pub fn set_schedule(&mut self, param: crate::ScheduleParam, count: u32) -> Result<(), Error> {
+        self.args.set_schedule(param, count)?;
         Ok(())
     }
 }

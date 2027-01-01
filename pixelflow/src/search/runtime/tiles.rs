@@ -101,7 +101,8 @@ pub(super) fn linked_all_with_oracle(
                     return false;
                 }
                 if let ExprData::Ref(r) | ExprData::Apply(r) = n.get() {
-                    let inlineable = oracle.contract(r.key()).is_none_or(|c| c.inlineable);
+                    let inlineable =
+                        r.body().is_some() && oracle.contract(r.key()).is_none_or(|c| c.inlineable);
                     if inlineable && visited.insert(r.key()) {
                         stack.push(r.kernel().term());
                     }

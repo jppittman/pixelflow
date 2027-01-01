@@ -50,8 +50,8 @@ pub struct LinkedUnit {
     pub contract: Contract,
     /// Optional IR body (`None` for opaque native-only units).
     pub body: Option<Kernel>,
-    /// Process-local [`KernelRef`] interned in [`KernelStore`] when `body` is present.
-    pub kernel_ref: Option<KernelRef>,
+    /// The process-local name of either a definition or an import.
+    pub kernel_ref: KernelRef,
     /// Native target realizations attached to this unit.
     pub impls: Vec<NativeImpl>,
 }
@@ -64,6 +64,16 @@ impl fmt::Debug for LinkedUnit {
             .field("kernel_ref", &self.kernel_ref)
             .field("impls", &self.impls)
             .finish()
+    }
+}
+
+impl Contract {
+    pub(super) fn import(&self) -> KernelRef {
+        KernelStore::import(
+            self.portable_key.bits(),
+            self.dependencies.variance,
+            self.signature.range.clone(),
+        )
     }
 }
 
@@ -197,9 +207,7 @@ pub struct CompiledSlot<'a> {
 /// Build-time linked `v1alpha4` kernel unit descriptor: `.pixelflow` metadata
 /// paired with its static native tiers (`__static_tiers!`).
 ///
-/// Portable across native CPU and WebAssembly targets: on `wasm32`,
-/// [`crate::codegen::aot::LinkedTier`] is uninhabited so `tiers` is empty and
-/// registration installs only the decoded [`Contract`] and optional IR body.
+/// The target supplies its native tiers or SIMD module and its device program.
 #[derive(Clone, Copy, Debug)]
 pub struct StaticUnitDesc {
     /// The tile shape `[width, height]` the code's loops run over.
@@ -236,6 +244,10 @@ struct RegistryState {
     by_portable: HashMap<PortableKey, LinkedUnit>,
     by_kernel_key: HashMap<KernelKey, PortableKey>,
     compiled: HashMap<CacheKey, (Option<PortableKey>, Arc<CompiledKernel>)>,
+    // A body-free image cannot reconstruct a process-local CacheKey until
+    // the caller supplies its actual arguments and the complete term.
+    devices: HashMap<(PortableKey, LatticeShape), crate::codegen::aot::LinkedTiers>,
+    images: HashMap<(u64, LatticeShape), HashMap<PortableKey, Arc<CompiledKernel>>>,
 }
 
 /// Thread-safe dynamic link registry holding [`Contract`]s, optional IR bodies
@@ -248,6 +260,26 @@ struct RegistryState {
 #[derive(Default)]
 pub struct LinkRegistry {
     state: RwLock<RegistryState>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DeviceTarget {
+    Samples,
+    Pixels,
+    Surface,
+}
+
+impl RegistryState {
+    // An unadorned import names the exported entry itself. Its wrapper has
+    // a different structural hash and supplies no argument bindings.
+    fn imported_entry(&self, kernel: &Kernel) -> Option<PortableKey> {
+        let crate::ir::ExprData::Ref(reference) = kernel.root().get() else {
+            return None;
+        };
+        let owner = PortableKey::from_bits(reference.import()?);
+        let signature = &self.by_portable.get(&owner)?.contract.signature;
+        (signature.buffers.is_empty() && signature.uniforms.is_empty()).then_some(owner)
+    }
 }
 
 impl LinkRegistry {
@@ -287,21 +319,17 @@ impl LinkRegistry {
         guard.by_portable.get(portable).cloned()
     }
 
-    /// Resolve a [`PortableKey`] to a body-backed [`KernelRef`] for wire IR decoding.
+    /// Resolve a name independently of the availability of an inline body.
     ///
     /// # Errors
-    ///
-    /// - [`LinkerError::UnresolvedRef`] if `key` is not registered.
-    /// - [`LinkerError::OpaqueRefCannotInline`] if `key` is registered as opaque (`body: None`).
+    /// An unknown symbol has no contract in this registry.
     pub fn resolve_ref(&self, key: PortableKey) -> Result<KernelRef, LinkerError> {
         let guard = self.state.read().expect("LinkRegistry: lock poisoned");
-        let unit = guard
+        guard
             .by_portable
             .get(&key)
-            .ok_or(LinkerError::UnresolvedRef { key })?;
-        unit.kernel_ref
-            .clone()
-            .ok_or(LinkerError::OpaqueRefCannotInline { key })
+            .map(|unit| unit.kernel_ref.clone())
+            .ok_or(LinkerError::UnresolvedRef { key })
     }
 
     /// Install precompiled host code for `slot` (`kernel` at `shape`, verified
@@ -361,26 +389,96 @@ impl LinkRegistry {
         kernel: &Kernel,
         shape: LatticeShape,
     ) -> Option<Arc<CompiledKernel>> {
-        let key = plan(kernel, shape).key;
-        self.lookup_compiled(&key)
+        let signature = plan(kernel, shape);
+        let key = &signature.key;
+        let state = self.state.read().expect("LinkRegistry: lock poisoned");
+        if let Some((_, code)) = state.compiled.get(key) {
+            return Some(Arc::clone(code));
+        }
+        if state.images.is_empty() {
+            return None;
+        }
+        if let Some(owner) = state.imported_entry(kernel) {
+            return state.images.iter().find_map(|((_, extent), images)| {
+                (*extent == shape)
+                    .then(|| images.get(&owner).cloned())
+                    .flatten()
+            });
+        }
+        let digest = key.digest();
+        let candidates = state.images.get(&(digest, shape))?;
+        let owner = Contract::for_image(kernel).portable_key;
+        let code = candidates.get(&owner)?;
+        assert_eq!(
+            state.by_portable[&owner].contract.signature.buffers.len(),
+            signature.buffers.len(),
+            "linked table layout mismatch"
+        );
+        Some(Arc::clone(code))
+    }
+
+    pub(crate) fn device(
+        &self,
+        kernel: &Kernel,
+        shape: LatticeShape,
+        target: DeviceTarget,
+    ) -> Option<crate::codegen::aot::DeviceCode> {
+        let state = self.state.read().expect("LinkRegistry: lock poisoned");
+        if state.devices.is_empty() {
+            return None;
+        }
+        let sampled;
+        let kernel = match target {
+            DeviceTarget::Samples => kernel,
+            DeviceTarget::Pixels | DeviceTarget::Surface => {
+                sampled = crate::lattice::sample_centers(kernel);
+                &sampled
+            }
+        };
+        let owner = state
+            .imported_entry(kernel)
+            .unwrap_or_else(|| Contract::for_image(kernel).portable_key);
+        let tiers = *state.devices.get(&(owner, shape))?;
+        let slots = kernel
+            .link_signature()
+            .expanded
+            .buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| kernel.buffer_data().all(|(id, _)| id != b.id).then_some(i));
+        assert!(
+            slots.eq(tiers.open.iter().copied()),
+            "linked device buffer layout mismatch"
+        );
+        let (plane, surface) = tiers.device.expect("registered device program");
+        match (target, surface) {
+            (DeviceTarget::Samples, None) | (DeviceTarget::Pixels, Some(_)) => Some(plane),
+            (DeviceTarget::Surface, Some(texture)) => Some(texture),
+            _ => None,
+        }
+    }
+
+    pub(super) fn install_image(
+        &self,
+        owner: PortableKey,
+        key: (u64, LatticeShape),
+        code: Arc<CompiledKernel>,
+    ) {
+        let mut state = self.state.write().expect("LinkRegistry: lock poisoned");
+        assert!(
+            state.by_portable.contains_key(&owner),
+            "unregistered executable"
+        );
+        state.images.entry(key).or_default().insert(owner, code);
     }
 
     /// Largest linked row entry for `kernel` whose whole rectangle fits within
     /// `limit`.
     #[must_use]
     pub fn linked_tile(&self, kernel: &Kernel, limit: [u32; 2]) -> Option<[u32; 2]> {
-        let sig = kernel.link_signature();
-        let query = TileQuery {
-            expanded: &sig.expanded.key,
-            as_written: sig.composition.as_deref(),
-            checkpoint: crate::codegen::host_policy::checkpoint(kernel),
-            limit,
-        };
-        let guard = self.state.read().expect("LinkRegistry: lock poisoned");
-        guard
-            .compiled
-            .keys()
-            .filter_map(|key| key.matches_tile(&query))
+        self.matching_compiled_tiles(kernel, limit)
+            .into_iter()
+            .map(|(extent, _)| extent)
             .max_by_key(|&[w, h]| (u64::from(w) * u64::from(h), w, h))
     }
 
@@ -398,6 +496,23 @@ impl LinkRegistry {
             limit,
         };
         let guard = self.state.read().expect("LinkRegistry: lock poisoned");
+        let owner = (!guard.images.is_empty()).then(|| Contract::for_image(kernel).portable_key);
+        let images = guard
+            .images
+            .iter()
+            .filter_map(|(&(digest, shape), owners)| {
+                let code = owners.get(&owner?)?;
+                let extent = shape.extent();
+                if extent[0] > limit[0] || extent[1] > limit[1] {
+                    return None;
+                }
+                assert_eq!(
+                    digest,
+                    crate::codegen::jit_cache::key_digest(kernel, shape),
+                    "linked tile digest mismatch"
+                );
+                Some((extent, Arc::clone(code)))
+            });
         guard
             .compiled
             .iter()
@@ -405,6 +520,7 @@ impl LinkRegistry {
                 key.matches_tile(&query)
                     .map(|size| (size, Arc::clone(code)))
             })
+            .chain(images)
             .collect()
     }
 
@@ -415,7 +531,7 @@ impl LinkRegistry {
         &self,
         meta: &UnitMeta<'_>,
         impls: Vec<NativeImpl>,
-        staged_refs: &mut BTreeMap<PortableKey, Option<KernelRef>>,
+        staged_refs: &mut BTreeMap<PortableKey, KernelRef>,
     ) -> Result<PreparedStaticUnit, LinkerError> {
         let UnitMetadata {
             contract,
@@ -472,9 +588,7 @@ impl LinkRegistry {
 
                 let (arena, root) = decode_term(&wire, |pk| {
                     if let Some(entry) = staged_refs.get(&pk) {
-                        return entry
-                            .clone()
-                            .ok_or(LinkerError::OpaqueRefCannotInline { key: pk });
+                        return Ok(entry.clone());
                     }
                     self.resolve_ref(pk)
                 })?;
@@ -514,7 +628,7 @@ impl LinkRegistry {
                     compiled.push((key, Arc::new(code)));
                 }
 
-                staged_refs.insert(contract.portable_key, Some(KernelStore::intern(&kernel)));
+                staged_refs.insert(contract.portable_key, KernelStore::intern(&kernel));
                 Ok(PreparedStaticUnit {
                     contract,
                     body: Some(kernel),
@@ -523,7 +637,9 @@ impl LinkRegistry {
                 })
             }
             None => {
-                staged_refs.insert(contract.portable_key, None);
+                staged_refs
+                    .entry(contract.portable_key)
+                    .or_insert_with(|| contract.import());
                 Ok(PreparedStaticUnit {
                     contract,
                     body: None,
@@ -541,9 +657,7 @@ impl LinkRegistry {
     /// Performs two-phase validate-then-commit across all units in `units`: on
     /// any error, `self` is left untouched.
     ///
-    /// Portable across native CPU and WebAssembly targets: on `wasm32`,
-    /// `tiers` is empty ([`crate::codegen::aot::LinkedTier`] is uninhabited), so
-    /// registration installs only the decoded [`Contract`] and optional IR body.
+    /// The target supplies its native tiers or SIMD module and its device program.
     ///
     /// # Safety
     ///
@@ -565,13 +679,7 @@ impl LinkRegistry {
         let mut staged_refs = BTreeMap::new();
         for unit in units {
             let extent = ExtentSpec::Fixed(unit.extent);
-            let tiers = unit.tiers.as_slice();
-            let mut impls = Vec::with_capacity(tiers.len());
-            for &tier in tiers {
-                impls.push(crate::codegen::aot::linked_tier_to_native_impl(
-                    tier, extent,
-                )?);
-            }
+            let impls = unit.tiers.implementations(extent)?;
             let meta = UnitMeta {
                 portable_key: unit.portable_key,
                 cache_digest: unit.cache_digest,
@@ -585,10 +693,40 @@ impl LinkRegistry {
             staged.push(unsafe { self.validate_described_unit(&meta, impls, &mut staged_refs)? });
         }
 
+        let mut devices = Vec::new();
+        let mut images = Vec::new();
         let mut compiled_plan = Vec::new();
         let mut commit_batch = Vec::with_capacity(staged.len());
-        for unit in staged {
+        for (unit, desc) in staged.into_iter().zip(units) {
             let owner = unit.contract.portable_key;
+            if desc.tiers.device.is_some() {
+                devices.push(((owner, LatticeShape::new(desc.extent)), desc.tiers));
+            }
+            if let Some(code) = desc.tiers.module()? {
+                images.push((
+                    owner,
+                    LatticeShape::new(desc.extent),
+                    desc.cache_digest,
+                    Arc::new(code),
+                ));
+            }
+            if unit.body.is_none() {
+                for native in crate::codegen::host_policy::host_collapse_impls(&unit.impls) {
+                    // SAFETY: the descriptor guarantees permanent executable storage.
+                    let code = unsafe {
+                        crate::codegen::host_policy::compiled_kernel_from_impl(
+                            native,
+                            unit.contract.signature.buffers.len(),
+                        )
+                    }?;
+                    images.push((
+                        owner,
+                        LatticeShape::new(desc.extent),
+                        desc.cache_digest,
+                        Arc::new(code),
+                    ));
+                }
+            }
             for (cache_key, code) in unit.compiled {
                 compiled_plan.push((owner, cache_key, code));
             }
@@ -597,6 +735,14 @@ impl LinkRegistry {
 
         let committed = self.commit_units(commit_batch)?;
 
+        self.state
+            .write()
+            .expect("LinkRegistry: lock poisoned")
+            .devices
+            .extend(devices);
+        for (owner, shape, digest, code) in images {
+            self.install_image(owner, (digest, shape), code);
+        }
         if !compiled_plan.is_empty() {
             let is_global = core::ptr::eq(self, Self::global());
             {
@@ -624,6 +770,11 @@ impl LinkRegistry {
         let removed = guard.by_portable.remove(&key)?;
         guard.by_kernel_key.retain(|_, &mut pk| pk != key);
         guard.compiled.retain(|_, (owner, _)| *owner != Some(key));
+        guard.devices.retain(|(owner, _), _| *owner != key);
+        guard.images.retain(|_, owners| {
+            owners.remove(&key);
+            !owners.is_empty()
+        });
         Some(removed)
     }
 
@@ -655,7 +806,9 @@ impl LinkRegistry {
         let prepared: Vec<StagedUnit> = batch
             .into_iter()
             .map(|(contract, body, impls)| {
-                let kernel_ref = body.as_ref().map(KernelStore::intern);
+                let kernel_ref = body
+                    .as_ref()
+                    .map_or_else(|| contract.import(), KernelStore::intern);
                 StagedUnit {
                     contract,
                     body,
@@ -715,7 +868,7 @@ struct PreparedStaticUnit {
 struct StagedUnit {
     contract: Contract,
     body: Option<Kernel>,
-    kernel_ref: Option<KernelRef>,
+    kernel_ref: KernelRef,
     impls: Vec<NativeImpl>,
 }
 
@@ -732,9 +885,7 @@ fn apply_unit_locked(guard: &mut RegistryState, unit: StagedUnit) -> LinkedUnit 
         if existing.body.is_none() && body.is_some() {
             existing.body = body;
             existing.kernel_ref = kernel_ref;
-            if let Some(kref) = &existing.kernel_ref {
-                new_kkey = Some(kref.key());
-            }
+            new_kkey = Some(existing.kernel_ref.key());
         }
         for candidate in impls {
             if !existing.impls.contains(&candidate) {
@@ -755,9 +906,7 @@ fn apply_unit_locked(guard: &mut RegistryState, unit: StagedUnit) -> LinkedUnit 
         impls,
     };
     guard.by_portable.insert(key, unit.clone());
-    if let Some(kref) = kernel_ref {
-        guard.by_kernel_key.insert(kref.key(), key);
-    }
+    guard.by_kernel_key.insert(kernel_ref.key(), key);
     unit
 }
 
@@ -769,7 +918,9 @@ impl DynamicLinker for LinkRegistry {
         impls: Vec<NativeImpl>,
     ) -> Result<LinkedUnit, LinkerError> {
         let key = contract.portable_key;
-        let kernel_ref = body.as_ref().map(KernelStore::intern);
+        let kernel_ref = body
+            .as_ref()
+            .map_or_else(|| contract.import(), KernelStore::intern);
 
         let mut guard = self.state.write().expect("LinkRegistry: lock poisoned");
         if let Some(existing) = guard.by_portable.get(&key)
@@ -941,7 +1092,7 @@ mod tests {
             .register_unit(contract.clone(), Some(kernel), alloc::vec![second_impl])
             .expect("upgrade opaque with body and second impl");
         assert!(updated.body.is_some());
-        assert!(updated.kernel_ref.is_some());
+        assert!(updated.kernel_ref.body().is_some());
         assert_eq!(updated.impls, alloc::vec![first_impl, second_impl]);
         assert_eq!(registry.lookup(key).unwrap().impls.len(), 2);
         assert_eq!(registry.select_impl(key, first_target), Some(first_impl));
@@ -990,7 +1141,7 @@ mod tests {
             .register_opaque(contract.clone(), alloc::vec![fixed_impl, dyn_impl])
             .expect("register opaque unit");
         assert!(opaque.body.is_none());
-        assert!(opaque.kernel_ref.is_none());
+        assert!(opaque.kernel_ref.body().is_none());
         assert_eq!(opaque.contract.portable_key, key);
         assert!(registry.lookup(key).is_some());
 
@@ -1035,11 +1186,10 @@ mod tests {
             Variance::CONST
         );
 
-        // Wire resolve_ref refuses opaque units with OpaqueRefCannotInline.
-        assert_eq!(
-            registry.resolve_ref(key),
-            Err(LinkerError::OpaqueRefCannotInline { key })
-        );
+        // Resolving a name does not request an inline body.
+        let resolved = registry.resolve_ref(key).expect("registered import");
+        assert_eq!(resolved.import(), Some(key.bits()));
+        assert!(resolved.body().is_none());
 
         // Collision with a different contract at the same PortableKey is rejected.
         let mut bad_contract = contract;
@@ -1071,7 +1221,7 @@ mod tests {
         let unit = registry
             .register_kernel(&body, alloc::vec![native])
             .expect("register body-backed unit");
-        let kref = unit.kernel_ref.expect("body-backed unit has KernelRef");
+        let kref = unit.kernel_ref;
         let contract = registry
             .contract(kref.key())
             .expect("LinkOracle returns RefContract");
@@ -1091,9 +1241,7 @@ mod tests {
         let no_cm_unit = registry
             .register_unit(no_cm_contract, Some(other), Vec::new())
             .expect("register unit without cost matrix");
-        let no_cm_ref = no_cm_unit
-            .kernel_ref
-            .expect("body-backed unit has KernelRef");
+        let no_cm_ref = no_cm_unit.kernel_ref;
         assert!(
             registry.contract(no_cm_ref.key()).is_none(),
             "LinkOracle must return None when Contract::cost_matrix is absent"

@@ -98,7 +98,10 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
         .unwrap()
         .term;
     assert!(term.0.at(term.1).names_a_kernel());
-    let image = aot::compile(&caller, extent).unwrap();
+    let image = crate::Lattice::new(extent)
+        .on(aot::Targets)
+        .compile(&caller)
+        .unwrap();
     for tag in [
         crate::codegen::linker::IsaTag::Avx2,
         crate::codegen::linker::IsaTag::Avx512,

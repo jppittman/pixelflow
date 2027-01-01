@@ -76,7 +76,7 @@ impl Schedule {
 impl Manifold {
     pub(super) fn scheduled(self, kernel: &Kernel) -> Self {
         let [w, h] = self.extent;
-        if self.codes.parameters != 0 {
+        if self.codes.parameters != 0 || !self.codes.resident.is_empty() {
             return self;
         }
         let selected = if h == 1 && self.uniforms().is_empty() {

@@ -14,6 +14,9 @@ use core::fmt;
 /// [`jit_cache::compile`](crate::codegen::jit_cache::compile) can fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompileError {
+    /// A symbol resolved, but no callable implementation fits the selected ABI.
+    MissingDefinition(crate::ir::KernelKey),
+
     /// The mandatory optimizer could not admit or differentiate the program.
     Optimization(crate::search::runtime::OptimizationError),
 
@@ -39,6 +42,9 @@ pub enum CompileError {
 impl fmt::Display for CompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingDefinition(key) => {
+                write!(f, "no compatible callable definition for {key:?}")
+            }
             Self::Optimization(error) => write!(f, "optimization failed: {error:?}"),
             Self::Legalize(msg) => write!(f, "expression cannot be legalized: {msg}"),
             Self::BudgetExceeded(msg) => write!(f, "compile budget exceeded: {msg}"),

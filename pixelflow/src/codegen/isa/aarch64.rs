@@ -40,10 +40,14 @@ pub(super) use x86_feature;
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __static_tiers {
-    (avx2: $avx2:literal, avx512: $avx512:literal, neon: $neon:literal $(,)?) => {
-        $crate::__private::aot::LinkedTiers::__from_raw(&[(
-            $crate::__private::linker::IsaTag::Neon,
-            $crate::__static_text!($neon),
-        )])
+    (avx2: $avx2:literal, avx512: $avx512:literal, neon: $neon:literal, wasm: $wasm:literal, metal: $metal:expr, wgsl: $wgsl:expr, open: $open:expr $(,)?) => {
+        $crate::__private::aot::LinkedTiers::__from_raw(
+            &[(
+                $crate::__private::linker::IsaTag::Neon,
+                $crate::__static_text!($neon),
+            )],
+            $metal,
+            $open,
+        )
     };
 }

@@ -277,12 +277,24 @@ run as a separate function.
    with the same model. A shared definition is resolved once per graph. The
    sweep estimate may expand a copy. The scheduler receives the selected graph
    in dependency order with one binding layout for the entire entry.
+   The linker checks which definitions read schedule parameters before
+   relinking slots. A caller inherits its callees’ dependencies. Siblings
+   remain independent. A bound used as a loop operand can stay dynamic in
+   precompiled code without shipping the loop IR.
 5. NEON and x86 patch direct calls after assigning addresses in one image.
    Wasm assigns function indices. Metal and WebGPU emit functions before
    their callers. Each backend lowers the same selected edges to its own ABI.
    [Native tests](../pixelflow/src/codegen/pipeline/tests/native_calls.rs)
    check both directions of the inline decision and reuse of extracted images.
    The nested fixture exercises distinct warps and rebinding on each backend.
+
+At build time, [the target lattice](../pixelflow/src/codegen/aot.rs)
+uses `Lattice::compile` to package an entry at a fixed extent. Native code and
+Wasm modules carry the selected local definitions. Metal and WebGPU carry
+source for device installation. The registry can resolve a symbol using
+only its contract. An explicit inline request needs a body. A whole-plane
+`Collapse` export can run directly at its matching extent and cannot stand
+in for a coordinate-to-value function in a different image.
 
 See [measured decision credit](compiler/2026-12-22-search-decision-matrices.md#measured-decision-credit)
 for the difference between a score, a committed edit and a terminal timing.
@@ -292,7 +304,7 @@ for the difference between a score, a committed edit and a terminal timing.
 | Repeated work | Boundary and specific check |
 | --- | --- |
 | [Web export](../pixelflow/src/codegen/web/mod.rs), [Metal](../pixelflow/src/codegen/metal/mod.rs) and [WebGPU](../pixelflow/src/codegen/webgpu/mod.rs) each walk the expanded signature. | [Codegen](../pixelflow/src/codegen/intent.md) can produce one ordered plan for captured tables, open slots, uniform identity and lengths. Preserve per-device limits, uploads and submission. Exercise aliased slots, missing payloads, a wrong length and reordered declarations. |
-| [WebGPU batch encoding](../pixelflow/src/codegen/webgpu/mod.rs) and [JavaScript decoding](../pixelflow-runtime/src/platform/web/runtime.js) describe the same protocol. | Codegen owns the computation schema and operand layout. The [browser host](../pixelflow-runtime/src/platform/web/intent.md) owns page lifetime, device objects and canvas presentation. Verify command sizes, malformed inputs, slot order and propagated errors. |
+| [WebGPU batch encoding](../pixelflow/src/codegen/webgpu/device.rs) and [JavaScript decoding](../pixelflow-runtime/src/platform/web/runtime.js) describe the same protocol. | Codegen owns the computation schema and operand layout. The [browser host](../pixelflow-runtime/src/platform/web/intent.md) owns page lifetime, device objects and canvas presentation. Verify command sizes, malformed inputs, slot order and propagated errors. |
 | [CPU](../pixelflow/src/lattice/backend/cpu.rs), [Metal](../pixelflow/src/lattice/backend/metal.rs) and [WebGPU](../pixelflow/src/lattice/backend/webgpu.rs) repeat empty, product and direct checks. [Scene adapters](../pixelflow-graphics/src/render/scene.rs) also repeat frame capture. | Put the common decision in the [lattice backend](../pixelflow/src/lattice/backend/intent.md) and the common immutable frame snapshot in [render](../pixelflow-graphics/src/render/intent.md). Keep device staging distinct. Prepare A then B, consume B then A, check resize, channels and failure propagation. |
 | [Semantic checking](../pixelflow/src/frontend/sema/body.rs) and [lowering](../pixelflow/src/frontend/lower/walk.rs) repeat fold classification through [the same evaluator](../pixelflow/src/frontend/sema/consts.rs). | Preserve the checked bounds in the analyzed fold. Compare literal, open and shadowed names under both static and staged construction. |
 | [Trajectories](../pixelflow/src/bin/gen_r2g_trajectories.rs), [at-budget evaluation](../pixelflow/src/bin/phase3_at_budget_eval.rs) and [bilinear evaluation](../pixelflow/src/bin/phase3_bilinear_eval.rs) each reconstruct training overlap. | Share [split and holdout handling](../pixelflow/src/pipeline/training/split.rs) and deterministic sampling. Preserve the sealed holdout boundary. Make unlimited and zero samples explicit. Check absent training inputs, literal variants and duplicate expressions. |

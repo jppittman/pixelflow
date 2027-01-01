@@ -181,7 +181,9 @@ impl<'m> FrameImages<'m> {
         let id = (stage, plan(k, shape).key);
         let local = self.built.borrow().get(&id).cloned();
         let aot = match stage {
-            Stage::Rows => crate::codegen::linker::LinkRegistry::global().lookup_compiled(&id.1),
+            Stage::Rows => {
+                crate::codegen::linker::LinkRegistry::global().lookup_compiled_kernel(k, shape)
+            }
             Stage::Extracted => None,
         };
         let slot = cache().entries.get(&id.1).map(|e| Arc::clone(&e.entry));
