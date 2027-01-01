@@ -5,7 +5,7 @@ use super::start;
 use actor_scheduler::HandlerError;
 use actor_scheduler::spsc::{SpscReceiver, SpscSender, TrySendError, spsc_channel};
 use pixelflow_core::{
-    Admits, DiscreteArgument, DiscreteParam, Kernel, Parameter, Uniform, UniformBlock,
+    Admits, BindingStage, DiscreteArgument, DiscreteParam, Kernel, Parameter, Uniform, UniformBlock,
 };
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -19,6 +19,7 @@ const fn parameter(name: &'static str) -> Parameter {
         of: "audio",
         name,
         admits: Admits::Finite,
+        stage: BindingStage::Frame,
     }
 }
 static SAMPLES: Parameter = parameter("device samples into a sampled second");

@@ -42,7 +42,7 @@ use crate::codegen::linker::v1alpha1::{
     FLAG_HAS_FACTORIZATION, FLAG_HAS_IR_BODY, FactorCut, Factorization, FieldSort, IsaTag,
     KERNEL_CODE_ALIGN, KernelSignature, LinkerError, MANIFEST_SYMBOL, PARAM_SLOT_DROPPED,
     ParamBinding, PortableKey, RangeSort, UniformSchema, UniformSort, WireErrorKind,
-    strict_bound_index, variance_from_raw_bits,
+    strict_bound_index, uniform_stage_from_u8, variance_from_raw_bits,
 };
 use crate::codegen::linker::wire::WireIr;
 
@@ -289,6 +289,7 @@ pub fn encode_metadata_with_version(abi_version: AbiVersion, meta: &UnitMetadata
             None => out.push(0),
         }
         u.admits.encode_canonical(&mut out);
+        out.push(u.stage.to_u8());
     }
     out.extend_from_slice(&(contract.signature.buffers.len() as u32).to_le_bytes());
     for b in &contract.signature.buffers {
@@ -477,10 +478,17 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
                 reason: WireErrorKind::InvalidUniformAdmits,
             });
         }
+        let stage_off = cur.pos;
+        let stage_byte = cur.read_u8()?;
+        let stage = uniform_stage_from_u8(stage_byte).ok_or(LinkerError::InvalidWireIr {
+            offset: stage_off,
+            reason: WireErrorKind::InvalidUniformStage(stage_byte),
+        })?;
         uniforms.push(UniformSchema {
             sort,
             default,
             admits,
+            stage,
         });
     }
 
@@ -1864,5 +1872,60 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn metadata_persists_uniform_binding_stage_and_rejects_invalid_stage() {
+        use crate::ir::arena::BindingStage;
+        use crate::ir::{Kernel, Monoid, ScheduleParam, Uniform};
+
+        let count = ScheduleParam::new(5);
+        let gain = Uniform::new(1.5);
+        let k = Kernel::over_schedule(Monoid::SUM, count, |i| {
+            Kernel::x().add(i).mul(&gain.kernel())
+        });
+        let contract = Contract::from_kernel(&k);
+        assert!(
+            contract
+                .signature
+                .uniforms
+                .iter()
+                .any(|u| u.stage == BindingStage::Schedule)
+        );
+        let meta = UnitMetadata {
+            contract: contract.clone(),
+            export: ExportBinding::anonymous(),
+            body: Some(crate::codegen::linker::wire::encode_term(k.term())),
+        };
+        let encoded = encode_metadata(&meta);
+        let decoded = decode_metadata(&encoded).expect("decode metadata with schedule uniform");
+        assert_eq!(decoded, meta);
+
+        // Build a minimal single-uniform metadata payload to tamper with the stage byte directly.
+        let mut single_contract = contract;
+        single_contract.signature.uniforms = alloc::vec![UniformSchema::schedule(Some(5.0))];
+        single_contract.signature.buffers.clear();
+        single_contract.cost_matrix = None;
+        single_contract.factorization = Factorization::empty();
+        let single_meta = UnitMetadata {
+            contract: single_contract,
+            export: ExportBinding::anonymous(),
+            body: None,
+        };
+        let single_bytes = encode_metadata(&single_meta);
+        // Header: magic(4) + ver(4) + key(8) + domain(1) + range(1) + uni_count(4) + sort(1) + has_def(1) + def(4) + admits(9) = 37
+        let stage_off = 4 + 4 + 8 + 1 + 1 + 4 + 1 + 1 + 4 + 9;
+        assert_eq!(single_bytes[stage_off], BindingStage::Schedule.to_u8());
+        for bad in [0u8, 3, 42] {
+            let mut tampered = single_bytes.clone();
+            tampered[stage_off] = bad;
+            assert_eq!(
+                decode_metadata(&tampered).unwrap_err(),
+                LinkerError::InvalidWireIr {
+                    offset: stage_off,
+                    reason: WireErrorKind::InvalidUniformStage(bad),
+                }
+            );
+        }
     }
 }
