@@ -98,7 +98,7 @@ impl CompiledScene {
         self.block
             .set(self.time, t)
             .expect("the clock is this program's argument");
-        Scene::Packed(self.program.frame_with(&self.block))
+        Scene::from(self.program.frame_with(&self.block))
     }
 }
 

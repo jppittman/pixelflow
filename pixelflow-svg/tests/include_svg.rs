@@ -28,7 +28,7 @@ fn render(program: &PackedManifold, offset_u: Uniform, offset: f32) -> Vec<u8> {
     let mut block = program.block();
     block.set(offset_u, offset).expect("set offset");
     let mut frame = Frame::<PlatformPixel>::new(W, H);
-    Scene::Packed(program.frame_with(&block)).render(&mut frame);
+    Scene::from(program.frame_with(&block)).render(&mut frame);
     frame.as_bytes().to_vec()
 }
 
@@ -122,7 +122,7 @@ fn placed_groups_are_the_document_in_user_space() {
             .over(&Rgba::clear());
         let program = compile_platform_packed(&scene, [80, 40]);
         let mut frame = Frame::<PlatformPixel>::new(80, 40);
-        Scene::Packed(program.frame_with(&program.block())).render(&mut frame);
+        Scene::from(program.frame_with(&program.block())).render(&mut frame);
         frame.as_bytes().to_vec()
     };
     let whole = user(&RIG);

@@ -109,7 +109,7 @@ impl DiscreteParam {
     }
     /// Whether a linked declaration describes this parameter.
     #[must_use]
-    pub fn matches(self, decl: &BufferDecl) -> bool {
+    pub(crate) fn matches(self, decl: &BufferDecl) -> bool {
         *decl == self.declaration()
     }
     /// Close this argument over a fixed value before compilation.
@@ -158,7 +158,7 @@ pub struct DiscreteArgument {
 impl DiscreteArgument {
     /// Borrow this snapshot together with its full binding identity.
     #[must_use]
-    pub fn binding(&self) -> (BufferDecl, &[f32]) {
+    pub(crate) fn binding(&self) -> (BufferDecl, &[f32]) {
         (self.param.declaration(), &self.samples)
     }
 
@@ -614,7 +614,7 @@ impl Manifold {
     /// Select the snapshots read by this pass from a shared frame.
     /// A channel or schedule variant can omit inputs read by its siblings.
     /// Binding still requires exactly one value per open parameter.
-    pub fn project_inputs<'a>(
+    pub(crate) fn project_inputs<'a>(
         &'a self,
         inputs: &'a [DiscreteArgument],
     ) -> impl Iterator<Item = DiscreteArgument> + 'a {
@@ -817,12 +817,12 @@ impl Codes {
 impl Manifold {
     /// Code for the shapes prepared up front. A second agent can link these
     /// entries before it takes ownership of a real-time device.
-    pub fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
+    pub(crate) fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
         self.codes.resident.iter().map(|(_, code)| code.as_ref())
     }
 
     /// Group multiple cache lines per ticket to amortize dispatch and kernel setup.
-    pub const SPAN_WORDS: usize = 4096 / size_of::<u32>();
+    pub(crate) const SPAN_WORDS: usize = 4096 / size_of::<u32>();
 
     /// Use a prepared row prefix when it can cover a short device pull.
     /// A resident singleton guarantees every remainder can be covered.
