@@ -1,29 +1,28 @@
 //! # The cell grid as a packed program
 //!
-//! [`pixelflow_core::CellGridShape`] denotes four channel kernels over two
-//! bound inputs — cell data and a coverage atlas — and knows nothing about
-//! bytes or pixel formats. This is the instance that turns them into a frame:
-//! the four channels packed to one `u32` pixel in IR ([`PackedManifold`]) for a
-//! given byte order, with the two inputs bound per frame.
+//! [`CellGridShape`] denotes four channel kernels over two
+//! bound inputs — cell data and a coverage atlas. This module turns them into a
+//! packed frame (`u32` pixels in IR via [`PackedManifold`]) for a given byte
+//! order, with the two inputs bound per frame.
 //!
 //! [`CellGridView`] specializes geometry until resize. For animated geometry,
 //! [`CellGridPackedManifold`] accepts a uniform block. Both compile the same
-//! channel expressions and paint the complement of the covered index range.
+//! channel expressions and select the border outside the covered grid.
 //!
 //! A coverage atlas can be a [`TileTable`], whose tiles are computed when they
-//! are first drawn. [`CellGridPackedFrame::collapse_rows`] computes those its
+//! are first drawn. [`CellGridPackedFrame::prepare_rows`] computes those its
 //! rows sample before it draws them, so every way of drawing a frame does.
 //!
 //! The terminal's text grid is the production caller; sprite grids and
 //! tile-based scenes are the same primitive.
 
+mod grid;
+pub use grid::*;
+
 use std::sync::{Arc, Mutex};
 
-use pixelflow_core::lattice::cell_grid::fill_tiles;
-use pixelflow_core::{
-    CellGridInputs, CellGridKernels, CellGridMetrics, CellGridShape, CellGridSlots, IndexRange,
-    Kernel, Manifold, TileTable, Uniform, UniformBlock,
-};
+use pixelflow_core::lattice::PIXEL_CENTER;
+use pixelflow_core::{IndexRange, Kernel, Manifold, TileTable, Uniform, UniformBlock};
 
 use crate::render::packed::{PackedFrame, PackedManifold, pack_scalar};
 use crate::scene3d::Rgba;
@@ -47,12 +46,14 @@ struct Specialization {
     border: u32,
 }
 
-/// The two tables a frame samples.
-pub struct CellGridTables {
+/// The per-frame snapshot bound without recompiling: cells, coverage atlas, and border colour.
+pub struct CellGridSnapshot {
     /// Per-cell glyph and color data, row by row.
     pub cells: Arc<Vec<f32>>,
     /// The coverage atlas.
     pub atlas: CellAtlas,
+    /// Linear RGBA painted outside the covered grid.
+    pub border: [f32; 4],
 }
 
 /// The coverage a grid samples.
@@ -124,11 +125,10 @@ impl CellGridView {
         &mut self,
         shape: CellGridShape,
         metrics: CellGridMetrics,
-        border: [f32; 4],
-        tables: CellGridTables,
+        snapshot: CellGridSnapshot,
     ) -> CellGridPackedFrame {
         let shifts = super::pixel::packed_shifts_of::<super::color::PlatformPixel>("CellGridView");
-        let packed_border = pack_scalar(border, shifts);
+        let packed_border = pack_scalar(snapshot.border, shifts);
         let view = match self.current.as_mut() {
             Some(view) if view.shape == shape && view.metrics == metrics => view,
             _ => {
@@ -142,7 +142,7 @@ impl CellGridView {
                 let extent = [shape.frame_w.max(1), shape.frame_h.max(1)];
                 let packed = PackedManifold::compile(&color, shifts, extent);
                 let mut border_block = packed.block();
-                for (slot, value) in border_slots.iter().zip(border) {
+                for (slot, value) in border_slots.iter().zip(snapshot.border) {
                     border_block
                         .set(*slot, value)
                         .expect("border slot declared by CellGridView kernel");
@@ -163,29 +163,42 @@ impl CellGridView {
         if view.border != packed_border {
             view.border = packed_border;
             let mut block = view.packed.block();
-            for (slot, value) in view.border_slots.iter().zip(border) {
+            for (slot, value) in view.border_slots.iter().zip(snapshot.border) {
                 block
                     .set(*slot, value)
                     .expect("border slot declared by CellGridView kernel");
             }
             view.border_block = block;
         }
-        let cells = view.inputs.cells.snapshot(tables.cells);
-        let frame = match tables.atlas {
-            CellAtlas::Texels(texels) => view.packed.frame_with_inputs(
-                &[cells, view.inputs.atlas.snapshot(texels)],
-                &view.border_block,
+        let cells_buf = Arc::clone(&snapshot.cells);
+        let cells = view.inputs.cells.snapshot(snapshot.cells);
+        let (frame, tiles) = match snapshot.atlas {
+            CellAtlas::Texels(texels) => (
+                view.packed.frame_with_inputs(
+                    &[cells, view.inputs.atlas.snapshot(texels)],
+                    &view.border_block,
+                ),
+                None,
             ),
-            CellAtlas::Tiles(table) => view.tiled.frame(
-                table,
-                |table| view.packed.with_tiles(view.inputs.atlas, table),
-                |program| program.frame_with_inputs(&[cells], &view.border_block),
-            ),
+            CellAtlas::Tiles(table) => {
+                let demand = TileDemand {
+                    table: Arc::clone(&table),
+                    cells: cells_buf,
+                    row_width: view.shape.cells_row_width(),
+                    cell_px: cell_px(&metrics),
+                };
+                let frame = view.tiled.frame(
+                    table,
+                    |table| view.packed.with_tiles(view.inputs.atlas, table),
+                    |program| program.frame_with_inputs(&[cells], &view.border_block),
+                );
+                (frame, Some(demand))
+            }
         };
         CellGridPackedFrame {
             frame,
             grid: view.grid,
-            cell_px: cell_px(&metrics),
+            tiles,
         }
     }
 }
@@ -285,22 +298,65 @@ impl CellGridPackedManifold {
         cells: Arc<Vec<f32>>,
         atlas: impl Into<CellAtlas>,
     ) -> CellGridPackedFrame {
+        let cells_buf = Arc::clone(&cells);
         let cells = self.inputs.cells.snapshot(cells);
-        let frame = match atlas.into() {
-            CellAtlas::Texels(texels) => self
-                .packed
-                .frame_with_inputs(&[cells, self.inputs.atlas.snapshot(texels)], &params.block),
-            CellAtlas::Tiles(table) => self.tiled.frame(
-                table,
-                |table| self.packed.with_tiles(self.inputs.atlas, table),
-                |program| program.frame_with_inputs(&[cells], &params.block),
+        let (frame, tiles) = match atlas.into() {
+            CellAtlas::Texels(texels) => (
+                self.packed
+                    .frame_with_inputs(&[cells, self.inputs.atlas.snapshot(texels)], &params.block),
+                None,
             ),
+            CellAtlas::Tiles(table) => {
+                let demand = TileDemand {
+                    table: Arc::clone(&table),
+                    cells: cells_buf,
+                    row_width: self.shape.cells_row_width(),
+                    cell_px: params.cell_px,
+                };
+                let frame = self.tiled.frame(
+                    table,
+                    |table| self.packed.with_tiles(self.inputs.atlas, table),
+                    |program| program.frame_with_inputs(&[cells], &params.block),
+                );
+                (frame, Some(demand))
+            }
         };
         CellGridPackedFrame {
             frame,
             grid: params.grid,
-            cell_px: params.cell_px,
+            tiles,
         }
+    }
+}
+
+/// On-demand atlas tile computation for a row band of a cell-grid frame.
+#[derive(Clone)]
+struct TileDemand {
+    table: Arc<TileTable>,
+    cells: Arc<Vec<f32>>,
+    row_width: u32,
+    cell_px: f32,
+}
+
+impl TileDemand {
+    fn fill(&self, y0: usize, rows: usize) {
+        // The kernel's own rounding can move a sample this close to a boundary,
+        // relative to its position, into the cell on the other side.
+        const ROUNDING: f32 = 8.0 * f32::EPSILON;
+        if rows == 0 {
+            return;
+        }
+        let row_width = self.row_width as usize;
+        let cell = |row: usize| (row as f32 + PIXEL_CENTER) / self.cell_px;
+        let first = (cell(y0) * (1.0 - ROUNDING)) as usize;
+        let last = (cell(y0 + rows - 1) * (1.0 + ROUNDING)) as usize;
+        let start = first.saturating_mul(row_width);
+        let end = self.cells.len().min((last + 1) * row_width);
+        if start >= end {
+            return;
+        }
+        let (cells, _) = self.cells[start..end].as_chunks::<CELL_STRIDE>();
+        self.table.fill(cells.iter().map(|cell| (cell[0], cell[1])));
     }
 }
 
@@ -311,8 +367,8 @@ pub struct CellGridPackedFrame {
     frame: PackedFrame,
     /// The grid's device-pixel extent.
     grid: [u32; 2],
-    /// Pixel rows per row of cells.
-    cell_px: f32,
+    /// Present when the atlas is a lazy [`TileTable`].
+    tiles: Option<TileDemand>,
 }
 
 impl CellGridPackedFrame {
@@ -352,10 +408,8 @@ impl CellGridPackedFrame {
 
     /// Compute any atlas tiles sampled by pixel rows `y0..y0 + rows` before collapsing.
     pub fn prepare_rows(&self, y0: usize, rows: usize) {
-        fill_tiles(
-            self.frame.manifold(),
-            IndexRange::new(0, y0, self.grid[0] as usize, rows),
-            self.cell_px,
-        );
+        if let Some(tiles) = &self.tiles {
+            tiles.fill(y0, rows);
+        }
     }
 }

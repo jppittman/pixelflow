@@ -43,14 +43,6 @@ use_repo(rust, "rust_toolchains")
 register_toolchains("@rust_toolchains//:all")
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
-crate.spec(
-    package = "cc",
-    version = "1.6.0",
-)
-crate.spec(
-    package = "pprof",
-    version = "0.15.0",
-)
 crate.from_cargo(
     name = "crates",
     cargo_lockfile = "//:Cargo.lock",

@@ -398,7 +398,7 @@ impl Exact {
         }
         let term = decode(a, word, value.frac);
         let init = a.push_lit(monoid.identity());
-        let step = a.push_binary(monoid.op(), acc, term);
+        let step = a.push_binary(crate::ir::internal::monoid_op(monoid), acc, term);
         Some(a.push_fold(f, [lo, hi], [init, step]))
     }
 }

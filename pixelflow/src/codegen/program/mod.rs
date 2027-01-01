@@ -22,10 +22,8 @@ pub(crate) use counters::PriceCounters;
 /// Halfword operations handed to a target after layout selection.
 pub(crate) use half::Op as HalfOp;
 pub(crate) use join::JoinGuards;
-pub(crate) use lattice::{
-    Batches, Collapse, DensePlan, Domain, Factored, Linearize, TailPadding, contramap_linear_to_2d,
-    dense_plan,
-};
+pub(crate) use lattice::{Batches, Collapse, Domain, Factored, contramap_linear_to_2d};
+pub use lattice::{DensePlan, Linearize, TailPadding, dense_plan};
 pub(crate) use layout::Layout;
 pub(crate) use lower::arena_to_schedule;
 pub(crate) use ownership::Own;

@@ -75,4 +75,3 @@ pixelflow/src/ir/kind.rs	default_cost -> crate::ir::cost::PlatformCostVector::NE
 pixelflow/src/ir/kind.rs	eval_binary -> ShiftCount
 pixelflow/src/ir/kind.rs	from_method_call -> OpKind::is_dsl_method
 pixelflow/src/ir/kind.rs	marshal -> OpCode
-pixelflow/src/lattice/cell_grid.rs	write -> CellGridMetrics::assert_writable

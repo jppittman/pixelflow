@@ -29,11 +29,11 @@ They are grouped here because the terminal is their consumer.
 - **Follows:** metric changes are uniform writes, and anything that moves an
   extent (window, column count, tile) recompiles. L4 measured this as
   "conditional, not general". Terminal-shaped kernels leave core (D13).
-- **Lives:** `pixelflow_core::{CellGridProgram, CellGridMetrics,
-  CellGridShape}` (`pixelflow/src/lattice/cell_grid.rs`), which today
-  puts terminal logic in pixelflow-core against AGENTS.md's first
-  constraint; `pixelflow-graphics/src/render/cell_grid.rs`;
-  the-language-is-kernel §1.7, D13; lattice-is-the-index §2, L4.
+- **Lives:** `pixelflow_graphics::render::cell_grid::{CellGridProgram,
+  CellGridMetrics, CellGridShape}`
+  (`pixelflow-graphics/src/render/cell_grid/grid.rs` and
+  `pixelflow-graphics/src/render/cell_grid/mod.rs`), moved out of `pixelflow`
+  per D13; the-language-is-kernel §1.7, D13; lattice-is-the-index §2, L4.
 
 ### Frame (display)
 

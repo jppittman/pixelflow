@@ -13,6 +13,12 @@ build --host_action_env=ZERO_AR_DATE=1
 build --nolegacy_external_runfiles
 build --remote_cache_compression
 
+# Keep dev artifacts small on disk (matches Cargo.toml [profile.dev]).
+# Note: keep default panic=unwind because tests use #[should_panic] and catch_unwind.
+build --@rules_rust//rust/settings:extra_rustc_flag=-Cdebuginfo=line-tables-only
+build:macos --@rules_rust//rust/settings:extra_rustc_flag=-Csplit-debuginfo=off
+build --@rules_rust//rust/settings:per_crate_rustc_flag=//pixelflow@-Copt-level=1
+
 # Prevent host C++ toolchain auto-detection on Linux (Zig handles Linux/cross C/C++).
 # macOS keeps the Apple toolchain for Objective-C ARC and Metal/IOSurface/Foundation frameworks.
 build:linux --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
@@ -59,3 +65,4 @@ build:dist --@rules_rust//rust/settings:codegen_units=1
 build:dist --@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort
 build:dist --@rules_rust//rust/settings:extra_rustc_flag=-Cllvm-args=-fp-contract=fast
 build:dist --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols
+build:dist --@rules_rust//rust/settings:per_crate_rustc_flag=//pixelflow@-Copt-level=3

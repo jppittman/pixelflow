@@ -13,7 +13,7 @@ placement to [vector coverage](../vector/intent.md) and reusable coverage tables
   the pixel footprint, so apply it to geometry before the coverage fold.
 - [`GlyphAtlas`](atlas.rs) gives one font and size a shared [tile table](../../../pixelflow/src/lattice/manifold/cache/table.rs).
   `uv` assigns a tile and records its outline, or returns the reserved blank
-  for an unavailable glyph. It samples nothing. The [frame](../render/cell_grid.rs)
+  for an unavailable glyph. It samples nothing. The [frame](../render/cell_grid/mod.rs)
   that draws a tile computes it. `warm` computes tiles on the calling thread.
   Growth preserves earlier slot origins and increments `epoch`.
   [The terminal](../../../core-term/src/terminal_app.rs) binds the table and
@@ -30,7 +30,7 @@ placement to [vector coverage](../vector/intent.md) and reusable coverage tables
 `Glyph` and `Support` types.
 [Unix and Windows loaders](loader.rs) own bytes and lend parsed views.
 [UI labels](../ui/caption.rs) bake a whole run with a transparent border.
-[Grid rendering](../render/cell_grid.rs) consumes reusable coverage and UVs.
+[Grid rendering](../render/cell_grid/intent.md) consumes reusable coverage and UVs.
 
 ## Enforced by
 [Run tests](../../tests/run_is_a_glyph.rs) exercise the common signed sum.

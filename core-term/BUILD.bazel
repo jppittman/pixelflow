@@ -51,7 +51,6 @@ rust_binary(
         "@crates//:env_logger",
         "@crates//:libc",
         "@crates//:log",
-        "@crates//:pprof",
     ],
 )
 

@@ -24,7 +24,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 
-use crate::ir::arena::{Axis, BufferDecl, ExprArena, UniformDecl};
+use crate::ir::arena::{BufferDecl, ExprArena, UniformDecl};
 use crate::ir::dag::{Node, SideTable};
 use crate::ir::expr::ExprData;
 use crate::ir::fold::FoldHeader;
@@ -611,56 +611,6 @@ impl KernelSignature {
     }
 }
 
-/// Output variance and formal-coordinate pullback summary for a kernel unit.
-///
-/// Allows downstream analysis and extraction to compute exact dependencies for
-/// `Ref` and `Apply` nodes in O(1) — including opaque native units whose IR
-/// body is absent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DependencySummary {
-    /// Free variable dependencies of the kernel's output.
-    pub variance: Variance,
-    /// Per-axis cofactor masks (`[X_cofactor, Y_cofactor]`): the variables
-    /// whose presence in a caller's warp argument flows into the output.
-    pub cofactors: [Variance; 2],
-}
-
-impl DependencySummary {
-    /// Derive a dependency summary directly from a kernel's output [`Variance`].
-    #[must_use]
-    pub const fn from_variance(variance: Variance) -> Self {
-        let cx = if variance.depends_on_x() {
-            Variance::X
-        } else {
-            Variance::CONST
-        };
-        let cy = if variance.depends_on_y() {
-            Variance::Y
-        } else {
-            Variance::CONST
-        };
-        Self {
-            variance,
-            cofactors: [cx, cy],
-        }
-    }
-
-    /// Pull back this kernel's dependencies through a coordinate warp `[cx, cy]`.
-    ///
-    /// Computes `(variance \ {X, Y}) ∪ (cx if reads X) ∪ (cy if reads Y)`.
-    #[must_use]
-    pub const fn pullback(self, warp: [Variance; 2]) -> Variance {
-        let mut pulled = self.variance.without(Variance::COORDS);
-        if !self.cofactors[0].is_const() {
-            pulled = pulled.union(warp[0]);
-        }
-        if !self.cofactors[1].is_const() {
-            pulled = pulled.union(warp[1]);
-        }
-        pulled
-    }
-}
-
 /// One non-zero entry `M[projection, op] = count` in a sparse [`CostMatrix`].
 ///
 /// Strictly the sparse `v1alpha4` wire representation of one cell of
@@ -961,15 +911,12 @@ impl Factorization {
             let apply_used = match n.get() {
                 ExprData::Apply(k) => {
                     if let Some(Some(c)) = contracts.get(&k.key()) {
-                        Some([
-                            !c.dependencies.cofactors[0].is_const(),
-                            !c.dependencies.cofactors[1].is_const(),
-                        ])
+                        Some([c.dependencies.depends_on_x(), c.dependencies.depends_on_y()])
                     } else {
                         let v = k.variance();
                         Some([
-                            v.depends_on(Axis::ALL[0].var()),
-                            v.depends_on(Axis::ALL[1].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[0].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[1].var()),
                         ])
                     }
                 }
@@ -1017,15 +964,12 @@ impl Factorization {
             let apply_used = match n.get() {
                 ExprData::Apply(k) => {
                     if let Some(Some(c)) = contracts.get(&k.key()) {
-                        Some([
-                            !c.dependencies.cofactors[0].is_const(),
-                            !c.dependencies.cofactors[1].is_const(),
-                        ])
+                        Some([c.dependencies.depends_on_x(), c.dependencies.depends_on_y()])
                     } else {
                         let v = k.variance();
                         Some([
-                            v.depends_on(Axis::ALL[0].var()),
-                            v.depends_on(Axis::ALL[1].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[0].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[1].var()),
                         ])
                     }
                 }
@@ -1358,15 +1302,12 @@ fn cost_matrix_with_contracts(
         let apply_used = match n.get() {
             ExprData::Apply(k) => {
                 if let Some(Some(c)) = contracts.get(&k.key()) {
-                    Some([
-                        !c.dependencies.cofactors[0].is_const(),
-                        !c.dependencies.cofactors[1].is_const(),
-                    ])
+                    Some([c.dependencies.depends_on_x(), c.dependencies.depends_on_y()])
                 } else {
                     let v = k.variance();
                     Some([
-                        v.depends_on(Axis::ALL[0].var()),
-                        v.depends_on(Axis::ALL[1].var()),
+                        v.depends_on(crate::ir::internal::AXIS_ALL[0].var()),
+                        v.depends_on(crate::ir::internal::AXIS_ALL[1].var()),
                     ])
                 }
             }
@@ -1647,7 +1588,7 @@ pub struct Contract {
     /// Typed I/O and slot schema.
     pub signature: KernelSignature,
     /// Output variance and coordinate pullback map.
-    pub dependencies: DependencySummary,
+    pub dependencies: Variance,
     /// Optional sparse cost matrix `M[S, op]` for extraction pricing.
     pub cost_matrix: Option<CostMatrix>,
     /// Canonical Ashenhurst–Curtis spatial factorization.
@@ -1711,7 +1652,7 @@ impl Contract {
                 .collect(),
         };
         let portable_key = PortableKey::derive(ABI_VERSION, &signature, &canonical.key);
-        let dependencies = DependencySummary::from_variance(term.node().variance());
+        let dependencies = term.node().variance();
         let spatial_closed = !term.has_precision()
             && term.node().free_index().is_none()
             && term.node().variance().without(Variance::COORDS).is_const();
@@ -1761,7 +1702,7 @@ impl Contract {
                 .collect(),
         };
         let portable_key = PortableKey::derive(ABI_VERSION, &signature, &canonical.key);
-        let dependencies = DependencySummary::from_variance(term.node().variance());
+        let dependencies = term.node().variance();
         let mut cache: BTreeMap<KernelKey, Option<Self>> = BTreeMap::new();
         for n in term.node().dag().iter() {
             if let ExprData::Ref(r) | ExprData::Apply(r) = n.get() {
@@ -2268,6 +2209,8 @@ pub enum WireErrorKind {
     InvalidVar(u8),
     /// Invalid `Lit::Mask` byte (neither `0` nor `1`).
     InvalidMaskLit(u8),
+    /// A redundant axis mask disagrees with the declared dependency key.
+    InvalidDependencyProjection,
     /// Unknown `OpCode` byte.
     UnknownOpCode(u8),
     /// `OpKind` cannot appear as an `ExprData::Op` node or child count disagrees with arity.
@@ -2320,6 +2263,9 @@ impl fmt::Display for WireErrorKind {
             Self::RetiredTag(tag) => write!(f, "retired canonical node tag {tag}"),
             Self::UnknownTag(tag) => write!(f, "unknown canonical node tag {tag}"),
             Self::InvalidVar(v) => write!(f, "invalid Var index {v} (allowed: 0, 1, 4..=63)"),
+            Self::InvalidDependencyProjection => {
+                write!(f, "coordinate mask contradicts dependency key")
+            }
             Self::InvalidMaskLit(b) => write!(f, "invalid mask literal byte {b} (expected 0 or 1)"),
             Self::UnknownOpCode(c) => write!(f, "unknown OpCode byte {c}"),
             Self::InvalidOpArity { op, count } => {
@@ -2606,6 +2552,20 @@ mod tests {
                 "{op:?} never folded to a {sort:?}, so nothing checked that sort"
             );
         }
+    }
+
+    #[test]
+    fn eliminating_a_bitwise_port_must_preserve_the_result_sort() {
+        let mut a = ExprArena::new();
+        let real = a.push_var(0);
+        let word = a.push_unary(OpKind::Bits, real);
+        let mask = a.push_binary(OpKind::Lt, real, real);
+        let mixed = a.push_binary(OpKind::BitAnd, mask, word);
+        let projection = a.push_binary(OpKind::BitOr, mask, mixed);
+        assert_eq!(infer_range_sort(a.term(projection)), RangeSort::Int);
+        let clear = a.push_lit(Lit::Mask(false));
+        let cleared = a.push_binary(OpKind::BitAnd, real, clear);
+        assert_eq!(infer_range_sort(a.term(cleared)), RangeSort::Real);
     }
 
     /// A bitwise and, or or, of a word and a real answers in one sort

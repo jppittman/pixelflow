@@ -46,7 +46,7 @@ mod schedule;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
-pub use super::uniform::{ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments};
+pub use super::uniform::UniformBlock;
 use crate::search::egraph::decision::SearchModel;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -273,6 +273,7 @@ mod grid {
         ///
         /// # Panics
         /// A zero or unrepresentable extent is a malformed grid.
+        #[expect(dead_code, reason = "unused since CellGrid extraction")]
         pub fn compile(
             self,
             kernel: &Kernel,
@@ -327,7 +328,7 @@ impl Manifold {
     /// `extent` is a [`Lattice`](crate::Lattice)'s own `[x, y]` — the shape,
     /// and nothing else, because the shape is what specializes the code and
     /// where a collapse starts is a property of the collapse
-    /// ([`PlaneRegion`]), not of the manifold. A frame is `[w, h]`.
+    /// (`PlaneRegion`), not of the manifold. A frame is `[w, h]`.
     ///
     /// # Panics
     ///
@@ -346,7 +347,7 @@ impl Manifold {
         // Always attempt AC spatial factorization (cost-gated inside
         // `CutStages::try_compile` so trivial kernels produce `None` and
         // degenerate cleanly to the single residual with zero overhead).
-        match crate::codegen::linker::factored::CutStages::try_compile(kernel, extent) {
+        match crate::codegen::internal::factored::CutStages::try_compile(kernel, extent) {
             Ok(Some(cuts)) => {
                 let sig = &kernel.link_signature().expanded;
                 let link = jit_cache::Linked {
@@ -385,10 +386,18 @@ impl Manifold {
         let program = Self::from_link(kernel, shape, linked);
         // Pre-compile the dense linearized entry for the compiled shape so the
         // first dense `collapse_rows` at `extent` allocates nothing per frame.
-        if let jit_cache::DensePlan::Linearize(lin) =
-            jit_cache::dense_plan(extent, jit_cache::TailPadding::Exact)
+        if let crate::codegen::internal::DensePlan::Linearize(lin) =
+            crate::codegen::internal::dense_plan(
+                extent,
+                crate::codegen::internal::TailPadding::Exact,
+            )
             && let Ok(dense_linked) =
-                jit_cache::FrameImages::new(None).linearized(kernel, shape, lin)
+                crate::codegen::internal::FrameImagesInternal::compile_linearized(
+                    &jit_cache::FrameImages::new(None),
+                    kernel,
+                    shape,
+                    lin,
+                )
         {
             program.codes.check_link(&dense_linked);
             let mut table = program
@@ -495,7 +504,7 @@ impl Manifold {
 
 enum CompiledForm {
     Entries(Vec<(LatticeShape, Arc<CompiledKernel>)>),
-    Factored(Box<crate::codegen::linker::factored::CutStages>),
+    Factored(Box<crate::codegen::internal::factored::CutStages>),
 }
 
 impl SourceProgram {
@@ -631,18 +640,6 @@ impl Manifold {
         frame
     }
 
-    /// The changing values this frame was given, each with its row width.
-    pub(super) fn snapshots(&self) -> impl Iterator<Item = (usize, &[f32])> {
-        let owners = match &self.directory {
-            Directory::Inline { owners, .. } => &owners[..],
-            Directory::Shared(tables) => &tables.owners,
-            // A scheduled program is closed, so it was given none.
-            Directory::Open | Directory::Scheduled { .. } => &[],
-        };
-        let slots = self.codes.slots.iter().zip(owners);
-        slots.filter_map(|(slot, owner)| Some((slot.width as usize, owner.as_ref()?.as_slice())))
-    }
-
     /// Replace the changing discrete values, reusing the directory when
     /// uniquely held. A previous frame keeps its snapshot via copy-on-write.
     ///
@@ -717,7 +714,7 @@ struct Codes {
     row_x: Option<crate::ir::Uniform>,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     compiled: RwLock<ShapeCache>,
-    cuts: Option<crate::codegen::linker::factored::CutStages>,
+    cuts: Option<crate::codegen::internal::factored::CutStages>,
 }
 
 struct SourceProgram(Kernel);
@@ -734,7 +731,7 @@ struct ShapeCache {
     // ownership also distinguishes producer caches across model fits.
     schedule: Option<Arc<SearchModel>>,
     entries: Vec<(LatticeShape, Arc<CompiledKernel>)>,
-    linearized: Vec<(jit_cache::Linearize, Arc<CompiledKernel>)>,
+    linearized: Vec<(crate::codegen::internal::Linearize, Arc<CompiledKernel>)>,
 }
 
 impl Codes {
@@ -750,11 +747,13 @@ impl Codes {
         self.resident = core::mem::take(&mut shapes.entries);
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     fn retain_policy(&mut self, policy: Option<Arc<SearchModel>>) {
         let shapes = self.compiled.get_mut().expect("fresh shape cache poisoned");
         shapes.schedule = policy;
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     fn same_policy(&self, model: Option<&Arc<SearchModel>>) -> bool {
         let cache = self.compiled.read().expect("shape cache poisoned");
         match (&cache.schedule, model) {
@@ -798,7 +797,7 @@ impl Codes {
     fn with_linearized<R>(
         &self,
         shape: LatticeShape,
-        lin: jit_cache::Linearize,
+        lin: crate::codegen::internal::Linearize,
         f: impl FnOnce(&Arc<CompiledKernel>) -> R,
     ) -> R {
         let policy = {
@@ -808,9 +807,13 @@ impl Codes {
             }
             table.schedule.clone()
         };
-        let linked = jit_cache::FrameImages::new(policy.as_deref())
-            .linearized(self.source.kernel(), shape, lin)
-            .expect("Manifold: linearized dense kernel failed to compile");
+        let linked = crate::codegen::internal::FrameImagesInternal::compile_linearized(
+            &jit_cache::FrameImages::new(policy.as_deref()),
+            self.source.kernel(),
+            shape,
+            lin,
+        )
+        .expect("Manifold: linearized dense kernel failed to compile");
         self.check_link(&linked);
         let mut table = self
             .compiled
@@ -951,14 +954,14 @@ impl Manifold {
             // at `stride`.
             unsafe {
                 cuts.collapse(
-                    region,
-                    crate::codegen::linker::factored::CallerBindings {
+                    [region.width, region.rows],
+                    crate::codegen::internal::factored::CallerBindings {
                         uniform_decls: &self.codes.link.decls,
                         uniform_values: uniforms,
                         buffer_decls: &self.codes.slots,
                         table_bases: tables,
                     },
-                    crate::codegen::linker::factored::OutputPlane { ptr: out },
+                    crate::codegen::internal::factored::OutputPlane { ptr: out },
                 );
             }
             return;
@@ -972,8 +975,11 @@ impl Manifold {
         // contravariantly linearized onto a 1D `[W * H, 1]` sweep with at most
         // 1 tail store instead of `H` per-row tail stores.
         if !self.codes.resident.iter().any(|(s, _)| *s == shape)
-            && let jit_cache::DensePlan::Linearize(lin) =
-                jit_cache::dense_plan(shape.extent(), jit_cache::TailPadding::Exact)
+            && let crate::codegen::internal::DensePlan::Linearize(lin) =
+                crate::codegen::internal::dense_plan(
+                    shape.extent(),
+                    crate::codegen::internal::TailPadding::Exact,
+                )
         {
             self.codes.with_linearized(shape, lin, |code| {
                 // SAFETY: `out` is contiguous for `W * H == lin.len` elements.
@@ -1007,8 +1013,11 @@ impl Manifold {
         if self.codes.resident.iter().any(|(s, _)| *s == shape) {
             return None;
         }
-        let plan = jit_cache::dense_plan([w, h], jit_cache::TailPadding::Pad);
-        if matches!(plan, jit_cache::DensePlan::Rows2D) {
+        let plan = crate::codegen::internal::dense_plan(
+            [w, h],
+            crate::codegen::internal::TailPadding::Pad,
+        );
+        if matches!(plan, crate::codegen::internal::DensePlan::Rows2D) {
             return None;
         }
         let uniforms = self
@@ -1027,8 +1036,8 @@ impl Manifold {
         // SAFETY: restore caller's FP mode after the collapse.
         let _guard = unsafe { crate::FastMathGuard::new() };
         match plan {
-            jit_cache::DensePlan::Rows2D => None,
-            jit_cache::DensePlan::Pad1D(padded_len) => {
+            crate::codegen::internal::DensePlan::Rows2D => None,
+            crate::codegen::internal::DensePlan::Pad1D(padded_len) => {
                 let mut buffer = alloc::vec![0.0f32; padded_len as usize];
                 self.codes.with(LatticeShape::new([padded_len, 1]), |code| {
                     // SAFETY: `buffer` holds `padded_len` writable `f32`s.
@@ -1037,7 +1046,7 @@ impl Manifold {
                 buffer.truncate(logical_len);
                 Some(buffer)
             }
-            jit_cache::DensePlan::Linearize(lin) => {
+            crate::codegen::internal::DensePlan::Linearize(lin) => {
                 let mut buffer = alloc::vec![0.0f32; lin.len as usize];
                 self.codes.with_linearized(shape, lin, |code| {
                     // SAFETY: `buffer` holds `lin.len` writable `f32`s.
@@ -1103,6 +1112,7 @@ fn linked_row(linked: &Kernel, width: u32) -> Manifold {
 
 #[cfg(test)]
 mod tests {
+    use super::super::uniform::{ArityMismatch, UnknownUniform, WrongArguments};
     use super::*;
     use crate::ir::Uniform;
     use alloc::vec;

@@ -55,6 +55,7 @@ pub use ir::{BitMatrix, Bits, Cost, Int, Kernel, Monoid, Uniform};
 
 pub use lattice::BilinearSampler;
 pub use lattice::exports::*;
+pub(crate) use lattice::manifold::PlaneRegion;
 pub use lattice::{
     Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, LatticeKernel, Record, RecordField,
     RecordKernel, RecordTable,
