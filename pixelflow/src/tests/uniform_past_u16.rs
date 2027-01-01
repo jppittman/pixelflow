@@ -14,7 +14,7 @@ const PAST_U16: usize = 3 + (u16::MAX as usize + 1);
 const ARGUMENTS: usize = PAST_U16 + 1;
 const WIDTH: usize = 11;
 const ROWS: usize = 2;
-const ORIGIN: [f32; 2] = [2.0, 5.0];
+const ORIGIN: [f32; 2] = [0.0, 0.0];
 
 #[test]
 fn a_uniform_past_u16_is_read_at_its_value() {
@@ -39,7 +39,7 @@ fn a_uniform_past_u16_is_read_at_its_value() {
     // -3.0, slot PAST_U16 holds -65539.0.
     let block: Vec<f32> = (0..ARGUMENTS).map(|i| -(i as f32)).collect();
     let mut out = vec![f32::NAN; WIDTH * ROWS];
-    let ctx = [block.as_ptr(), ORIGIN.as_ptr()];
+    let ctx = [block.as_ptr()];
     unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
     for row in 0..ROWS {
         for col in 0..WIDTH {

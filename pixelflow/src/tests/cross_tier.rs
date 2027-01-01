@@ -399,18 +399,20 @@ const ROW_TABLE: [Row; 14] = [
 
 /// The row's lanes on this process's tier, row-major, `COLUMNS` per lattice row.
 fn evaluate(kernel: &Kernel) -> Vec<f32> {
+    let shifted = kernel.at(
+        Kernel::x().add(&Kernel::constant(ORIGIN[0])),
+        Kernel::y().add(&Kernel::constant(ORIGIN[1])),
+    );
     let shape = LatticeShape::new([COLUMNS as u32, ROWS as u32]);
-    let compiled = jit_cache::compile(kernel, shape)
+    let compiled = jit_cache::compile(&shifted, shape)
         .expect("a kernel in the table compiles")
         .kernel;
     let mut out = vec![f32::NAN; COLUMNS * ROWS];
-    let origin = ORIGIN;
     // SAFETY: no kernel in the table declares a buffer or a uniform, so
-    // `ctx[0]`, the uniform block's slot, is unread; `ctx[1]` is the origin
-    // block of two `f32`s, live for the call; `out` holds the whole lattice at
-    // a pitch of `COLUMNS`.
+    // `ctx[0]`, the uniform block's slot, is unread; `out` holds the whole
+    // lattice at a pitch of `COLUMNS`.
     unsafe {
-        let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];
+        let ctx: [*const f32; 1] = [core::ptr::null()];
         compiled.call(ctx.as_ptr(), out.as_mut_ptr(), COLUMNS);
     }
     out

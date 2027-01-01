@@ -28,26 +28,19 @@ use crate::codegen::pass::Pass;
 use crate::codegen::program::Looping;
 use crate::ir::ExprData;
 use crate::ir::LatticeShape;
-use crate::ir::arena::{COORD_AXES, ExprArena, ExprId, UniformDecl, UniformId};
+use crate::ir::arena::{COORD_AXES, ExprArena, ExprId};
 use crate::ir::fold::Binder;
 use crate::ir::kind::OpKind;
 use crate::ir::variance::Variance;
 pub(super) use crate::search::runtime::tiles::sweep::SweepOrder;
 
-/// The domain a collapse tabulates a kernel over: its extent, and the origin
-/// the call supplies. `LatticeShape` is "the compile-time half of
-/// `pixelflow_core::Lattice`, origin erased"; this puts the origin back as
-/// two uniforms.
+/// The domain a collapse tabulates a kernel over: its extent `[w, h]`, and
+/// nothing else. Where a coordinate frame or offset is needed, it is a
+/// contramap on the kernel itself.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Domain {
     /// Samples per axis, `[w, h]`: the two outer folds' trip counts.
     pub(crate) shape: LatticeShape,
-    /// `[x0, y0]`: the lattice position of sample `(0, 0)`, bound per call.
-    pub(crate) origin: [UniformDecl; COORD_AXES],
-    /// Compile-time origin contract for grid-specialized entries (`compile_grid`),
-    /// where every call supplies this exact `[x0, y0]`. `None` for unrestricted
-    /// entries whose origin varies across calls.
-    pub(crate) fixed_origin: Option<[f32; COORD_AXES]>,
 }
 
 /// How the CPU walks a lattice: the binders its row, column and lane loops
@@ -59,8 +52,6 @@ pub(crate) struct Traversal {
     /// Coordinate convention of this traversal (`Callee` binds `lane` to an
     /// arbitrary caller vector rather than `[0, 1, ..., L-1]`).
     pub(super) coordinates: Coordinates,
-    /// Fixed origin guaranteed by `compile_grid` (`None` for general collapses).
-    pub(super) fixed_origin: Option<[f32; COORD_AXES]>,
     /// The row loop's binder.
     pub(crate) row: Binder,
     /// The column loop's binder.
@@ -285,20 +276,12 @@ fn bind(
     let col = next_binder("col");
     let lane = next_binder("lane");
 
-    let [x0_id, y0_id] = domain.origin.map(|decl| origin_slot(arena, decl));
-    let x0 = arena.push_uniform(x0_id);
-    let y0 = arena.push_uniform(y0_id);
-
     let i = arena.push_var(col.var());
     let l = arena.push_var(lane.var());
     let j = arena.push_var(row.var());
 
-    // `(x0 + l)` first, then `+ i`: `x0` and `l` are both invariant in `row`
-    // and `col`, so `x0 + [0, 1, ..., L-1]` hoists once to the call prologue,
-    // leaving a single `fadd` with `i` per column batch.
-    let x0_plus_l = arena.push_binary(OpKind::Add, x0, l);
-    let x = arena.push_binary(OpKind::Add, x0_plus_l, i);
-    let y = arena.push_binary(OpKind::Add, y0, j);
+    let x = arena.push_binary(OpKind::Add, l, i);
+    let y = j;
 
     let body = match mode {
         Coordinates::Flat => arena.substitute_vars_with(root, &[(0, x), (1, y)]),
@@ -327,7 +310,6 @@ fn bind(
     let traversal = Traversal {
         order,
         coordinates: mode,
-        fixed_origin: domain.fixed_origin,
         row,
         col,
         lane,
@@ -335,16 +317,6 @@ fn bind(
         lanes,
     };
     (body, traversal)
-}
-
-/// The slot naming `decl`'s instance in `arena`, declared if this is the first
-/// time that identity has been seen. Two declarations of one identity are one
-/// slot, so a kernel that already names the origin shares it.
-fn origin_slot(arena: &mut ExprArena, decl: UniformDecl) -> UniformId {
-    match arena.uniforms().iter().position(|d| d.id == decl.id) {
-        Some(slot) => UniformId(slot as u64),
-        None => arena.declare_uniform(decl),
-    }
 }
 
 /// The full pass order, named once so every panic message in this file spells
@@ -401,28 +373,11 @@ fn reachable_taken_binders(
 mod tests {
     use super::*;
     use crate::ir::Kernel;
-    use crate::ir::arena::{BufferDecl, BufferIdentity, UniformIdentity};
-
-    /// Two uniforms, freshly minted, for `Domain::origin` — no test cares
-    /// about their default beyond "some value", so `0.0` throughout.
-    fn mint_origin() -> [UniformDecl; COORD_AXES] {
-        [
-            UniformDecl {
-                id: UniformIdentity::mint(),
-                default: Some(0.0),
-            },
-            UniformDecl {
-                id: UniformIdentity::mint(),
-                default: Some(0.0),
-            },
-        ]
-    }
+    use crate::ir::arena::{BufferDecl, BufferIdentity};
 
     fn domain(extent: [u32; 2]) -> Domain {
         Domain {
             shape: LatticeShape::new(extent),
-            origin: mint_origin(),
-            fixed_origin: None,
         }
     }
 
@@ -432,7 +387,6 @@ mod tests {
         Traversal {
             order: SweepOrder::Rows,
             coordinates: Coordinates::Flat,
-            fixed_origin: None,
             row: slot(0),
             col: slot(1),
             lane: slot(2),

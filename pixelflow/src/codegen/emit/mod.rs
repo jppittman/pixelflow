@@ -72,8 +72,6 @@ mod x86_64;
 
 #[cfg(feature = "schedule-model")]
 pub use crate::codegen::pipeline::compile_rows_with_schedule;
-#[cfg(test)]
-use crate::codegen::pipeline::{compile, compile_term};
 pub use call::CallContext;
 pub use executable::{CompiledKernel, Page, StaticKernel};
 pub(crate) use traffic::Trips;
@@ -1250,6 +1248,35 @@ mod tests {
         LatticeShape::new([lanes() as u32, 1])
     }
 
+    fn shift_arena(a: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
+        let mut shifted = a.clone();
+        let ox_id = shifted.declare_uniform(crate::ir::arena::UniformDecl {
+            id: crate::ir::arena::UniformIdentity::mint(),
+            default: None,
+        });
+        let oy_id = shifted.declare_uniform(crate::ir::arena::UniformDecl {
+            id: crate::ir::arena::UniformIdentity::mint(),
+            default: None,
+        });
+        let x = shifted.push_var(0);
+        let y = shifted.push_var(1);
+        let ox = shifted.push_uniform(ox_id);
+        let oy = shifted.push_uniform(oy_id);
+        let sx = shifted.push_binary(OpKind::Add, x, ox);
+        let sy = shifted.push_binary(OpKind::Add, y, oy);
+        let sroot = shifted.substitute_vars_with(root, &[(0, sx), (1, sy)]);
+        (shifted, sroot)
+    }
+
+    fn compile(
+        arena: &ExprArena,
+        root: ExprId,
+        shape: LatticeShape,
+    ) -> Result<CompileResult, CompileError> {
+        let (shifted, sroot) = shift_arena(arena, root);
+        crate::codegen::pipeline::compile(&shifted, sroot, shape)
+    }
+
     /// Run the collapse `code` is over a plane of exactly `shape`'s extent,
     /// and hand the plane back.
     ///
@@ -1265,12 +1292,14 @@ mod tests {
     ) -> Vec<f32> {
         let [width, height] = shape.extent().map(|n| n as usize);
         let mut out = alloc::vec![f32::NAN; width * height];
+        let mut block = uniforms.to_vec();
+        block.extend_from_slice(&origin);
         let mut ctx: Vec<*const f32> = buffers.to_vec();
-        ctx.push(uniforms.as_ptr());
-        ctx.push(origin.as_ptr());
+        ctx.push(block.as_ptr());
         // SAFETY: `ctx` binds every buffer the arena declared, then the
-        // uniform block and the origin block, each live for the call; `out`
-        // is the whole plane the kernel was compiled at.
+        // uniform block (with the test harness's trailing origin uniforms),
+        // each live for the call; `out` is the whole plane the kernel was
+        // compiled at.
         unsafe {
             code.call(ctx.as_ptr(), out.as_mut_ptr(), width);
         }
@@ -1301,16 +1330,17 @@ mod tests {
     /// what the spliced composition emits.
     #[test]
     fn a_reference_compiles_through_the_entry_point() {
+        let shape = LatticeShape::new([4, 4]);
         let body = crate::ir::Kernel::x().mul(&crate::ir::Kernel::constant(3.0));
         let named = body.by_ref().add(&crate::ir::Kernel::y());
         let direct = body.add(&crate::ir::Kernel::y());
-        let named_code = compile_term(named.term(), POINT).expect("a named kernel compiles");
-        let direct_code = compile_term(direct.term(), POINT).expect("and so does the spliced one");
-        for (x, y) in [(0.0f32, 0.0f32), (1.5, -2.0), (-3.25, 7.5)] {
-            let want = eval_point(&direct_code.code, x, y);
-            let got = eval_point(&named_code.code, x, y);
-            assert_eq!(got, want, "at ({x}, {y})");
-        }
+        let named_code = crate::codegen::pipeline::compile_term(named.term(), shape)
+            .expect("a named kernel compiles");
+        let direct_code = crate::codegen::pipeline::compile_term(direct.term(), shape)
+            .expect("and so does the spliced one");
+        let want = collapse_into(&direct_code.code, &[], &[], [0.0, 0.0], shape);
+        let got = collapse_into(&named_code.code, &[], &[], [0.0, 0.0], shape);
+        assert_eq!(got, want);
     }
 
     /// `passes::legalize_back` leaves every `Reduce` standing, so a fold reaches
@@ -4177,7 +4207,6 @@ mod tests {
 
     #[test]
     fn a_grid_read_uses_the_integer_column_on_each_native_tier() {
-        use crate::codegen::program::half::Grid;
         use crate::ir::arena::{BufferDecl, BufferIdentity};
 
         fn selected<B: IsaBackend>() -> Function<B> {
@@ -4189,14 +4218,13 @@ mod tests {
                 height: 1,
             });
             let x = a.push_var(0);
+            let half = a.push_const(0.5);
+            let x_center = a.push_binary(OpKind::Add, x, half);
             let zero = a.push_const(0.);
-            let root = a.push_gather(buf, x, zero);
+            let root = a.push_gather(buf, x_center, zero);
             let model = model_for::<B>();
             crate::codegen::schedule::schedule_for_batches(
-                Grid {
-                    shape: LatticeShape::new([width, 1]),
-                    origin: Some([0.5, 0.]),
-                },
+                LatticeShape::new([width, 1]),
                 lanes_of::<B>(),
                 B::NATIVE,
                 model,
@@ -4321,14 +4349,13 @@ mod tests {
         });
         let x = arena.push_var(0);
         let y = arena.push_var(1);
-        let root = arena.push_gather(buf_id, x, y);
+        let half = arena.push_const(0.5);
+        let sx = arena.push_binary(OpKind::Add, x, half);
+        let sy = arena.push_binary(OpKind::Add, y, half);
+        let root = arena.push_gather(buf_id, sx, sy);
 
-        let origin = [0.5f32, 0.5];
         let scoped = crate::codegen::schedule::schedule_for_batches(
-            crate::codegen::program::half::Grid {
-                shape: LatticeShape::new(extent),
-                origin: Some(origin),
-            },
+            LatticeShape::new(extent),
             lanes,
             native_schedule(target),
             target.search_model(),
@@ -4361,7 +4388,6 @@ mod tests {
                 CallContext {
                     tables: tables.as_ptr(),
                     uniforms: core::ptr::null(),
-                    origin: origin.as_ptr(),
                 },
                 out.as_mut_ptr(),
                 16,

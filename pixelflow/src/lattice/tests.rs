@@ -6,8 +6,7 @@ const PARTIAL_TAIL: usize = 17;
 
 /// Sample the closed field at a point.
 fn sample_bound(kernel: &Kernel, x: f32, y: f32) -> f32 {
-    let bound = Manifold::compile(kernel, [1, 1]);
-    bound.eval_at(x, y)
+    Lattice::eval_at(kernel, x, y)
 }
 
 // The kernels the tabulation tests bake. Written as `Kernel` arithmetic —
@@ -650,13 +649,13 @@ mod uniforms {
             b.snapshot(Arc::new(vec![2.; 4])),
         ]);
         let mut out = vec![0.0f32; 4];
-        bound.collapse_rows(PlaneRegion::rows(4, 0, 1), &mut out, 4);
+        bound.collapse_rows(PlaneRegion::new(4, 1), &mut out, 4);
         assert_eq!(out, [12.0; 4], "b + 10·a at the default");
         let mut block = program.block();
         block.set(scale, 100.0).expect("scale is the argument");
         bound
             .with_uniforms(&block)
-            .collapse_rows(PlaneRegion::rows(4, 0, 1), &mut out, 4);
+            .collapse_rows(PlaneRegion::new(4, 1), &mut out, 4);
         assert_eq!(out, [102.0; 4], "b + 100·a under the block");
     }
 }
@@ -756,16 +755,25 @@ fn shared_shading_respects_overlaps_mixed_batches_and_tail() {
 
 #[test]
 fn resident_row_respects_nonzero_origins_and_partial_tails() {
-    use crate::{IndexRange, Kernel, Manifold};
+    use crate::{Kernel, Manifold, PlaneRegion, Uniform};
+    let ox = Uniform::new(0.0);
     let line = Manifold::compile_regions(
-        &Kernel::x().mul(&Kernel::constant(2.)),
+        &Kernel::x().add(&ox.kernel()).mul(&Kernel::constant(2.)),
         [4, 1],
         [[1, 1], [2, 1]],
     );
     let mut out = [-1.; 8];
-    Lattice::from_buffer(IndexRange::new(3, 0, 6, 1), &mut out[1..7]).collapse(&line);
+    let mut block = line.block();
+    block.set(ox, 3.0).unwrap();
+    line.with_uniforms(&block)
+        .collapse_rows(PlaneRegion::new(4, 1), &mut out[1..5], 4);
+    block.set(ox, 7.0).unwrap();
+    line.with_uniforms(&block)
+        .collapse_rows(PlaneRegion::new(2, 1), &mut out[5..7], 2);
     assert_eq!(out, [-1., 6., 8., 10., 12., 14., 16., -1.]);
-    Lattice::from_buffer(IndexRange::new(0, 0, 1, 1), &mut out[..1]).collapse(&line);
+    block.set(ox, 0.0).unwrap();
+    line.with_uniforms(&block)
+        .collapse_rows(PlaneRegion::new(1, 1), &mut out[..1], 1);
     assert_eq!(out[0], 0.);
 }
 
@@ -837,13 +845,13 @@ fn borrowed_ranges_and_owned_bakes_share_global_indices() {
     let program = Manifold::compile(&field, [width as u32, 3]);
     let mut out = alloc::vec![-1.; width * 3 + 2];
     Lattice::from_buffer(
-        crate::IndexRange::new(11, 7, width, 3),
+        crate::IndexRange::new(0, 0, width, 3),
         &mut out[1..=width * 3],
     )
     .collapse(&program);
     assert_eq!(out[0], -1.);
     assert_eq!(out[width * 3 + 1], -1.);
     for (i, &v) in out[1..=width * 3].iter().enumerate() {
-        assert_eq!(v, (11 + i % width + (7 + i / width) * 100_000) as f32);
+        assert_eq!(v, (i % width + (i / width) * 100_000) as f32);
     }
 }

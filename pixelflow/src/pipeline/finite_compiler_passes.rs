@@ -426,7 +426,7 @@ impl SelfHostedBitMatrixReachability {
     }
 
     fn step_or_once(&mut self) {
-        let region = PlaneRegion::rows(self.cap.word_lanes, 0, self.loaded_blocks);
+        let region = PlaneRegion::new(self.cap.word_lanes, self.loaded_blocks);
         let bindings = [
             self.src_block_param.snapshot(&self.src_block_vals),
             self.mat_lo_param.snapshot(&self.mat_lo_vals),
@@ -441,7 +441,7 @@ impl SelfHostedBitMatrixReachability {
     }
 
     fn step_xor_control_once(&mut self) {
-        let region = PlaneRegion::rows(self.cap.word_lanes, 0, self.loaded_blocks);
+        let region = PlaneRegion::new(self.cap.word_lanes, self.loaded_blocks);
         let bindings = [
             self.src_block_param.snapshot(&self.src_block_vals),
             self.mat_lo_param.snapshot(&self.mat_lo_vals),
@@ -1418,7 +1418,7 @@ impl SelfHostedTropicalSlackEngine {
     }
 
     fn step_fwd_chunks_once(&mut self) {
-        let region = PlaneRegion::rows(self.cap.cost_lanes, 0, self.loaded_fwd_chunks);
+        let region = PlaneRegion::new(self.cap.cost_lanes, self.loaded_fwd_chunks);
         let bindings = [
             self.fwd_chunk_node_param
                 .snapshot(&self.fwd_chunk_node_vals),
@@ -1436,7 +1436,7 @@ impl SelfHostedTropicalSlackEngine {
     }
 
     fn step_fwd_cp_chunks_once(&mut self) {
-        let region = PlaneRegion::rows(self.cap.cost_lanes, 0, self.loaded_fwd_chunks);
+        let region = PlaneRegion::new(self.cap.cost_lanes, self.loaded_fwd_chunks);
         let bindings = [
             self.fwd_chunk_node_param
                 .snapshot(&self.fwd_chunk_node_vals),
@@ -1452,7 +1452,7 @@ impl SelfHostedTropicalSlackEngine {
     }
 
     fn step_bwd_chunks_once(&mut self) {
-        let region = PlaneRegion::rows(self.cap.cost_lanes, 0, self.loaded_bwd_chunks);
+        let region = PlaneRegion::new(self.cap.cost_lanes, self.loaded_bwd_chunks);
         let mut bindings = Vec::with_capacity(6 + self.bwd_chunk_sib_params.len());
         bindings.push(
             self.bwd_chunk_pclass_param
@@ -1484,7 +1484,7 @@ impl SelfHostedTropicalSlackEngine {
     }
 
     fn eval_through_node_once(&mut self) {
-        let region = PlaneRegion::rows(self.cap.cost_lanes, 0, self.loaded_nodes);
+        let region = PlaneRegion::new(self.cap.cost_lanes, self.loaded_nodes);
         let bindings = [
             self.node_class_param.snapshot(&self.node_class_vals),
             self.node_child_param.snapshot(&self.node_child_vals),

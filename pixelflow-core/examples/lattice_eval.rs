@@ -3,14 +3,13 @@
 //!
 //! `cargo run -p pixelflow-core --example lattice_eval`
 
+use pixelflow_core::Kernel;
 use pixelflow_core::lattice::{DiscreteManifold, Lattice};
-use pixelflow_core::{Kernel, Manifold};
 
 /// Read a buffer at one coordinate: its nearest-neighbour gather compiled at
 /// a one-sample lattice, with the buffer bound, then collapsed.
 fn read(dm: &DiscreteManifold, x: f32, y: f32) -> f32 {
-    let bound = Manifold::compile(&dm.kernel(), [1, 1]);
-    bound.eval_at(x, y)
+    Lattice::eval_at(&dm.kernel(), x, y)
 }
 
 fn main() {

@@ -77,11 +77,22 @@ impl Lattice {
     /// Panics if `kernel` **declares a buffer it carries no data for** (see
     /// [`Lattice::bake`]'s panics for the distinction) — compile and bind it
     /// yourself, then call
-    /// [`Manifold::eval_at`](crate::Manifold::eval_at). Also
+    /// [`Manifold::eval`](crate::Manifold::eval). Also
     /// panics if compilation fails.
     #[must_use]
     pub fn eval_at(kernel: &crate::ir::Kernel, x: f32, y: f32) -> f32 {
-        manifold::Manifold::compile(kernel, [1, 1]).eval_at(x, y)
+        static AXES: std::sync::LazyLock<[crate::Uniform; 2]> =
+            std::sync::LazyLock::new(|| [crate::Uniform::new(0.0), crate::Uniform::new(0.0)]);
+        let [ux, uy] = *AXES;
+        // Translate `(X + ux, Y + uy)` rather than replacing `(X, Y)` with
+        // uniforms so symbolic derivatives `dwrt(_, X)` / `dwrt(_, Y)` still
+        // see `∂/∂X (X + ux) = 1`.
+        let shifted = kernel.at(Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel()));
+        let m = manifold::Manifold::compile(&shifted, [1, 1]);
+        let mut block = m.block();
+        block.set(ux, x).ok();
+        block.set(uy, y).ok();
+        m.with_uniforms(&block).eval()
     }
 }
 impl Collapse for Manifold {
@@ -178,8 +189,25 @@ impl IndexRange {
     #[must_use]
     pub fn bake(&self, kernel: &Kernel) -> DiscreteManifold {
         assert!(!self.is_empty(), "IndexRange::bake: {self:?} is empty");
-        let bound = Manifold::compile(kernel, [self.width() as u32, self.rows() as u32]);
-        self.tabulate(&bound)
+        let shifted;
+        let target = if self.x0() != 0 || self.y0() != 0 {
+            let sx = if self.x0() != 0 {
+                Kernel::x().add(&Kernel::constant(self.x0() as f32))
+            } else {
+                Kernel::x()
+            };
+            let sy = if self.y0() != 0 {
+                Kernel::y().add(&Kernel::constant(self.y0() as f32))
+            } else {
+                Kernel::y()
+            };
+            shifted = kernel.at(sx, sy);
+            &shifted
+        } else {
+            kernel
+        };
+        let bound = Manifold::compile(target, [self.width() as u32, self.rows() as u32]);
+        IndexRange::new(0, 0, self.width(), self.rows()).tabulate(&bound)
     }
 
     fn tabulate(self, program: &Manifold) -> DiscreteManifold {

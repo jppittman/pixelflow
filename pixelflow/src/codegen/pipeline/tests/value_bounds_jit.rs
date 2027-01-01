@@ -42,7 +42,7 @@ const SHAPE: LatticeShape = LatticeShape::new([64, 4]);
 const RAGGED: LatticeShape = LatticeShape::new([37, 3]);
 
 /// Where the lattice's sample `(0, 0)` lies: integers, so every sample is.
-const ORIGIN: [f32; 2] = [1.0, 2.0];
+const ORIGIN: [f32; 2] = [0.0, 0.0];
 
 /// The most a test waits for a kernel before it calls it a hang.
 const HANG: Duration = Duration::from_secs(60);
@@ -876,7 +876,7 @@ fn traffic_for(kernel: &Kernel, target: crate::codegen::isa::Target) -> (EmitTra
         target,
         model: target.search_model(),
     }
-    .machine(kernel.term(), SHAPE.into(), None)
+    .machine(kernel.term(), SHAPE, None)
     .expect("the kernel compiles");
     (machine.traffic, machine.frame_bytes)
 }

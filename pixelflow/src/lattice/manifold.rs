@@ -43,7 +43,6 @@ mod cache;
 pub use cache::producer_shapes;
 mod record;
 mod schedule;
-mod strip;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
@@ -56,7 +55,6 @@ pub(super) use cache::{Reuse, Source};
 pub use record::RecordManifold;
 use std::collections::HashMap;
 use std::sync::RwLock;
-use strip::PixelStrip;
 
 use crate::codegen::{
     emit::{CallContext, CompiledKernel},
@@ -233,53 +231,32 @@ impl Directory {
     }
 }
 
-/// A horizontal band to collapse: `width` samples across, `rows` rows down,
-/// starting at some coordinate of the kernel's two-dimensional domain.
+/// A rectangular extent to collapse: `width` samples across, `rows` rows down,
+/// always evaluated on `[0..width, 0..rows]`.
 ///
-/// A frame's timestamp used to enter a compiled kernel through here, as the
-/// `(z, w)` plane the band lay in. It is a [`UniformBlock`] value now: the
-/// program is still compiled once and still collapsed with a new time each
-/// frame, but the time is an argument of the call rather than a coordinate no
-/// sample varies along.
-///
-/// The band's own **origin** — the coordinate its first sample is taken at —
-/// is what separates the conventions in the tree, and every one of them is
-/// an *index*, never an arbitrary coordinate: a pixel band samples *centers*
-/// (`i + ½`, `j + ½`), which is what [`PlaneRegion::rows`] builds; a
-/// [`Lattice`](crate::Lattice) or an
-/// [`IndexRange`](crate::IndexRange) samples the raw index, which is what
-/// `PlaneRegion::at_index` builds. A single real-valued point
-/// ([`Lattice::eval_at`](crate::Lattice::eval_at)) is the one place an
-/// arbitrary coordinate legitimately appears, because there both axes are
-/// fixed and there is no index to be one of. All three are the same band
-/// mechanism with a different starting coordinate, which is why there is one
-/// collapse and not three.
-#[derive(Clone, Copy, Debug)]
+/// Any coordinate shift (pixel centers `+ 0.5`, a band offset `y0`, a camera
+/// pan) belongs in the [`Kernel`] itself via ordinary constants or [`Uniform`](crate::Uniform)s,
+/// never as a hidden origin on the collapse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaneRegion {
     /// Samples per row.
     pub width: usize,
     /// Number of rows.
     pub rows: usize,
-    /// The coordinate the first sample is taken at: lane 0 of the first row.
-    /// Private so a band is always somewhere — no axis can be set alone or
-    /// left undefined — and because which of the sampling conventions
-    /// applies is the constructor's to decide, not the caller's to patch
-    /// afterwards.
-    origin: [f32; crate::lattice::AXES],
-    pixel_origin: Option<[usize; 2]>,
 }
 
 impl From<crate::IndexRange> for PlaneRegion {
     fn from(range: crate::IndexRange) -> Self {
         let (x, y, w, h) = (range.x0(), range.y0(), range.width(), range.rows());
         assert!(
-            w <= EXACT_F32_INDEX
-                && h <= EXACT_F32_INDEX
-                && x <= EXACT_F32_INDEX - w
-                && y <= EXACT_F32_INDEX - h,
+            x == 0 && y == 0,
+            "PlaneRegion: non-zero IndexRange origin ({x}, {y}); bind shifts as Uniforms"
+        );
+        assert!(
+            w <= EXACT_F32_INDEX && h <= EXACT_F32_INDEX,
             "region exceeds exact sample index range"
         );
-        Self::at_index(w, h, x, y)
+        Self::new(w, h)
     }
 }
 
@@ -289,8 +266,7 @@ mod grid {
     use jit_cache::grid::{Grid, GridRows, compile_grid};
 
     impl PlaneRegion {
-        /// Price the kernel on this region's sampling lattice. A general
-        /// [super::Manifold] still accepts arbitrary origins at each collapse.
+        /// Price the kernel on this region's sampling lattice.
         ///
         /// # Errors
         /// Reports native search and emission errors.
@@ -307,7 +283,7 @@ mod grid {
                 kernel,
                 Grid {
                     shape: LatticeShape::new(extent),
-                    origin: self.origin,
+                    origin: [0.0, 0.0],
                 },
                 crate::codegen::platform_search_model(),
             )
@@ -315,63 +291,14 @@ mod grid {
     }
 }
 impl PlaneRegion {
-    pub(super) fn origin(self) -> [f32; 2] {
-        self.origin
-    }
-
-    /// A band of pixel rows `y0 .. y0 + rows` on the origin plane, sampled at
-    /// pixel centers: sample `(i, j)` is taken at `(i + ½, j + ½)`.
+    /// A region of `width × rows` samples on `[0..width, 0..rows]`.
     #[must_use]
-    pub fn rows(width: usize, y0: usize, rows: usize) -> Self {
-        Self::pixels(0, y0, width, rows)
+    pub const fn new(width: usize, rows: usize) -> Self {
+        Self { width, rows }
     }
 
-    pub(crate) fn pixels(x: usize, y: usize, width: usize, rows: usize) -> Self {
-        Self {
-            width,
-            rows,
-            pixel_origin: Some([x, y]),
-            origin: [x as f32 + PIXEL_CENTER, y as f32 + PIXEL_CENTER],
-        }
-    }
-
-    /// A band of `rows` rows whose first sample is at raw index `(x0, y0)`,
-    /// with each subsequent sample one unit further along X and each row one
-    /// unit further along Y — no coordinate frame, just the index itself.
-    /// What [`Lattice::collapse`](crate::Lattice::collapse) and
-    /// [`IndexRange::bake`](crate::IndexRange::bake) sample.
-    pub(crate) fn at_index(width: usize, rows: usize, x0: usize, y0: usize) -> Self {
-        Self {
-            width,
-            rows,
-            pixel_origin: None,
-            origin: [x0 as f32, y0 as f32],
-        }
-    }
-
-    pub(crate) fn ordinal(width: usize, rows: usize) -> Self {
-        Self::at_index(width, rows, 0, 0)
-    }
-
-    fn ordinal_pixels(width: usize, rows: usize) -> Self {
-        Self {
-            origin: [0., PIXEL_CENTER],
-            ..Self::ordinal(width, rows)
-        }
-    }
-
-    /// A single sample at the literal coordinate `(x, y)` — not an index and
-    /// not a pixel center, the one case where an arbitrary real-valued
-    /// coordinate is legitimate: both axes are fixed, so there is no index
-    /// left to restrict. What [`Lattice::eval_at`](crate::Lattice::eval_at)
-    /// samples.
-    pub(crate) fn at_point(x: f32, y: f32) -> Self {
-        Self {
-            width: 1,
-            rows: 1,
-            pixel_origin: None,
-            origin: [x, y],
-        }
+    pub(crate) const fn ordinal(width: usize, rows: usize) -> Self {
+        Self::new(width, rows)
     }
 }
 
@@ -389,7 +316,7 @@ pub struct Manifold {
     /// The lattice shape this manifold was compiled for, `[x, y]`: the shape
     /// [`Lattice::collapse`](crate::Lattice::collapse) fills.
     extent: [u32; crate::lattice::AXES],
-    uniforms: Arc<Bindings>,
+    uniforms: Bindings,
     directory: Directory,
     cache: Option<Arc<cache::Resident>>,
 }
@@ -487,15 +414,14 @@ impl Manifold {
 
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
         assert!(!extent.contains(&0), "empty pixel lattice");
-        let shape = LatticeShape::new(extent);
-        if let Some(program) = Self::joint_bands(kernel, extent) {
-            return program;
-        }
-        let linked = jit_cache::compile(kernel, shape).expect("compile CPU pixel traversal");
-        Self::from_link(kernel, shape, linked).scheduled(kernel)
+        let shifted = kernel.at(
+            Kernel::x().add(&Kernel::constant(0.5)),
+            Kernel::y().add(&Kernel::constant(0.5)),
+        );
+        Self::compile(&shifted, extent)
     }
 
-    /// Default height of a worker claim when no tile wins.
+    /// Default height of a worker claim.
     pub const DEFAULT_BAND_ROWS: u32 = jit_cache::DEFAULT_BAND_ROWS;
 
     fn from_link(kernel: &Kernel, shape: LatticeShape, linked: jit_cache::Linked) -> Self {
@@ -530,7 +456,6 @@ impl SourceProgram {
         compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     ) -> Manifold {
         let source = self;
-        let band_rows = jit_cache::DEFAULT_BAND_ROWS as usize;
 
         let defaults = Bindings::new(&linked.uniforms);
         let values = source.captures();
@@ -573,13 +498,12 @@ impl SourceProgram {
         let link = Arc::new(Link::new(linked.uniforms.clone(), declared));
         Manifold {
             codes: Arc::new(Codes {
-                strip: None,
-                band_rows,
                 source,
                 slots,
                 captured,
                 parameters,
                 link,
+                row_x: None,
                 resident: Vec::new(),
                 compiled: RwLock::new(ShapeCache {
                     schedule: None,
@@ -589,7 +513,7 @@ impl SourceProgram {
             extent,
             directory,
             cache: None,
-            uniforms: Arc::new(defaults),
+            uniforms: defaults,
         }
     }
 }
@@ -612,11 +536,7 @@ impl Manifold {
     #[must_use]
     pub fn block(&self) -> UniformBlock {
         UniformBlock {
-            values: if self.uniforms.is_empty() {
-                Arc::clone(&self.uniforms)
-            } else {
-                Arc::new(self.uniforms.as_ref().clone())
-            },
+            values: self.uniforms.detached(),
             link: Arc::clone(&self.codes.link),
         }
     }
@@ -730,8 +650,6 @@ fn buffer_len(decl: &BufferDecl) -> usize {
 /// nothing. Shared between a [`Manifold`] and every [`Manifold`] made
 /// from it, so a shape one frame compiled is the next frame's hit.
 struct Codes {
-    strip: Option<PixelStrip>,
-    band_rows: usize,
     captured: Vec<Option<usize>>,
     parameters: usize,
     source: SourceProgram,
@@ -740,6 +658,7 @@ struct Codes {
     /// and checked to be when a new shape is compiled.
     slots: Arc<[BufferDecl]>,
     link: Arc<Link>,
+    row_x: Option<crate::ir::Uniform>,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     compiled: RwLock<ShapeCache>,
 }
@@ -845,10 +764,9 @@ impl Manifold {
         width
     }
 
-    /// Height of a complete pixel band for the worker scheduler.
-    #[must_use]
-    pub fn preferred_band_rows(&self) -> usize {
-        self.codes.band_rows
+    /// The row-start uniform injected by [`Lattice::compile_row`], if any.
+    pub(crate) fn row_x(&self) -> Option<crate::ir::Uniform> {
+        self.codes.row_x
     }
 
     /// Take a snapshot of the scalar arguments for this frame.
@@ -871,7 +789,7 @@ impl Manifold {
             panic!("Manifold::with_uniforms: {open}");
         }
         let mut bound = Self {
-            uniforms: Arc::clone(&block.values),
+            uniforms: block.values.clone(),
             ..self.clone()
         };
         if let Directory::Scheduled { plan, .. } = &mut bound.directory {
@@ -880,23 +798,12 @@ impl Manifold {
         bound
     }
 
-    /// Evaluate this manifold at one literal coordinate — a single-sample
-    /// collapse, and the mechanism behind
-    /// [`Lattice::eval_at`](crate::Lattice::eval_at). Not a domain: a
-    /// different operation from [`Self::collapse_rows`], answering one value
-    /// instead of filling a buffer. Works at any compiled extent, since a
-    /// `1×1` band lies inside every non-degenerate one — the common case is
-    /// [`Lattice::eval_at`](crate::Lattice::eval_at), which compiles at
-    /// `[1, 1]` so every coordinate this kernel is ever asked about shares
-    /// one compiled program.
-    ///
-    /// # Panics
-    /// A scheduled pixel program requires pixel centers. Use
-    /// [`Self::collapse_rows`] with [`PlaneRegion::rows`] for that case.
+    /// Evaluate this manifold at `(0, 0)` — a single-sample `1×1` collapse
+    /// using its currently bound uniforms and discrete inputs.
     #[must_use]
-    pub fn eval_at(&self, x: f32, y: f32) -> f32 {
+    pub fn eval(&self) -> f32 {
         let mut out = [0.0f32];
-        self.collapse_rows(PlaneRegion::at_point(x, y), &mut out, 1);
+        self.collapse_rows(PlaneRegion::new(1, 1), &mut out, 1);
         out[0]
     }
 
@@ -994,28 +901,11 @@ impl Manifold {
         if let Some(cache) = &self.cache {
             cache.prepare(uniforms, region);
         }
-        if let Some(strip) = &self.codes.strip
-            && let Some(rows) = strip.rows(region, self.extent)
-        {
-            for (y, row) in rows.enumerate() {
-                // SAFETY: check() established the output span. The source
-                // is held independently by this immutable program.
-                unsafe {
-                    out.add(y * stride)
-                        .copy_from_nonoverlapping(row.as_ptr(), row.len())
-                }
-            }
-            return;
-        }
-        // Where the band's first sample lies; the code steps X by one per
-        // column and Y by one per row from here.
+        let shape = LatticeShape::new([region.width as u32, region.rows as u32]);
         let context = CallContext {
             tables,
             uniforms: uniforms.as_ptr(),
-            origin: region.origin.as_ptr(),
         };
-
-        let shape = LatticeShape::new([region.width as u32, region.rows as u32]);
         self.codes.with(shape, |code| {
             // SAFETY: the directory owners outlive the call. Each extent
             // matches the link and the caller checked output capacity.
@@ -1032,10 +922,12 @@ impl crate::Lattice {
     /// Extract `field` over a row of `width` samples, for a program on another
     /// host to link with [`compile_row`](Self::compile_row).
     pub fn export_row(field: &Kernel, width: u32, out: &mut Vec<u8>) {
-        let slots = &field.link_signature().expanded;
+        let row_x = crate::ir::Uniform::new(0.0);
+        let shifted = field.at(Kernel::x().add(&row_x.kernel()), Kernel::y());
+        let slots = &shifted.link_signature().expanded;
         term::word(out, slots.key.len());
         out.extend_from_slice(&slots.key);
-        let (arena, root) = term::extract(field, [width, 1]);
+        let (arena, root) = term::extract(&shifted, [width, 1]);
         term::write(out, &arena, root);
     }
 
@@ -1051,12 +943,19 @@ impl crate::Lattice {
     pub fn compile_row(field: &Kernel, width: u32, image: Option<&[u8]>) -> Manifold {
         let extent = [width, 1];
         let regions = row_regions(width);
-        let Some(mut bytes) = image else {
-            return Manifold::compile_blocks(field, extent, regions);
+        let row_x = crate::ir::Uniform::new(0.0);
+        let shifted = field.at(Kernel::x().add(&row_x.kernel()), Kernel::y());
+        let mut program = if let Some(mut bytes) = image {
+            let linked = term::bind(&shifted, &mut bytes);
+            assert!(bytes.is_empty(), "trailing bytes in a row image");
+            linked_row(&linked, width)
+        } else {
+            Manifold::compile_blocks(&shifted, extent, regions)
         };
-        let linked = term::bind(field, &mut bytes);
-        assert!(bytes.is_empty(), "trailing bytes in a row image");
-        linked_row(&linked, width)
+        Arc::get_mut(&mut program.codes)
+            .expect("fresh row program")
+            .row_x = Some(row_x);
+        program
     }
 }
 
@@ -1081,7 +980,7 @@ mod tests {
 
     #[test]
     fn resident_regions_use_the_common_collapse_without_dynamic_lookup() {
-        use crate::{DiscreteManifold, IndexRange};
+        use crate::DiscreteManifold;
         let table = DiscreteManifold::new((0..64).map(|n| n as f32).collect(), 32, 2);
         let offset = Uniform::new(0.);
         let field = table.kernel().add(&offset.kernel());
@@ -1095,34 +994,39 @@ mod tests {
             panic!("poison dynamic shape cache");
         }))
         .expect_err("test requires a poisoned shape cache");
-        for (start, width, rows) in [(12, 1, 1), (5, 19, 1), (2, 7, 2), (0, 8, 2)] {
+        for (width, rows) in [(1, 1), (19, 1), (7, 2), (8, 2)] {
             let mut samples = [-1.; 66];
-            let region = IndexRange::new(start, 0, width, rows);
-            bound.collapse_rows(region.into(), &mut samples[1..1 + width * rows], width);
+            bound.collapse_rows(
+                PlaneRegion::new(width, rows),
+                &mut samples[1..1 + width * rows],
+                width,
+            );
             assert_eq!(samples[0], -1.);
             assert_eq!(samples[1 + width * rows], -1.);
             for y in 0..rows {
                 for x in 0..width {
-                    assert_eq!(
-                        samples[1 + y * width + x],
-                        (start + y * 32 + x) as f32 + 0.5
-                    );
+                    assert_eq!(samples[1 + y * width + x], (y * 32 + x) as f32 + 0.5);
                 }
             }
         }
     }
 
     fn expected(col: usize, row: usize) -> f32 {
-        (col as f32 + 0.5) * 100.0 + row as f32 + 0.5
+        col as f32 * 100.0 + row as f32
     }
 
     #[test]
-    fn a_band_collapses_its_absolute_rows_at_sample_centers() {
-        let program = Manifold::compile(&coordinate_kernel(), [8, 8]);
-        let frame = &program;
+    fn a_band_collapses_its_rows_with_an_explicit_y_uniform() {
+        let band_y = Uniform::new(0.0);
+        let shifted = coordinate_kernel().at(Kernel::x(), Kernel::y().add(&band_y.kernel()));
+        let program = Manifold::compile(&shifted, [8, 8]);
         let (width, y0, rows) = (5, 4, 3);
+        let mut block = program.block();
+        block.set(band_y, y0 as f32).unwrap();
         let mut out = vec![0.0f32; rows * width];
-        frame.collapse_rows(PlaneRegion::rows(width, y0, rows), &mut out, width);
+        program
+            .with_uniforms(&block)
+            .collapse_rows(PlaneRegion::new(width, rows), &mut out, width);
         for row in 0..rows {
             for col in 0..width {
                 let want = expected(col, y0 + row);
@@ -1150,7 +1054,7 @@ mod tests {
         let (width, stride, rows) = (9, 61, 4);
         const UNTOUCHED: f32 = -1.0;
         let mut out = vec![UNTOUCHED; (rows + 1) * stride];
-        frame.collapse_rows(PlaneRegion::rows(width, 0, rows), &mut out, stride);
+        frame.collapse_rows(PlaneRegion::new(width, rows), &mut out, stride);
         for row in 0..rows {
             for col in 0..stride {
                 let got = out[row * stride + col];
@@ -1187,17 +1091,17 @@ mod tests {
         for width in 1..=SPLIT * 3 {
             let pitch = width + 7;
             let mut out = vec![-999.; pitch * 3 + 2];
-            frame.collapse_rows(PlaneRegion::rows(width, 3, 3), &mut out[1..], pitch);
+            frame.collapse_rows(PlaneRegion::new(width, 3), &mut out[1..], pitch);
             assert_eq!(out[0], -999.);
             assert_eq!(out[pitch * 3 + 1], -999.);
             for (row, line) in out[1..].chunks_exact(pitch).enumerate() {
                 for (col, &value) in line.iter().enumerate() {
                     let want = if col >= width {
                         -999.
-                    } else if col < SPLIT {
-                        row as f32 + 3.5 - (col as f32 + 0.5) * 100.
+                    } else if col <= SPLIT {
+                        row as f32 - col as f32 * 100.
                     } else {
-                        expected(col, row + 3)
+                        expected(col, row)
                     };
                     assert_eq!(value, want, "{width} columns, row {row} col {col}");
                 }
@@ -1216,7 +1120,7 @@ mod tests {
         let padded = 32;
         let mut packed = vec![0.0f32; rows * width];
         let mut spread = vec![0.0f32; rows * padded];
-        let region = PlaneRegion::rows(width, 1, rows);
+        let region = PlaneRegion::new(width, rows);
         frame.collapse_rows(region, &mut packed, width);
         frame.collapse_rows(region, &mut spread, padded);
         for row in 0..rows {
@@ -1231,12 +1135,15 @@ mod tests {
     /// stripes of a frame compiled at its whole height.
     #[test]
     fn a_band_of_a_new_shape_compiles_once_and_is_reused() {
-        let program = Manifold::compile(&coordinate_kernel(), [16, 24]);
-        let frame = &program;
+        let band_y = Uniform::new(0.0);
+        let shifted = coordinate_kernel().at(Kernel::x(), Kernel::y().add(&band_y.kernel()));
+        let program = Manifold::compile(&shifted, [16, 24]);
         let mut out = vec![0.0f32; 16 * 24];
+        let mut block = program.block();
         for stripe in 0..3 {
-            frame.collapse_rows(
-                PlaneRegion::rows(16, stripe * 8, 8),
+            block.set(band_y, (stripe * 8) as f32).unwrap();
+            program.with_uniforms(&block).collapse_rows(
+                PlaneRegion::new(16, 8),
                 &mut out[stripe * 8 * 16..],
                 16,
             );
@@ -1271,7 +1178,7 @@ mod tests {
         let program = Manifold::compile(&kernel, [width as u32, 4]);
         let frame = &program;
         let mut out = vec![0u32; 2 * width];
-        frame.collapse_int_rows(PlaneRegion::rows(width, 0, 2), &mut out, width);
+        frame.collapse_int_rows(PlaneRegion::new(width, 2), &mut out, width);
         for row in 0..2u32 {
             for col in 0..width as u32 {
                 assert_eq!(
@@ -1289,7 +1196,7 @@ mod tests {
         let program = Manifold::compile(&coordinate_kernel(), [8, 8]);
         let frame = &program;
         let mut out = vec![0.0f32; 32];
-        frame.collapse_rows(PlaneRegion::rows(5, 0, 2), &mut out, 4);
+        frame.collapse_rows(PlaneRegion::new(5, 2), &mut out, 4);
     }
 
     /// The parameter's domain and the traversal extent are independent.
@@ -1308,7 +1215,7 @@ mod tests {
         let frame = program.with_inputs(&[buffer.snapshot(Arc::new(data.clone()))]);
         let (width, rows) = (bw as usize, bh as usize);
         let mut out = vec![0.0f32; rows * width];
-        frame.collapse_rows(PlaneRegion::rows(width, 0, rows), &mut out, width);
+        frame.collapse_rows(PlaneRegion::new(width, rows), &mut out, width);
         assert_eq!(out, data, "the collapse did not read the bound buffer");
     }
 
@@ -1318,7 +1225,7 @@ mod tests {
         let buffer = DiscreteParam::new([4, 4]);
         let kernel = buffer.nearest().at(Kernel::x(), Kernel::y());
         let program = Manifold::compile(&kernel, [4, 4]);
-        let _refused = program.eval_at(0., 0.);
+        let _refused = program.eval();
     }
 
     #[test]
@@ -1367,7 +1274,7 @@ mod tests {
         let link = Arc::new(Link::new(decls.clone(), &decls));
         let defaults = Bindings::new(&link.decls);
         let mut block = UniformBlock {
-            values: Arc::new(defaults),
+            values: defaults,
             link,
         };
         assert_eq!(block.values().expect("all set").len(), ARGUMENTS);
@@ -1425,18 +1332,18 @@ mod tests {
         assert_eq!(kernel.uniforms().len(), 3);
         assert_eq!(program.uniforms().len(), 2, "the code reads a and c");
         let bound = &program;
-        assert_eq!(bound.eval_at(0.5, 0.5), 31.0, "defaults: 3·10 + 1");
+        assert_eq!(bound.eval(), 31.0, "defaults: 3·10 + 1");
         let mut block = program.block();
         block.set_declared([4.0, 99.0, 7.0]).expect("three values");
         assert_eq!(
-            bound.clone().with_uniforms(&block).eval_at(0.5, 0.5),
+            bound.clone().with_uniforms(&block).eval(),
             74.0,
             "c = 7, a = 4, and b's 99 is read by nothing"
         );
         block
             .set_declared([0.5, 0.0, 2.0])
             .expect("the same block, again");
-        assert_eq!(bound.with_uniforms(&block).eval_at(0.5, 0.5), 20.5);
+        assert_eq!(bound.with_uniforms(&block).eval(), 20.5);
     }
 
     /// Values that are not one per declared argument are refused, with both
@@ -1486,7 +1393,7 @@ mod tests {
         let unknown = (0..3).filter(|_| true).map(|i| i as f32);
         block.set_declared(unknown).expect("three values");
         assert_eq!(
-            program.with_uniforms(&block).eval_at(0.5, 0.5),
+            program.with_uniforms(&block).eval(),
             20.0,
             "a = 0, b = 1 unread, c = 2"
         );
@@ -1522,7 +1429,7 @@ mod tests {
         }
         let bound = &program;
         assert_eq!(
-            bound.clone().with_uniforms(&block).eval_at(0.5, 0.5),
+            bound.clone().with_uniforms(&block).eval(),
             ARGUMENTS as f32,
             "every argument read at the value its handle set"
         );
@@ -1530,9 +1437,6 @@ mod tests {
         // that argument: the handle's offset is that argument's, not a
         // neighbour's.
         block.set(handles[ARGUMENTS - 1], 3.0).expect("declared");
-        assert_eq!(
-            bound.with_uniforms(&block).eval_at(0.5, 0.5),
-            ARGUMENTS as f32 + 2.0
-        );
+        assert_eq!(bound.with_uniforms(&block).eval(), ARGUMENTS as f32 + 2.0);
     }
 }

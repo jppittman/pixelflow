@@ -341,10 +341,25 @@ mod tests {
         assert_eq!(loads, [1, 2, 2]);
     }
 
+    fn shift_arena(a: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
+        let mut s = a.clone();
+        let ux = s.declare_uniform(crate::ir::Uniform::new(0.0).decl());
+        let uy = s.declare_uniform(crate::ir::Uniform::new(0.0).decl());
+        let x0 = s.push_var(0);
+        let y0 = s.push_var(1);
+        let ox = s.push_uniform(ux);
+        let oy = s.push_uniform(uy);
+        let sx = s.push_binary(crate::ir::OpKind::Add, x0, ox);
+        let sy = s.push_binary(crate::ir::OpKind::Add, y0, oy);
+        let sroot = s.substitute_vars_with(root, &[(0, sx), (1, sy)]);
+        (s, sroot)
+    }
+
     #[test]
     #[ignore = "requires Node.js with Wasm SIMD"]
     fn nested_select_skips_unreachable_tables() {
         let (a, root) = nested_select();
+        let (a, root) = shift_arena(&a, root);
         let bytes = executable(&a, root, LatticeShape::new([4, 1])).unwrap();
         run_simd(
             &bytes,
@@ -405,7 +420,8 @@ mod tests {
                 a.push_ternary(Op::If, right, zero, value)
             };
             let root = a.push_binary(Op::Add, first, second);
-            let bytes = executable(&a, root, LatticeShape::new([4, 1])).unwrap();
+            let (sa, sroot) = shift_arena(&a, root);
+            let bytes = executable(&sa, sroot, LatticeShape::new([4, 1])).unwrap();
             run_simd(
                 &bytes,
                 r#"
@@ -444,6 +460,7 @@ mod tests {
         let x = arena.push_var(0);
         let y = arena.push_var(1);
         let root = arena.push_gather(table, x, y);
+        let (arena, root) = shift_arena(&arena, root);
         let bytes = executable(&arena, root, LatticeShape::new([7, 2])).unwrap();
         let script = r#"
             const assert = require("node:assert/strict");
@@ -803,7 +820,8 @@ mod tests {
         for (row, scalar) in [(Kernel::y(), "2"), (Kernel::x(), "i")] {
             let (a, found, counted) = looked_up_then_counted(&row);
             for (root, oracle) in [(found, "found"), (counted, "bits(found)")] {
-                let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+                let (sa, sroot) = shift_arena(&a, root);
+                let module = executable(&sa, sroot, LatticeShape::new([16, 1])).unwrap();
                 let script = r#"
                     const assert = require("node:assert/strict");
                     const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
@@ -904,7 +922,9 @@ mod tests {
             width: 16,
             height: 1,
         });
-        let gather = a.push_gather(table, x, y);
+        let two = a.push_const(2.);
+        let idx = a.push_binary(OpKind::Mul, x, two);
+        let gather = a.push_gather(table, idx, y);
         let four = a.push_const(4.);
         let cond = a.push_binary(OpKind::Lt, x, four);
         // Put the gather exclusively in the false arm so `open_arm(_, _, IfArm::False)`
@@ -1321,6 +1341,7 @@ mod tests {
         let distance = a.push_binary(OpKind::AbsDiff, x, y);
         let otherwise = a.push_const(-1.0);
         let root = a.push_ternary(OpKind::If, mask, distance, otherwise);
+        let (a, root) = shift_arena(&a, root);
 
         for profile in SimdProfile::ALL {
             let module = profile
@@ -1357,6 +1378,7 @@ mod tests {
         let y = a.push_var(1);
         let c = a.push_const(100.0);
         let root = a.push_ternary(OpKind::NegMulAdd, x, y, c);
+        let (a, root) = shift_arena(&a, root);
 
         for profile in SimdProfile::ALL {
             let module = profile

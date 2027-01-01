@@ -76,16 +76,20 @@ fn gt_nan_is_true() -> bool {
     static RESULT: OnceLock<bool> = OnceLock::new();
     *RESULT.get_or_init(|| {
         let mut a = ExprArena::new();
-        let x = a.push_var(0);
+        let ux = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let x = a.push_uniform(ux);
         let one = a.push_const(1.0);
         let cmp = a.push_binary(OpKind::Gt, x, one);
         let t = a.push_const(1.0);
         let f = a.push_const(-1.0);
         let root = a.push_ternary(OpKind::If, cmp, t, f);
         let compiled = compile(&a, root, LatticeShape::new([4, 1])).expect("compile Gt probe");
-        let origin = [f32::NAN, 0.0];
+        let block = [f32::NAN];
         let mut out = [0.0f32; 4];
-        let ctx = [core::ptr::null::<f32>(), origin.as_ptr()];
+        let ctx = [block.as_ptr()];
         unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), 4) };
         out[0] > 0.0
     })
@@ -133,13 +137,13 @@ fn transcendentals_execute_accurately_and_use_indexed_element_packs_on_neon() {
         TranscendentalCase {
             name: "sin",
             kernel: Kernel::x().mul(&Kernel::from(0.37)).sin(),
-            origin: [-3.5, 0.0],
+            origin: [0.0, 0.0],
             oracle: |x| (x * 0.37).sin(),
         },
         TranscendentalCase {
             name: "exp2",
             kernel: Kernel::x().mul(&Kernel::from(0.25)).exp2(),
-            origin: [-4.0, 0.0],
+            origin: [0.0, 0.0],
             oracle: |x| (x * 0.25).exp2(),
         },
         TranscendentalCase {
@@ -167,7 +171,7 @@ fn transcendentals_execute_accurately_and_use_indexed_element_packs_on_neon() {
         .unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
 
         let mut out = vec![f32::NAN; WIDTH * ROWS];
-        let ctx = [core::ptr::null::<f32>(), origin.as_ptr()];
+        let ctx = [core::ptr::null::<f32>()];
         unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
 
         for row in 0..ROWS {
@@ -219,7 +223,7 @@ fn transcendentals_execute_accurately_and_use_indexed_element_packs_on_neon() {
 fn ten_coeff_high_pressure_exercises_all_four_pack_lanes_dedup_and_high_regs() {
     const WIDTH: usize = 16;
     const ROWS: usize = 2;
-    const ORIGIN: [f32; 2] = [-3.25, 0.5];
+    const ORIGIN: [f32; 2] = [0.0, 0.0];
     const COEFFS: [f32; 10] = [
         0.13579, -0.24681, 0.35791, -0.46802, 0.57913, -0.68024, 0.79135, -0.80246, 0.91357,
         -0.19283,
@@ -261,7 +265,7 @@ fn ten_coeff_high_pressure_exercises_all_four_pack_lanes_dedup_and_high_regs() {
         .expect("compile 10-coeff high-pressure kernel");
 
     let mut out = vec![f32::NAN; WIDTH * ROWS];
-    let ctx = [UNIFORMS.as_ptr(), ORIGIN.as_ptr()];
+    let ctx = [UNIFORMS.as_ptr()];
     unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
 
     for row in 0..ROWS {
@@ -333,7 +337,7 @@ fn ten_coeff_high_pressure_exercises_all_four_pack_lanes_dedup_and_high_regs() {
 fn neg_mul_add_packs_into_fmls_elem_across_all_four_lanes_and_high_regs() {
     const WIDTH: usize = 16;
     const ROWS: usize = 2;
-    const ORIGIN: [f32; 2] = [-2.75, 1.25];
+    const ORIGIN: [f32; 2] = [0.0, 0.0];
     const COEFFS: [f32; 10] = [
         0.13579, 0.24681, -0.35791, 0.46802, -0.57913, 0.68024, -0.79135, 0.80246, -0.91357,
         0.19283,
@@ -378,7 +382,7 @@ fn neg_mul_add_packs_into_fmls_elem_across_all_four_lanes_and_high_regs() {
         .expect("compile 10-coeff NegMulAdd kernel");
 
     let mut out = vec![f32::NAN; WIDTH * ROWS];
-    let ctx = [UNIFORMS.as_ptr(), ORIGIN.as_ptr()];
+    let ctx = [UNIFORMS.as_ptr()];
     unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
 
     for row in 0..ROWS {
@@ -570,7 +574,7 @@ fn compare_zero_both_orders_and_all_edge_values_match_oracle() {
 fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
     const WIDTH: usize = 16;
     const ROWS: usize = 4;
-    const ORIGIN: [f32; 2] = [-7.5, -2.25];
+    const ORIGIN: [f32; 2] = [0.0, 0.0];
 
     // 1. Single-use `|x - cx| + |y - cy|` -> FABD on NEON.
     {
@@ -588,7 +592,7 @@ fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
         let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]))
             .expect("compile manhattan sdf");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
-        let ctx = [core::ptr::null::<f32>(), ORIGIN.as_ptr()];
+        let ctx = [core::ptr::null::<f32>()];
         unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
 
         for row in 0..ROWS {
@@ -633,7 +637,7 @@ fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
         let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]))
             .expect("compile shared sub");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
-        let ctx = [core::ptr::null::<f32>(), ORIGIN.as_ptr()];
+        let ctx = [core::ptr::null::<f32>()];
         unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
 
         for row in 0..ROWS {
@@ -681,25 +685,25 @@ fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
 fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
     const WIDTH: usize = 16;
     const ROWS: usize = 4;
-    const ORIGIN: [f32; 2] = [-7.25, -1.75];
+    const ORIGIN: [f32; 2] = [0.0, 0.0];
 
-    // 1. Rotated `atan2(x + y, x - y)`: both args vary in X so both `Abs` live
-    //    in the same inner block -> `FACGT` + `#0.0` compares!
+    // 1. Rotated `atan2(x + y, x - y)` shifted off `(0, 0)`: both args vary in X
+    //    so both `Abs` live in the same inner block -> `FACGT` + `#0.0` compares!
     {
-        let k = Kernel::x()
-            .add(&Kernel::y())
-            .atan2(&Kernel::x().sub(&Kernel::y()));
+        let sx = Kernel::x().add(&Kernel::constant(-7.25));
+        let sy = Kernel::y().add(&Kernel::constant(-1.75));
+        let k = sx.add(&sy).atan2(&sx.sub(&sy));
         let compiled = compile_term(k.term(), LatticeShape::new([WIDTH as u32, ROWS as u32]))
             .expect("compile atan2");
 
         let mut out = vec![f32::NAN; WIDTH * ROWS];
-        let ctx = [core::ptr::null::<f32>(), ORIGIN.as_ptr()];
+        let ctx = [core::ptr::null::<f32>()];
         unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
 
         for row in 0..ROWS {
             for col in 0..WIDTH {
-                let xv = ORIGIN[0] + col as f32;
-                let yv = ORIGIN[1] + row as f32;
+                let xv = -7.25 + col as f32;
+                let yv = -1.75 + row as f32;
                 let dy = xv + yv;
                 let dx = xv - yv;
                 let want = dy.atan2(dx);
@@ -848,7 +852,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
         let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]))
             .expect("compile shared abs");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
-        let ctx = [core::ptr::null::<f32>(), ORIGIN.as_ptr()];
+        let ctx = [core::ptr::null::<f32>()];
         unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
 
         for row in 0..ROWS {
@@ -902,7 +906,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
 fn const_pack_and_fusions_are_dominance_safe_across_arms_and_loops() {
     const WIDTH: usize = 32;
     const ROWS: usize = 4;
-    const ORIGIN: [f32; 2] = [-15.5, -1.5];
+    const ORIGIN: [f32; 2] = [0.0, 0.0];
 
     let mut a = ExprArena::new();
     let x = a.push_var(0);
@@ -944,7 +948,7 @@ fn const_pack_and_fusions_are_dominance_safe_across_arms_and_loops() {
         .expect("compile loop+arms");
 
     let mut out = vec![f32::NAN; WIDTH * ROWS];
-    let ctx = [core::ptr::null::<f32>(), ORIGIN.as_ptr()];
+    let ctx = [core::ptr::null::<f32>()];
     unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
 
     for row in 0..ROWS {

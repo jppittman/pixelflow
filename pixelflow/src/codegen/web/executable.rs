@@ -144,7 +144,7 @@ impl CompiledKernel {
                 self.id,
                 self.bytes.as_ptr(),
                 self.bytes.len(),
-                context.origin,
+                core::ptr::null(),
                 pitch,
                 context.tables,
                 context.uniforms,

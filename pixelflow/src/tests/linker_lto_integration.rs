@@ -450,8 +450,8 @@ fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
     let eval_caller = |arena: ExprArena, root: crate::ir::ExprId| {
         let kernel = Kernel::from_parts(arena, root);
         let compiled = jit_cache::compile(&kernel, shape).expect("compile caller");
-        let (dummy_u, origin) = (0.0f32, [0.5f32, 0.5f32]);
-        let ctx = [&raw const dummy_u, origin.as_ptr()];
+        let dummy_u = 0.0f32;
+        let ctx = [&raw const dummy_u];
         let mut out = vec![0.0f32; (extent[0] * extent[1]) as usize];
         // SAFETY: `compiled` was compiled for `shape` with 0 tables.
         unsafe {
@@ -466,7 +466,7 @@ fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
     for row in 0..extent[1] {
         for col in 0..extent[0] {
             let idx = (row * extent[0] + col) as usize;
-            let expected = 7.0 * ((col as f32 + 0.5) + (row as f32 + 0.5)).sin();
+            let expected = 7.0 * (col as f32 + row as f32).sin();
             assert!(
                 (out_cheap[idx] - expected).abs() < 1e-4,
                 "cheap caller sample {idx}: got {}, expected {expected}",

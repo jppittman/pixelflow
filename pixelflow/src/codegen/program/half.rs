@@ -553,36 +553,14 @@ impl Plan {
     }
 }
 
-/// Sampling domain. A bound origin is part of the compiled entry's contract.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Grid {
-    pub shape: LatticeShape,
-    pub origin: Option<[f32; 2]>,
-}
-
-impl From<LatticeShape> for Grid {
-    fn from(shape: LatticeShape) -> Self {
-        Self {
-            shape,
-            origin: None,
-        }
-    }
-}
-
 pub(crate) fn layouts(
     scoped: &ScopedSchedule<Flow>,
-    grid: Grid,
+    shape: LatticeShape,
     routes: &[Route],
 ) -> Vec<LaneLayout<(usize, Plan)>> {
     assert!(!routes.is_empty(), "empty matrix compilation");
     let mut layouts = Vec::new();
-    if let Some(origin) = grid.origin {
-        assert!(
-            origin.into_iter().all(f32::is_finite),
-            "nonfinite grid origin"
-        );
-    }
-    let [width, height] = grid.shape.extent();
+    let [width, height] = shape.extent();
     let narrow =
         NonZeroU32::try_from(u32::try_from(SAMPLES).expect("register sample count overflow"))
             .expect("empty register map");
@@ -622,7 +600,7 @@ pub(crate) fn layouts(
                 .schedule
                 .iter()
                 .any(|d| matches!(d.op, ScheduledOp::Unary(UnaryOp::TruncToInt, _))))
-        .then(|| Plan::coordinates(scoped, grid))
+        .then(|| Plan::coordinates(scoped, shape))
         .flatten();
         let Some((base, removed)) = Region::build(scoped, j, coordinates.as_ref()) else {
             continue;

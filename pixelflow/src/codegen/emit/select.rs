@@ -160,7 +160,7 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         B::argument(&mut self.b, self.entry.out, axis)
     }
     fn table(&mut self, slot: u16) -> Result<Self::Pointer, CompileError> {
-        let directory = B::context(&mut self.b, self.entry.ctx, 2)?;
+        let directory = B::context(&mut self.b, self.entry.ctx, 1)?;
         B::context(&mut self.b, directory, u64::from(slot))
     }
     fn context(&mut self, slot: u32) -> Result<Self::Pointer, CompileError> {

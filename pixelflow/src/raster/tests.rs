@@ -54,16 +54,23 @@ fn bands_cover_each_row_once_whatever_the_height() {
 
 #[test]
 fn short_last_bands_leave_the_padding_of_a_pitched_plane_alone() {
-    let field = crate::Kernel::y();
+    let oy = crate::Uniform::new(0.0);
+    let field = crate::Kernel::y()
+        .add(&oy.kernel())
+        .add(&crate::Kernel::constant(0.5));
     for height in [2, 31, 32, 33] {
-        let program = crate::Lattice::new([5, height as u32]).compile_pixels(&field);
+        let program = Manifold::compile(&field, [5, height as u32]);
         let mut pixels = vec![u32::MAX; 7 * height];
         let plane = PitchedPlane {
             width: 5,
             height,
             pitch: 7,
         };
-        share(4, &Raster::new(&program, plane), &mut pixels);
+        share(
+            4,
+            &Raster::new(&program, plane).with_origin(None, Some(oy)),
+            &mut pixels,
+        );
         for (y, line) in pixels.as_chunks::<7>().0.iter().enumerate() {
             let y = (y as f32 + 0.5).to_bits();
             assert_eq!(*line, [y, y, y, y, y, u32::MAX, u32::MAX]);
@@ -74,8 +81,12 @@ fn short_last_bands_leave_the_padding_of_a_pitched_plane_alone() {
 #[test]
 fn long_single_row_preserves_centres_and_padding() {
     let width = 4 * Manifold::SPAN_WORDS + 7;
-    let field = crate::Kernel::x().add(&crate::Kernel::y());
-    let program = crate::Lattice::new([width as u32, 1]).compile_pixels(&field);
+    let ox = crate::Uniform::new(0.0);
+    let field = crate::Kernel::x()
+        .add(&ox.kernel())
+        .add(&crate::Kernel::constant(0.5))
+        .add(&crate::Kernel::y().add(&crate::Kernel::constant(0.5)));
+    let program = Manifold::compile(&field, [width as u32, 1]);
     let pitch = width + 13;
     let raster = Raster::new(
         &program,
@@ -84,7 +95,8 @@ fn long_single_row_preserves_centres_and_padding() {
             height: 1,
             pitch,
         },
-    );
+    )
+    .with_origin(Some(ox), None);
     assert_eq!(raster.bands().count(), 5);
     let mut pixels = vec![u32::MAX; pitch];
     share(4, &raster, &mut pixels);
@@ -95,10 +107,18 @@ fn long_single_row_preserves_centres_and_padding() {
 }
 #[test]
 fn flat_interval_covers_partial_rows_around_a_complete_band() {
-    let field = crate::Kernel::x().add(&crate::Kernel::y().mul(&crate::Kernel::constant(7.)));
+    let ox = crate::Uniform::new(0.0);
+    let oy = crate::Uniform::new(0.0);
+    let field = crate::Kernel::x().add(&ox.kernel()).add(
+        &crate::Kernel::y()
+            .add(&oy.kernel())
+            .mul(&crate::Kernel::constant(7.)),
+    );
     let program = Manifold::compile(&field, [7, 4]);
     let mut words = [f32::NAN; 21];
-    Raster::dense(&program, IndexRange::new(0, 0, 7, 4)).fill(3, &mut words);
+    Raster::dense(&program, IndexRange::new(0, 0, 7, 4))
+        .with_origin(Some(ox), Some(oy))
+        .fill(3, &mut words);
     for (i, word) in words.into_iter().enumerate() {
         assert_eq!(word, (i + 3) as f32);
     }
@@ -107,14 +127,24 @@ fn flat_interval_covers_partial_rows_around_a_complete_band() {
 #[test]
 fn a_shallow_dense_plane_divides_into_spans() {
     let width = 16 * Manifold::SPAN_WORDS;
-    let field = crate::Kernel::x().add(&crate::Kernel::y().mul(&crate::Kernel::constant(0.5)));
-    let program = crate::Lattice::new([width as u32, 3]).compile_pixels(&field);
+    let ox = crate::Uniform::new(0.0);
+    let oy = crate::Uniform::new(0.0);
+    let field = crate::Kernel::x()
+        .add(&ox.kernel())
+        .add(&crate::Kernel::constant(0.5))
+        .add(
+            &crate::Kernel::y()
+                .add(&oy.kernel())
+                .add(&crate::Kernel::constant(0.5))
+                .mul(&crate::Kernel::constant(0.5)),
+        );
+    let program = Manifold::compile(&field, [width as u32, 3]);
     let plane = PitchedPlane {
         width,
         height: 3,
         pitch: width,
     };
-    let raster = Raster::new(&program, plane);
+    let raster = Raster::new(&program, plane).with_origin(Some(ox), Some(oy));
     assert_eq!(raster.bands().count(), 3 * 16);
     let mut pixels = vec![u32::MAX; 3 * width];
     share(4, &raster, &mut pixels);

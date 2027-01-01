@@ -22,7 +22,7 @@ use crate::ir::fold::{Binder, Bound, Monoid};
 use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
 
 const ROWS: u32 = 2;
-const ORIGIN: [f32; 2] = [3.0, 7.0];
+const ORIGIN: [f32; 2] = [0.0, 0.0];
 /// More than one batch on every tier (4, 8 and 16 lanes would leave
 /// remainders of 1, 5 and 5), so the column fold has a main range.
 const WIDE: usize = 37;
@@ -63,7 +63,7 @@ fn run(width: usize) -> Vec<f32> {
     let compiled = compile(&arena, root, shape).expect("the kernel compiles");
     let mut out = vec![f32::NAN; ROWS as usize * width];
     let uniforms: [f32; 0] = [];
-    let ctx = [uniforms.as_ptr(), ORIGIN.as_ptr()];
+    let ctx = [uniforms.as_ptr()];
     // SAFETY: the kernel declares no buffer and no uniform, so the uniform
     // block is unread; the origin block is `ORIGIN`, and `out` holds
     // `ROWS * width` samples at pitch `width`.
@@ -112,7 +112,7 @@ fn a_fold_the_kernel_writes_over_nothing_is_its_identity() {
         compile(&a, root, LatticeShape::new([width as u32, ROWS])).expect("the kernel compiles");
     let mut out = vec![f32::NAN; ROWS as usize * width];
     let uniforms: [f32; 0] = [];
-    let ctx = [uniforms.as_ptr(), ORIGIN.as_ptr()];
+    let ctx = [uniforms.as_ptr()];
     // SAFETY: as in `run`.
     unsafe {
         compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), width);

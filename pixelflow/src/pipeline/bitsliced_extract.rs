@@ -1568,7 +1568,7 @@ impl CompiledBitSlicedReachability {
         let mut next_u32 = vec![0u32; self.num_classes * JIT_WORDS];
 
         // Iterate the PixelFlow-JIT-compiled step manifold until fixed point!
-        let region = PlaneRegion::rows(JIT_WORDS, 0, self.num_classes);
+        let region = PlaneRegion::new(JIT_WORDS, self.num_classes);
         loop {
             {
                 let bound = self.step_manifold.with_inputs(&[

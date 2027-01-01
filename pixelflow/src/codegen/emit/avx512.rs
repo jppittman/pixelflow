@@ -1191,15 +1191,15 @@ mod tests {
 
         let mut a = ExprArena::new();
         let (x, y) = (a.push_var(0), a.push_var(1));
-        let zero = a.push_const(0.0);
-        let m1 = a.push_binary(OpKind::Lt, x, zero);
-        let m2 = a.push_binary(OpKind::Lt, y, zero);
+        let half = a.push_const(4.0);
+        let m1 = a.push_binary(OpKind::Lt, x, half);
+        let m2 = a.push_binary(OpKind::Lt, y, half);
         let xored = a.push_binary(OpKind::BitXor, m1, m2);
         let root = a.push_ternary(OpKind::If, xored, x, y);
 
         let target = Isa::Avx512.guaranteed();
         let schedule = crate::codegen::schedule::schedule_for_batches(
-            LatticeShape::new([16, 1]),
+            LatticeShape::new([16, 8]),
             16,
             super::super::native_schedule(target),
             target.search_model(),

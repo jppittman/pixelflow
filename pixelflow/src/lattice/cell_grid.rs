@@ -640,6 +640,7 @@ pub struct CellGridProgram {
     shape: CellGridShape,
     inputs: CellGridInputs,
     slots: CellGridSlots,
+    band_y: crate::Uniform,
     default_bg: [f32; 4],
     channels: [Manifold; 4],
 }
@@ -689,12 +690,18 @@ impl CellGridProgram {
             slots,
         } = shape.channel_kernels();
         let extent = [shape.frame_w, shape.frame_h];
+        let band_y = crate::Uniform::new(0.0);
+        let half = Kernel::constant(0.5);
+        let sx = Kernel::x().add(&half);
+        let sy = Kernel::y().add(&band_y.kernel()).add(&half);
         Self {
             shape,
             inputs,
             slots,
+            band_y,
             default_bg,
-            channels: channels.map(|kernel| Manifold::compile(&kernel, extent)),
+            channels: channels
+                .map(|kernel| Manifold::compile(&kernel.at(sx.clone(), sy.clone()), extent)),
         }
     }
 
@@ -754,6 +761,7 @@ impl CellGridProgram {
                     .with_inputs(&bound)
                     .with_uniforms(&params.blocks[c])
             }),
+            band_y: self.band_y,
             grid: params.grid,
             default_bg: self.default_bg,
         }
@@ -766,6 +774,7 @@ impl CellGridProgram {
 #[derive(Clone)]
 pub struct CellGridFrame {
     channels: [Manifold; 4],
+    band_y: crate::Uniform,
     /// The grid's device-pixel extent — see [`CellGridShape::grid_extent`]
     /// for why a frame holds an extent rather than the range itself.
     grid: [u32; crate::lattice::AXES],
@@ -807,8 +816,10 @@ impl CellGridFrame {
         );
         let claim = self.grid_range().intersect(&band);
         if !claim.is_empty() {
-            self.channels[channel].collapse_rows(
-                PlaneRegion::rows(claim.width(), claim.y0(), claim.rows()),
+            let mut block = self.channels[channel].block();
+            block.set(self.band_y, claim.y0() as f32).ok();
+            self.channels[channel].with_uniforms(&block).collapse_rows(
+                PlaneRegion::new(claim.width(), claim.rows()),
                 out,
                 stride,
             );
@@ -1457,8 +1468,8 @@ mod tests {
         for (c, channel) in program.channels.iter().enumerate() {
             assert_eq!(
                 channel.uniforms().len(),
-                METRIC_SLOTS,
-                "channel {c} does not read the whole metric"
+                METRIC_SLOTS + 1,
+                "channel {c} does not read the whole metric plus band_y"
             );
         }
     }
@@ -1628,7 +1639,10 @@ mod tests {
             let bound = [inputs.cells.snapshot(cells), inputs.atlas.snapshot(atlas)];
             let (w, h) = (frame_w as usize, frame_h as usize);
             for (c, channel) in channels.iter().enumerate() {
-                let masked = in_grid.select(channel, k(default_bg[c]));
+                let half = Kernel::constant(0.5);
+                let masked = in_grid
+                    .select(channel, k(default_bg[c]))
+                    .at(Kernel::x().add(&half), Kernel::y().add(&half));
                 let manifold = Manifold::compile(&masked, [frame_w, frame_h]);
                 let mut block = manifold.block();
                 slots.write(&mut block, &metrics).expect("same slots");
@@ -1636,7 +1650,7 @@ mod tests {
                 manifold
                     .with_inputs(&bound)
                     .with_uniforms(&block)
-                    .collapse_rows(PlaneRegion::rows(w, 0, h), &mut want, w);
+                    .collapse_rows(PlaneRegion::new(w, h), &mut want, w);
 
                 let got = plane(&ranged, c, w, h);
                 assert_eq!(

@@ -76,7 +76,7 @@ impl Sample for f32 {
         // destinations run under the same denormal mode, so one manifold
         // renders to the same values whichever word it lands in.
         let _guard = unsafe { crate::FastMathGuard::new() };
-        program.collapse_rows(range.into(), out, pitch);
+        program.collapse_rows(PlaneRegion::new(range.width(), range.rows()), out, pitch);
     }
 }
 
@@ -84,11 +84,7 @@ impl Sample for u32 {
     fn write(program: &Manifold, range: IndexRange, out: &mut [Self], pitch: usize) {
         // SAFETY: restore the caller's mode afterwards.
         let _guard = unsafe { crate::FastMathGuard::new() };
-        program.collapse_int_rows(
-            PlaneRegion::pixels(range.x0(), range.y0(), range.width(), range.rows()),
-            out,
-            pitch,
-        );
+        program.collapse_int_rows(PlaneRegion::new(range.width(), range.rows()), out, pitch);
     }
 }
 
@@ -97,6 +93,7 @@ pub struct Raster<'a> {
     program: &'a Manifold,
     plane: PitchedPlane,
     origin: [usize; 2],
+    origin_uniforms: [Option<crate::Uniform>; 2],
 }
 
 impl<'a> Raster<'a> {
@@ -108,7 +105,16 @@ impl<'a> Raster<'a> {
             program,
             plane,
             origin: [0, 0],
+            origin_uniforms: [None, None],
         }
+    }
+
+    /// Supply the explicit coordinate-offset uniforms `program` reads when
+    /// drawn in bands or spans starting past `(0, 0)`.
+    #[must_use]
+    pub fn with_origin(mut self, ox: Option<crate::Uniform>, oy: Option<crate::Uniform>) -> Self {
+        self.origin_uniforms = [ox, oy];
+        self
     }
 
     /// The bands this program is drawn in. The tables they share are full when
@@ -121,7 +127,7 @@ impl<'a> Raster<'a> {
             height,
             pitch,
         } = self.plane;
-        let band_rows = self.program.preferred_band_rows();
+        let band_rows = Manifold::DEFAULT_BAND_ROWS as usize;
         // A shallow dense plane can have fewer bands than there are threads.
         // Pitched planes keep whole rows so no band starts in padding.
         let wide = width == pitch && width >= 16 * Manifold::SPAN_WORDS && height <= band_rows;
@@ -178,17 +184,22 @@ impl<'a> Raster<'a> {
                 count
             };
             let (region, rest) = out.split_at_mut(count);
-            T::write(
-                self.program,
-                IndexRange::new(
-                    self.origin[0].checked_add(x).expect("raster X overflow"),
-                    self.origin[1].checked_add(y).expect("raster Y overflow"),
-                    count.min(self.plane.width - x),
-                    complete.max(1),
-                ),
-                region,
-                self.plane.pitch,
-            );
+            let gx = self.origin[0].checked_add(x).expect("raster X overflow");
+            let gy = self.origin[1].checked_add(y).expect("raster Y overflow");
+            let range = IndexRange::new(gx, gy, count.min(self.plane.width - x), complete.max(1));
+            if self.origin_uniforms.iter().any(Option::is_some) {
+                let mut block = self.program.block();
+                if let Some(ox) = self.origin_uniforms[0] {
+                    block.set(ox, gx as f32).ok();
+                }
+                if let Some(oy) = self.origin_uniforms[1] {
+                    block.set(oy, gy as f32).ok();
+                }
+                let bound = self.program.with_uniforms(&block);
+                T::write(&bound, range, region, self.plane.pitch);
+            } else {
+                T::write(self.program, range, region, self.plane.pitch);
+            }
             start += count;
             out = rest;
         }
@@ -203,7 +214,9 @@ pub(crate) fn row(program: &Manifold, start: usize, out: &mut [f32]) {
         height: 1,
         pitch: width,
     };
-    Raster::new(program, plane).fill(start, out);
+    Raster::new(program, plane)
+        .with_origin(program.row_x(), None)
+        .fill(start, out);
 }
 
 pub(crate) fn rasterize(program: &Manifold, range: IndexRange, out: &mut [f32]) {

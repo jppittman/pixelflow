@@ -44,10 +44,10 @@ fn sharing_the_test_preserves_all_true_mixed_and_all_false_samples() {
         let events = events.lock().unwrap();
         assert!(events.contains(&(Site::JoinGuards, 0)));
         assert!(events.contains(&(Site::SeparateGuards, u128::from(price))));
-        let samples = collapse_into(&result.code, &[], &[], [0.0, 21.0], shape);
+        let samples = collapse_into(&result.code, &[], &[], [0.0, 0.0], shape);
         for (i, sample) in samples.into_iter().enumerate() {
             let x = (i % 67) as f32;
-            let y = (i / 67) as f32 + 21.;
+            let y = (i / 67) as f32;
             let expected = if x < y { (x + y) + (x * y) } else { y + x };
             assert_eq!(sample.to_bits(), expected.to_bits());
         }

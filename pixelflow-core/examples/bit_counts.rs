@@ -88,7 +88,7 @@ fn main() {
         let manifold = Manifold::compile(&kernel, [WIDTH as u32, HEIGHT as u32]);
         let mut out = vec![0u32; WIDTH * HEIGHT];
         let collapse = |out: &mut Vec<u32>| {
-            manifold.collapse_int_rows(PlaneRegion::rows(WIDTH, 0, HEIGHT), out, WIDTH);
+            manifold.collapse_int_rows(PlaneRegion::new(WIDTH, HEIGHT), out, WIDTH);
         };
         collapse(&mut out);
         for (i, &got) in out.iter().enumerate() {

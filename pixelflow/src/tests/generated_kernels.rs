@@ -325,21 +325,26 @@ impl Generated {
 
 /// The JIT's answer for every sample, row-major.
 fn run(g: &Generated, root: usize) -> Vec<f32> {
-    let kernel = Kernel::from_parts(g.arena.clone(), g.ids[root]);
+    let ux = crate::ir::Uniform::new(ORIGIN[0]);
+    let uy = crate::ir::Uniform::new(ORIGIN[1]);
+    let kernel = Kernel::from_parts(g.arena.clone(), g.ids[root])
+        .at(Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel()));
     let shape = LatticeShape::new([WIDTH as u32, HEIGHT as u32]);
     let linked = jit_cache::compile(&kernel, shape).expect("a generated kernel compiles");
     assert!(
-        linked.buffers.is_empty() && linked.uniforms.is_empty(),
-        "a generated kernel reads no buffer and no uniform"
+        linked.buffers.is_empty(),
+        "a generated kernel reads no buffer"
     );
+    let uniforms: Vec<f32> = linked
+        .uniforms
+        .iter()
+        .map(|d| d.default.expect("origin uniform has default"))
+        .collect();
     let mut out = vec![f32::NAN; WIDTH * HEIGHT];
-    // No buffers, so the context is the uniform block's slot (unread) and the
-    // origin block.
-    let ctx: [*const f32; 2] = [core::ptr::null(), ORIGIN.as_ptr()];
-    // SAFETY: the kernel declares no buffer and no uniform, so `ctx[0]` is
-    // never read; `ctx[1]` is the origin block of two floats; `out` holds the
-    // `WIDTH * HEIGHT` samples of the extent it was compiled at, with pitch
-    // `WIDTH`.
+    let ctx: [*const f32; 1] = [uniforms.as_ptr()];
+    // SAFETY: the kernel declares no buffer and `uniforms` supplies each
+    // declared origin uniform in link order; `out` holds `WIDTH * HEIGHT`
+    // samples at pitch `WIDTH`.
     unsafe { linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
     out
 }

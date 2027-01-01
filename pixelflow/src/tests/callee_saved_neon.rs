@@ -254,8 +254,8 @@ fn low_pressure_standalone_kernel_touches_no_callee_saved_registers() {
         "low-pressure kernel must emit zero d8..d15 save/restore instructions"
     );
 
-    let origin = [1.5f32, -2.0];
-    let ctx = [uniforms.as_ptr(), origin.as_ptr()];
+    let origin = [0.0f32, 0.0];
+    let ctx = [uniforms.as_ptr()];
     let mut out = vec![f32::NAN; 24];
     let obs = unsafe { call_checking_abi(&compiled.code, ctx.as_ptr(), out.as_mut_ptr(), 12) };
     assert_abi_preserved(&obs, "low-pressure standalone");
@@ -285,7 +285,7 @@ fn medium_pressure_standalone_kernels_lazily_save_and_preserve_d8_through_d15() 
 
     for n in 18usize..=32 {
         let (arena, root, uniforms) = pressure_arena(n);
-        let shape = LatticeShape::new([8, 2]);
+        let shape = LatticeShape::new([4, 2]);
         let compiled = compile(&arena, root, shape).expect("medium-pressure compile");
 
         let words = text_words(&compiled);
@@ -306,18 +306,18 @@ fn medium_pressure_standalone_kernels_lazily_save_and_preserve_d8_through_d15() 
             saw_stp_d = true;
         }
 
-        let origin = [0.75f32, -1.25];
-        let ctx = [uniforms.as_ptr(), origin.as_ptr()];
-        let mut out = vec![f32::NAN; 16];
-        let obs = unsafe { call_checking_abi(&compiled.code, ctx.as_ptr(), out.as_mut_ptr(), 8) };
+        let origin = [0.0f32, 0.0];
+        let ctx = [uniforms.as_ptr()];
+        let mut out = vec![f32::NAN; 8];
+        let obs = unsafe { call_checking_abi(&compiled.code, ctx.as_ptr(), out.as_mut_ptr(), 4) };
         assert_abi_preserved(&obs, &format!("medium-pressure n={n}"));
 
         for row in 0..2 {
             let y = f64::from(origin[1] + row as f32);
-            for col in 0..8 {
+            for col in 0..4 {
                 let x = f64::from(origin[0] + col as f32);
                 let want: f64 = uniforms.iter().map(|&u| x * f64::from(u) + y).sum();
-                let got = f64::from(out[row * 8 + col]);
+                let got = f64::from(out[row * 4 + col]);
                 assert!(
                     (got - want).abs() <= 1e-4 * want.abs().max(1.0),
                     "n={n} ({col}, {row}): got {got}, want {want}"
@@ -345,7 +345,7 @@ fn deep_frame_standalone_kernel_preserves_callee_saved_registers_across_spills()
     const TERMS: usize = rows::DEEP_FRAME_TERMS + rows::DEEP_FRAME_TERMS / 8;
     const WIDTH: usize = 11;
     const ROWS: usize = 3;
-    const ORIGIN: [f32; 2] = [2.0, 5.0];
+    const ORIGIN: [f32; 2] = [0.0, 0.0];
 
     let (arena, root) = rows::deep_frame(TERMS);
     let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
@@ -368,7 +368,7 @@ fn deep_frame_standalone_kernel_preserves_callee_saved_registers_across_spills()
 
     let mut out = vec![f32::NAN; ROWS * WIDTH];
     let uniforms: [f32; 0] = [];
-    let ctx = [uniforms.as_ptr(), ORIGIN.as_ptr()];
+    let ctx = [uniforms.as_ptr()];
     let obs = unsafe { call_checking_abi(&compiled.code, ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
     assert_abi_preserved(&obs, "deep-frame standalone");
 
@@ -405,14 +405,13 @@ fn linked_caller_kernel_preserves_all_callee_saved_registers() {
     let link = jit_cache::compile(&caller, shape).expect("linked caller compile");
 
     let block = [5.0_f32];
-    let origin = [3.0_f32, 6.0];
-    let ctx = [block.as_ptr(), origin.as_ptr()];
+    let ctx = [block.as_ptr()];
     let mut out = [0.0_f32; 32];
     let obs = unsafe { call_checking_abi(&link.kernel, ctx.as_ptr(), out.as_mut_ptr(), 16) };
     assert_abi_preserved(&obs, "linked caller");
 
     for (i, v) in out.into_iter().enumerate() {
-        let expected = 2016.0 * (7 + i / 16) as f32 + 64.0 * 5.0 + (3 + i % 16) as f32;
+        let expected = 2016.0 * (1 + i / 16) as f32 + 64.0 * 5.0 + (i % 16) as f32;
         assert_eq!(v, expected, "linked caller lane {i}");
     }
 }
