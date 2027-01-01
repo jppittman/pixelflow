@@ -114,7 +114,7 @@ impl CompiledKernel {
 }
 
 /// One kernel's code for one tier, emitted at build time and linked into
-/// the binary's text: the bytes a [`CompiledKernel`] maps, already mapped.
+/// the binary's text: the bytes a `CompiledKernel` maps, already mapped.
 ///
 /// Made only by `__static_text!`, which places the bytes `crate::codegen::aot`
 /// emitted in the executable text section on a 4 KiB boundary — the one

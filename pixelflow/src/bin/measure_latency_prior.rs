@@ -28,6 +28,7 @@ use pixelflow::pipeline::jit_bench::{BenchMode, BenchSession};
 const K_SHORT: usize = 8;
 const K_LONG: usize = 32;
 const K_THROUGHPUT: usize = 16;
+const REPS: usize = 5;
 
 /// How the op consumes the chain accumulator, and which constants keep the
 /// chain inside the op's domain (finite, non-NaN) forever.
@@ -178,52 +179,59 @@ fn specs() -> Vec<OpSpec> {
     ]
 }
 
+struct BenchKernel {
+    arena: ExprArena,
+    root: ExprId,
+}
+
+impl OpSpec {
+    fn push_stage(&self, arena: &mut ExprArena, acc: ExprId, i: usize) -> ExprId {
+        match self.stage {
+            Stage::UnaryScaled(c0, c1) => {
+                let c = arena.push_const(if i.is_multiple_of(2) { c0 } else { c1 });
+                let m = arena.push_binary(OpKind::Mul, acc, c);
+                arena.push_unary(self.op, m)
+            }
+            Stage::BinaryConstRight(c0, c1) => {
+                let c = arena.push_const(if i.is_multiple_of(2) { c0 } else { c1 });
+                arena.push_binary(self.op, acc, c)
+            }
+            Stage::BinaryConstLeft(c0, c1) => {
+                let c = arena.push_const(if i.is_multiple_of(2) { c0 } else { c1 });
+                arena.push_binary(self.op, c, acc)
+            }
+            Stage::FusedTernary(a, b) => {
+                let ca = arena.push_const(a);
+                let cb = arena.push_const(b);
+                arena.push_ternary(self.op, acc, ca, cb)
+            }
+            Stage::CondBlend(c0, c1) => {
+                let zero = arena.push_const(0.0);
+                let cond = arena.push_binary(OpKind::Ge, acc, zero);
+                let ca = arena.push_const(c0);
+                let cb = arena.push_const(c1);
+                let a = arena.push_binary(OpKind::Mul, acc, ca);
+                let b = arena.push_binary(OpKind::Mul, acc, cb);
+                arena.push_ternary(self.op, cond, a, b)
+            }
+        }
+    }
+}
+
 /// Build the K-stage latency chain kernel for `spec`.
 ///
 /// Prelude `acc0 = abs(x) + 1` keeps the chain seed strictly positive no
 /// matter what the latency-mode feedback loop feeds back in.
-fn chain_arena(spec: &OpSpec, k: usize) -> (ExprArena, ExprId) {
+fn chain_arena(spec: &OpSpec, k: usize) -> BenchKernel {
     let mut arena = ExprArena::new();
     let x = arena.push_var(0);
     let ax = arena.push_unary(OpKind::Abs, x);
     let one = arena.push_const(1.0);
     let mut acc = arena.push_binary(OpKind::Add, ax, one);
     for i in 0..k {
-        acc = push_stage(&mut arena, spec, acc, i);
+        acc = spec.push_stage(&mut arena, acc, i);
     }
-    (arena, acc)
-}
-
-fn push_stage(arena: &mut ExprArena, spec: &OpSpec, acc: ExprId, i: usize) -> ExprId {
-    match spec.stage {
-        Stage::UnaryScaled(c0, c1) => {
-            let c = arena.push_const(if i.is_multiple_of(2) { c0 } else { c1 });
-            let m = arena.push_binary(OpKind::Mul, acc, c);
-            arena.push_unary(spec.op, m)
-        }
-        Stage::BinaryConstRight(c0, c1) => {
-            let c = arena.push_const(if i.is_multiple_of(2) { c0 } else { c1 });
-            arena.push_binary(spec.op, acc, c)
-        }
-        Stage::BinaryConstLeft(c0, c1) => {
-            let c = arena.push_const(if i.is_multiple_of(2) { c0 } else { c1 });
-            arena.push_binary(spec.op, c, acc)
-        }
-        Stage::FusedTernary(a, b) => {
-            let ca = arena.push_const(a);
-            let cb = arena.push_const(b);
-            arena.push_ternary(spec.op, acc, ca, cb)
-        }
-        Stage::CondBlend(c0, c1) => {
-            let zero = arena.push_const(0.0);
-            let cond = arena.push_binary(OpKind::Ge, acc, zero);
-            let ca = arena.push_const(c0);
-            let cb = arena.push_const(c1);
-            let a = arena.push_binary(OpKind::Mul, acc, ca);
-            let b = arena.push_binary(OpKind::Mul, acc, cb);
-            arena.push_ternary(spec.op, cond, a, b)
-        }
-    }
+    BenchKernel { arena, root: acc }
 }
 
 /// What each term of a throughput kernel is.
@@ -236,7 +244,7 @@ enum Term {
 }
 
 /// Throughput kernel: a sum of K independent terms. Marginal cost = (op_kernel - baseline) / K.
-fn throughput_arena(spec: &OpSpec, measured: Term) -> (ExprArena, ExprId) {
+fn throughput_arena(spec: &OpSpec, measured: Term) -> BenchKernel {
     let mut arena = ExprArena::new();
     let vars = [arena.push_var(0), arena.push_var(1)];
     let mut acc: Option<ExprId> = None;
@@ -277,7 +285,10 @@ fn throughput_arena(spec: &OpSpec, measured: Term) -> (ExprArena, ExprId) {
             Some(prev) => arena.push_binary(OpKind::Add, prev, term),
         });
     }
-    (arena, acc.expect("K_THROUGHPUT > 0"))
+    BenchKernel {
+        arena,
+        root: acc.expect("K_THROUGHPUT > 0"),
+    }
 }
 
 fn median_of(mut v: Vec<f64>) -> f64 {
@@ -285,20 +296,14 @@ fn median_of(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-/// Measure one arena `reps` times, return median ns (raw, not
+/// Measure one arena `REPS` times, return median ns (raw, not
 /// overhead-adjusted — every consumer here works on differences that cancel
 /// overhead exactly).
-fn measure(
-    session: &mut BenchSession,
-    arena: &ExprArena,
-    root: ExprId,
-    mode: BenchMode,
-    reps: usize,
-) -> f64 {
-    let samples: Vec<f64> = (0..reps)
+fn measure(session: &mut BenchSession, kernel: &BenchKernel, mode: BenchMode) -> f64 {
+    let samples: Vec<f64> = (0..REPS)
         .map(|_| {
             session
-                .benchmark_arena(arena, root, mode)
+                .benchmark_arena(&kernel.arena, kernel.root, mode)
                 .unwrap_or_else(|e| panic!("benchmark failed: {e}"))
                 .ns
         })
@@ -307,7 +312,6 @@ fn measure(
 }
 
 fn main() {
-    let reps = 5;
     let mut session = BenchSession::new();
     println!(
         "# session: call_overhead(throughput)={:.3}ns call_overhead(latency)={:.3}ns sentinel={:.3}ns",
@@ -321,10 +325,10 @@ fn main() {
     // Pass 1: latency chain slopes.
     let mut lat_slope = Vec::new();
     for spec in &specs {
-        let (a_short, r_short) = chain_arena(spec, K_SHORT);
-        let (a_long, r_long) = chain_arena(spec, K_LONG);
-        let ns_short = measure(&mut session, &a_short, r_short, BenchMode::Latency, reps);
-        let ns_long = measure(&mut session, &a_long, r_long, BenchMode::Latency, reps);
+        let short = chain_arena(spec, K_SHORT);
+        let long = chain_arena(spec, K_LONG);
+        let ns_short = measure(&mut session, &short, BenchMode::Latency);
+        let ns_long = measure(&mut session, &long, BenchMode::Latency);
         let slope = (ns_long - ns_short) / (K_LONG - K_SHORT) as f64;
         lat_slope.push(slope);
     }
@@ -332,10 +336,10 @@ fn main() {
     // Pass 2: throughput marginals.
     let mut thr_marginal = Vec::new();
     for spec in &specs {
-        let (a_op, r_op) = throughput_arena(spec, Term::Op);
-        let (a_base, r_base) = throughput_arena(spec, Term::Argument);
-        let ns_op = measure(&mut session, &a_op, r_op, BenchMode::Throughput, reps);
-        let ns_base = measure(&mut session, &a_base, r_base, BenchMode::Throughput, reps);
+        let op = throughput_arena(spec, Term::Op);
+        let base = throughput_arena(spec, Term::Argument);
+        let ns_op = measure(&mut session, &op, BenchMode::Throughput);
+        let ns_base = measure(&mut session, &base, BenchMode::Throughput);
         thr_marginal.push((ns_op - ns_base) / K_THROUGHPUT as f64);
     }
 

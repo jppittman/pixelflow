@@ -1459,19 +1459,32 @@ fn search_with(
                     }
                     let scope = contract.pullback_variance(actual);
                     let mut ops = contract.operations.pullback(actual);
+                    let mut arg_ops = crate::ir::operations::OperationMatrix::default();
                     let is_apply = call.callee.key() != key;
                     if is_apply {
                         for (i, &arg) in call.args.iter().enumerate() {
                             if !partitioned[i] && !contract.cofactors[i].is_const() {
-                                prices.add_argument_ops(&mut ops, &expanded, coordinates[&arg]);
+                                prices.add_argument_ops(&mut arg_ops, &expanded, coordinates[&arg]);
+                            }
+                        }
+                        for axes in crate::ir::operations::ROWS {
+                            for (op, &count) in arg_ops.row(axes).iter() {
+                                if count != 0 {
+                                    ops.record(axes, op, count)
+                                        .expect("warped argument operation count exceeds u128");
+                                }
                             }
                         }
                     }
                     facts.push((key, scope));
-                    let work = super::work::Frequencies::rows(shape).price(&ops, &prices.base);
-                    let per_visit = work
-                        .div_ceil(u128::from(shape.evals(scope)))
-                        .saturating_add(u128::from(contract.call_overhead));
+                    let arg_work =
+                        super::work::Frequencies::rows(shape).price(&arg_ops, &prices.base);
+                    let work = contract
+                        .factored_work(actual, shape, &prices.base)
+                        .saturating_add(arg_work);
+                    let body_per_visit = work.div_ceil(u128::from(shape.evals(scope)));
+                    let per_visit =
+                        body_per_visit.saturating_add(u128::from(contract.call_overhead));
                     prices
                         .calls
                         .insert(key, u64::try_from(per_visit).unwrap_or(u64::MAX));
@@ -1480,6 +1493,7 @@ fn search_with(
                         (
                             super::invocation::Profile::from_parts(ops, scope),
                             contract.call_overhead,
+                            (!contract.factorization.is_empty()).then_some((actual, arg_ops)),
                         ),
                     );
                     contracted_keys.insert(key);
@@ -1567,7 +1581,7 @@ fn search_with(
                     // before any invocation overhead. No second saturation.
                     let unit = prices.calls[&key];
                     assert!(prices.calls.insert(alias, unit).is_none());
-                    let scope = if let Some((profile, _)) = contract_profiles.get(&key) {
+                    let scope = if let Some((profile, _, _)) = contract_profiles.get(&key) {
                         profile.scope()
                     } else {
                         let (body, root) = &links[&key];
@@ -1582,9 +1596,24 @@ fn search_with(
                         .or(native);
                     if let Some(abi) = abi {
                         any_protocol = true;
-                        if let Some((profile, call_overhead)) = contract_profiles.get(&key) {
+                        if let Some((profile, call_overhead, factored)) =
+                            contract_profiles.get(&key)
+                        {
                             let local = search.focused("placement", caller.term(call.leaf));
-                            let price = profile.price_with_overhead(abi, *call_overhead, &local);
+                            let price = if let (Some((actual, arg_ops)), Some(contract)) =
+                                (factored, &call.contract)
+                            {
+                                let arg_work = super::work::Frequencies::rows(shape)
+                                    .price(arg_ops, &local.costs);
+                                let work = contract
+                                    .factored_work(*actual, shape, &local.costs)
+                                    .saturating_add(arg_work);
+                                let body = work.div_ceil(u128::from(shape.evals(profile.scope())));
+                                abi.price_body(profile.scope(), body, &local)
+                                    .saturating_add(u64::from(*call_overhead))
+                            } else {
+                                profile.price_with_overhead(abi, *call_overhead, &local)
+                            };
                             *prices.calls.get_mut(&key).expect("unpriced application") = price;
                         } else if let Some((body, root)) = links.get(&key) {
                             let profile = super::invocation::Profile::at(body, *root, costs);
@@ -1770,7 +1799,7 @@ fn search_with(
                 .score_with_ref_ops(Tiling { extent, tile }, &prices.base, |k| {
                     contract_profiles
                         .get(&k)
-                        .map(|(p, _)| p.operations.clone())
+                        .map(|(p, _, _)| p.operations.clone())
                         .or_else(|| oracle.and_then(|o| o.contract(k)).map(|c| c.operations))
                 }),
                 calls: discovered,
@@ -2666,6 +2695,138 @@ mod tests {
         assert!(
             mixed_plans.iter().any(|p| p.plan.tile == [112, 3]),
             "Y axis should still partition independently"
+        );
+    }
+
+    #[test]
+    fn application_search_prices_factored_contract_and_reacts_to_perturbations() {
+        use super::super::invocation::{
+            LinkOracle, Protocol, RefContract, RefCut, RefFactorization,
+        };
+        use crate::ir::kind::OpMap;
+        use crate::ir::operations::OperationMatrix;
+
+        struct StaticOracle {
+            key: KernelKey,
+            contract: RefContract,
+        }
+        impl LinkOracle for StaticOracle {
+            fn contract(&self, key: KernelKey) -> Option<RefContract> {
+                (key == self.key).then(|| self.contract.clone())
+            }
+            fn protocol(&self, _key: KernelKey) -> Option<Protocol> {
+                None
+            }
+        }
+
+        // Callee over (x, y) with heavy X-only work (`sin(sin(sin(sin(x)))) + y`).
+        let callee = Kernel::x().sin().sin().sin().sin().add(&Kernel::y());
+        let callee_ref = KernelStore::intern(&callee);
+        let callee_key = callee_ref.key();
+        let extent = [32u32, 16u32];
+
+        let mut ops = OperationMatrix::default();
+        ops.record(Variance::X, OpKind::Sin, 4).unwrap();
+        ops.record(Variance::COORDS, OpKind::Add, 1).unwrap();
+        let mut cut_ops = OpMap::default();
+        cut_ops[OpKind::Sin] = 4;
+
+        let base_contract = RefContract {
+            variance: Variance::COORDS,
+            cofactors: [Variance::X, Variance::Y],
+            operations: ops,
+            call_overhead: 10,
+            inlineable: true,
+            factorization: RefFactorization::empty(),
+        };
+        let factored_contract = RefContract {
+            factorization: RefFactorization {
+                cuts: vec![RefCut {
+                    bound_set: Variance::X,
+                    wire_width: 1,
+                    ops: cut_ops,
+                }],
+            },
+            ..base_contract.clone()
+        };
+
+        // Caller invokes callee at identity warp (x, y): `callee(x, y) * 2.0`.
+        let mut caller_arena = ExprArena::new();
+        let r = caller_arena.push_ref(callee_ref.clone());
+        let two = caller_arena.push_const(2.0);
+        let root = caller_arena.push_binary(OpKind::Mul, r, two);
+
+        // Allow opening the callee body so the extractor competes the inline
+        // arm against the contracted call price (`factored_work`).
+        let mut model = SearchModel::default();
+        model.calls.open.body_work = 0;
+        model.calls.hold.body_work = 1;
+
+        // Unfactored contract pays full W*H for all 4 Sin ops + call_overhead=10,
+        // so the inline arm wins (held == 0).
+        let unfactored_oracle = StaticOracle {
+            key: callee_key,
+            contract: base_contract,
+        };
+        let unfactored_plans = ApplicationSearch::new(&caller_arena, root, extent)
+            .model(&model)
+            .with_oracle(&unfactored_oracle)
+            .search()
+            .expect("unfactored ApplicationSearch");
+        assert_eq!(
+            unfactored_plans[0].held, 0,
+            "unfactored contract with call_overhead should inline"
+        );
+
+        // Factored contract hoists the 4 X-only Sin ops from W*H down to W,
+        // making the call strictly cheaper than inlining (held == 1).
+        let factored_oracle = StaticOracle {
+            key: callee_key,
+            contract: factored_contract.clone(),
+        };
+        let factored_plans = ApplicationSearch::new(&caller_arena, root, extent)
+            .model(&model)
+            .with_oracle(&factored_oracle)
+            .search()
+            .expect("factored ApplicationSearch");
+        assert_eq!(
+            factored_plans[0].held, 1,
+            "factored contract hoisting X-only Sin ops should hold the call"
+        );
+
+        // Perturb wire_width: excessive wire transfer swamps hoisting savings -> inlines again.
+        let mut wide_wire_contract = factored_contract.clone();
+        wide_wire_contract.factorization.cuts[0].wire_width = 10_000;
+        let wide_oracle = StaticOracle {
+            key: callee_key,
+            contract: wide_wire_contract,
+        };
+        let wide_plans = ApplicationSearch::new(&caller_arena, root, extent)
+            .model(&model)
+            .with_oracle(&wide_oracle)
+            .search()
+            .expect("wide-wire ApplicationSearch");
+        assert_eq!(
+            wide_plans[0].held, 0,
+            "large wire_width must erase hoisting benefit and revert to inlining"
+        );
+
+        // Perturb warp to coupled `(x + y, y)`: X cut collapses into residual -> inlines again.
+        let mut coupled_arena = ExprArena::new();
+        let x = coupled_arena.push_var(0);
+        let y = coupled_arena.push_var(1);
+        let x_plus_y = coupled_arena.push_binary(OpKind::Add, x, y);
+        let app = coupled_arena.push_apply(callee_ref, x_plus_y, y);
+        let two_c = coupled_arena.push_const(2.0);
+        let coupled_root = coupled_arena.push_binary(OpKind::Mul, app, two_c);
+        let coupled_plans = ApplicationSearch::new(&coupled_arena, coupled_root, extent)
+            .model(&model)
+            .with_oracle(&factored_oracle)
+            .search()
+            .expect("coupled ApplicationSearch");
+        assert_eq!(
+            coupled_plans[0].held, 0,
+            "coupled warp (x + y, y) must collapse the X cut and revert to inlining"
         );
     }
 }

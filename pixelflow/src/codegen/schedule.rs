@@ -41,6 +41,16 @@ impl<'a> Pass for Front<'a, '_> {
             );
             return Ok((arena, root));
         }
+        if matches!(self.1, Batches::Callee) && arena.at(root).names_a_kernel() {
+            assert!(
+                !arena
+                    .at(root)
+                    .descendants()
+                    .any(|node| matches!(node.get(), ExprData::Op(OpKind::Dwrt))),
+                "unlowered Dwrt in nested native callee"
+            );
+            return Ok((arena, root));
+        }
         crate::ir::passes::legalize_front(&arena, root).map_err(CompileError::Legalize)
     }
 }

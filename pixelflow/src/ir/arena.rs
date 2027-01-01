@@ -1807,7 +1807,7 @@ impl ExprArena {
     ///
     /// A value bound whose term is a mask literal
     /// ([`BoundRefusal::BoundSort`](crate::ir::fold::BoundRefusal::BoundSort)), and
-    /// what [`ExprArena::push_reduce`] refuses of the closed fold.
+    /// what [`ExprArena::push_fold`] refuses of the closed fold.
     pub fn close_over(
         &self,
         body: ExprId,

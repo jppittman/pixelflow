@@ -679,11 +679,20 @@ trait IsaBackend: Sized + 'static {
     fn call_live<'a, 'm>(
         inst: &'a mut Self::Inst<Bound<'m, Self>>,
     ) -> Option<&'a mut Option<RegisterMask>>;
+    fn call_symbol(inst: &Self::Inst<Bound<'_, Self>>) -> Option<u64>;
+    const CALL_CLOBBERS: RegisterMask;
     fn encode_caller(
         inst: &Self::Inst<Bound<'_, Self>>,
         out: &mut Encoding<'_>,
         defs: &Definitions,
     );
+    fn encode_callee(
+        inst: &Self::Inst<Bound<'_, Self>>,
+        out: &mut Encoding<'_>,
+        defs: &Definitions,
+    ) {
+        Self::encode_caller(inst, out, defs);
+    }
     /// How many pool entries an instruction can reach. aarch64:
     /// `ldr q, [p, #imm12·16]`, so 4096. x86: `i32::MAX / 4`.
     const POOL_REACH: u64;
@@ -897,7 +906,7 @@ pub fn emission_count() -> usize {
     EMISSIONS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-impl Link {
+impl Link<'_> {
     /// Both AOT and JIT lower a completed schedule. The emitter owns
     /// instruction selection, register allocation and assembly only.
     pub(crate) fn machine<M: Prices + ColumnPrices>(
@@ -1017,19 +1026,19 @@ pub(crate) const fn lanes(isa: Isa) -> core::num::NonZeroU32 {
 fn compile_on<B: IsaBackend, M: Prices + ColumnPrices>(
     schedule: crate::codegen::schedule::Ready,
     prices: &M,
-    link: Link,
+    link: Link<'_>,
 ) -> Result<Machine, CompileError> {
     assert_eq!(
         schedule.lanes(),
         lanes_of::<B>(),
         "schedule and emitter widths differ"
     );
-    let pool = match &link {
+    let pool = match link {
         Link::Entry(defs) if !defs.is_empty() => {
             regalloc::resource::Pool::<B>::with_file(B::CALLER_FILE)
         }
         Link::Entry(_) => regalloc::resource::Pool::<B>::with_file(B::STANDALONE_FILE),
-        Link::Definition => regalloc::resource::Pool::<B>::mint(),
+        Link::Definition(_) => regalloc::resource::Pool::<B>::mint(),
     };
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
@@ -1045,33 +1054,60 @@ fn compile_on<B: IsaBackend, M: Prices + ColumnPrices>(
 }
 
 /// Lay the allocated blocks out and encode them: a [`Machine`].
-struct Assemble<'m, B: IsaBackend>(PhantomData<&'m fn() -> B>, Link);
+struct Assemble<'m, 'd, B: IsaBackend>(PhantomData<&'m fn() -> B>, Link<'d>);
 
-pub(crate) enum Link {
-    Entry(Definitions),
-    Definition,
+pub(crate) enum Link<'d> {
+    Entry(&'d Definitions),
+    Definition(&'d Definitions),
 }
 
-impl<'m, B: IsaBackend> Pass for Assemble<'m, B> {
+impl<'m, B: IsaBackend> Pass for Assemble<'m, '_, B> {
     type Input = regalloc::Allocated<'m, B>;
     type Output = Machine;
 
     fn run(self, mut allocated: Self::Input) -> Result<Machine, CompileError> {
+        let mut writes = allocated.writes;
         let program = allocated.program();
-        let assembled = match &self.1 {
+        let assembled = match self.1 {
             Link::Entry(definitions) if !definitions.is_empty() => asm::assemble_with(
                 &program,
                 |emitted, out| B::encode_caller(&emitted.inst, out, definitions),
                 definitions,
             ),
-            Link::Definition | Link::Entry(_) => {
+            Link::Definition(definitions) if !definitions.is_empty() => {
+                let mut has_calls = false;
+                for item in &program.text {
+                    if let asm::Item::Inst(emitted) = item
+                        && let Some(sym) = B::call_symbol(&emitted.inst)
+                    {
+                        has_calls = true;
+                        let callee_writes = definitions
+                            .get(&sym)
+                            .expect("undefined nested batch callee")
+                            .writes;
+                        for i in 0..4 {
+                            writes[i] |= B::CALL_CLOBBERS[i] | callee_writes[i];
+                        }
+                    }
+                }
+                if has_calls {
+                    asm::assemble_with(
+                        &program,
+                        |emitted, out| B::encode_callee(&emitted.inst, out, definitions),
+                        definitions,
+                    )
+                } else {
+                    asm::assemble(&program, |emitted, out| B::encode(&emitted.inst, out))
+                }
+            }
+            Link::Definition(_) | Link::Entry(_) => {
                 asm::assemble(&program, |emitted, out| B::encode(&emitted.inst, out))
             }
         };
         let traffic = EmitTraffic::of(&allocated, &assembled);
         Ok(Machine {
             code: assembled.code,
-            writes: allocated.writes,
+            writes,
             spill_count: allocated.slots,
             frame_bytes: allocated.frame_bytes,
             hoisted_values: allocated.hoisted,
@@ -3464,7 +3500,7 @@ mod tests {
             model_for::<B>(),
         )
         .run(term)?;
-        compile_on::<B, _>(schedule, model_for::<B>(), Link::Entry(Default::default()))
+        compile_on::<B, _>(schedule, model_for::<B>(), Link::Entry(&Default::default()))
     }
 
     /// Helper: check `LinearScan` FMA re-tying on any x86 tier (`Avx2` or
@@ -4377,7 +4413,7 @@ mod tests {
             "expected ScheduledOp::LoadContiguous in grid-scheduled Gather"
         );
 
-        let machine = Link::Entry(Default::default())
+        let machine = Link::Entry(&Default::default())
             .machine(target, scoped, target.search_model())
             .expect("emit LoadContiguous");
         let loaded = machine.load().expect("load executable");

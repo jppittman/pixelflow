@@ -11,7 +11,7 @@
 //!
 //! That walk IS what says two kernels are the same kernel. It lived in
 //! `pixelflow-codegen`'s `jit_cache` as the compile cache's key; it depends on
-//! nothing but [`ExprArena`], and a kernel's identity is not codegen's private
+//! nothing but [`crate::ir::ExprArena`], and a kernel's identity is not codegen's private
 //! business — a reference names a kernel by exactly this
 //! (docs/language/2026-09-09-composition-is-linking.md §2), so it belongs at the
 //! bottom of the dependency graph where every crate can see it.
@@ -26,7 +26,7 @@
 //! [`KernelKey`] is the fixed-size digest of the whole form, which is what
 //! lets an identity be a leaf in an arena. It is **not** a substitute for it:
 //! a digest can collide, so anything keyed on one keeps the full form and
-//! compares it (see [`KernelStore`]).
+//! compares it (see [`crate::ir::KernelStore`]).
 
 use alloc::vec;
 use alloc::vec::Vec;

@@ -37,7 +37,6 @@ pixelflow/src/codegen/linker/v1alpha1.rs	from_term -> crate::search::egraph::DEF
 pixelflow/src/codegen/linker/v1alpha1.rs	from_term_with_ref_key -> Term
 pixelflow/src/codegen/linker/v1alpha1.rs	from_term_with_ref_key -> crate::ir::KernelRef
 pixelflow/src/codegen/linker/v1alpha1.rs	from_term_with_trips -> OperationSummary::from_linked
-pixelflow/src/codegen/linker/v1alpha1.rs	from_variance -> Variance
 pixelflow/src/codegen/linker/wire.rs	encode_term_with_ref_key -> KernelRef
 pixelflow/src/codegen/linker/wire.rs	wire -> Term
 pixelflow/src/codegen/linker/wire.rs	wire -> crate::ir::key
@@ -60,10 +59,7 @@ pixelflow/src/ir/arena.rs	warp -> ExprData::Ref
 pixelflow/src/ir/fold.rs	Binder -> crate::ir::expr::ExprData::Var
 pixelflow/src/ir/fold.rs	Bound -> crate::ir::dag::Node
 pixelflow/src/ir/fold.rs	Fold -> crate::ir::dag::Node::known_range
-pixelflow/src/ir/fold.rs	Fold -> crate::ir::expr::ExprData::Reduce
-pixelflow/src/ir/fold.rs	bound_may_read -> Variance::of_var
 pixelflow/src/ir/fold.rs	from_var -> crate::ir::expr::ExprData::Var
-pixelflow/src/ir/fold.rs	to_bits -> crate::ir::Term::canonical
 pixelflow/src/ir/kernel.rs	apply -> crate::ir::expr::ExprData::Ref
 pixelflow/src/ir/kernel.rs	by_ref -> BinderScope
 pixelflow/src/ir/kernel.rs	by_ref -> crate::ir::passes::link
@@ -80,10 +76,3 @@ pixelflow/src/ir/kind.rs	eval_binary -> ShiftCount
 pixelflow/src/ir/kind.rs	from_method_call -> OpKind::is_dsl_method
 pixelflow/src/ir/kind.rs	marshal -> OpCode
 pixelflow/src/lattice/cell_grid.rs	write -> CellGridMetrics::assert_writable
-pixelflow/src/lattice/manifold.rs	manifold -> LatticeShape
-pixelflow/src/search/egraph/decision.rs	from_cost_model -> CostModel
-pixelflow/src/search/egraph/decision/coefficients.rs	with_parameters -> CoefficientError::Width
-pixelflow/src/search/runtime/tiles/cache_cost.rs	from_cost_model -> crate::search::egraph::CostModel
-pixelflow/src/search/runtime/tiles/cache_cost.rs	with_gather_cost -> crate::search::egraph::CostModel
-pixelflow/src/search/runtime/tiles/work.rs	contract -> MatrixError::Overflow
-pixelflow/src/search/runtime/tiles/work.rs	contract -> crate::ir::operations::SymbolicRows

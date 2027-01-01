@@ -306,7 +306,7 @@ impl RootShapes {
     }
 
     /// Every runtime operation, including shifts and the separately stored
-    /// [`ENode::Reduce`] header. A reduction has a binder and no op template.
+    /// [`ENode::Fold`] header. A reduction has a binder and no op template.
     #[must_use]
     pub fn every_op() -> Self {
         Self::Kinds(

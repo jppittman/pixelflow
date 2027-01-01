@@ -244,6 +244,7 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
         operations: cm.to_operation_matrix(),
         call_overhead: cm.call_overhead,
         inlineable: false,
+        factorization: Default::default(),
     };
     assert_eq!(oracle_contract.operations, expected_matrix);
     assert_eq!(oracle_contract.call_overhead, call_overhead);
