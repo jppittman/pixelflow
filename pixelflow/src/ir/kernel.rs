@@ -1089,7 +1089,6 @@ impl Kernel {
     /// Both `i` and `acc` are explicit binders in the IR, so the e-graph can
     /// fuse `acc` directly into `step` (e.g. `MulAdd`, `NegMulAdd`, `Dot`,
     /// Porter-Duff alpha compositing, Horner's rule).
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn fold_over(
         init: &Kernel,

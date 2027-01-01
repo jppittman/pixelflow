@@ -81,13 +81,12 @@ pub(crate) trait Prices: Clone {
     /// Benefit of carrying `value` across loop `across`. The largest is taken
     /// first, and a carry worth nothing is never taken.
     fn carry(&self, value: u64, across: usize, saved: Saved) -> u128;
-    /// Vector registers a loop's carries leave to a body of `batches`
-    /// interleaved vectors.
-    fn vector_reserve(&self, batches: u128) -> u128;
-    /// General registers a loop's carries leave to the same body.
-    fn general_reserve(&self, batches: u128) -> u128;
+    /// Vector registers a loop's carries leave to the loop body.
+    fn vector_reserve(&self) -> u128;
+    /// General registers a loop's carries leave to the loop body.
+    fn general_reserve(&self) -> u128;
     /// Mask registers to leave free in a bank of `available` registers.
-    fn opmask_reserve(&self, available: usize, batches: u128) -> u128;
+    fn opmask_reserve(&self, available: usize) -> u128;
     /// Cost of taking `value`'s register away, compared in order. The smallest
     /// is taken first.
     fn eviction(&self, value: u64, given_up: Eviction) -> [u128; 3];

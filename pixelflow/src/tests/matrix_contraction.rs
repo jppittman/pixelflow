@@ -566,3 +566,207 @@ fn non_associative_fold_over_horner_and_porter_duff_match_oracle() {
         }
     }
 }
+
+#[test]
+fn word_domain_contractions_match_exact_semiring_arithmetic() {
+    use crate::ir::contraction::{DotSigned, DotUnsigned, DotUnsignedSigned};
+
+    const M: usize = 16;
+    const K: usize = 32;
+    const N: usize = 32;
+    const PITCH: usize = N + 3;
+
+    let a_decl = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: K as u32,
+        height: M as u32,
+    };
+    let b_decl = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: N as u32,
+        height: K as u32,
+    };
+    let read_bits = |buf: BufferDecl, x: &Kernel, y: &Kernel| {
+        let mut arena = crate::ir::ExprArena::new();
+        let id = arena.declare_buffer(buf);
+        let x = arena.splice_term(x.term());
+        let y = arena.splice_term(y.term());
+        let g = arena.push_gather(id, x, y);
+        Kernel::from_parts(arena, g).bits()
+    };
+
+    let mut seed = 0x9e37_79b9u32;
+    let mut fill_u32 = |len: usize| -> Vec<f32> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                f32::from_bits(seed)
+            })
+            .collect()
+    };
+    let left = fill_u32(M * K);
+    let right = fill_u32(K * N);
+
+    let run = |kernel: &Kernel, shape: LatticeShape| -> Vec<u32> {
+        let linked = jit_cache::compile(kernel, shape).unwrap();
+        let mut ctx: Vec<_> = linked
+            .buffers
+            .iter()
+            .map(|d| {
+                if d.id == a_decl.id {
+                    left.as_ptr()
+                } else {
+                    assert_eq!(d.id, b_decl.id);
+                    right.as_ptr()
+                }
+            })
+            .collect();
+        let origin = [0f32; 2];
+        ctx.extend([origin.as_ptr(), origin.as_ptr()]);
+        let sentinel = f32::from_bits(0xDEAD_BEEF);
+        let mut out = vec![sentinel; M * PITCH];
+        // SAFETY: buffers, origin, and pitched output outlive the call.
+        unsafe {
+            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), PITCH);
+        }
+        let mut res = Vec::with_capacity(M * N);
+        for i in 0..M {
+            for j in 0..PITCH {
+                if j >= N {
+                    assert_eq!(out[i * PITCH + j].to_bits(), 0xDEAD_BEEF);
+                } else {
+                    res.push(out[i * PITCH + j].to_bits());
+                }
+            }
+        }
+        res
+    };
+
+    let min_plus = Contraction::<MinPlus>::matmul(
+        [M as u32, K as u32, N as u32],
+        |row, k| read_bits(a_decl, k, row).cost(),
+        |k, col| read_bits(b_decl, col, k).cost(),
+    );
+    let boolean = Contraction::<Boolean>::matmul(
+        [M as u32, K as u32, N as u32],
+        |row, k| read_bits(a_decl, k, row),
+        |k, col| read_bits(b_decl, col, k),
+    );
+    let gf2 = Contraction::<Gf2>::word_planes(a_decl, b_decl).unwrap();
+    let dot_s = Contraction::<DotSigned>::packed_bytes(a_decl, b_decl).unwrap();
+    let dot_u = Contraction::<DotUnsigned>::packed_bytes(a_decl, b_decl).unwrap();
+    let dot_us = Contraction::<DotUnsignedSigned>::packed_bytes(a_decl, b_decl).unwrap();
+
+    let got_min = run(min_plus.canonical(), min_plus.shape());
+    let got_bool = run(boolean.canonical(), boolean.shape());
+    let got_gf2 = run(gf2.canonical(), gf2.shape());
+    let got_s = run(dot_s.canonical(), dot_s.shape());
+    let got_u = run(dot_u.canonical(), dot_u.shape());
+    let got_us = run(dot_us.canonical(), dot_us.shape());
+
+    for i in 0..M {
+        for j in 0..N {
+            let mut exp_min = u32::MAX;
+            let mut exp_bool = 0u32;
+            let mut exp_gf2 = 0u32;
+            let (mut exp_s, mut exp_u, mut exp_us) = (0i32, 0i32, 0i32);
+            for k in 0..K {
+                let aw = left[i * K + k].to_bits();
+                let bw = right[k * N + j].to_bits();
+                exp_min = exp_min.min(aw.saturating_add(bw));
+                exp_bool |= aw & bw;
+                exp_gf2 ^= aw & bw;
+                let ab = aw.to_le_bytes();
+                let bb = bw.to_le_bytes();
+                for lane in 0..4 {
+                    exp_s =
+                        exp_s.wrapping_add(i32::from(ab[lane] as i8) * i32::from(bb[lane] as i8));
+                    exp_u = exp_u.wrapping_add(i32::from(ab[lane]) * i32::from(bb[lane]));
+                    exp_us = exp_us.wrapping_add(i32::from(ab[lane]) * i32::from(bb[lane] as i8));
+                }
+            }
+            let idx = i * N + j;
+            assert_eq!(got_min[idx], exp_min, "MinPlus at ({i},{j})");
+            assert_eq!(got_bool[idx], exp_bool, "Boolean at ({i},{j})");
+            assert_eq!(got_gf2[idx], exp_gf2, "Gf2 at ({i},{j})");
+            assert_eq!(got_s[idx], exp_s as u32, "DotSigned at ({i},{j})");
+            assert_eq!(got_u[idx], exp_u as u32, "DotUnsigned at ({i},{j})");
+            assert_eq!(got_us[idx], exp_us as u32, "DotUnsignedSigned at ({i},{j})");
+        }
+    }
+}
+
+#[test]
+fn multi_fold_and_guarded_layers_match_reference() {
+    const W: usize = 32;
+    const H: usize = 8;
+    const N_PIECES: usize = 16;
+
+    let table = BufferDecl {
+        id: BufferIdentity::mint(),
+        width: 1,
+        height: N_PIECES as u32,
+    };
+    let read_coeff = |k: &Kernel| {
+        let mut arena = crate::ir::ExprArena::new();
+        let id = arena.declare_buffer(table);
+        let zero = arena.push_lit(crate::ir::Lit::Real(0.0));
+        let idx = arena.splice_term(k.term());
+        let g = arena.push_gather(id, zero, idx);
+        Kernel::from_parts(arena, g)
+    };
+    let coeffs: Vec<f32> = (0..N_PIECES).map(|k| (k as f32 + 1.0) * 0.25).collect();
+
+    // Two Loop-Blinn-style layers with per-piece If guards over an index-only table read,
+    // combined via a chained fold_over (Porter-Duff style).
+    let layer_a = Kernel::sum_over(N_PIECES as u32, |k| {
+        let c = read_coeff(k);
+        let cond = Kernel::x().add(&Kernel::y()).gt(k);
+        let contribution = c.mul(
+            &Kernel::x()
+                .mul(&Kernel::constant(0.125))
+                .add(&Kernel::constant(1.0)),
+        );
+        cond.select(&contribution, Kernel::constant(0.0))
+    });
+    let layer_b = Kernel::fold_over(&layer_a, 0..8, |k, acc| {
+        let c = read_coeff(k);
+        let alpha = c.mul(&Kernel::constant(0.05));
+        let one_minus_a = Kernel::constant(1.0).sub(&alpha);
+        let shade = Kernel::y().mul(&Kernel::constant(0.0625)).add(&c);
+        shade.add(&one_minus_a.mul(acc))
+    });
+
+    let shape = LatticeShape::new([W as u32, H as u32]);
+    let linked = jit_cache::compile(&layer_b, shape).unwrap();
+    let origin = [0f32; 2];
+    let ctx = [coeffs.as_ptr(), origin.as_ptr(), origin.as_ptr()];
+    let mut out = vec![0.0f32; W * H];
+    // SAFETY: coeffs, origin, and out live for the duration of the call.
+    unsafe {
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), W);
+    }
+
+    for row in 0..H {
+        for col in 0..W {
+            let x = col as f32;
+            let y = row as f32;
+            let mut acc = 0.0f32;
+            for (k, &c) in coeffs.iter().enumerate() {
+                if x + y > k as f32 {
+                    acc += c * (x * 0.125 + 1.0);
+                }
+            }
+            for &c in coeffs.iter().take(8) {
+                let alpha = c * 0.05;
+                let shade = y * 0.0625 + c;
+                acc = (1.0 - alpha).mul_add(acc, shade);
+            }
+            let got = out[row * W + col];
+            assert!(
+                (got - acc).abs() <= 1e-3 * acc.abs().max(1.0),
+                "multi-fold mismatch at ({row},{col}): got {got}, expected {acc}"
+            );
+        }
+    }
+}

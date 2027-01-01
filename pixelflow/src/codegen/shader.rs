@@ -698,7 +698,7 @@ impl<D: Dialect> Selection for Shader<D> {
         self.close_reduction(head, Progress::Sample { next: step, done }, sums);
         Ok(())
     }
-    fn finish(self, _: Vec<u64>, _: u32) -> Self::Output {
+    fn finish(self, _: Vec<u64>) -> Self::Output {
         assert_eq!(self.blocks, [0]);
         (
             self.declarations + &self.lines.join("\n"),
