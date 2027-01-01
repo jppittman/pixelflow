@@ -838,6 +838,29 @@ pub struct Factorization {
     pub cuts: Vec<FactorCut>,
 }
 
+/// A spatial cut replaces its operand with a constant or a memory read.
+/// Keep derivative operands symbolic until the chain rule has run, including
+/// shared operands and calls whose bodies the differentiator must open.
+pub(super) fn derivative_inputs(root: Node<'_, ExprData>) -> SideTable<bool> {
+    let dag = root.dag();
+    let mut symbolic = dag.side_table(false);
+    for n in root.descendants() {
+        if matches!(n.get(), ExprData::Op(OpKind::Dwrt)) {
+            for c in n.children() {
+                symbolic[c] = true;
+            }
+        }
+    }
+    for n in dag.iter().rev() {
+        if symbolic[n] {
+            for c in n.children() {
+                symbolic[c] = true;
+            }
+        }
+    }
+    symbolic
+}
+
 impl Factorization {
     /// Empty factorization (zero cuts; all work lives in the residual).
     #[must_use]
@@ -962,6 +985,7 @@ impl Factorization {
             }
         }
 
+        let symbolic = derivative_inputs(root);
         // Pass 1: Top-down liveness and spatial cut boundary discovery.
         let mut live = dag.side_table(false);
         let mut boundary = dag.side_table(false);
@@ -1002,7 +1026,8 @@ impl Factorization {
                 }
                 live[c] = true;
                 let v = scopes[c];
-                if v != parent_spatial
+                if !symbolic[c]
+                    && v != parent_spatial
                     && v != out
                     && !v.depends_on_binder()
                     && v.without(Variance::COORDS).is_const()
@@ -1080,7 +1105,7 @@ impl Factorization {
         };
 
         for n in dag.iter() {
-            if !live[n] {
+            if !live[n] || symbolic[n] {
                 continue;
             }
             let v = scopes[n];
@@ -3362,6 +3387,17 @@ mod tests {
     }
 
     /// Law L4 — Empty & Degenerate Cases.
+    #[test]
+    fn derivative_operands_stay_symbolic_while_independent_axes_can_lift() {
+        let wave = Kernel::x().sin().by_ref();
+        let product = wave.mul(&Kernel::y());
+        let derivative = product.dx();
+        let field = derivative.add(&Kernel::y().cos());
+        let cuts = Contract::from_kernel(&field).factorization;
+        assert!(cuts.cut(Variance::X).is_none());
+        assert!(cuts.cut(Variance::Y).is_some());
+    }
+
     #[test]
     fn factorization_empty_and_degenerate_cases() {
         // Constant kernel -> empty.

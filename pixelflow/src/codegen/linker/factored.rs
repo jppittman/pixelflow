@@ -32,7 +32,7 @@ use crate::PlaneRegion;
 use crate::codegen::emit::CallContext;
 use crate::codegen::error::CompileError;
 use crate::codegen::jit_cache;
-use crate::codegen::linker::v1alpha1::{Factorization, strict_bound_index};
+use crate::codegen::linker::v1alpha1::{Factorization, derivative_inputs, strict_bound_index};
 use crate::ir::LatticeShape;
 use crate::ir::arena::{
     Axis, BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId, UniformDecl, UniformId,
@@ -600,6 +600,7 @@ impl Splitter {
         // (matching `Factorization::from_term_with_contracts`).
         let mut live = dag.side_table(false);
         let mut boundary = dag.side_table(false);
+        let symbolic = derivative_inputs(root);
         live[root] = true;
         for n in dag.iter().rev() {
             if !live[n] {
@@ -630,7 +631,8 @@ impl Splitter {
                 }
                 live[c] = true;
                 let v = scopes[c];
-                if v != parent_spatial
+                if !symbolic[c]
+                    && v != parent_spatial
                     && v != out
                     && !v.depends_on_binder()
                     && v.without(Variance::COORDS).is_const()
@@ -687,7 +689,7 @@ impl Splitter {
             };
 
             let built = match n.get() {
-                ExprData::Ref(k) if k.body().is_some() => {
+                ExprData::Ref(k) if !symbolic[n] && k.body().is_some() => {
                     let child_top_out = if lift_target.is_some() {
                         pulled_v
                     } else {
@@ -696,7 +698,7 @@ impl Splitter {
                     let child_res = self.split_kernel(k.kernel(), warp, child_top_out);
                     res_arena.push_ref(KernelStore::intern(&child_res))
                 }
-                ExprData::Apply(k) if k.body().is_some() => {
+                ExprData::Apply(k) if !symbolic[n] && k.body().is_some() => {
                     let kids = n.kids();
                     let wx = kids[0];
                     let wy = kids[1];
