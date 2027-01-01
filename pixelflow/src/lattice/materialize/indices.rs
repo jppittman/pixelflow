@@ -80,7 +80,7 @@ impl Update {
         let data = Arc::make_mut(samples);
         let height = self.spans.rows().len();
         let mut scratch = alloc::vec![0.0f32; width * height];
-        code.collapse_rows(PlaneRegion::new(width, height), &mut scratch);
+        code.collapse_rows(PlaneRegion::new(width, height), &mut scratch, width);
         for (y, &(x, end)) in self.spans.rows().iter().enumerate() {
             if x == end {
                 continue;
@@ -190,7 +190,7 @@ impl Decisions {
                 }
             } else {
                 let code = Manifold::regions_with(body, [decl.width, decl.height], [], compile);
-                code.collapse_rows(PlaneRegion::new(width, height), &mut data);
+                code.collapse_rows(PlaneRegion::new(width, height), &mut data, width);
             }
             if *TRACE {
                 std::eprintln!(
@@ -598,8 +598,8 @@ mod tests {
         let expected = Manifold::compile(&input, [64, 12]);
         let mut got_buf = vec![0.; 64 * 12];
         let mut want_buf = vec![0.; 64 * 12];
-        code.collapse_rows(PlaneRegion::new(64, 12), &mut got_buf);
-        expected.collapse_rows(PlaneRegion::new(64, 12), &mut want_buf);
+        code.collapse_rows(PlaneRegion::new(64, 12), &mut got_buf, 64);
+        expected.collapse_rows(PlaneRegion::new(64, 12), &mut want_buf, 64);
         for x in [0usize, 5, 31] {
             assert_eq!(got_buf[2 * 64 + x], want_buf[2 * 64 + x]);
         }
@@ -624,7 +624,7 @@ mod tests {
         let reference = Manifold::regions_with(&hash(&Kernel::x()), [40, 1], [], |k, s| {
             crate::codegen::jit_cache::FrameImages::new(None).extracted(k, s)
         });
-        reference.collapse_rows(PlaneRegion::new(40, 1), &mut expected);
+        reference.collapse_rows(PlaneRegion::new(40, 1), &mut expected, 40);
         let first = tables.bind(&[98.27]);
         assert_eq!(first[0].binding().1, &expected);
     }
@@ -745,8 +745,8 @@ mod tests {
                 let reference = direct.with_uniforms(&block);
                 let mut expected = [0.; 64 * 32];
                 let mut observed = expected;
-                reference.collapse_rows(PlaneRegion::new(64, 32), &mut expected);
-                actual.collapse_rows(PlaneRegion::new(64, 32), &mut observed);
+                reference.collapse_rows(PlaneRegion::new(64, 32), &mut expected, 64);
+                actual.collapse_rows(PlaneRegion::new(64, 32), &mut observed, 64);
                 for (got, want) in observed.into_iter().zip(expected) {
                     assert!((got - want).abs() < 1e-4, "{got} != {want}");
                 }
@@ -987,7 +987,7 @@ fn updated_cells_keep_in_flight_frames_and_reuse_unchanged_growth() {
         (outside, 0.),
     ] {
         let mut out = [0.; 25];
-        frame.collapse_rows(PlaneRegion::new(5, 5), &mut out);
+        frame.collapse_rows(PlaneRegion::new(5, 5), &mut out, 5);
         assert_eq!(out[12], center);
         assert_eq!(out[0], 0.);
         assert_eq!(out[24], 0.);

@@ -822,11 +822,11 @@ mod tests {
         let second = crate::Manifold::compile(&scaled, grid);
         let mut out1 = vec![0.; 21 * 18];
         let mut out2 = vec![0.; 21 * 18];
-        first.collapse_rows(PlaneRegion::new(21, 18), &mut out1);
-        second.collapse_rows(PlaneRegion::new(21, 18), &mut out2);
+        first.collapse_rows(PlaneRegion::new(21, 18), &mut out1, 21);
+        second.collapse_rows(PlaneRegion::new(21, 18), &mut out2, 21);
         assert_eq!(out1[2 * 21 + 3], 19.0);
         assert_eq!(out2[2 * 21 + 3], 14.0);
-        first.collapse_rows(PlaneRegion::new(21, 18), &mut out1);
+        first.collapse_rows(PlaneRegion::new(21, 18), &mut out1, 21);
         assert_eq!(out1[2 * 21 + 3], 19.0);
     }
 
@@ -868,7 +868,7 @@ mod tests {
         let mut out = [0.; 6];
         program
             .with_uniforms(&args)
-            .collapse_rows(PlaneRegion::new(2, 3), &mut out);
+            .collapse_rows(PlaneRegion::new(2, 3), &mut out, 2);
         assert_eq!(out[1], 1.);
     }
 
@@ -899,7 +899,7 @@ mod tests {
         let mut out = [0.; 15];
         program
             .with_uniforms(&args)
-            .collapse_rows(PlaneRegion::new(5, 3), &mut out);
+            .collapse_rows(PlaneRegion::new(5, 3), &mut out, 5);
         assert_eq!(out[2 * 5 + 1], 40.);
     }
 
@@ -967,7 +967,7 @@ mod tests {
                 let mut out = vec![0.; 37 * 43];
                 program
                     .with_uniforms(&block)
-                    .collapse_rows(PlaneRegion::new(37, 43), &mut out);
+                    .collapse_rows(PlaneRegion::new(37, 43), &mut out, 37);
                 out
             });
             for (a, (b, c)) in reference.into_iter().zip(baked.into_iter().zip(deferred)) {
@@ -1081,7 +1081,7 @@ mod tests {
                 args.set(t, v).unwrap();
                 let mut out = vec![0.; 64 * 32];
                 p.with_uniforms(&args)
-                    .collapse_rows(PlaneRegion::new(64, 32), &mut out);
+                    .collapse_rows(PlaneRegion::new(64, 32), &mut out, 64);
                 out
             });
             assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5));
@@ -1378,7 +1378,7 @@ mod tests {
             let mut out = [0.; 51];
             program
                 .with_uniforms(&block)
-                .collapse_rows(PlaneRegion::new(17, 3), &mut out);
+                .collapse_rows(PlaneRegion::new(17, 3), &mut out, 17);
             out
         };
         for t in [-1., 2.] {
@@ -1416,7 +1416,7 @@ mod tests {
             let mut out = [0.; 51];
             program
                 .with_uniforms(&block)
-                .collapse_rows(PlaneRegion::new(17, 3), &mut out);
+                .collapse_rows(PlaneRegion::new(17, 3), &mut out, 17);
             out
         };
         for t in [-1., 2.] {

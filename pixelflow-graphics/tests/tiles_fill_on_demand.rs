@@ -110,11 +110,6 @@ impl Page {
 
     /// The pixels of this page over an atlas baked with `Lattice::bake_pixels`.
     fn eager(self, font: &Font) -> Vec<u32> {
-        self.eager_bands(font, 16)
-    }
-
-    /// The pixels of this page over an eager atlas, collapsed in bands of `rows`.
-    fn eager_bands(self, font: &Font, rows: usize) -> Vec<u32> {
         let mut atlas = self.atlas();
         let cells = self.cells(&mut atlas, font);
         let (width, tile) = (atlas.width(), atlas.tile_px());
@@ -138,7 +133,7 @@ impl Page {
                 atlas: atlas_table,
             },
         );
-        drawable.bands(rows)
+        drawable.bands(16)
     }
 }
 
@@ -153,11 +148,8 @@ impl Drawable {
         let [w, h] = self.extent;
         let mut out = vec![0; w * h];
         for (i, band) in out.chunks_mut(w * rows).enumerate().rev() {
-            let y0 = i * rows;
-            let band_rows = band.len() / w;
-            self.frame.prepare_rows(y0, band_rows);
-            pixelflow_core::Lattice::from_buffer(IndexRange::new(0, 0, w, band_rows), band)
-                .collapse(&self.frame.manifold_at(y0));
+            let range = IndexRange::new(0, i * rows, w, band.len() / w);
+            self.frame.collapse_rows(range, band, w);
         }
         out
     }
@@ -214,8 +206,8 @@ fn any_band_fills_the_cells_it_samples(font: &Font) {
             scale,
             ..PAGE
         };
+        let expected = page.eager(font);
         for rows in [1, 7] {
-            let expected = page.eager_bands(font, rows);
             assert!(
                 page.cold(font).bands(rows) == expected,
                 "{rows} rows at a time, cells of {cell:?} at {scale}"
@@ -302,11 +294,8 @@ fn a_ready_frame_allocates_nothing(font: &Font) {
     let mut out = vec![0; w * h];
     let counted = allocations_during(|| {
         for (i, band) in out.chunks_mut(w * 16).enumerate() {
-            let y0 = i * 16;
-            let band_rows = band.len() / w;
-            drawable.frame.prepare_rows(y0, band_rows);
-            pixelflow_core::Lattice::from_buffer(IndexRange::new(0, 0, w, band_rows), band)
-                .collapse(&drawable.frame.manifold_at(y0));
+            let range = IndexRange::new(0, i * 16, w, band.len() / w);
+            drawable.frame.collapse_rows(range, band, w);
         }
     });
     assert_eq!(counted, 0);

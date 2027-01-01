@@ -233,6 +233,7 @@ fn a_frame_is_drawn_in_whatever_memory_it_was_lent_in() {
     let frame = drawn_by(1, &scene, Frame::from_memory(memory, 8, 8, 12));
     assert_eq!(frame.data.as_ptr(), address);
     assert_eq!((frame.data[0].r(), frame.data[7 * 12 + 7].r()), (255, 255));
+    assert_eq!(frame.data[8].r(), 0, "padding past the row is not drawn");
 }
 
 /// Memory that holds its pixels inside itself, so they move when the frame does.

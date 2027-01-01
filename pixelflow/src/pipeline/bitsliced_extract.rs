@@ -1575,7 +1575,7 @@ impl CompiledBitSlicedReachability {
                     self.active_param.snapshot(&act_vals),
                     self.sel_param.snapshot(&sel_vals),
                 ]);
-                bound.collapse_int_rows(region, &mut next_u32);
+                bound.collapse_int_rows(region, &mut next_u32, JIT_WORDS);
             }
             if next_u32 == act_u32 {
                 break;
@@ -1608,12 +1608,16 @@ impl CompiledBitSlicedReachability {
                 self.base_param.snapshot(&base_vals),
                 self.valid_param.snapshot(&valid_vals),
             ];
-            self.enter_manifold
-                .with_inputs(&inputs)
-                .collapse_int_rows(region, &mut enter_u32);
-            self.leave_manifold
-                .with_inputs(&inputs)
-                .collapse_int_rows(region, &mut leave_u32);
+            self.enter_manifold.with_inputs(&inputs).collapse_int_rows(
+                region,
+                &mut enter_u32,
+                JIT_WORDS,
+            );
+            self.leave_manifold.with_inputs(&inputs).collapse_int_rows(
+                region,
+                &mut leave_u32,
+                JIT_WORDS,
+            );
         }
 
         let class_enter = unpack_masks_u32(&enter_u32, self.num_classes);

@@ -238,7 +238,7 @@ impl History {
         } else {
             let code = p.code.with_uniforms(&p.block);
             let mut out = vec![0.; width * height];
-            code.collapse_rows(PlaneRegion::new(width, height), &mut out);
+            code.collapse_rows(PlaneRegion::new(width, height), &mut out, width);
             for (j, row) in out.chunks_exact_mut(width).enumerate() {
                 let v = y + j as i32;
                 let mut at = 0;
@@ -282,9 +282,11 @@ impl History {
 fn full(p: &mut Producer, region: fn(usize, usize) -> PlaneRegion) {
     let [w, h] = p.input.extent().map(|v| v as usize);
     let region = region(w, h);
-    p.code
-        .with_uniforms(&p.block)
-        .collapse_rows(region, Arc::make_mut(p.samples.buffer()).as_mut_slice());
+    p.code.with_uniforms(&p.block).collapse_rows(
+        region,
+        Arc::make_mut(p.samples.buffer()).as_mut_slice(),
+        w,
+    );
 }
 
 #[cfg(test)]

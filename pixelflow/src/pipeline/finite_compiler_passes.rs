@@ -433,9 +433,11 @@ impl SelfHostedBitMatrixReachability {
             self.mat_hi_param.snapshot(&self.mat_hi_vals),
             self.state_param.snapshot(&self.state_vals),
         ];
-        self.or_manifold
-            .with_inputs(&bindings)
-            .collapse_int_rows(region, &mut self.next_u32);
+        self.or_manifold.with_inputs(&bindings).collapse_int_rows(
+            region,
+            &mut self.next_u32,
+            self.cap.word_lanes,
+        );
     }
 
     fn step_xor_control_once(&mut self) {
@@ -448,7 +450,7 @@ impl SelfHostedBitMatrixReachability {
         ];
         self.xor_control_manifold
             .with_inputs(&bindings)
-            .collapse_int_rows(region, &mut self.next_u32);
+            .collapse_int_rows(region, &mut self.next_u32, self.cap.word_lanes);
     }
 }
 
@@ -1426,9 +1428,11 @@ impl SelfHostedTropicalSlackEngine {
             self.node_cost_param.snapshot(&self.node_cost_vals),
             self.fwd_param.snapshot(&self.fwd_vals),
         ];
-        self.fwd_manifold
-            .with_inputs(&bindings)
-            .collapse_int_rows(region, &mut self.chunk_out_u32);
+        self.fwd_manifold.with_inputs(&bindings).collapse_int_rows(
+            region,
+            &mut self.chunk_out_u32,
+            self.cap.cost_lanes,
+        );
     }
 
     fn step_fwd_cp_chunks_once(&mut self) {
@@ -1444,7 +1448,7 @@ impl SelfHostedTropicalSlackEngine {
         ];
         self.fwd_cp_manifold
             .with_inputs(&bindings)
-            .collapse_int_rows(region, &mut self.chunk_out_u32);
+            .collapse_int_rows(region, &mut self.chunk_out_u32, self.cap.cost_lanes);
     }
 
     fn step_bwd_chunks_once(&mut self) {
@@ -1472,9 +1476,11 @@ impl SelfHostedTropicalSlackEngine {
         {
             bindings.push(p.snapshot(v));
         }
-        self.bwd_manifold
-            .with_inputs(&bindings)
-            .collapse_int_rows(region, &mut self.chunk_out_u32);
+        self.bwd_manifold.with_inputs(&bindings).collapse_int_rows(
+            region,
+            &mut self.chunk_out_u32,
+            self.cap.cost_lanes,
+        );
     }
 
     fn eval_through_node_once(&mut self) {
@@ -1488,7 +1494,7 @@ impl SelfHostedTropicalSlackEngine {
         ];
         self.through_node_manifold
             .with_inputs(&bindings)
-            .collapse_int_rows(region, &mut self.through_node_u32);
+            .collapse_int_rows(region, &mut self.through_node_u32, self.cap.cost_lanes);
     }
 }
 

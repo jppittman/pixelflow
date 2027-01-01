@@ -200,12 +200,14 @@ impl Plane {
             if let Some(ty) = self.tile_origin[1] {
                 block.set(ty, at.y0() as f32).ok();
             }
-            self.source
-                .with_uniforms(&block)
-                .collapse_rows(PlaneRegion::new(width, rows), &mut scratch);
+            self.source.with_uniforms(&block).collapse_rows(
+                PlaneRegion::new(width, rows),
+                &mut scratch,
+                width,
+            );
         } else {
             self.source
-                .collapse_rows(PlaneRegion::new(width, rows), &mut scratch);
+                .collapse_rows(PlaneRegion::new(width, rows), &mut scratch, width);
         }
         self.tiles.publish(
             index,
@@ -672,7 +674,7 @@ mod tests {
         cache.0[0].plane.tiles.abandon();
         let program = Manifold::compile(&p.nearest(), grid).with_cache(&cache);
         let mut out = alloc::vec![0.; 137 * 139];
-        program.collapse_rows(PlaneRegion::new(137, 139), &mut out);
+        program.collapse_rows(PlaneRegion::new(137, 139), &mut out, 137);
         assert_eq!(cache.samples(), (out.len(), out.len()));
         for (i, &value) in out.iter().enumerate() {
             assert_eq!(value, (i % 137 + i / 137 + 1) as f32);
@@ -745,9 +747,11 @@ mod tests {
                     let mut block = program.block();
                     block.set(oy, top as f32).unwrap();
                     let mut out = [0.; 37 * 8];
-                    program
-                        .with_uniforms(&block)
-                        .collapse_rows(PlaneRegion::new(37, 8), &mut out);
+                    program.with_uniforms(&block).collapse_rows(
+                        PlaneRegion::new(37, 8),
+                        &mut out,
+                        37,
+                    );
                     for (i, value) in out.into_iter().enumerate() {
                         let expected = (i % 37) as f32 + 0.5 + 100. * ((top + i / 37) as f32 + 0.5);
                         assert_eq!(value, expected);
