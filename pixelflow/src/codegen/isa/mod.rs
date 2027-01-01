@@ -457,56 +457,6 @@ fn runnable_on(host: Target) -> Vec<Target> {
     targets
 }
 
-/// Literal ABI work for a direct NEON batch. Two branches (BL, RET),
-/// Literal ABI work for an internal batch call: three argument moves, two SP
-/// updates, two input vector stores, a result store and a result load.
-/// The callee reads each used axis.
-pub(crate) const BATCH_CALL: crate::search::runtime::tiles::invocation::Protocol = {
-    use crate::search::runtime::tiles::invocation::{Inputs, Protocol};
-    Protocol {
-        fixed: Inputs {
-            body: 0,
-            branches: 2,
-            moves: 3,
-            stack: 2,
-            loads: 1,
-            stores: 2,
-            calls: 1,
-        },
-        coordinate_loads: 1,
-    }
-};
-
-/// Literal ABI work for a linked native `KernelFn(ctx, out, pitch)` call.
-pub(crate) const COLLAPSE_CALL: crate::search::runtime::tiles::invocation::Protocol = {
-    use crate::search::runtime::tiles::invocation::{Inputs, Protocol};
-    Protocol {
-        fixed: Inputs {
-            body: 0,
-            branches: 2,
-            moves: 3,
-            stack: 2,
-            loads: 1,
-            stores: 2,
-            calls: 1,
-        },
-        coordinate_loads: 1,
-    }
-};
-
-/// Return the static [`Protocol`](crate::search::runtime::tiles::invocation::Protocol)
-/// for a native realization matching `(isa, abi)`.
-#[must_use]
-pub(crate) const fn call_protocol(
-    _isa: crate::codegen::linker::IsaTag,
-    abi: crate::codegen::linker::AbiKind,
-) -> crate::search::runtime::tiles::invocation::Protocol {
-    match abi {
-        crate::codegen::linker::AbiKind::BatchCall => BATCH_CALL,
-        crate::codegen::linker::AbiKind::Collapse => COLLAPSE_CALL,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

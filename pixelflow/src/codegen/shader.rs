@@ -8,6 +8,8 @@ use crate::ir::{LatticeShape, passes::LoweringTarget};
 pub(crate) trait Bindings {
     type Syntax: Syntax;
     fn search_model() -> &'static crate::search::egraph::decision::SearchModel;
+    fn definition(&self, key: u64, body: &str) -> String;
+    fn invoke(&self, key: u64, point: [String; 2]) -> String;
     fn uniform(&self, slot: usize) -> String;
     /// The 32-bit word at `index`, clamped into the table. Tables are words on
     /// every dialect: a load typed `f32` may canonicalize a NaN payload, and a
@@ -25,6 +27,17 @@ pub(crate) trait Bindings {
             format!("{}({counter} + lane)", Self::Syntax::CAST_FLOAT),
         )
     }
+}
+
+pub(crate) struct Module {
+    pub definitions: String,
+    pub body: String,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Destination {
+    Entry(Sort),
+    Return,
 }
 
 /// Per-threadgroup ISA configuration for [`emit`].
@@ -46,19 +59,20 @@ pub(crate) fn emit<D: Syntax, R: Bindings<Syntax = D>>(
     term: crate::ir::Term<'_>,
     spec: WideSpec,
     bindings: R,
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<Module, Box<dyn std::error::Error>> {
     let native = Native::from(D::NATIVE).with_lowering(LoweringTarget::GPU);
     let model = R::search_model();
     let rows = Rows {
         target: crate::search::runtime::RowTarget {
             lanes: spec.lanes,
             product: spec.product,
-            calls: None,
         },
         model,
         projections: None,
     };
-    let ready = if spec.product {
+    // Product extraction accepts anonymous folds only. Named terms have
+    // already been selected and bound in the original lattice coordinates.
+    let ready = if spec.product && !term.node().names_a_kernel() {
         let mut search =
             crate::search::runtime::RowSearch::new(term, spec.shape).with_search(model);
         let slots = crate::codegen::backend::Slots {
@@ -78,9 +92,19 @@ pub(crate) fn emit<D: Syntax, R: Bindings<Syntax = D>>(
     } else {
         rows.prepare(native, term.into(), spec.shape)?
     };
-    assert!(
-        ready.definitions.is_empty(),
-        "unexpected shader batch definitions"
-    );
-    Ok(super::emit::shader::emission(model, bindings, spec).run(ready.schedule)?)
+    let mut definitions = String::new();
+    for (key, (function, prices)) in ready.definitions {
+        let body = spec
+            .emission(prices.as_ref(), &bindings, Destination::Return)
+            .run(function)?;
+        definitions.push_str(&bindings.definition(key, &body));
+    }
+    let body = spec
+        .emission(
+            ready.model.as_ref(),
+            &bindings,
+            Destination::Entry(spec.want),
+        )
+        .run(ready.schedule)?;
+    Ok(Module { definitions, body })
 }

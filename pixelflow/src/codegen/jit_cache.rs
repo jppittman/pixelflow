@@ -538,7 +538,8 @@ fn selected_rows(
 ) -> Result<Arc<CompiledKernel>, CompileError> {
     let abi = &kernel.link_signature().expanded;
     let mut arena = ExprArena::new();
-    let root = arena.splice_term(kernel.linked().term());
+    // Extraction has already chosen the surviving definition boundaries.
+    let root = arena.splice_term(kernel.term());
     let (arena, root) = arena.relink(root, &abi.buffers, &abi.uniforms);
     Ok(Arc::new(
         FrameImages::new(Some(model))

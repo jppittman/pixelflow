@@ -920,7 +920,7 @@ pub(crate) enum Feature {
     DotProd,
 }
 
-impl Link {
+impl Link<'_> {
     pub(super) fn select_machine<M: Prices + ColumnPrices>(
         self,
         isa: Isa,
@@ -996,7 +996,7 @@ fn select_for<B: IsaBackend, M: Prices + ColumnPrices>(
 fn compile_on<B: Physical, M: Prices + ColumnPrices>(
     schedule: crate::codegen::schedule::Ready,
     prices: &M,
-    link: Link,
+    link: Link<'_>,
 ) -> Result<Machine, CompileError> {
     assert_eq!(
         schedule.lanes(),
@@ -1008,7 +1008,7 @@ fn compile_on<B: Physical, M: Prices + ColumnPrices>(
             regalloc::resource::Pool::<B>::with_file(B::CALLER_FILE)
         }
         Link::Entry(_) => regalloc::resource::Pool::<B>::with_file(B::STANDALONE_FILE),
-        Link::Definition => regalloc::resource::Pool::<B>::mint(),
+        Link::Definition(_) => regalloc::resource::Pool::<B>::mint(),
     };
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
@@ -1024,38 +1024,83 @@ fn compile_on<B: Physical, M: Prices + ColumnPrices>(
 }
 
 /// Lay the allocated blocks out and encode them: a [`Machine`].
-struct Assemble<'m, B: Physical>(PhantomData<&'m fn() -> B>, Link);
+struct Assemble<'m, 'a, B: Physical>(PhantomData<&'m fn() -> B>, Link<'a>);
 
-pub(crate) enum Link {
+pub(crate) enum Link<'a> {
     Entry(Definitions),
-    Definition,
+    Definition(&'a Definitions),
 }
 
-impl<'m, B: Physical> Pass for Assemble<'m, B> {
+impl<'m, B: Physical> Pass for Assemble<'m, '_, B> {
     type Input = regalloc::Allocated<'m, B>;
     type Output = Machine;
 
     fn run(self, mut allocated: Self::Input) -> Result<Machine, CompileError> {
-        let program = allocated.program();
-        let assembled = match &self.1 {
-            Link::Entry(definitions) if !definitions.is_empty() => asm::assemble_with(
-                &program,
-                |emitted, out| B::encode_caller(&emitted.inst, out, definitions),
-                definitions,
-            ),
-            Link::Definition | Link::Entry(_) => {
-                asm::assemble(&program, |emitted, out| B::encode(&emitted.inst, out))
-            }
+        // A sibling's existence says nothing about this function's frame.
+        // Only a non-leaf definition needs the caller prologue.
+        let definitions = match &self.1 {
+            Link::Entry(defs) => defs,
+            Link::Definition(defs) => *defs,
         };
+        let caller = match &self.1 {
+            Link::Entry(_) => !definitions.is_empty(),
+            Link::Definition(_) => allocated
+                .blocks
+                .iter_mut()
+                .flat_map(|b| &mut b.insts)
+                .any(|e| B::call_live(&mut e.inst).is_some()),
+        };
+        let program = allocated.program();
+        let mut assembled = asm::assemble(&program, |emitted, out| {
+            if caller {
+                B::encode_caller(&emitted.inst, out, definitions)
+            } else {
+                B::encode(&emitted.inst, out)
+            }
+        });
+        let mut writes = allocated.writes;
+        for &(_, key, _) in &assembled.imports {
+            for (mask, child) in writes.iter_mut().zip(definitions[&key].writes) {
+                *mask |= child;
+            }
+        }
+        if matches!(self.1, Link::Entry(_)) {
+            assembled.resolve(definitions);
+        }
         let traffic = EmitTraffic::of(&allocated, &assembled);
         Ok(Machine {
+            imports: assembled.imports,
             code: assembled.code,
-            writes: allocated.writes,
+            writes,
             spill_count: allocated.slots,
             frame_bytes: allocated.frame_bytes,
             hoisted_values: allocated.hoisted,
             traffic,
         })
+    }
+}
+
+// Layout only reachable symbols. A shared dependency has one address even
+// when both an entry and another definition reference it.
+impl asm::Assembled {
+    fn resolve(&mut self, definitions: &Definitions) {
+        let mut targets = alloc::collections::BTreeMap::new();
+        while let Some((at, symbol, patch)) = self.imports.pop() {
+            let target = *targets.entry(symbol).or_insert_with(|| {
+                let body = &definitions[&symbol];
+                assert!(!body.code.is_empty(), "empty definition");
+                self.code.resize(self.code.len().next_multiple_of(4096), 0);
+                let base = self.code.len();
+                self.code.extend_from_slice(&body.code);
+                self.imports.extend(
+                    body.imports
+                        .iter()
+                        .map(|&(offset, key, reloc)| (base + offset, key, reloc)),
+                );
+                base
+            });
+            patch(&mut self.code, at, target);
+        }
     }
 }
 
@@ -1067,6 +1112,7 @@ impl<'m, B: Physical> Pass for Assemble<'m, B> {
 /// reaches the constant pool by page, computed from buffer offsets (see
 /// `aarch64::Inst::AdrpAdd`), so a base off a page boundary is off by a page.
 pub(crate) struct Machine {
+    imports: Vec<asm::Relocation>,
     writes: RegisterMask,
     pub(crate) code: Vec<u8>,
     pub(super) spill_count: u64,
@@ -3406,6 +3452,7 @@ mod tests {
         let asm = asm::assemble(&program, |emitted, out| B::encode(&emitted.inst, out));
         let traffic = EmitTraffic::of(&allocated, &asm);
         let machine = Machine {
+            imports: Vec::new(),
             code: asm.code,
             writes: allocated.writes,
             spill_count: allocated.slots,

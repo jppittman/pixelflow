@@ -64,7 +64,7 @@ pub(crate) trait Syntax: 'static {
 }
 
 use super::source::Source;
-use crate::codegen::shader::Bindings;
+use crate::codegen::shader::{Bindings, Destination};
 
 /// A dialect consumes the same selected function as a physical ISA.
 trait Dialect: IsaBackend<Inst<Selected> = Inst<Selected>> {
@@ -74,36 +74,39 @@ impl<L: Syntax> Dialect for Source<L> {
     type Language = L;
 }
 
-pub(in crate::codegen) fn emission<R: Bindings, M: super::Prices + super::ColumnPrices>(
-    model: &M,
-    bindings: R,
-    spec: crate::codegen::shader::WideSpec,
-) -> impl Pass<Input = crate::codegen::schedule::Ready, Output = String> {
-    let target = Shader {
-        bindings,
-        origin_base: spec.tg_base,
-        lanes: spec.lanes.get(),
-        want: spec.want,
-        lines: Vec::new(),
-        declarations: String::new(),
-        blocks: vec![0],
-    };
+impl crate::codegen::shader::WideSpec {
+    pub(in crate::codegen) fn emission<R: Bindings, M: super::Prices + super::ColumnPrices>(
+        &self,
+        model: &M,
+        bindings: &R,
+        destination: Destination,
+    ) -> impl Pass<Input = crate::codegen::schedule::Ready, Output = String> {
+        let target = Shader {
+            bindings,
+            origin_base: self.tg_base,
+            lanes: self.lanes.get(),
+            destination,
+            lines: Vec::new(),
+            declarations: String::new(),
+            blocks: vec![0],
+        };
 
-    super::select_for::<Source<R::Syntax>, _>(model).then(target)
+        super::select_for::<Source<R::Syntax>, _>(model).then(target)
+    }
 }
 
-impl<R: Bindings> Pass for Shader<R> {
+impl<R: Bindings> Pass for Shader<'_, R> {
     type Input = Function<Source<R::Syntax>>;
     type Output = String;
     fn run(self, program: Self::Input) -> Result<String, CompileError> {
         self.render(program)
     }
 }
-struct Shader<R> {
-    bindings: R,
+struct Shader<'a, R> {
+    bindings: &'a R,
     origin_base: u64,
     lanes: u32,
-    want: Sort,
+    destination: Destination,
 
     lines: Vec<String>,
     declarations: String,
@@ -158,7 +161,7 @@ impl Lane {
     }
 }
 
-impl<D: Syntax, R: Bindings<Syntax = D>> Shader<R> {
+impl<D: Syntax, R: Bindings<Syntax = D>> Shader<'_, R> {
     fn define(&mut self, sort: Sort, expr: String) -> Lane {
         let line = self.lines.len();
         self.lines.push(format!("{}v{line} = {expr};", D::LET));
@@ -268,7 +271,7 @@ enum Loop {
     Fold(Lane, Vec<Lane>),
 }
 
-impl<D: Syntax, R: Bindings<Syntax = D>> Shader<R> {
+impl<D: Syntax, R: Bindings<Syntax = D>> Shader<'_, R> {
     fn index(&mut self, value: u32) -> Index {
         Index::Literal(value)
     }
@@ -691,7 +694,11 @@ impl<D: Syntax, R: Bindings<Syntax = D>> Shader<R> {
         };
         for (i, &lane) in values.iter().enumerate() {
             self.read(lane);
-            let value = match self.want {
+            let Destination::Entry(want) = self.destination else {
+                self.lines.push(format!("return {};", lane.bits::<D>()));
+                continue;
+            };
+            let value = match want {
                 Sort::Real if lane.sort == Sort::Mask => {
                     return Err(CompileError::Legalize("shader expected Real, got Mask"));
                 }
@@ -846,7 +853,7 @@ impl Values {
     }
 }
 
-impl<D: Syntax, R: Bindings<Syntax = D>> Shader<R> {
+impl<D: Syntax, R: Bindings<Syntax = D>> Shader<'_, R> {
     fn render<B: Dialect<Language = D>>(
         mut self,
         program: Function<B>,
@@ -953,7 +960,7 @@ impl<D: Syntax, R: Bindings<Syntax = D>> Shader<R> {
                         });
                         (
                             d.value().name(),
-                            Binding::Lane(self.real(format!("kernel_{key}({x}, {y})"))),
+                            Binding::Lane(self.word(self.bindings.invoke(*key, [x, y]))),
                         )
                     }
                 };

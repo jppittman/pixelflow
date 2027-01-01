@@ -805,7 +805,13 @@ impl LinkOracle for LinkRegistry {
 
     fn protocol(&self, key: KernelKey) -> Option<Protocol> {
         let unit = self.lookup_by_kernel_key(key)?;
-        crate::codegen::host_policy::call_protocol(&unit.impls)
+        // Registered implementations supply a cost contract. Only the loader
+        // chooses an executable implementation for the running process.
+        if unit.body.is_some() || !unit.impls.is_empty() {
+            super::Resolver.protocol(key)
+        } else {
+            None
+        }
     }
 }
 

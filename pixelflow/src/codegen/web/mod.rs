@@ -241,6 +241,48 @@ mod tests {
         assert!(child.wait().unwrap().success());
     }
 
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn nested_definitions_preserve_pixel_centers_and_captures() {
+        let gain = Uniform::new(2.);
+        let k = crate::codegen::linker::nested(gain);
+        use crate::codegen::backend::Backend;
+        let shape = LatticeShape::new([16, 2]);
+        let profile = SimdProfile::Baseline;
+        let model = crate::codegen::linker::held(profile.search_model());
+        let graph = Browser(profile)
+            .compile_with_search(&k, shape, &model)
+            .unwrap();
+        assert!(graph.arena.at(graph.root).names_a_kernel());
+        let target = wasm::Target {
+            abi: wasm::Abi::Linear { pages: 1 },
+            profile,
+        };
+        let bytes = wasm::pixels(
+            graph.arena.term(graph.root),
+            shape,
+            &graph.tables,
+            target,
+            &model,
+        )
+        .unwrap();
+        run_simd(
+            &bytes,
+            r#"
+            const assert=require("node:assert/strict");
+            const memory=new WebAssembly.Memory({initial:8,maximum:65536,shared:true});
+            const code=new WebAssembly.Module(require("node:fs").readFileSync(0));
+            const {collapse}=new WebAssembly.Instance(code,{env:{memory}}).exports;
+            const out=new Float32Array(memory.buffer,512,32);
+            for (const gain of [2,-5]) {
+                new Float32Array(memory.buffer,0,1)[0]=gain;
+                collapse(0,2,256,0,512);
+                for(let i=0;i<32;i++) assert.equal(out[i],4032*(i%16+.5)+496*(1.5+(i>>4))+2016+160*gain);
+            }
+        "#,
+        );
+    }
+
     fn nested_select() -> (ExprArena, ExprId) {
         use crate::ir::{
             OpKind,

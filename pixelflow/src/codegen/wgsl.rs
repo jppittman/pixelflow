@@ -168,7 +168,7 @@ impl WgslOptions {
         self.caps.validate_storage_bindings(storage_bindings)?;
         let directives = self.caps.directives();
         let args_decl = dialect.args.declaration(0);
-        let body = emit(
+        let super::shader::Module { definitions, body } = emit(
             mapped.term(mapped_root),
             WideSpec {
                 shape: LatticeShape::new([1, 1]),
@@ -180,7 +180,7 @@ impl WgslOptions {
             dialect,
         )?;
         Ok(format!(
-            "{directives}{args_decl}\n{FRAGMENT_BODY}{body}\n}}"
+            "{directives}{args_decl}\n{definitions}{FRAGMENT_BODY}{body}\n}}"
         ))
     }
 }
@@ -346,6 +346,12 @@ impl<S: WgslTarget> Bindings for WgslBindings<'_, S> {
     type Syntax = Wgsl;
     fn search_model() -> &'static crate::search::egraph::decision::SearchModel {
         search_model()
+    }
+    fn definition(&self, key: u64, body: &str) -> String {
+        format!("fn kernel_{key}(arg0:f32, arg1:f32) -> u32 {{\n{body}\n}}\n")
+    }
+    fn invoke(&self, key: u64, [x, y]: [String; 2]) -> String {
+        format!("kernel_{key}({x}, {y})")
     }
     fn uniform(&self, slot: usize) -> String {
         self.args.read_slot(slot)

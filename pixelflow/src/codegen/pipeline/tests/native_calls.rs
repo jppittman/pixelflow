@@ -57,21 +57,28 @@ fn only_extraction_can_erase_a_held_reference() {
     let pricey = held
         .reweighted([(("boundary.invoke", "calls"), 1000)])
         .unwrap();
-    let mut row = RowSearch::new(caller.term(), shape);
+    let mut row =
+        RowSearch::new(caller.term(), shape).with_oracle(&crate::codegen::linker::Resolver);
     for (policy, expected) in [(&pricey, false), (&held, true), (&pricey, false)] {
         row.bind_model(policy);
-        let program = row
-            .extract_with_calls(crate::codegen::isa::BATCH_CALL, None)
-            .expect("closed row");
+        let program = row.extract(None).expect("closed row");
         assert_eq!(program.term.0.at(program.term.1).names_a_kernel(), expected);
-        assert!(!row.extract(None).expect("flat row").term.0.names_a_kernel());
+        assert!(
+            !RowSearch::new(caller.term(), shape)
+                .with_search(policy)
+                .extract(None)
+                .expect("flat row")
+                .term
+                .0
+                .names_a_kernel()
+        );
     }
     // When the whole term disappears there is no more call to price.
     let cancellation = body.by_ref().sub(&body);
-    let mut row = RowSearch::new(cancellation.term(), shape).with_search(&held);
-    let program = row
-        .extract_with_calls(crate::codegen::isa::BATCH_CALL, None)
-        .unwrap();
+    let mut row = RowSearch::new(cancellation.term(), shape)
+        .with_oracle(&crate::codegen::linker::Resolver)
+        .with_search(&held);
+    let program = row.extract(None).unwrap();
     assert!(!program.term.0.at(program.term.1).names_a_kernel());
 }
 
@@ -85,8 +92,9 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
     let extent = [16, 2];
     let shape = LatticeShape::new(extent);
     let term = RowSearch::new(caller.term(), shape)
+        .with_oracle(&crate::codegen::linker::Resolver)
         .with_search(Isa::Neon.guaranteed().search_model())
-        .extract_with_calls(crate::codegen::isa::BATCH_CALL, None)
+        .extract(None)
         .unwrap()
         .term;
     assert!(term.0.at(term.1).names_a_kernel());
@@ -192,15 +200,14 @@ fn repeated_bindings_keep_both_choices_in_the_template() {
             }
         });
     policy.boundary.invoke = Weights::ZERO;
-    let mut row = RowSearch::new(caller.term(), shape);
+    let mut row =
+        RowSearch::new(caller.term(), shape).with_oracle(&crate::codegen::linker::Resolver);
     let pricey = policy
         .reweighted([(("boundary.invoke", "calls"), 1000)])
         .unwrap();
     for (model, expected) in [(&policy, true), (&pricey, false)] {
         row.bind_model(model);
-        let program = row
-            .extract_with_calls(crate::codegen::isa::BATCH_CALL, None)
-            .unwrap();
+        let program = row.extract(None).unwrap();
         assert_eq!(program.term.0.at(program.term.1).names_a_kernel(), expected);
     }
     let scores = observed.lock().unwrap();
@@ -287,6 +294,59 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
                 let expected = (x * x + 8.0 * y + 3.0) * (5.0 * x + 10.0) * y + x;
                 assert_eq!(got_calls[idx].to_bits(), (expected as f32).to_bits());
                 assert_eq!(got_ref[idx].to_bits(), (expected as f32).to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_definitions_bind_arguments_and_captures() {
+    let gain = Uniform::new(2.);
+    let k = crate::codegen::linker::nested(gain);
+    let shape = LatticeShape::new([16, 2]);
+    let model = crate::codegen::linker::held(crate::codegen::platform_search_model());
+    let mut search = RowSearch::for_kernel(&k, shape).with_search(&model);
+    for tier in Isa::ALL {
+        let emitter = super::super::RowEmitter {
+            target: tier.guaranteed(),
+            model: &model,
+        };
+        let (machine, _) = emitter
+            .rows(
+                &mut search,
+                (&k.link_signature().expanded).into(),
+                super::super::RowScope::General,
+            )
+            .unwrap();
+        assert!(machine.code.len() > 8192, "{tier:?}");
+    }
+    let selected = crate::codegen::schedule::Rows::independent(core::num::NonZeroU32::MIN, &model)
+        .extract(&k, shape)
+        .unwrap();
+    let (arena, root) = std::sync::Arc::unwrap_or_clone(selected);
+    let field = Kernel::from_parts(arena, root);
+    let images = jit_cache::FrameImages::new(None);
+    let entry = images.extracted(&field, shape).unwrap();
+    assert!(entry.kernel.as_bytes().len() > 8192);
+    assert!(std::sync::Arc::ptr_eq(
+        &entry.kernel,
+        &images.extracted(&field, shape).unwrap().kernel
+    ));
+    let link = super::super::compile_rows_with_schedule(&k, shape, &model).unwrap();
+    for code in [&link.code, entry.kernel.as_ref()] {
+        for value in [2., -5.] {
+            let block = [value];
+            let ctx = [block.as_ptr()];
+            let mut out = [0_f32; 32];
+            // SAFETY: one uniform, no tables, and two rows of sixteen samples.
+            unsafe {
+                code.call(ctx.as_ptr(), out.as_mut_ptr(), 16);
+            }
+            for (i, v) in out.into_iter().enumerate() {
+                assert_eq!(
+                    v,
+                    4032. * (i % 16) as f32 + 496. * (1 + i / 16) as f32 + 2016. + 160. * value
+                );
             }
         }
     }

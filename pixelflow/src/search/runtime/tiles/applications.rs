@@ -18,8 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// A candidate and the decisions that survived parent extraction.
 pub struct ApplicationPlan {
-    // Placement preserves specialized names. For a native caller this
-    // contains the actual selected call graph beside the flat work quote.
+    // Selected call sites beside the expanded work quote.
     residual: Option<(ExprArena, ExprId)>,
     /// Fully linked code ready for emission.
     pub plan: TilePlan,
@@ -408,9 +407,7 @@ pub(in crate::search::runtime) fn frame(
     if !closed_calls_with_oracle(term, callees.oracle) {
         return None;
     }
-    // All closed call shapes, including an identity reference and parents of
-    // nested calls, have exactly one caller job. No per-child optimization or
-    // second whole-program competition after the caller settles.
+    // Price one caller at a time. The linker visits retained definitions.
     Some(
         exact(
             Sites::nested_with_oracle(term, callees.oracle),
@@ -421,12 +418,9 @@ pub(in crate::search::runtime) fn frame(
         .map(|mut plans| {
             assert_eq!(plans.len(), 1);
             let result = plans.pop().expect("frame traversal");
-            match callees.linkage {
-                super::super::Linkage::Calls(_) => {
-                    result.residual.expect("missing native call graph")
-                }
-                super::super::Linkage::Flat => (result.plan.arena, result.plan.root),
-            }
+            result
+                .residual
+                .unwrap_or((result.plan.arena, result.plan.root))
         }),
     )
 }
@@ -488,7 +482,7 @@ fn exact(
             offer: |_: Application<'_>| None,
             model: callees.model,
             oracle: callees.oracle,
-            opening: Opening::Selective(callees.linkage),
+            opening: Opening::Selective,
         },
     )
 }
@@ -497,7 +491,7 @@ fn exact(
 /// leaf.
 enum Opening {
     /// Exact e-class alternatives, including a priced opaque body.
-    Selective(super::super::Linkage),
+    Selective,
     /// Discover authorized filtered reads before exact search.
     Storage,
 }
@@ -947,10 +941,6 @@ fn search_with(
     let mut cuts = vec![];
     let mut leaves = BTreeMap::new();
     let mut alternatives = vec![];
-    let native = match opening {
-        Opening::Selective(super::super::Linkage::Calls(abi)) => Some(abi),
-        _ => None,
-    };
     let mut deferred = BTreeSet::new();
     let mut decisions = BTreeMap::new();
     let mut boundaries = BTreeMap::new();
@@ -988,7 +978,7 @@ fn search_with(
             (ExprData::Ref(k), _)
                 if is_opaque_ref(k)
                     || !k.kernel().root().names_a_kernel()
-                    || matches!(opening, Opening::Selective(_)) =>
+                    || matches!(opening, Opening::Selective) =>
             {
                 (k, identity)
             }
@@ -1052,14 +1042,14 @@ fn search_with(
             }
             boundaries.entry(expansion).or_insert(leaf);
         }
-        if matches!(opening, Opening::Selective(_)) {
+        if matches!(opening, Opening::Selective) {
             let literal = [x, y]
                 .iter()
                 .any(|&arg| matches!(a.at(arg).get(), ExprData::Const(_)));
             // A named input also crosses a boundary. Expose the composition
             // in exact search so shared coordinate arithmetic (e.g. cell
             // metrics feeding an atlas lookup) can fold in the caller.
-            let composed = matches!(opening, Opening::Selective(_))
+            let composed = matches!(opening, Opening::Selective)
                 && [x, y].iter().any(|&arg| a.at(arg).names_a_kernel());
             let shared = sharing.as_ref().map_or(0, |counts| counts[n]);
             let crossing = if parent {
@@ -1090,9 +1080,8 @@ fn search_with(
                         &local_model.calls,
                     )
                 });
-            let has_call_abi =
-                native.is_some() || oracle.and_then(|o| o.protocol(callee.key())).is_some();
-            // Native bodies were already validated. Price affects priority
+            let has_call_abi = oracle.and_then(|o| o.protocol(callee.key())).is_some();
+            // Bodies were already validated. Price affects priority
             // under the graph budget, never the equality of a legal pair.
             if !open && has_call_abi {
                 deferred.insert(key);
@@ -1142,8 +1131,11 @@ fn search_with(
     let mut templates = BTreeMap::<Vec<u8>, Vec<KernelKey>>::new();
     let mut inline_names = BTreeMap::new();
     let mut reserved = 0usize;
-    if native.is_some()
+    if matches!(opening, Opening::Selective)
         && calls.len() > 1
+        && calls
+            .values()
+            .all(|c| oracle.and_then(|o| o.protocol(c.callee.key())).is_some())
         && calls
             .iter()
             .all(|(key, c)| c.callee.key() == *key && c.local.is_some())
@@ -1259,7 +1251,7 @@ fn search_with(
     // expansion can introduce back-edges to named leaves, which forbids
     // reusing its result as a closed implementation.
     let mut groups = templates;
-    if matches!(opening, Opening::Selective(_)) && alternatives.is_empty() {
+    if matches!(opening, Opening::Selective) && alternatives.is_empty() {
         for (key, call) in &calls {
             if call.callee.key() == *key
                 && let Some(local) = &call.local
@@ -1321,7 +1313,7 @@ fn search_with(
             );
             None
         }
-        Opening::Selective(_) => Some(
+        Opening::Selective => Some(
             job.saturated_with_definitions(&mut optimizer, &definitions)
                 .map_err(|reason| OptimizationError::Admission { unit: None, reason })?,
         ),
@@ -1575,11 +1567,9 @@ fn search_with(
                     };
                     facts.push((alias, scope));
                 }
-                let mut any_protocol = native.is_some();
+                let mut any_protocol = false;
                 for (&key, call) in &calls {
-                    let abi = oracle
-                        .and_then(|o| o.protocol(call.callee.key()))
-                        .or(native);
+                    let abi = oracle.and_then(|o| o.protocol(call.callee.key()));
                     if let Some(abi) = abi {
                         any_protocol = true;
                         if let Some((profile, call_overhead)) = contract_profiles.get(&key) {
@@ -1685,36 +1675,26 @@ fn search_with(
             let (sampled, retained): (Vec<_>, Vec<_>) =
                 live.into_iter().partition(|k| selected.contains(k));
             let callee = |key| calls[&key].callee.key();
-            let residual = if native.is_some() {
-                assert!(
-                    sampled.is_empty(),
-                    "native call changed the sampling contract"
-                );
-                let mut program = ExprArena::new();
-                let mut replace = Vec::new();
+            let residual = if matches!(opening, Opening::Selective) && oracle.is_some() {
+                // Keep site identities until the linker binds their operands.
+                // Quotes and precision extraction both operate on these names.
+                let mut named = ExprArena::new();
+                let mut cuts = Vec::new();
                 for n in out.at(r).descendants() {
                     let ExprData::Ref(name) = n.get() else {
                         continue;
                     };
-                    if let Some((body, root)) = links.get(&name.key()) {
-                        // A leaf is a fully applied site. Use exactly the implementation
-                        // quoted to the extractor, including warp and captured bindings.
-                        let mut definition = ExprArena::new();
-                        let result = definition.splice_term(body.term(*root));
-                        assert!(
-                            !definition.at(result).names_a_kernel(),
-                            "unresolved nested call"
-                        );
-                        let callee = KernelStore::intern(&Kernel::from_parts(definition, result));
-                        replace.push((out.id_of(n), program.push_ref(callee)));
-                    } else {
-                        // Opaque reference: keep the original `Ref` intact.
-                        replace.push((out.id_of(n), program.push_ref(name.clone())));
+                    let site = &calls[&name.key()];
+                    if site.local.is_some()
+                        && oracle.and_then(|o| o.protocol(site.callee.key())).is_none()
+                    {
+                        let (body, root) = &links[&name.key()];
+                        cuts.push((out.id_of(n), named.splice_term(body.term(*root))));
                     }
                 }
-                let entry = program.splice_replacing(&out, r, &replace);
-                Some((program, entry))
-            } else if obtained.is_some() {
+                let entry = named.splice_replacing(&out, r, &cuts);
+                Some((named, entry))
+            } else if matches!(opening, Opening::Selective) || obtained.is_some() {
                 None
             } else {
                 let mut named = ExprArena::new();

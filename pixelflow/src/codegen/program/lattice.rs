@@ -298,12 +298,8 @@ impl Pass for Collapse<'_> {
             Batches::Caller(model) => {
                 // The spatial work inventory needs operations from both sides.
                 // Only the quote is expanded via `InliningLinker`. Bind the original names below.
-                match crate::codegen::host_policy::inline_for_sweep_quote(&arena, root) {
-                    Some((quote, value)) => {
-                        model.sweep_order(&quote, value, self.domain.shape, self.lanes)
-                    }
-                    None => SweepOrder::Rows,
-                }
+                let (quote, value) = crate::codegen::linker::Resolver.quote(&arena, root)?;
+                model.sweep_order(&quote, value, self.domain.shape, self.lanes)
             }
             Batches::Independent(model) => {
                 model.sweep_order(&arena, root, self.domain.shape, self.lanes)
@@ -418,29 +414,26 @@ fn bind(
     let x = arena.push_binary(OpKind::Add, l, i);
     let y = j;
 
-    let body = match mode {
-        Coordinates::Flat => arena.substitute_vars_with(root, &[(0, x), (1, y)]),
-        Coordinates::Callee => {
-            assert_eq!(domain.shape.extent(), [lanes, 1]);
-            // Lower maps the lane and row binders to the two incoming
-            // vectors. Preserve the exact caller rounding and lane variance.
-            arena.substitute_vars_with(root, &[(0, l), (1, j)])
-        }
-        Coordinates::Caller => {
-            // Each definition includes its original warp. Only supply
-            // operands the definition reads to avoid false loop dependencies.
-            let zero = arena.push_const(0.);
-            let source = arena.clone();
-            let mut calls = Vec::new();
-            for n in source.at(root).descendants() {
-                if let ExprData::Ref(k) = n.get() {
-                    let [u, v] = k.variance().project_coordinates([x, y], zero);
-                    calls.push((source.id_of(n), arena.push_apply(k.clone(), u, v)));
-                }
-            }
-            let body = arena.splice_replacing(&source, root, &calls);
-            arena.substitute_vars_with(body, &[(0, x), (1, y)])
-        }
+    let x = if mode == Coordinates::Callee {
+        assert_eq!(domain.shape.extent(), [lanes, 1]);
+        l
+    } else {
+        x
+    };
+    let body = arena.substitute_vars_with(root, &[(0, x), (1, y)]);
+    // An unused coordinate may be outside the call's loop scope. Project
+    // both implicit references and explicit warps after substitution.
+    let body = if mode == Coordinates::Flat {
+        body
+    } else {
+        crate::ir::passes::rebuild_arena(arena, body, |a, n, args| {
+            let (ExprData::Apply(k), &[x, y]) = (n, args) else {
+                return None;
+            };
+            let zero = a.push_const(0.);
+            let [x, y] = k.variance().project_coordinates([x, y], zero);
+            Some(a.push_apply(k.clone(), x, y))
+        })
     };
     let traversal = Traversal {
         order,
@@ -461,7 +454,7 @@ const PASS_ORDER: &str = "expand_refs -> lower_dwrt -> collapse -> expand_gather
 
 /// Mark the slots [`bind`] must leave to reachable `Reduce` binders and
 /// `Var` reads. This walk also checks the [`PASS_ORDER`] preconditions
-/// documented on [`bind`]. Only caller coordinates may retain references.
+/// documented on [`bind`]. Linked entries and definitions may retain references.
 fn reachable_taken_binders(
     arena: &ExprArena,
     root: ExprId,
@@ -476,12 +469,8 @@ fn reachable_taken_binders(
         }
         let kids = n.kids();
         match (n.get(), &*kids) {
-            (ExprData::Ref(key), _) if mode != Coordinates::Caller => panic!(
-                "collapse: {key:?} is a Ref reachable from root — a name, \
-                 and substitute_vars_with copies it through without \
-                 reaching the referent's Var(0), so the coordinate warp \
-                 would silently never reach it; run expand_refs first \
-                 ({PASS_ORDER})"
+            (ExprData::Ref(key), _) if mode == Coordinates::Flat => panic!(
+                "collapse: {key:?} is a Ref reachable from root in a flat traversal ({PASS_ORDER})"
             ),
             (ExprData::Op(OpKind::Dwrt), &[_, _] | [] | [_, _, _, _, ..]) => panic!(
                 "collapse: a Dwrt is reachable from root — it must be taken \

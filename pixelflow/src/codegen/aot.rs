@@ -165,8 +165,7 @@ impl std::error::Error for AotError {}
 /// On a zero extent, which has no sample to compute.
 pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> {
     let shape = LatticeShape::new(extent);
-    let mut search = crate::search::runtime::RowSearch::for_kernel(kernel, shape)
-        .with_oracle(crate::codegen::linker::LinkRegistry::global());
+    let mut search = crate::search::runtime::RowSearch::for_kernel(kernel, shape);
     let tiers = Isa::ALL
         .into_iter()
         .map(|isa| {
@@ -271,8 +270,7 @@ mod tests {
     /// `kernel`'s row entry for `target`.
     fn emitted(kernel: &Kernel, target: Target) -> crate::codegen::emit::Machine {
         let shape = LatticeShape::new(EXTENT);
-        let mut search = crate::search::runtime::RowSearch::new(kernel.term(), shape)
-            .with_oracle(crate::codegen::linker::LinkRegistry::global());
+        let mut search = crate::search::runtime::RowSearch::new(kernel.term(), shape);
         let (machine, _) = crate::codegen::pipeline::rows_machine(
             target,
             &mut search,

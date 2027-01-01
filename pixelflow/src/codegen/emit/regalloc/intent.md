@@ -30,7 +30,7 @@
   [Call masks](local.rs) include loop carries and exclude a newly bound
   destination. [Writes](resource.rs) include tied updates, register copies,
   rematerialization and late spill addresses. See the
-  [call cost contract](../../../../../docs/COMPILER_PATHS.md#what-competes-at-a-native-boundary).
+  [call cost contract](../../../../../docs/COMPILER_PATHS.md#what-competes-at-a-kernel-boundary).
 
 ## Never
 - [Selection](../select.rs) and the [machine builder](../build.rs) express fixed constraints as operands.

@@ -252,10 +252,13 @@ impl Linked<'_> {
              static inline uint pf_idot(uint acc, uint a, uint b) {{ char4 x = as_type<char4>(a); char4 y = as_type<char4>(b); return as_type<uint>(as_type<int>(acc) + int(x.x)*int(y.x) + int(x.y)*int(y.y) + int(x.z)*int(y.z) + int(x.w)*int(y.w)); }}\n\
              static inline uint pf_udot(uint acc, uint a, uint b) {{ uchar4 x = as_type<uchar4>(a); uchar4 y = as_type<uchar4>(b); return acc + uint(x.x)*uint(y.x) + uint(x.y)*uint(y.y) + uint(x.z)*uint(y.z) + uint(x.w)*uint(y.w); }}\n\
              static inline uint pf_uidot(uint acc, uint a, uint b) {{ uchar4 x = as_type<uchar4>(a); char4 y = as_type<char4>(b); return as_type<uint>(as_type<int>(acc) + int(x.x)*int(y.x) + int(x.y)*int(y.y) + int(x.z)*int(y.z) + int(x.w)*int(y.w)); }}\n\
-             kernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {{\n"
+             "
         );
-        code.push_str(&self.aliases);
-        code.push_str(&format!(
+        let mut entry = format!(
+            "kernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {{\n"
+        );
+        entry.push_str(&self.aliases);
+        entry.push_str(&format!(
             "const float2 xy = float2(float(tg.x * {tile_w}u), float(tg.y * {tile_h}u));\n"
         ));
 
@@ -321,7 +324,9 @@ impl Linked<'_> {
                 destination: &self.target.destination,
             },
         )?;
-        code.push_str(&body);
+        code.push_str(&body.definitions);
+        code.push_str(&entry);
+        code.push_str(&body.body);
         code.push_str("\n}");
 
         Ok((code, grid))
@@ -396,6 +401,20 @@ impl Bindings for MslBindings<'_> {
     type Syntax = Msl;
     fn search_model() -> &'static crate::search::egraph::decision::SearchModel {
         metal_search_model()
+    }
+    fn definition(&self, key: u64, body: &str) -> String {
+        let tables: String = (0..self.arena.buffers().len())
+            .map(|i| format!(", device const uint* table{i}"))
+            .collect();
+        format!(
+            "static uint kernel_{key}(float arg0, float arg1, device const float* u{tables}) {{\n{body}\n}}\n"
+        )
+    }
+    fn invoke(&self, key: u64, [x, y]: [String; 2]) -> String {
+        let tables: String = (0..self.arena.buffers().len())
+            .map(|i| format!(", table{i}"))
+            .collect();
+        format!("kernel_{key}({x}, {y}, u{tables})")
     }
     fn uniform(&self, slot: usize) -> String {
         format!("u[{slot}]")
@@ -476,6 +495,7 @@ fn emit_msl(arena: &ExprArena, root: ExprId, sort: Sort) -> String {
         dialect,
     )
     .unwrap()
+    .body
 }
 
 #[test]
@@ -696,7 +716,8 @@ fn metal_wide_isa_runs_128_lanes_with_2d_tile_contramap_and_sweep_loops() {
             destination: &PLANE,
         },
     )
-    .unwrap();
+    .unwrap()
+    .body;
     assert!(
         body.contains("float(lane)"),
         "expected 128-lane vector:\n{body}"
@@ -732,7 +753,8 @@ fn metal_wide_isa_runs_128_lanes_with_2d_tile_contramap_and_sweep_loops() {
             destination: &PLANE,
         },
     )
-    .unwrap();
+    .unwrap()
+    .body;
     assert!(
         body_runs.contains("float(lane)") && body_runs.contains("while (true)"),
         "expected Selection-driven row sweep over 128 lanes:\n{body_runs}"

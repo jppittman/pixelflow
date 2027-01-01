@@ -317,7 +317,7 @@ impl ComputeSpec<'_> {
         let mapped_root = mapped.substitute_vars_with(root, &[(0, px), (1, py)]);
 
         let lanes = core::num::NonZeroU32::new(LANES).expect("nonzero lanes");
-        let body = emit(
+        let super::shader::Module { definitions, body } = emit(
             mapped.term(mapped_root),
             WideSpec {
                 shape: per_tg_shape,
@@ -335,7 +335,7 @@ impl ComputeSpec<'_> {
              {declarations}"
         );
         Ok(format!(
-            "{header}@compute @workgroup_size({LANES}) \
+            "{header}{definitions}@compute @workgroup_size({LANES}) \
              fn collapse(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_index) lane: u32) {{\n\
              {preamble}{body}\n\
              }}"

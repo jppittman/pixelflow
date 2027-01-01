@@ -708,3 +708,27 @@ pub fn compare_pixels(name: &str, kernel: &Kernel, shape: LatticeShape) -> Resul
     eprintln!("Metal {name} frame/selected [GPU, wall] {medians:?}");
     Ok(())
 }
+
+#[test]
+fn nested_definitions_rebind_and_warp() {
+    let gain = crate::ir::Uniform::new(2.);
+    let k = crate::codegen::linker::nested(gain);
+    let frame = crate::codegen::linker::held(metal_search_model());
+    let mut gpu = Program::<f32>::link(
+        &k,
+        LatticeShape::new([16, 2]),
+        Metal::indices(),
+        None,
+        Prices { frame: &frame },
+    )
+    .unwrap();
+    for value in [2., -5.] {
+        gpu.set(gain, value).unwrap();
+        for (i, &v) in gpu.collapse().unwrap().iter().enumerate() {
+            assert_eq!(
+                v,
+                4032. * (i % 16) as f32 + 496. * (1 + i / 16) as f32 + 2016. + 160. * value
+            );
+        }
+    }
+}

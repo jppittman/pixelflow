@@ -109,7 +109,7 @@ pub trait LinkOracle: Send + Sync {
     /// Return the semantic/cost contract for a linked kernel reference, if known.
     fn contract(&self, key: KernelKey) -> Option<RefContract>;
 
-    /// Return the native call [`Protocol`] for a linked kernel reference, if any.
+    /// Return the call [`Protocol`] for a linked kernel reference, if any.
     fn protocol(&self, key: KernelKey) -> Option<Protocol>;
 }
 

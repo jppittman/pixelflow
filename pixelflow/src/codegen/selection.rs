@@ -329,15 +329,11 @@ pub(crate) trait Selection: Sized {
     }
     fn call(
         &mut self,
-        _key: crate::ir::KernelKey,
-        _x: Self::Lane,
-        _y: Self::Lane,
-    ) -> Result<Self::Lane, CompileError> {
-        panic!("backend has no batch call ABI")
-    }
-    fn argument(&mut self, _axis: u8) -> Self::Lane {
-        panic!("backend has no batch argument ABI")
-    }
+        key: crate::ir::KernelKey,
+        x: Self::Lane,
+        y: Self::Lane,
+    ) -> Result<Self::Lane, CompileError>;
+    fn argument(&mut self, axis: u8) -> Self::Lane;
     fn constant_is_rematerializable(&self) -> bool;
     fn open_arm(
         &mut self,

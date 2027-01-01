@@ -42,7 +42,7 @@ pub fn emission_count() -> usize {
     EMISSIONS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-impl Link {
+impl Link<'_> {
     /// Both AOT and JIT lower a completed schedule. The emitter owns
     /// instruction selection, register allocation and assembly only.
     pub(crate) fn machine<M: Prices + ColumnPrices>(
