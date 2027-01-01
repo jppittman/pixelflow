@@ -355,7 +355,8 @@ fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprDat
                     .iter()
                     .map(|k| placed[&Arc::as_ptr(&k.inner)])
                     .collect();
-                b.push_nary(*op, &children)
+                super::variance::At::compose(&mut b, *op, &children)
+                    .unwrap_or_else(|| b.push_nary(*op, &children))
             }
             Built::Apply(_, operands) => {
                 stack.push((kernel, true));
@@ -377,7 +378,8 @@ fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprDat
         .iter()
         .map(|k| placed[&Arc::as_ptr(&k.inner)])
         .collect();
-    let root = b.push_nary(op, &children);
+    let root = super::variance::At::compose(&mut b, op, &children)
+        .unwrap_or_else(|| b.push_nary(op, &children));
     b.finish(&[root])
 }
 

@@ -30,13 +30,13 @@ fn joint_nonlinear_classes_and_variance() {
 }
 
 #[test]
-fn rebuild_discharges_an_invisible_axis() {
+fn invisible_axis_is_absent_before_search() {
     use crate::ir::Variance;
     let mut g = EGraph::new();
     let [a, b, _] = words(&mut g);
     let both = apply(&mut g, O::BitAnd, [a, b]);
     let root = apply(&mut g, O::BitOr, [a, both]);
-    assert_eq!(g.variance(root), Variance::COORDS);
+    assert_eq!(g.variance(root), Variance::X);
     assert!(seed(&mut g, root));
     g.rebuild();
     assert_eq!(g.find(root), g.find(a));

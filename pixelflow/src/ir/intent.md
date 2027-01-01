@@ -4,6 +4,8 @@
 
 ## Owns
 
+- [Residual identities](../../../docs/compiler/2027-01-01-residual-identities.md) determine which producers survive construction.
+
 - [Axis support](../../../docs/compiler/2026-12-28-axis-support.md) defines rectangular cardinality for coordinates and fold indices.
 
 - Define input domains and exact rational absolute error requirements for scalar entries.

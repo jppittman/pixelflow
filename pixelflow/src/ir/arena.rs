@@ -888,6 +888,11 @@ impl ExprArena {
     /// over equal `children` return the same id (see the module doc).
     fn intern(&mut self, data: ExprData, children: &[ExprId]) -> ExprId {
         let dag_children: Vec<Id> = children.iter().copied().map(to_dag_id).collect();
+        if let ExprData::Op(op) = data
+            && let Some(id) = super::variance::At::compose(&mut self.builder, op, &dag_children)
+        {
+            return from_dag_id(id);
+        }
         from_dag_id(self.builder.intern(data, &dag_children))
     }
 

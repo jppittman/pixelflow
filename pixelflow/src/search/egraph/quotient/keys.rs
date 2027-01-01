@@ -2,100 +2,9 @@
 //! every Boolean completion of its input wires, regardless of correlation
 //! or the extent that supplied them. Only unrestricted proofs reach union.
 use super::{EClassId, EGraph, ENode, OpKind as O};
-use crate::ir::{ExprData, Lit, Node, variance::Residual};
+use crate::ir::{Lit, variance::finite::*};
 use crate::search::egraph::native::rewrite::RootShapes;
-use std::collections::{BTreeMap, BTreeSet};
-
-/// One bit of a u32 per assignment. Shared with the demand cofactor tests.
-pub(crate) const COLUMNS: [u32; 5] = [
-    0xaaaa_aaaa,
-    0xcccc_cccc,
-    0xf0f0_f0f0,
-    0xff00_ff00,
-    0xffff_0000,
-];
-
-/// A block is a bitset of bound assignments, in original wire positions.
-/// Start indiscrete and split by every observation of every reader.
-/// No ordering or linearity assumption about the resulting classes.
-struct Partition {
-    bound: u8,
-    blocks: Vec<u32>,
-}
-
-impl Partition {
-    fn new(bound: u8) -> Self {
-        assert!(bound < 32);
-        Self {
-            bound,
-            blocks: vec![cofactor(u32::MAX, 31 ^ bound, 0)],
-        }
-    }
-
-    fn refine(&mut self, bits: u32) {
-        let free = 31 ^ self.bound;
-        let mut f = 0;
-        loop {
-            let yes = bits >> f;
-            for i in 0..self.blocks.len() {
-                let block = self.blocks[i];
-                let part = block & yes;
-                if part != 0 && part != block {
-                    self.blocks[i] = block ^ part;
-                    self.blocks.push(part);
-                }
-            }
-            if f == free || self.blocks.len() == 1 << self.bound.count_ones() {
-                break;
-            }
-            f = f.wrapping_sub(free) & free;
-        }
-    }
-
-    // A wire varies precisely when flipping it crosses a class boundary.
-    fn support(&self) -> u8 {
-        COLUMNS.iter().enumerate().fold(0, |mask, (i, &ones)| {
-            let d = 1 << i;
-            if self.bound & d != 0 && self.blocks.iter().any(|&b| ((b & ones) >> d) != b & !ones) {
-                mask | d
-            } else {
-                mask
-            }
-        })
-    }
-
-    fn joint(bound: u8, readers: &[u32]) -> Self {
-        let mut p = Self::new(bound);
-        for &bits in readers {
-            p.refine(bits);
-        }
-        p.blocks.sort_unstable_by_key(|m| m.trailing_zeros());
-        p
-    }
-}
-
-fn cofactor(bits: u32, mut bound: u8, b: u8) -> u32 {
-    assert!(bound < 32 && b & !bound == 0);
-    let mut row = bits >> b;
-    while bound != 0 {
-        row &= !COLUMNS[bound.trailing_zeros() as usize];
-        bound &= bound - 1;
-    }
-    row
-}
-
-pub(crate) fn classes(bits: u32, bound: u8) -> Vec<(u32, u32)> {
-    Partition::joint(bound, &[bits])
-        .blocks
-        .into_iter()
-        .map(|m| (cofactor(bits, bound, m.trailing_zeros() as u8), m))
-        .collect()
-}
-
-pub(crate) fn predicate_support(bits: u32, width: usize) -> u8 {
-    assert!(width <= COLUMNS.len());
-    Partition::joint((1 << width) - 1, &[bits]).support()
-}
+use std::collections::BTreeMap;
 
 fn bitwise(n: &ENode) -> bool {
     matches!(n.op(), Some(O::BitAnd | O::BitOr | O::BitXor))
@@ -103,96 +12,22 @@ fn bitwise(n: &ENode) -> bool {
 
 // Sparse postorder for a bit slice. Only the adapter knows whether
 // identities are IR nodes or e-classes. Class order fixes the wire ABI.
-#[derive(Clone, Copy)]
-enum Step<I> {
-    Port,
-    Literal(i32),
-    Binary(O, [I; 2]),
-    Select([I; 3]),
-}
-type Circuit<I> = Residual<Vec<(I, Step<I>)>, I>;
 type Cut = Circuit<EClassId>;
-
-impl<I: Copy + Ord> Circuit<I> {
-    fn read(root: I, step: impl Fn(I) -> Option<Step<I>>) -> Option<Self> {
-        let mut state = BTreeMap::new();
-        let mut key = BTreeSet::new();
-        let mut source = Vec::new();
-        let mut stack = vec![(root, None)];
-        while let Some((id, emit)) = stack.pop() {
-            if let Some(op) = emit {
-                state.insert(id, true);
-                source.push((id, op));
-                continue;
-            }
-            match state.get(&id) {
-                Some(true) => continue,
-                Some(false) => return None, // cyclic e-class
-                None => {}
-            }
-            let op = step(id)?;
-            if matches!(op, Step::Port) {
-                key.insert(id);
-                if key.len() > COLUMNS.len() {
-                    return None;
-                }
-                state.insert(id, true);
-                continue;
-            }
-            state.insert(id, false);
-            stack.push((id, Some(op)));
-            let children: &[I] = match &op {
-                Step::Binary(_, args) => args,
-                Step::Select(args) => args,
-                Step::Literal(_) => &[],
-                Step::Port => unreachable!(),
-            };
-            stack.extend(children.iter().rev().map(|&c| (c, None)));
-        }
-        Some(Residual {
-            source,
-            root,
-            key: key.into_iter().collect(),
-        })
+/// The pending reader has no class yet. Its ports are existing classes.
+pub(crate) fn variance(graph: &EGraph, node: ENode) -> Option<crate::ir::Variance> {
+    use crate::ir::Variance;
+    if !bitwise(&node) {
+        return None;
     }
-
-    fn bits(&self) -> u32 {
-        self.bits_at(COLUMNS.into_iter())
-    }
-
-    fn bits_at(&self, columns: impl Iterator<Item = u32>) -> u32 {
-        let mut v: BTreeMap<_, _> = self.key.iter().copied().zip(columns).collect();
-        assert_eq!(v.len(), self.key.len(), "missing residual input");
-        for &(id, step) in &self.source {
-            let bits = match step {
-                Step::Literal(x) => x as u32,
-                Step::Binary(op, [a, b]) => match op {
-                    O::BitAnd => v[&a] & v[&b],
-                    O::BitOr => v[&a] | v[&b],
-                    O::BitXor => v[&a] ^ v[&b],
-                    _ => unreachable!("non-bitwise residual"),
-                },
-                Step::Select([p, a, b]) => v[&b] ^ (v[&p] & (v[&a] ^ v[&b])),
-                Step::Port => unreachable!("port in residual body"),
-            };
-            v.insert(id, bits);
-        }
-        v[&self.root]
-    }
-}
-
-pub(crate) fn predicates(root: Node<'_, ExprData>) -> Option<(u32, Vec<Node<'_, ExprData>>)> {
-    let cut = Circuit::read(root, |n| {
-        Some(match (n.get(), &*n.kids()) {
-            (ExprData::Const(Lit::Mask(v)), _) => Step::Literal(-i32::from(*v)),
-            (ExprData::Op(op @ (O::BitAnd | O::BitOr | O::BitXor)), &[a, b]) => {
-                Step::Binary(*op, [a, b])
-            }
-            (ExprData::Op(O::If), &[p, a, b]) => Step::Select([p, a, b]),
-            _ => Step::Port,
-        })
-    })?;
-    Some((cut.bits(), cut.key))
+    let cut = word_cut(graph, EClassId::from_index(graph.num_classes()), node)?;
+    let live = predicate_support(cut.bits(), cut.key.len());
+    Some(
+        cut.key
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| live & (1 << i) != 0)
+            .fold(Variance::CONST, |v, (_, &id)| v.union(graph.variance(id))),
+    )
 }
 
 fn word_cut(graph: &EGraph, out: EClassId, root: ENode) -> Option<Cut> {

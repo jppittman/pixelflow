@@ -1,10 +1,7 @@
 //! # Dependency keys and variance
 //!
-//! `At` represents one layer of a residual by its original operator and
-//! live operands. [`factor_key`] interprets these without copying the DAG. Raw
-//! axes form a particularly cheap key, [`Variance`]. A bounded producer
-//! can instead seed intermediate labels and keep their identities even
-//! when two labels depend on exactly the same axes.
+//! `At` composes the identities of live producers. Finite bitwise
+//! residuals are reduced before their axes or bindings are read.
 //!
 //! Which variables an expression depends on, as a bitset. This is the shared
 //! type used by both the e-graph's extractor (`pixelflow-search`, which prices
@@ -308,7 +305,9 @@ impl Variance {
     /// A fold index in an actual argument remains a caller binder.
     #[must_use]
     pub fn pullback(self, args: [Self; 2]) -> Self {
-        Self::at(self, args)
+        self.project_coordinates(args, Self::CONST)
+            .into_iter()
+            .fold(self.without(Self::COORDS), Self::union)
     }
 
     /// Return the live actuals in formal order. Identity on the live ports
@@ -386,45 +385,10 @@ use crate::ir::dag::{Dag, Node, SideTable};
 use crate::ir::expr::ExprData;
 use crate::ir::fold::KnownRange;
 
-/// A sufficient dependency key, possibly finer than the cofactor partition. Equal keys must give equal results
-/// for each fixed assignment of the free inputs. Joining child keys gives
-/// a sufficient cut through an operation, without enumerating assignments.
-pub(crate) trait SufficientKey: Clone {
-    const EMPTY: Self;
-    fn join(self, other: Self) -> Self;
+pub(crate) mod finite;
 
-    fn joint(keys: impl Iterator<Item = Self>) -> Self {
-        keys.fold(Self::EMPTY, Self::join)
-    }
-}
-
-/// Keys that can be substituted into an expression.
-pub(crate) trait DependencyKey: SufficientKey {
-    fn projection(axes: Variance) -> Self;
-    /// Discharge the index bound by a reduction.
-    fn bind(self, index: Variance) -> Self;
-
-    /// Compose a formal projection with the supplied argument keys.
-    /// An unused argument cannot invalidate the cut or introduce a binder.
-    fn at(formal: Variance, actual: [Self; 2]) -> Self {
-        let free = Self::projection(formal.without(Variance::COORDS));
-        formal
-            .project_coordinates(actual, Self::EMPTY)
-            .into_iter()
-            .fold(free, Self::join)
-    }
-
-    /// A bound is both a value dependency and a schedule dependency.
-    fn into_bound(self) -> Self {
-        self
-    }
-
-    fn schedules_on(&self, _acc: u8) -> bool {
-        false
-    }
-
-    /// Only the step binds the index and accumulator. An empty fold reads just init.
-    fn fold_key(
+impl Variance {
+    pub(crate) fn fold_key(
         header: &crate::ir::fold::FoldHeader,
         mut keys: impl Iterator<Item = Self>,
     ) -> Self {
@@ -433,51 +397,13 @@ pub(crate) trait DependencyKey: SufficientKey {
             return init;
         }
         let step = keys.next().expect("a fold requires a step");
-        let fold = header.fold();
-        let acc = fold.acc().var();
-        let feedback = step.schedules_on(acc);
-        let bound = Variance::from_var(fold.binder().var()).union(Variance::from_var(acc));
-        let mut result = init.join(step.bind(bound));
-        // A nested endpoint reading the accumulator sees init and prior steps.
-        if feedback {
-            result = result.into_bound();
-        }
-        keys.map(Self::into_bound).fold(result, Self::join)
+        keys.fold(init.union(step.without(locals(header))), Self::union)
     }
 }
 
-impl SufficientKey for Variance {
-    const EMPTY: Self = Self::CONST;
-    fn join(self, other: Self) -> Self {
-        self.union(other)
-    }
-}
-
-impl DependencyKey for Variance {
-    fn projection(axes: Variance) -> Self {
-        axes
-    }
-    fn bind(self, index: Variance) -> Self {
-        self.without(index)
-    }
-}
-
-// A binding query has just two keys: no inputs, or the entire selected
-// tuple. Coordinates and local binders are fixed across those bindings.
-impl SufficientKey for bool {
-    const EMPTY: Self = false;
-    fn join(self, other: Self) -> Self {
-        self || other
-    }
-}
-
-impl DependencyKey for bool {
-    fn projection(_: Variance) -> Self {
-        false
-    }
-    fn bind(self, _: Variance) -> Self {
-        self
-    }
+fn locals(header: &crate::ir::fold::FoldHeader) -> Variance {
+    let f = header.fold();
+    Variance::from_var(f.binder().var()).union(Variance::from_var(f.acc().var()))
 }
 
 /// An input to a closed kernel. Identities survive arena remapping and
@@ -503,15 +429,12 @@ impl From<crate::ir::Uniform> for KernelInput {
 /// Sufficient projections of a selected bound set. All other inputs are
 /// held fixed. Equal values on the key imply equal results. The key may
 /// contain redundant inputs when an arithmetic identity cancels a read.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct InputFactors {
     /// Inputs needed for the output, including those controlling loop bounds.
     pub(crate) value: BTreeSet<KernelInput>,
     /// Inputs used to compute reachable fold endpoints.
     pub(crate) schedule: BTreeSet<KernelInput>,
-    // Lexical dependencies are discharged before returning a closed key.
-    reads: Variance,
-    bound_reads: Variance,
 }
 
 /// A residual is a source expression with holes at the producer nodes.
@@ -659,91 +582,64 @@ impl InputFactors {
     }
 }
 
-impl Default for InputFactors {
-    fn default() -> Self {
-        Self::EMPTY
-    }
-}
-
-impl SufficientKey for InputFactors {
-    const EMPTY: Self = Self {
-        value: BTreeSet::new(),
-        schedule: BTreeSet::new(),
-        reads: Variance::CONST,
-        bound_reads: Variance::CONST,
-    };
-    fn join(mut self, mut other: Self) -> Self {
-        if self.value.len() < other.value.len() {
-            core::mem::swap(&mut self, &mut other);
-        }
-        self.reads = self.reads.union(other.reads);
-        self.bound_reads = self.bound_reads.union(other.bound_reads);
-        self.value.extend(other.value);
-        self.schedule.extend(other.schedule);
-        self
-    }
-}
-
-impl DependencyKey for InputFactors {
-    fn projection(axes: Variance) -> Self {
-        let mut key = Self::EMPTY;
-        key.reads = axes.intersection(Variance::BINDERS);
-        if axes.depends_on_x() {
-            key.value.insert(KernelInput::X);
-        }
-        if axes.depends_on_y() {
-            key.value.insert(KernelInput::Y);
-        }
-        key
-    }
-    fn bind(mut self, vars: Variance) -> Self {
-        self.reads = self.reads.without(vars);
-        self.bound_reads = self.bound_reads.without(vars);
-        self
-    }
-    fn schedules_on(&self, acc: u8) -> bool {
-        self.bound_reads.depends_on(acc)
-    }
-    fn into_bound(mut self) -> Self {
-        self.bound_reads = self.reads;
-        self.schedule.clone_from(&self.value);
-        self
-    }
-}
-
-// Move a key at its last use. A chain with many distinct arguments should
-// never keep a growing copy of the entire prefix at every node.
+// Visit a producer once per observation, irrespective of fan-out. An endpoint
+// observes its entire input as schedule. A nested endpoint that reads the
+// accumulator also observes the initial value and all preceding steps.
 fn inputs(term: Term<'_>) -> InputFactors {
     let root = term.node();
-    let mut uses = live_uses(root);
-    let mut keys = root.dag().side_table(InputFactors::EMPTY);
-    for n in root.dag().iter() {
-        if uses[n] == 0 {
-            continue;
+    let dag = root.dag();
+    let mut result = InputFactors::default();
+    let mut demand = dag.side_table(None);
+    demand[root] = Some(false);
+    // Only folds can turn a value port into a schedule port.
+    let mut endpoints = dag.side_table(Variance::CONST);
+    for n in dag.iter() {
+        let mut reads = Variance::CONST;
+        for (i, c) in live_children(n).enumerate() {
+            let mut v = endpoints[c];
+            if let ExprData::Fold(h) = n.get() {
+                if i == 1 {
+                    v = v.without(locals(h));
+                }
+                if i >= 2 {
+                    v = c.variance();
+                }
+            }
+            reads = reads.union(v);
         }
-        keys[n] = At::new(n).interpret(
-            |c| {
-                uses[c] -= 1;
-                if uses[c] == 0 {
-                    core::mem::take(&mut keys[c])
-                } else {
-                    keys[c].clone()
-                }
-            },
-            |leaf| {
-                if let ExprData::Ref(k) | ExprData::Apply(k) = leaf {
-                    return k.captures().clone();
-                }
-                let mut key = InputFactors::EMPTY;
-                key.value.insert(
-                    KernelInput::leaf(term.at(n))
-                        .unwrap_or_else(|| panic!("unresolved input in closed kernel: {leaf:?}")),
-                );
-                key
-            },
-        );
+        endpoints[n] = reads;
     }
-    core::mem::take(&mut keys[root])
+    for n in dag.iter().rev() {
+        let Some(scheduled) = demand[n] else { continue };
+        match n.get() {
+            ExprData::Ref(k) | ExprData::Apply(k) => {
+                let captured = k.captures();
+                result.value.extend(&captured.value);
+                result.schedule.extend(if scheduled {
+                    &captured.value
+                } else {
+                    &captured.schedule
+                });
+            }
+            ExprData::Param(_) | ExprData::Placeholder(_) => {
+                panic!("unresolved input in closed kernel: {:?}", n.get())
+            }
+            _ => {
+                if let Some(i) = KernelInput::leaf(term.at(n)) {
+                    result.value.insert(i);
+                    if scheduled {
+                        result.schedule.insert(i);
+                    }
+                }
+            }
+        }
+        let feedback = matches!(n.get(),ExprData::Fold(h) if !h.known_range().is_some_and(KnownRange::is_empty) && endpoints[n.kids()[1]].depends_on(h.fold().acc().var()));
+        for (i, c) in live_children(n).enumerate() {
+            let endpoint = matches!(n.get(), ExprData::Fold(_)) && i >= 2;
+            demand[c] = Some(demand[c] == Some(true) || scheduled || feedback || endpoint);
+        }
+    }
+    result
 }
 
 pub(crate) fn live_uses(root: Node<'_, ExprData>) -> SideTable<usize> {
@@ -774,65 +670,45 @@ pub(crate) fn live_children(n: Node<'_, ExprData>) -> impl Iterator<Item = Node<
 /// Compare evaluations at the same point with caller-selected bindings.
 pub(crate) fn binding_changes(
     term: Term<'_>,
-    keys: &SideTable<bool>,
-    uniform: impl Fn(&crate::ir::arena::UniformDecl) -> bool,
-    buffer: impl Fn(&crate::ir::arena::BufferDecl) -> bool,
-) -> bool {
-    At::new(term.node()).interpret(
-        |c| keys[c],
-        |leaf| match leaf {
-            ExprData::Uniform(u) => uniform(term.uniform_decl(*u)),
-            ExprData::Buffer(b) => buffer(term.buffer_decl(*b)),
-            ExprData::Param(_) | ExprData::Placeholder(_) => true,
-            ExprData::Ref(k) | ExprData::Apply(k) => k.captures().changes(uniform, buffer),
-            _ => unreachable!("only bindings enter the capture query"),
-        },
-    )
+    uniform: impl Fn(&UniformDecl) -> bool,
+    buffer: impl Fn(&BufferDecl) -> bool,
+) -> SideTable<bool> {
+    let dag = term.node().dag();
+    let mut keys = dag.side_table(false);
+    for n in dag.iter() {
+        keys[n] = live_children(n).any(|c| keys[c])
+            || match n.get() {
+                ExprData::Uniform(u) => uniform(term.uniform_decl(*u)),
+                ExprData::Buffer(b) => buffer(term.buffer_decl(*b)),
+                ExprData::Param(_) | ExprData::Placeholder(_) => true,
+                ExprData::Ref(k) | ExprData::Apply(k) => k.captures().changes(&uniform, &buffer),
+                _ => false,
+            };
+    }
+    keys
 }
 
-// Preserve port order. None means an uncovered path or more distinct
-// labels than the realization admits. The empty tuple is a constant.
-impl<T: Copy + Eq, const N: usize> SufficientKey for Option<[Option<T>; N]> {
-    const EMPTY: Self = Some([None; N]);
-    fn join(self, other: Self) -> Self {
-        let mut labels = self?;
-        for label in other?.into_iter().flatten() {
-            if !labels.contains(&Some(label)) {
-                *labels.iter_mut().find(|x| x.is_none())? = Some(label);
+/// Distinct producers in port order. An uncovered path or an extra
+/// producer makes this particular physical cut unavailable.
+pub(crate) fn labels<T: Copy + Eq, const N: usize>(
+    keys: impl IntoIterator<Item = Option<[Option<T>; N]>>,
+) -> Option<[Option<T>; N]> {
+    let mut out = [None; N];
+    for key in keys {
+        for id in key?.into_iter().flatten() {
+            if !out.contains(&Some(id)) {
+                *out.iter_mut().find(|x| x.is_none())? = Some(id);
             }
         }
-        Some(labels)
     }
-}
-
-impl DependencyKey for Option<[Option<ExprId>; 2]> {
-    fn projection(axes: Variance) -> Self {
-        axes.is_const().then_some([None; 2])
-    }
-    fn bind(self, _: Variance) -> Self {
-        // A label may itself mention the index.
-        None
-    }
-}
-
-/// Propagate one cut through a node. A discovery pass may seed a proven
-/// intermediate label instead of descending further. The raw projection
-/// specialization computes variance with one word per node.
-///
-/// # Panics
-/// An application must have two argument slots and a reduction a body.
-pub(crate) fn factor_key<'a, K: DependencyKey>(
-    node: Node<'a, ExprData>,
-    child: impl Fn(Node<'a, ExprData>) -> K,
-) -> K {
-    At::new(node).interpret(child, |_| K::EMPTY)
+    Some(out)
 }
 
 /// One layer of a symbolic residual. The original DAG is the program:
 /// operands are ports, with named calls binding only the used formals.
 /// No graph is copied until a consumer substitutes new producers.
 #[derive(Clone, Copy)]
-struct At<'a> {
+pub(super) struct At<'a> {
     body: Node<'a, ExprData>,
     // Bit mask for the two actuals of a named application. Ordinary
     // operations retain every operand, including arbitrarily wide nodes.
@@ -865,29 +741,19 @@ impl<'a> At<'a> {
         })
     }
 
-    fn interpret<K: DependencyKey>(
-        self,
-        child: impl FnMut(Node<'a, ExprData>) -> K,
-        capture: impl FnOnce(&ExprData) -> K,
-    ) -> K {
+    fn axes(self, child: impl FnMut(Node<'a, ExprData>) -> Variance) -> Variance {
         let args = self.ports().map(child);
         match self.body.get() {
-            ExprData::Var(idx) => K::projection(Variance::of_var(*idx)),
-            ExprData::Const(_) => K::EMPTY,
-            leaf @ (ExprData::Placeholder(_) | ExprData::Buffer(_) | ExprData::Uniform(_)) => {
-                capture(leaf)
-            }
-            leaf @ ExprData::Param(_) => K::projection(Variance::ALL).join(capture(leaf)),
-            leaf @ ExprData::Ref(k) => K::projection(k.variance()).join(capture(leaf)),
-            leaf @ ExprData::Apply(_) => {
-                let free = self
-                    .call
-                    .expect("missing call signature")
-                    .without(Variance::COORDS);
-                K::projection(free).join(K::joint(args)).join(capture(leaf))
-            }
-            ExprData::Op(_) | ExprData::Precision(_) => K::joint(args),
-            ExprData::Fold(h) => K::fold_key(h, args),
+            ExprData::Var(idx) => Variance::of_var(*idx),
+            ExprData::Param(_) => Variance::ALL,
+            ExprData::Ref(k) => k.variance(),
+            ExprData::Fold(h) => Variance::fold_key(h, args),
+            _ => args.fold(
+                self.call
+                    .unwrap_or(Variance::CONST)
+                    .without(Variance::COORDS),
+                Variance::union,
+            ),
         }
     }
 }
@@ -911,7 +777,7 @@ fn project<'a>(
 ) -> SideTable<Variance> {
     let mut keys = dag.side_table(Variance::CONST);
     for n in dag.iter() {
-        keys[n] = seed(n).unwrap_or_else(|| factor_key(n, |c| keys[c]));
+        keys[n] = seed(n).unwrap_or_else(|| At::new(n).axes(|c| keys[c]));
     }
     keys
 }
@@ -940,7 +806,7 @@ impl Node<'_, ExprData> {
                 continue;
             }
             if expanded {
-                let v = factor_key(node, |c| memo[&c.index()]);
+                let v = At::new(node).axes(|c| memo[&c.index()]);
                 memo.insert(node.index(), v);
                 continue;
             }
@@ -1067,6 +933,48 @@ mod tests {
             product.cardinality(|a| Some(if j.depends_on(a) { 0 } else { u64::MAX })),
             Some(0)
         );
+    }
+
+    #[test]
+    fn residual_identity_precedes_scope_captures_and_search() {
+        let x = Kernel::x().bits();
+        let y = Kernel::y().bits();
+        let gain = crate::ir::Uniform::new(1.);
+        let z = gain.kernel().bits();
+        let noisy = y.and(&z);
+        let projection = x.or(&x.and(&noisy)).into_kernel();
+        assert_eq!(projection.root().variance(), Variance::X);
+        assert_eq!(
+            projection.factor_over(|_| true).0.value,
+            [KernelInput::X].into()
+        );
+        assert_eq!(
+            projection.term().key(),
+            x.clone().into_kernel().term().key()
+        );
+        let reduced = x.and(&z).xor(&noisy).xor(&noisy).into_kernel();
+        assert_eq!(table(reduced.root().dag())[reduced.root()], Variance::X);
+        assert_eq!(
+            reduced.factor_over(|_| true).0.value,
+            [KernelInput::X, gain.into()].into()
+        );
+        let zero = x.and(&y).xor(&y.and(&x)).into_kernel();
+        assert_eq!(zero.root().variance(), Variance::CONST);
+        assert!(zero.factor_over(|_| true).0.value.is_empty());
+    }
+
+    #[test]
+    fn cancelled_mask_drops_a_schedule_input() {
+        use crate::ir::{Monoid, Uniform};
+        let count = Uniform::new(4.);
+        let noise = Uniform::new(1.);
+        let zero = Kernel::constant(0.);
+        let p = count.kernel().gt(&zero);
+        let fold = Kernel::over_values(Monoid::SUM, &zero, &noise.kernel(), |i| i.clone());
+        let result = p.or(&p.and(&fold.gt(&zero)));
+        let support = result.factor_over(|_| true).0;
+        assert_eq!(support.value, [count.into()].into());
+        assert!(support.schedule.is_empty());
     }
 
     #[test]
@@ -1198,16 +1106,11 @@ mod tests {
         let count = Uniform::new(4.);
         let field = Kernel::x().mul(&gain.kernel()).add(&count.kernel());
         let term = field.term();
-        let dag = term.node().dag();
-        let mut varies = dag.side_table(false);
-        for n in dag.iter() {
-            varies[n] = binding_changes(
-                term.at(n),
-                &varies,
-                |u| u.id == count.decl().id,
-                |_| panic!("unexpected buffer"),
-            );
-        }
+        let varies = binding_changes(
+            term,
+            |u| u.id == count.decl().id,
+            |_| panic!("unexpected buffer"),
+        );
         assert_eq!(term.node().variance(), Variance::X);
         assert!(!varies[term.node().kids()[0]]);
         assert!(varies[term.node()]);
@@ -1222,14 +1125,11 @@ mod tests {
         let product = a.push_binary(crate::ir::OpKind::Mul, x, y);
         let distinct = a.push_binary(crate::ir::OpKind::Add, sum, product);
         let shared = a.push_binary(crate::ir::OpKind::Add, sum, sum);
-        let key = |id| factor_key(a.at(id), |c| Some([Some(a.id_of(c)), None]));
+        let key = |id| labels(live_children(a.at(id)).map(|c| Some([Some(a.id_of(c)), None])));
         assert_eq!(key(distinct), Some([Some(sum), Some(product)]));
         assert_eq!(key(shared), Some([Some(sum), None]));
-        assert_eq!(key(distinct).join(Some([Some(x), None])), None);
-        let label = Some([Some(sum), None]);
-        assert_eq!(DependencyKey::at(Variance::X, [label, None]), label);
-        assert_eq!(DependencyKey::at(Variance::COORDS, [label, label]), label);
-        assert_eq!(DependencyKey::at(Variance::COORDS, [label, None]), None);
+        assert_eq!(labels([key(distinct), Some([Some(x), None])]), None);
+        assert_eq!(labels([key(shared), None]), None);
         for id in [distinct, shared] {
             let support = key(id)
                 .unwrap()

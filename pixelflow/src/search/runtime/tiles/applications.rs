@@ -1455,12 +1455,8 @@ fn search_with(
                     let scope = profile.scope();
                     let mut arg_ops = crate::ir::operations::OperationMatrix::default();
                     if call.callee.key() != key {
-                        use crate::ir::variance::DependencyKey;
-                        // Repeated actuals contribute one producer to the cut.
-                        let labels = arguments.map(|id| Some([id, None]));
-                        let live = DependencyKey::at(contract.variance, labels)
-                            .expect("a closed two-port call must have a two-label key");
-                        for arg in live.into_iter().flatten() {
+                        let [x, y] = contract.variance.project_coordinates(arguments, None);
+                        for arg in [x, y.filter(|id| Some(*id) != x)].into_iter().flatten() {
                             prices.add_argument_ops(&mut arg_ops, &expanded, coordinates[&arg]);
                         }
                         for axes in crate::ir::operations::ROWS {

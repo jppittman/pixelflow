@@ -656,13 +656,16 @@ impl ENode {
         mut unit: impl FnMut(KernelKey) -> Variance,
         mut child: impl FnMut(EClassId) -> Variance,
     ) -> Variance {
-        use crate::ir::variance::{DependencyKey, SufficientKey};
         match self {
             ENode::Extent(_) => Variance::CONST,
             ENode::At { body, .. } => child(*body),
             ENode::Partition { .. } => Variance::CONST,
             ENode::Pair([l, r]) => child(*l).union(child(*r)),
-            ENode::Lift { children, .. } => Variance::joint(children.iter().copied().map(child)),
+            ENode::Lift { children, .. } => children
+                .iter()
+                .copied()
+                .map(child)
+                .fold(Variance::CONST, Variance::union),
             ENode::Collect { axis, children, .. } => child(children[0])
                 .without(Variance::from_var(*axis))
                 .union(child(children[1])),
@@ -678,7 +681,11 @@ impl ENode {
             // A unit varies as its referent does, which the graph recorded
             // because the body is not here to ask.
             ENode::Ref { key } => unit(*key),
-            ENode::Op { children, .. } => Variance::joint(children.iter().copied().map(child)),
+            ENode::Op { children, .. } => children
+                .iter()
+                .copied()
+                .map(child)
+                .fold(Variance::CONST, Variance::union),
             ENode::Shift { operand, .. } | ENode::Derivative { operand, .. } => child(*operand),
             ENode::Fold { header, operands } => Variance::fold_key(
                 header,

@@ -11,7 +11,7 @@ pub enum Arm {
     Else,
 }
 
-use crate::search::egraph::quotient::keys::{classes, predicate_support, predicates};
+use crate::ir::variance::finite::{classes, predicate_support, predicates};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Test {

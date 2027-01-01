@@ -4,7 +4,7 @@
 //! equality. The producer evaluates the original DAG on a single row.
 
 use super::{IndexExpr, O, Term as Expr};
-use crate::ir::variance::{SufficientKey, live_children, uses_from};
+use crate::ir::variance::{labels, live_children, uses_from};
 use crate::ir::{
     Binder, ExprData, Fold, KnownRange, LatticeShape, Lit, SideTable, Term, arena::UniformDecl,
 };
@@ -89,18 +89,16 @@ impl JointKey {
         {
             return Vec::new();
         }
-        let mut dynamic = dag.side_table(false);
+        let dynamic = crate::ir::variance::binding_changes(
+            term,
+            |u| u.default.is_none() || varies(u),
+            |_| true,
+        );
         let mut boundary = dag.side_table(false);
         let mut reader = dag.side_table(None);
         // Include edges to unsupported readers, but never to dead terms
         // left behind by an earlier rebuild of the arena.
         for n in dag.iter().filter(|&n| live[n] != 0) {
-            dynamic[n] = crate::ir::variance::binding_changes(
-                term.at(n),
-                &dynamic,
-                |u| u.default.is_none() || varies(u),
-                |_| true,
-            );
             for c in live_children(n) {
                 if let Some(s) = key(c) {
                     boundary[c] |= key(n) != Some(s)
@@ -236,7 +234,7 @@ impl Linear {
             return None;
         }
         if x == 0 && y == 0 {
-            return Dependence::EMPTY;
+            return Some([None]);
         }
         if let Some(step) = y.checked_div(x)
             && y.checked_rem(x) == Some(0)
@@ -387,7 +385,7 @@ fn node_fact(n: Expr<'_>, grids: [Grid; 2], facts: &SideTable<Option<Fact>>) -> 
                 Lit::Int(_) => (None, Sort::Word),
                 Lit::Mask(_) => (None, Sort::Mask),
             };
-            (form, Dependence::EMPTY, sort)
+            (form, Some([None]), sort)
         }
         ExprData::Var(i @ 0..=1) => {
             let forms = grids.map(|g| g.0[usize::from(i)]);
@@ -404,15 +402,15 @@ fn node_fact(n: Expr<'_>, grids: [Grid; 2], facts: &SideTable<Option<Fact>>) -> 
         }
         // Compare matching iterations at the same frame binding. Neither
         // input is a literal coefficient for the affine proof.
-        ExprData::Uniform(_) => (None, Dependence::EMPTY, Sort::Real),
-        ExprData::Var(i) if Binder::from_var(i).is_some() => (None, Dependence::EMPTY, Sort::Real),
+        ExprData::Uniform(_) => (None, Some([None]), Sort::Real),
+        ExprData::Var(i) if Binder::from_var(i).is_some() => (None, Some([None]), Sort::Real),
         ExprData::Fold(_) => {
             let mut ports = live_children(n);
             let init_node = ports.next().expect("fold residual needs init");
             let init = facts[init_node].or_else(|| match *init_node {
                 ExprData::Const(Lit::Real(_)) => Some(Fact {
                     form: None,
-                    key: Dependence::EMPTY,
+                    key: Some([None]),
                     sort: Sort::Real,
                 }),
                 _ => None,
@@ -426,13 +424,13 @@ fn node_fact(n: Expr<'_>, grids: [Grid; 2], facts: &SideTable<Option<Fact>>) -> 
             if step.sort != init.sort {
                 return None;
             }
-            let mut key = init.key.join(step.key);
+            let mut key = labels([init.key, step.key]);
             for c in ports {
                 let end = facts[c]?;
                 if end.sort != Sort::Real {
                     return None;
                 }
-                key = key.join(end.key);
+                key = labels([key, end.key]);
             }
             (None, key, init.sort)
         }
@@ -445,7 +443,7 @@ fn node_fact(n: Expr<'_>, grids: [Grid; 2], facts: &SideTable<Option<Fact>>) -> 
             }
             let mut inputs = [Fact {
                 form: None,
-                key: Dependence::EMPTY,
+                key: Some([None]),
                 sort: Sort::Real,
             }; 3];
             for (arg, kid) in inputs.iter_mut().zip(live_children(n)) {
@@ -454,7 +452,7 @@ fn node_fact(n: Expr<'_>, grids: [Grid; 2], facts: &SideTable<Option<Fact>>) -> 
             let sorts = inputs.map(|arg| arg.sort);
             let args = inputs.get(..op.arity())?;
             let sort = Sort::result(op, &sorts[..args.len()])?;
-            let key = Dependence::joint(args.iter().map(|f| f.key));
+            let key = labels(args.iter().map(|f| f.key));
             (linear(op, args), key, sort)
         }
         _ => return None,

@@ -511,18 +511,16 @@ impl<'a> Frontier<'a> {
             };
         }
         let unit = super::work::Work::new(&arena, point, &model.costs);
-        let mut dynamic = arena.dag().side_table(false);
+        let dynamic = crate::ir::variance::binding_changes(
+            arena.term(root),
+            |_| true,
+            |b| !field.buffer_data().any(|(key, _)| key == b.id),
+        );
         let mut readers = arena.dag().side_table(0_usize);
         let mut boundary = arena.dag().side_table(false);
         boundary[arena.at(root)] = true;
         for node in arena.dag().iter() {
-            let varying = crate::ir::variance::binding_changes(
-                arena.term(arena.id_of(node)),
-                &dynamic,
-                |_| true,
-                |b| !field.buffer_data().any(|(key, _)| key == b.id),
-            );
-            dynamic[node] = varying;
+            let varying = dynamic[node];
             for c in node.children() {
                 readers[c] += 1;
                 // A scalar can vary less than its consumer. Its last real
@@ -1186,14 +1184,12 @@ impl FrameInput<'_> {
                 super::indices::close_bounds(a, roots, varies);
             });
         let scopes = crate::ir::variance::table(arena.dag());
-        let mut dynamic = arena.dag().side_table(false);
+        let dynamic = crate::ir::variance::binding_changes(
+            arena.term(root),
+            |u| !domains.scheduled(u.id),
+            |b| !field.buffer_data().any(|(key, _)| key == b.id),
+        );
         for n in arena.dag().iter() {
-            dynamic[n] = crate::ir::variance::binding_changes(
-                arena.term(arena.id_of(n)),
-                &dynamic,
-                |u| !domains.scheduled(u.id),
-                |b| !field.buffer_data().any(|(key, _)| key == b.id),
-            );
             let v = scopes[n];
             if !exact_enabled
                 || dynamic[n]

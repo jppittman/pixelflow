@@ -80,7 +80,7 @@ impl Domain<'_> {
                     Some([Some(id), None])
                 }
                 ExprData::Op(_) if valid[n] && total_arithmetic(n) => {
-                    crate::ir::variance::factor_key(n, |c| cuts[c])
+                    crate::ir::variance::labels(n.children().map(|c| cuts[c]))
                 }
                 _ => None,
             };
