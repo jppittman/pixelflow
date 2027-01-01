@@ -2,42 +2,13 @@
 //! The grid covers either single samples or complete vertical runs within tiles.
 use crate::codegen::{
     backend::Backend,
-    error::CompileError,
     shader::{Dialect, Sort, sample},
 };
-
-trait Schedule: PixelCost {
-    // Both backends bind a private quotient prefix followed by the same
-    // caller ABI as the frame. Only the target knows where indices live.
-    fn schedule_with_search(
-        &self,
-        kernel: &Kernel,
-        shape: LatticeShape,
-        pricing: crate::search::runtime::RowPricing<'_>,
-    ) -> Result<Option<TilePlan>, CompileError>
-    where
-        Self: Sized,
-    {
-        let Some(mut plan) = pricing
-            .pixel_tile(self, kernel.term(), shape.extent())
-            .map_err(CompileError::Optimization)?
-        else {
-            return Ok(None);
-        };
-        let link = &kernel.link_signature().expanded;
-        let mut slots = plan.arena.uniforms()[..plan.axes.len()].to_vec();
-        slots.extend_from_slice(&link.uniforms);
-        (plan.arena, plan.root) = plan.arena.relink(plan.root, &link.buffers, &slots);
-        Ok(Some(plan))
-    }
-}
-impl<T: PixelCost> Schedule for T {}
 use crate::ir::kind::{OpKind, OpSet};
 
 pub use crate::codegen::metal_cost::{cost_model, cost_vector};
 
 use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
-use crate::search::runtime::tiles::{PixelCost, TilePlan};
 use std::{
     borrow::Cow,
     ffi::{CStr, CString, c_char, c_void},
@@ -72,30 +43,8 @@ unsafe extern "C" {
 
 use crate::search::egraph::decision::SearchModel;
 
-// All prices use the same sample window, including the ordinary frame.
-const WINDOW: u32 = 8;
-
-#[derive(PartialEq)]
-enum Grid {
-    Frame,
-    Runs {
-        tile: [u32; 2],
-        axes: Vec<usize>,
-        rows: u32,
-    },
-}
-impl Grid {
-    fn rows(&self) -> u32 {
-        match self {
-            Self::Frame => 1,
-            Self::Runs { rows, .. } => *rows,
-        }
-    }
-}
-
 struct Pipeline(
     NonNull<c_void>,
-    Grid,
     #[cfg(feature = "schedule-experiment")] CString,
 );
 // SAFETY: Metal resources are thread-portable and dispatch is exclusive and synchronous.
@@ -381,15 +330,6 @@ impl Program<u32> {
         )
     }
 
-    /// Pixel partition selected by the compiler, if any.
-    #[must_use]
-    pub fn tile(&self) -> Option<[u32; 2]> {
-        match self.pipeline.1 {
-            Grid::Frame => None,
-            Grid::Runs { tile, .. } => Some(tile),
-        }
-    }
-
     /// Compile a packed word kernel sampled at pixel centers.
     pub fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::pixels_with_run_model(kernel, shape, metal_search_model())
@@ -424,17 +364,12 @@ impl Program<u32> {
 }
 
 struct Prices<'m> {
-    runs: &'m SearchModel,
-    traversal: &'m SearchModel,
     frame: &'m SearchModel,
 }
 
 impl<'m> Prices<'m> {
-    // Preserve the historical Metal defaults and isolated height experiments.
-    fn run_only(runs: &'m SearchModel) -> Self {
+    fn run_only(_runs: &'m SearchModel) -> Self {
         Self {
-            runs,
-            traversal: SearchModel::production(),
             frame: metal_search_model(),
         }
     }
@@ -489,33 +424,7 @@ impl<T> Program<T> {
         }
         let plan = &kernel.link_signature().expanded;
         let linked = Linked::new(kernel, &metal, slots)?;
-        let runs = Runs(prices.runs);
-        let tile = match metal.sampling {
-            Sampling::Pixels => runs.schedule_with_search(
-                kernel,
-                shape,
-                crate::search::runtime::RowPricing {
-                    lanes: core::num::NonZeroU32::MIN,
-                    model: prices.traversal,
-                },
-            )?,
-            Sampling::Indices => None,
-            #[cfg(feature = "schedule-experiment")]
-            Sampling::Reference => None,
-        };
-        let pipeline = match tile {
-            Some(t) => linked.emit_grid(
-                &t.arena,
-                t.root,
-                shape,
-                Grid::Runs {
-                    rows: runs.best(&t).expect("selected tile has a legal run").0,
-                    tile: t.tile,
-                    axes: t.axes,
-                },
-            )?,
-            None => linked.compile_with_search(kernel, shape, prices.frame)?,
-        };
+        let pipeline = linked.compile_with_search(kernel, shape, prices.frame)?;
         for (slot, binding) in linked.inputs.iter().enumerate() {
             match binding {
                 Input::Plane(decl) => {
@@ -585,7 +494,7 @@ impl<T> Program<T> {
                 self.pipeline.0.as_ptr(),
                 w,
                 h,
-                self.pipeline.1.rows(),
+                1,
                 args.as_ptr(),
                 std::mem::size_of_val(args),
                 target,
@@ -648,39 +557,6 @@ struct Metal {
     destination: Destination,
     sort: Sort,
     sampling: Sampling,
-}
-// Compare work per run, counting Y-independent expressions once per
-// thread. Neighboring lanes keep contiguous X addresses on every store.
-fn run_cost(plan: &TilePlan, rows: u32) -> u128 {
-    let repeats = u64::from(WINDOW / rows);
-    let samples = u64::from(WINDOW);
-    plan.work.price(crate::search::runtime::tiles::Frequencies([
-        repeats, repeats, samples, samples,
-    ]))
-}
-struct Runs<'a>(&'a SearchModel);
-
-impl Runs<'_> {
-    fn best(&self, tile: &TilePlan) -> Option<(u32, u128)> {
-        if !tile.axes.contains(&1) {
-            return None;
-        }
-        let local = self.0.focused("runs", tile.arena.term(tile.root));
-        [4, 8]
-            .into_iter()
-            .filter(|&rows| tile.tile[1].is_multiple_of(rows))
-            .map(|rows| (rows, run_cost(tile, rows)))
-            .min_by_key(|&(rows, work)| local.run_cost(rows, WINDOW / rows, work))
-    }
-}
-
-impl PixelCost for Runs<'_> {
-    fn frame_cost(&self, frame: &TilePlan) -> u128 {
-        run_cost(frame, 1)
-    }
-    fn tile_cost(&self, tile: &TilePlan) -> Option<u128> {
-        self.best(tile).map(|(_, work)| work)
-    }
 }
 fn metal_search_model() -> &'static SearchModel {
     static MODEL: std::sync::LazyLock<crate::search::egraph::decision::SearchModel> =
@@ -809,7 +685,7 @@ impl Backend for Linked<'_> {
         root: ExprId,
         shape: LatticeShape,
     ) -> Result<Pipeline, Error> {
-        self.emit_grid(arena, root, shape, Grid::Frame)
+        self.emit_frame(arena, root, shape)
     }
 }
 
@@ -831,12 +707,11 @@ impl Metal {
 }
 
 impl Linked<'_> {
-    fn emit_grid(
+    fn emit_frame(
         &self,
         arena: &ExprArena,
         root: ExprId,
         shape: LatticeShape,
-        grid: Grid,
     ) -> Result<Pipeline, Error> {
         let ty = self.target.sort.msl();
         let origin = match self.target.sampling {
@@ -855,29 +730,11 @@ impl Linked<'_> {
             "#include <metal_stdlib>\nusing namespace metal;\nkernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 tid [[thread_position_in_grid]]) {{\n"
         );
         code.push_str(&self.aliases);
-        let rows = grid.rows();
-        assert!(h.is_multiple_of(rows), "incomplete vertical run");
-        let threads = h / rows;
         code.push_str(&format!(
-            "if(tid.x >= {w}u || tid.y >= {threads}u) return;\n"
+            "if(tid.x >= {w}u || tid.y >= {h}u) return;\nconst uint2 p=tid;\n"
         ));
-        let axes: &[usize] = match &grid {
-            Grid::Frame => {
-                code.push_str("const uint2 p=tid;\n");
-                &[]
-            }
-            Grid::Runs {
-                tile: [tw, th],
-                axes,
-                ..
-            } => {
-                code.push_str(&format!("const uint2 base=uint2(tid.x,tid.y*{rows}u);\nconst uint2 tile=base/uint2({tw}u,{th}u);\n"));
-                code.push_str(&format!("#pragma unroll\nfor(uint row=0;row<{rows}u;++row) {{\nconst uint2 p=base+uint2(0,row);\n"));
-                axes
-            }
-        };
         code.push_str(&format!("const float2 xy=float2(p)+{origin};\n"));
-        let shader = sample(arena, root, Msl { arena, axes }, self.target.sort)?;
+        let shader = sample(arena, root, Msl { arena, axes: &[] }, self.target.sort)?;
         code.push_str(&shader.body);
         code.push('\n');
         let result = shader.value;
@@ -886,9 +743,6 @@ impl Linked<'_> {
             Destination::Texture => code.push_str(&format!(
                 "out.write(unpack_unorm4x8_to_float({result}).bgra, p);\n}}"
             )),
-        }
-        if matches!(grid, Grid::Runs { .. }) {
-            code.push('}');
         }
         let source = CString::new(code)?;
         let mut message = [0u8; DIAGNOSTIC_BYTES];
@@ -899,7 +753,6 @@ impl Linked<'_> {
             .map(|raw| {
                 Pipeline(
                     raw,
-                    grid,
                     #[cfg(feature = "schedule-experiment")]
                     source,
                 )
@@ -995,15 +848,7 @@ pub fn profile_schedules<const N: usize>(
     models: [&SearchModel; N],
     cancel: impl FnOnce([usize; N]) -> bool,
 ) -> Result<crate::codegen::metal_bench::ScheduleBatch<N>, Error> {
-    measure(
-        trial,
-        models.map(|m| Prices {
-            runs: m,
-            traversal: m,
-            frame: m,
-        }),
-        cancel,
-    )
+    measure(trial, models.map(|m| Prices { frame: m }), cancel)
 }
 
 #[cfg(feature = "schedule-experiment")]
@@ -1034,7 +879,7 @@ fn measure<const N: usize>(
         (0..=i)
             .find(|&j| {
                 let b = &programs[j].pipeline;
-                a.1 == b.1 && a.2 == b.2
+                a.1 == b.1
             })
             .expect("non-reflexive Metal identity")
     });
@@ -1092,12 +937,11 @@ pub fn compare_pixels(name: &str, kernel: &Kernel, shape: LatticeShape) -> Resul
     use std::time::Instant;
     let mut baseline = Program::frame_pixels(kernel, shape)?;
     let mut selected = Program::pixels(kernel, shape)?;
-    let tile = selected.tile();
     let expected = baseline.collapse()?;
     let actual = selected.collapse()?;
     if let Some(i) = expected.iter().zip(actual).position(|(a, b)| a != b) {
         return Err(format!(
-            "{name} {tile:?} pixel {i}: frame {} selected {}",
+            "{name} pixel {i}: frame {} selected {}",
             expected[i], actual[i]
         )
         .into());
@@ -1121,7 +965,7 @@ pub fn compare_pixels(name: &str, kernel: &Kernel, shape: LatticeShape) -> Resul
             v[v.len() / 2]
         })
     });
-    eprintln!("Metal {name} {tile:?} frame/selected [GPU, wall] {medians:?}");
+    eprintln!("Metal {name} frame/selected [GPU, wall] {medians:?}");
     Ok(())
 }
 
@@ -1234,68 +1078,6 @@ fn metal_writes_the_absolute_fusions_as_their_meaning() {
             .any(|line| line.matches("abs(").count() == 2 && line.contains(") >= abs(")),
         "{body}"
     );
-}
-
-#[test]
-fn run_height_reweights_only_complete_vertical_partitions() {
-    use crate::search::egraph::decision::Site;
-    use std::sync::{Arc, Mutex};
-    let base = metal_search_model();
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let events = seen.clone();
-    let trial = base
-        .reweighted([
-            (("runs.height", "rows"), 0),
-            (("runs.height", "threads"), 1),
-        ])
-        .unwrap()
-        .observe(move |o| {
-            if let Site::RunHeight(rows) = o.site {
-                assert_eq!(o.site.row(), "runs.height");
-                assert_eq!(o.score, u128::from(WINDOW / rows));
-                events.lock().unwrap().push(rows);
-            }
-        });
-    let field = Kernel::y()
-        .mul(&Kernel::constant(0.125))
-        .floor()
-        .mul(&Kernel::constant(100.0))
-        .add(&Kernel::x())
-        .trunc_to_int()
-        .into_kernel();
-    let shape = LatticeShape::new([37, 24]);
-    let mut tile = Runs(base)
-        .schedule_with_search(
-            &field,
-            shape,
-            crate::search::runtime::RowPricing {
-                lanes: core::num::NonZeroU32::MIN,
-                model: SearchModel::production(),
-            },
-        )
-        .unwrap()
-        .expect("vertical run");
-    assert_eq!(Runs(base).best(&tile).unwrap().0, 4);
-    assert_eq!(Runs(&trial).best(&tile).unwrap().0, 8);
-    let local = base.clone().with_fixed_focus(|scope, probe| {
-        if scope == "runs" && probe(&[0]).is_some() {
-            return vec![
-                (("runs.height", "rows"), 0),
-                (("runs.height", "threads"), 1),
-            ];
-        }
-        vec![]
-    });
-    assert_eq!(Runs(&local).best(&tile).unwrap().0, 8);
-    tile.tile[1] = 12;
-    assert_eq!(Runs(&local).best(&tile).unwrap().0, 4);
-    assert_eq!(Runs(&trial).best(&tile).unwrap().0, 4);
-    tile.tile[1] = 6;
-    assert!(Runs(&trial).best(&tile).is_none());
-    tile.tile[1] = 8;
-    tile.axes = vec![0];
-    assert!(Runs(&trial).best(&tile).is_none());
-    assert_eq!(*seen.lock().unwrap(), vec![4, 8, 4]);
 }
 
 #[test]

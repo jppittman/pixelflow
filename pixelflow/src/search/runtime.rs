@@ -782,16 +782,6 @@ impl<'a> RowSearch<'a> {
         }
     }
 
-    /// Ordinary row terms describe a sample at a supplied origin. The
-    /// extent affects pricing. A product traversal can instead carry its
-    /// domain in its witness, so let each shape choose that path separately.
-    #[must_use]
-    pub fn can_share_bands(&self, lanes: Option<NonZeroU32>) -> bool {
-        !self.input.term().has_precision()
-            && self.model.fixed_row_policy()
-            && (lanes.is_none() || product_trips(self.input.term()).is_none())
-    }
-
     /// The shape used for extraction and emission.
     #[must_use]
     pub fn shape(&self) -> LatticeShape {

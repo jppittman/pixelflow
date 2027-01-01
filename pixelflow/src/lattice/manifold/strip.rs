@@ -39,11 +39,7 @@ impl PixelStrip {
 }
 
 impl Manifold {
-    pub(super) fn joint_bands(
-        kernel: &Kernel,
-        Bands { extent, rows }: Bands,
-        model: Option<&SearchModel>,
-    ) -> Option<Self> {
+    pub(super) fn joint_bands(kernel: &Kernel, extent: [u32; 2]) -> Option<Self> {
         if extent[1] < 2 {
             return None;
         }
@@ -52,7 +48,7 @@ impl Manifold {
         if !abi.uniforms.is_empty() || !abi.buffers.is_empty() {
             return None;
         }
-        let prices = model.unwrap_or_else(|| crate::codegen::platform_frame_model());
+        let prices = crate::codegen::platform_frame_model();
         let selected;
         let field = if kernel.term().has_precision() {
             selected = crate::search::runtime::resolve_precision(kernel, shape.extent(), prices)
@@ -71,7 +67,7 @@ impl Manifold {
         // caller's origin. Raw indices would shift every sample by half a pixel.
         let count = PixelStrip::length(shape.extent(), key.step());
         assert_eq!(count, key.keys() as usize);
-        let images = jit_cache::FrameImages::new(model);
+        let images = jit_cache::FrameImages::new(None);
         let producer =
             Self::regions_with(&field, [key.keys(), 1], [], |k, s| images.extracted(k, s));
         let mut words = Arc::<[f32]>::from(alloc::vec![0.; count]);
@@ -86,7 +82,7 @@ impl Manifold {
             kernel,
             shape.extent(),
             jit_cache::Linked {
-                kernel: None,
+                kernel: (),
                 uniforms: Vec::new(),
                 buffers: Vec::new(),
             },
@@ -97,8 +93,7 @@ impl Manifold {
             step: key.step(),
             words,
         });
-        codes.band_rows = rows as usize;
-        codes.retain_policy(model.map(|m| Arc::new(m.clone())));
+        codes.band_rows = Self::DEFAULT_BAND_ROWS as usize;
         Some(program)
     }
 }
@@ -119,7 +114,7 @@ mod tests {
             &Kernel::x(),
             extent,
             jit_cache::Linked {
-                kernel: None,
+                kernel: (),
                 uniforms: Vec::new(),
                 buffers: Vec::new(),
             },

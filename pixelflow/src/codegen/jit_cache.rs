@@ -61,10 +61,7 @@ use crate::codegen::error::CompileError;
 use crate::ir::LatticeShape;
 use crate::ir::arena::{BufferDecl, UniformDecl};
 
-/// Decoding build-local, already selected lattice programs.
-pub mod archive;
 mod images;
-pub(crate) use images::Band;
 pub use images::{FrameImages, Padding};
 
 // Nobody waits for another caller's build. Callers that find the slot empty
@@ -84,7 +81,6 @@ impl<T: Clone> Slot<T> {
 struct CpuEntry {
     rows: Slot<Arc<CompiledKernel>>,
     extracted: Slot<Arc<CompiledKernel>>,
-    pixels: Slot<Option<Arc<PixelTile>>>,
 }
 
 /// Key lookups include requests for any of the three lazy slots. A hit can
@@ -177,7 +173,6 @@ impl Cache {
         let entry = Arc::new(CpuEntry {
             rows: Slot(linked.map_or_else(OnceLock::new, OnceLock::from)),
             extracted: Slot(OnceLock::new()),
-            pixels: Slot(OnceLock::new()),
         });
         let resident = Resident {
             last_use: self.clock,
@@ -230,17 +225,6 @@ pub(crate) fn seed_resident_rows(key: &CacheKey, code: &Arc<CompiledKernel>) {
     }
 }
 
-/// Inner CPU loop for complete aligned rectangles on the compiled pixel grid.
-/// Buffer slots follow the row program. Tile indices precede caller uniforms.
-pub struct PixelTile {
-    /// Code compiled for exactly `extent`.
-    pub code: CompiledKernel,
-    /// Width and height written by one invocation.
-    pub extent: [usize; 2],
-    /// Index axes in the order expected by the private uniform prefix.
-    pub axes: Vec<usize>,
-}
-
 /// Compiled code plus the link: which identity each slot the code was
 /// compiled against binds.
 ///
@@ -261,18 +245,9 @@ pub struct Linked<T = Arc<CompiledKernel>> {
 use crate::ir::{ExprArena, ExprId, Kernel};
 
 use crate::search::egraph::decision::SearchModel;
-use crate::search::runtime::tiles::{PixelCost, TilePlan};
 
 use crate::codegen::backend::Backend;
 pub(crate) struct Cpu;
-impl PixelCost for Cpu {
-    fn frame_cost(&self, frame: &TilePlan) -> u128 {
-        frame.cost
-    }
-    fn tile_cost(&self, tile: &TilePlan) -> Option<u128> {
-        Some(tile.cost)
-    }
-}
 impl Backend for Cpu {
     type Program = emit::CompileResult;
     type Error = CompileError;
@@ -627,139 +602,6 @@ fn lookup(kernel: &Kernel, shape: LatticeShape) -> Linked<Arc<CpuEntry>> {
     }
 }
 
-/// Compile the general row entry and, for pixel sampling, a profitable tile.
-/// The two entries always agree on the public binding layout.
-///
-/// # Errors
-/// Returns the optimizer or emission error for either entry.
-pub fn compile_pixels(
-    kernel: &Kernel,
-    shape: LatticeShape,
-) -> Result<(Linked, Option<Arc<PixelTile>>), CompileError> {
-    let link = lookup(kernel, shape);
-    let tile = pixel_tile_for(&link, kernel, shape)?;
-    Ok((rows(link, kernel, shape)?, tile))
-}
-
-/// Search the whole image for a profitable tile without demanding a
-/// full-frame row entry. The scheduler supplies row shapes independently.
-///
-/// # Errors
-/// Returns the optimizer or tile emission error.
-pub fn plan_pixels(
-    kernel: &Kernel,
-    shape: LatticeShape,
-) -> Result<Linked<Option<Arc<PixelTile>>>, CompileError> {
-    let link = lookup(kernel, shape);
-    let tile = pixel_tile_for(&link, kernel, shape)?;
-    Ok(Linked {
-        kernel: tile,
-        buffers: link.buffers,
-        uniforms: link.uniforms,
-    })
-}
-
-/// Price compatible tile code and fresh traversal with the frame policy.
-///
-/// # Errors
-/// Returns the optimizer or target emission error.
-pub fn plan_pixels_with_schedule(
-    kernel: &Kernel,
-    shape: LatticeShape,
-    model: &SearchModel,
-) -> Result<Linked<Option<Arc<PixelTile>>>, CompileError> {
-    FrameImages::new(Some(model)).pixels(kernel, shape)
-}
-
-fn pixel_tile_for(
-    link: &Linked<Arc<CpuEntry>>,
-    kernel: &Kernel,
-    shape: LatticeShape,
-) -> Result<Option<Arc<PixelTile>>, CompileError> {
-    link.kernel.pixels.get(|| {
-        extract_tile(kernel, shape)?
-            .map(|tile| tile.emit().map(Arc::new))
-            .transpose()
-    })
-}
-
-/// A tile selected at the full image extent, before target code emission.
-pub struct TileShader {
-    pub arena: ExprArena,
-    pub root: ExprId,
-    pub extent: [u32; 2],
-    pub axes: Vec<usize>,
-}
-impl TileShader {
-    /// Compile the already selected traversal with its private uniform prefix.
-    fn emit(&self) -> Result<PixelTile, CompileError> {
-        self.emit_with_schedule(Cpu.search_model())
-    }
-
-    fn emit_with_schedule(&self, model: &SearchModel) -> Result<PixelTile, CompileError> {
-        let code = Cpu
-            .scheduled_emit(
-                self.arena.term(self.root),
-                LatticeShape::new(self.extent),
-                model,
-            )?
-            .code;
-        Ok(PixelTile {
-            code,
-            extent: self.extent.map(|n| n as usize),
-            axes: self.axes.clone(),
-        })
-    }
-}
-
-/// Select a tile once, using the same slot order as ordinary row code.
-pub fn extract_tile(
-    kernel: &Kernel,
-    shape: LatticeShape,
-) -> Result<Option<TileShader>, CompileError> {
-    selected_tile(kernel, shape, SearchModel::production())
-}
-
-fn selected_tile(
-    kernel: &Kernel,
-    shape: LatticeShape,
-    model: &SearchModel,
-) -> Result<Option<TileShader>, CompileError> {
-    let Some(mut plan) = (crate::search::runtime::RowPricing {
-        lanes: *crate::codegen::PLATFORM_LANES,
-        model,
-    })
-    .pixel_tile(&Cpu, kernel.term(), shape.extent())
-    .map_err(CompileError::Optimization)?
-    else {
-        return Ok(None);
-    };
-    let link = &kernel.link_signature().expanded;
-    let mut slots = plan.arena.uniforms()[..plan.axes.len()].to_vec();
-    slots.extend_from_slice(&link.uniforms);
-    (plan.arena, plan.root) = plan.arena.relink(plan.root, &link.buffers, &slots);
-    let mut extent = plan.tile;
-    // A vertical strip has no Y quotient. Split it into worker claims.
-    if !plan.axes.contains(&1) {
-        extent[1] = extent[1].min(DEFAULT_BAND_ROWS);
-    }
-    Ok(Some(TileShader {
-        arena: plan.arena,
-        root: plan.root,
-        extent,
-        axes: plan.axes,
-    }))
-}
-
-/// Emit an extracted row expression in an already linked slot order.
-fn emit_rows(
-    arena: &ExprArena,
-    root: ExprId,
-    shape: LatticeShape,
-) -> Result<Arc<CompiledKernel>, CompileError> {
-    Ok(Arc::new(Cpu.emit(arena, root, shape)?.code))
-}
-
 /// Default CPU claim height for an unconstrained row traversal.
 pub const DEFAULT_BAND_ROWS: u32 = 8;
 
@@ -976,39 +818,6 @@ mod tests {
                 &selected.kernel,
                 &compile_extracted(&field, shape).unwrap().kernel
             ));
-        }
-
-        #[test]
-        fn explicit_frames_price_the_traversal_and_the_winning_tile() {
-            use crate::search::runtime::tiles::traversal::Weights;
-            use std::collections::BTreeSet;
-            let u = crate::ir::Uniform::new(2.);
-            let cell = Kernel::x().mul(&Kernel::constant(0.0625)).floor();
-            let field = cell.cos().mul(&Kernel::y()).add(&u.kernel());
-            let shape = LatticeShape::new([96, 64]);
-            let cached = plan_pixels(&field, shape).unwrap();
-            for tile in [true, false, true] {
-                let visited = Arc::new(Mutex::new(BTreeSet::new()));
-                let log = visited.clone();
-                let mut model = crate::codegen::platform_search_model()
-                    .clone()
-                    .observe(move |o| {
-                        log.lock().unwrap().insert(o.site.row());
-                    });
-                model.calls.reuse.bytes = 1;
-                if tile {
-                    model.traversal.tile = Weights::ZERO;
-                } else {
-                    model.traversal.frame = Weights::ZERO;
-                }
-                let linked = plan_pixels_with_schedule(&field, shape, &model).unwrap();
-                assert_eq!(linked.kernel.is_some(), tile);
-                assert_eq!(linked.uniforms, cached.uniforms);
-                assert_eq!(linked.buffers, cached.buffers);
-                let visits = visited.lock().unwrap();
-                assert!(visits.contains("traversal.frame") && visits.contains("traversal.tile"));
-                assert_eq!(visits.contains("allocation.vector_reserve"), tile);
-            }
         }
 
         fn applied_kernel() -> Kernel {

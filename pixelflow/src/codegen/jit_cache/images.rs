@@ -19,17 +19,6 @@ pub struct Padding {
     pub step: [u32; 2],
 }
 
-/// Selections belong to the exact policy and band pair that produced them.
-pub(crate) struct Band<'a> {
-    pub model: Option<&'a SearchModel>,
-    pub witness: &'a mut Option<crate::search::runtime::ColumnProgram>,
-}
-
-enum Request<'a> {
-    Standalone(Stage),
-    Band(&'a mut Option<crate::search::runtime::ColumnProgram>),
-}
-
 /// All producers in one compilation share an explicit policy. Keep new
 /// policy-dependent binaries here so different training trials cannot
 /// publish their variants into the process-wide platform cache.
@@ -107,48 +96,7 @@ impl<'m> FrameImages<'m> {
     /// # Errors
     /// Returns the search or emission error for a selected fresh build.
     pub fn rows(&self, k: &Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
-        self.entry(k, shape, Request::Standalone(Stage::Rows))
-    }
-
-    /// Prepare both exact shapes under one policy. Keep a witness only
-    /// within this pair, never across callers, models or capture bindings.
-    /// An existing image still competes before a fresh emission.
-    pub fn band_cover(
-        &self,
-        kernel: &Kernel,
-        extent: [u32; 2],
-        band: u32,
-    ) -> Result<Option<(Linked, Option<Linked>)>, CompileError> {
-        let [width, height] = extent;
-        let tail = height % band;
-        if height <= band || tail == 0 {
-            return Ok(None);
-        }
-        let mut witness = None;
-        let mut request = |h| {
-            self.entry(
-                kernel,
-                LatticeShape::new([width, h]),
-                Request::Band(&mut witness),
-            )
-        };
-        let full = request(band)?;
-        let short = request(tail)?;
-        let only_short = if band.is_multiple_of(tail) {
-            let added = if full.kernel.as_bytes() == short.kernel.as_bytes() {
-                0
-            } else {
-                full.kernel.as_bytes().len()
-            };
-            let model = self.model().focused("band", kernel.term());
-            model.prefer_short_bands(height / band + 1, height / tail, added)
-        } else {
-            false
-        };
-        if std::env::var_os("PF_PATH_AUDIT").is_some() {
-            eprintln!("BAND_COVER {width} {height} {band} {tail} {only_short}");
-        }
-        Ok(Some((short, (!only_short).then_some(full))))
+        self.entry(k, shape, Stage::Rows)
     }
 
     /// Profile the fresh build of an already extracted producer in the
@@ -174,19 +122,10 @@ impl<'m> FrameImages<'m> {
     /// # Errors
     /// Returns a target emission error.
     pub fn extracted(&self, k: &Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
-        self.entry(k, shape, Request::Standalone(Stage::Extracted))
+        self.entry(k, shape, Stage::Extracted)
     }
 
-    fn entry(
-        &self,
-        k: &Kernel,
-        shape: LatticeShape,
-        request: Request<'_>,
-    ) -> Result<Linked, CompileError> {
-        let (stage, band) = match request {
-            Request::Standalone(stage) => (stage, None),
-            Request::Band(witness) => (Stage::Rows, Some(witness)),
-        };
+    fn entry(&self, k: &Kernel, shape: LatticeShape, stage: Stage) -> Result<Linked, CompileError> {
         let id = (stage, plan(k, shape).key);
         let local = self.built.borrow().get(&id).cloned();
         let aot = match stage {
@@ -243,84 +182,22 @@ impl<'m> FrameImages<'m> {
         }
         // Only cold platform builds publish into shared slots. A rejected
         // image must not silently return through a second cache lookup.
-        let entry = if let Some(witness) = band {
-            // A tail selected with its sibling has no standalone cache key.
-            // Publish only standalone platform selections to the global slot.
-            let global = self.model.is_none() && candidates.is_empty() && witness.is_none();
-            let mut build = || {
-                Cpu.compile_band(
-                    k,
-                    shape,
-                    crate::codegen::jit_cache::Band {
-                        model: self.model,
-                        witness,
-                    },
-                )
-                .map(Arc::new)
-            };
-            let code = if global {
-                let owner = lookup(k, shape).kernel;
-                owner.rows.get(build)?
-            } else {
-                build()?
-            };
-            explicit(k, code)
-        } else {
-            match (stage, self.model) {
-                (Stage::Rows, None) if candidates.is_empty() => compile(k, shape)?,
-                (Stage::Extracted, None) if candidates.is_empty() => compile_extracted(k, shape)?,
-                (Stage::Rows, Some(model)) => {
-                    explicit(k, Arc::new(Cpu.scheduled_rows(k, shape, model)?.code))
-                }
-                (Stage::Rows, None) => explicit(k, Arc::new(Cpu.compile_rows(k, shape)?.code)),
-                (Stage::Extracted, _) => {
-                    let model = self.model().focused(scope, k.term());
-                    explicit(k, selected_rows(k, shape, &model)?)
-                }
+        let entry = match (stage, self.model) {
+            (Stage::Rows, None) if candidates.is_empty() => compile(k, shape)?,
+            (Stage::Extracted, None) if candidates.is_empty() => compile_extracted(k, shape)?,
+            (Stage::Rows, Some(model)) => {
+                explicit(k, Arc::new(Cpu.scheduled_rows(k, shape, model)?.code))
+            }
+            (Stage::Rows, None) => explicit(k, Arc::new(Cpu.compile_rows(k, shape)?.code)),
+            (Stage::Extracted, _) => {
+                let model = self.model().focused(scope, k.term());
+                explicit(k, selected_rows(k, shape, &model)?)
             }
         };
         self.built
             .borrow_mut()
             .insert(id, Arc::clone(&entry.kernel));
         Ok(entry)
-    }
-
-    /// A tile decision that produced no code is policy-specific. Only
-    /// complete tile binaries are alternatives for another policy.
-    ///
-    /// # Errors
-    /// Returns tile planning or emission errors.
-    pub fn pixels(
-        &self,
-        k: &Kernel,
-        shape: LatticeShape,
-    ) -> Result<Linked<Option<Arc<PixelTile>>>, CompileError> {
-        let key = plan(k, shape).key;
-        let slot = cache().entries.get(&key).map(|e| Arc::clone(&e.entry));
-        let image = slot.and_then(|e| e.pixels.0.get().cloned()).flatten();
-        let model = self.model().focused("tile", k.term());
-        if let Some(tile) = image {
-            let offer = Image {
-                bytes: tile.code.as_bytes().len(),
-                calls: 1,
-                padding: 0,
-            };
-            if model
-                .choose_image(1, k.root().descendants().count(), &[offer])
-                .is_some()
-            {
-                if std::env::var_os("PF_PATH_AUDIT").is_some() {
-                    eprintln!("IMAGE_HIT jit tile {:?}", shape.extent());
-                }
-                return Ok(explicit(k, Some(tile)));
-            }
-        } else if self.model.is_none() {
-            return plan_pixels(k, shape);
-        }
-        let selected = selected_tile(k, shape, &model)?
-            .map(|tile| tile.emit_with_schedule(&model).map(Arc::new))
-            .transpose()?;
-        Ok(explicit(k, selected))
     }
 }
 

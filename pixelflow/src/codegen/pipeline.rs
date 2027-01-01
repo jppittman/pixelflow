@@ -262,11 +262,8 @@ pub(crate) struct RowEmitter<'m> {
     pub(crate) model: &'m crate::search::egraph::decision::SearchModel,
 }
 
-/// Only arbitrary-origin rows can share a witness across band extents.
-/// A fixed origin always prices and emits a single exact grid.
 enum RowScope<'a> {
     General,
-    Band(&'a mut Option<crate::search::runtime::ColumnProgram>),
     Grid(Grid, &'a mut Option<JointKey>),
 }
 
@@ -276,62 +273,6 @@ fn row_target(target: Target, shape: LatticeShape) -> crate::search::runtime::Ro
         lanes,
         product: shape.extent()[0].is_multiple_of(2 * lanes.get()),
         calls: Some(isa::BATCH_CALL),
-    }
-}
-
-impl crate::codegen::jit_cache::Cpu {
-    /// The first cold shape chooses a scalar witness for this exact caller.
-    /// Shapes are requested largest first. Only the schedule and emission
-    /// see the next extent. A product or an arbitrary callback stays local.
-    pub(crate) fn compile_band(
-        &self,
-        kernel: &crate::ir::Kernel,
-        shape: LatticeShape,
-        crate::codegen::jit_cache::Band { model, witness }: crate::codegen::jit_cache::Band<'_>,
-    ) -> Result<emit::CompiledKernel, CompileError> {
-        use crate::search::runtime::RowSearch;
-        let target = isa::target();
-        let abi = &kernel.link_signature().expanded;
-        let search = RowSearch::for_kernel(kernel, shape)
-            .with_oracle(crate::codegen::linker::LinkRegistry::global());
-        let kind = search.row_kind();
-        let local;
-        let rows;
-        let (selection, emission) = if let Some(model) = model {
-            local = model.focused("row", kernel.term());
-            rows = local.for_rows(kind);
-            (rows.as_ref(), rows.as_ref())
-        } else {
-            (target.row_model(kind), target.search_model())
-        };
-        let mut search = search.with_search(selection);
-        let row = row_target(target, shape);
-        let share = search.can_share_bands(row.product.then_some(row.lanes));
-        let hit = witness.is_some();
-        assert!(share || !hit, "invalid band witness");
-        let (machine, tables) = RowEmitter {
-            target,
-            model: emission,
-        }
-        .rows(
-            &mut search,
-            abi.into(),
-            if share {
-                RowScope::Band(witness)
-            } else {
-                RowScope::General
-            },
-        )?;
-        if std::env::var_os("PF_PATH_AUDIT").is_some() {
-            eprintln!(
-                "BAND_EMIT {:?} shared={hit} bytes={}",
-                shape.extent(),
-                machine.code.len()
-            );
-        }
-        let mut code = machine.load()?.code;
-        code.tables = tables;
-        Ok(code)
     }
 }
 
@@ -359,23 +300,12 @@ impl<'m> RowEmitter<'m> {
         scope: RowScope<'_>,
     ) -> Result<(emit::Machine, usize), CompileError> {
         let shape = search.shape();
-        let (witness, bound) = match scope {
-            RowScope::General => (None, None),
-            RowScope::Band(witness) => (Some(witness), None),
-            RowScope::Grid(grid, storage) => (None, Some((grid, storage))),
+        let bound = match scope {
+            RowScope::General => None,
+            RowScope::Grid(grid, storage) => Some((grid, storage)),
         };
         let origin = bound.as_ref().map(|(grid, _)| grid.origin);
-        if let Some(program) = witness.as_deref().and_then(Option::as_ref) {
-            assert!(
-                program.product.is_none(),
-                "product requires shape-local selection"
-            );
-            return self.emit_rows(program, shape.into(), link);
-        }
         let selection = self.compiler(shape).select(search, origin, link)?;
-        // The selected scalar term is common to both traversals. Keep
-        // shape-specific fold products and the arbitrary-origin ABI out of
-        // this proof. A smaller traversal needs its own native schedule.
         let crate::codegen::schedule::rows::Choice {
             program,
             prepared,
@@ -389,24 +319,16 @@ impl<'m> RowEmitter<'m> {
         }
         if let Some(ready) = prepared {
             assert!(
-                witness.is_none() && program.product.is_none(),
+                program.product.is_none(),
                 "precision requires a shape-local schedule"
             );
             return ready.emit(self.target);
         }
-        let machine = self.emit_rows(
+        self.emit_rows(
             &program,
             crate::codegen::program::half::Grid { shape, origin },
             link,
-        )?;
-        if let Some(slot) = witness {
-            assert!(
-                program.product.is_none(),
-                "product requires shape-local selection"
-            );
-            *slot = Some(program);
-        }
-        Ok(machine)
+        )
     }
 
     fn emit_rows(
@@ -510,23 +432,6 @@ pub(crate) mod tests {
     use crate::ir::kind::OpSet;
 
     #[test]
-    fn band_selection_leaves_static_products_shape_local() {
-        use crate::ir::fold::{Binder, Bound, Fold, Monoid};
-        let mut a = ExprArena::new();
-        let index = Binder::from_slot(0).unwrap();
-        let i = a.push_var(index.var());
-        let root = a.push_reduce(
-            Fold::new(Monoid::SUM, index),
-            Bound::Lit(0),
-            Bound::Lit(128),
-            i,
-        );
-        let job = crate::search::runtime::RowSearch::new(a.term(root), LatticeShape::new([64, 8]));
-        assert!(!job.can_share_bands(core::num::NonZeroU32::new(4)));
-        assert!(job.can_share_bands(None));
-    }
-
-    #[test]
     fn selected_measurements_preserve_the_first_search() {
         use crate::codegen::jit_cache::FrameImages;
         use crate::ir::Kernel;
@@ -567,75 +472,6 @@ pub(crate) mod tests {
             super::compile_term_with_schedule(term, shape, &model).expect("backend control");
         assert!(expected.code.as_bytes() == image.code.as_bytes());
         assert_eq!(expected.traffic, image.traffic);
-    }
-
-    #[test]
-    fn one_band_witness_drives_two_emissions_and_never_crosses_dynamic_policies() {
-        use crate::codegen::jit_cache::Cpu;
-        use crate::ir::Kernel;
-        use crate::search::egraph::decision::{SearchModel, Site};
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let k = Kernel::x().sin().add(&Kernel::y().cos());
-        let events = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&events);
-        let model = SearchModel::default()
-            .with_fixed_focus(|_, _| Vec::new())
-            .observe(move |row| {
-                if matches!(row.site, Site::Ready(_)) {
-                    seen.fetch_add(1, Ordering::Relaxed);
-                }
-            });
-        let mut slot = None;
-        let primary = LatticeShape::new([32, 8]);
-        let tail = LatticeShape::new([32, 4]);
-        let first = Cpu
-            .compile_band(
-                &k,
-                primary,
-                crate::codegen::jit_cache::Band {
-                    model: Some(&model),
-                    witness: &mut slot,
-                },
-            )
-            .unwrap();
-        assert!(!first.as_bytes().is_empty());
-        let selected = Arc::clone(&slot.as_ref().expect("ordinary witness").term);
-        assert!(events.swap(0, Ordering::Relaxed) > 0);
-        let second = Cpu
-            .compile_band(
-                &k,
-                tail,
-                crate::codegen::jit_cache::Band {
-                    model: Some(&model),
-                    witness: &mut slot,
-                },
-            )
-            .unwrap();
-        assert!(!second.as_bytes().is_empty());
-        assert!(Arc::ptr_eq(&selected, &slot.unwrap().term));
-        assert_eq!(events.swap(0, Ordering::Relaxed), 0);
-        for dynamic in [
-            model.clone().with_focus(|_, _| Vec::new()),
-            model.with_scheduler(|batch| batch.iter().map(|r| r.score).collect()),
-        ] {
-            let mut slot = None;
-            for shape in [primary, tail] {
-                Cpu.compile_band(
-                    &k,
-                    shape,
-                    crate::codegen::jit_cache::Band {
-                        model: Some(&dynamic),
-                        witness: &mut slot,
-                    },
-                )
-                .unwrap();
-                assert!(slot.is_none());
-                assert!(events.swap(0, Ordering::Relaxed) > 0);
-            }
-        }
     }
 
     /// The stages that make a schedule, at a width a test chooses: everything

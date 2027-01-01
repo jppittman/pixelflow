@@ -720,7 +720,7 @@ mod tests {
             if expected == 2 {
                 assert_eq!(tables.size().1, 8 * (64 + 32));
             }
-            let code = Manifold::compile_pixel_bands(&residual, shape, 8);
+            let code = crate::Lattice::new(shape).compile_pixels(&residual);
             for value in [0., 0.25] {
                 let inputs = tables.bind(&[value]);
                 let actual = code.with_inputs(&inputs);
@@ -954,14 +954,7 @@ fn updated_cells_keep_in_flight_frames_and_reuse_unchanged_growth() {
     let (field, d) = choices.bake(field);
     let mut tables = Tables::compile_with_search(&field, &d, &params);
     let mut program = tables.attach(
-        Manifold::compile_pixel_bands_with_search(
-            &field,
-            crate::lattice::manifold::Bands {
-                extent: shape,
-                rows: 5,
-            },
-            &d.model,
-        ),
+        crate::Lattice::new(shape).compile_pixels(&field),
         &d.prepare_shared_with_search(),
     );
     let mut bind = |motion_value: f32, g: f32| {

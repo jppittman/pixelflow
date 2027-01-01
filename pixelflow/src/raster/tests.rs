@@ -56,7 +56,7 @@ fn bands_cover_each_row_once_whatever_the_height() {
 fn short_last_bands_leave_the_padding_of_a_pitched_plane_alone() {
     let field = crate::Kernel::y();
     for height in [2, 31, 32, 33] {
-        let program = Manifold::compile_pixel_bands(&field, [5, height as u32], 8);
+        let program = crate::Lattice::new([5, height as u32]).compile_pixels(&field);
         let mut pixels = vec![u32::MAX; 7 * height];
         let plane = PitchedPlane {
             width: 5,
@@ -75,7 +75,7 @@ fn short_last_bands_leave_the_padding_of_a_pitched_plane_alone() {
 fn long_single_row_preserves_centres_and_padding() {
     let width = 4 * Manifold::SPAN_WORDS + 7;
     let field = crate::Kernel::x().add(&crate::Kernel::y());
-    let program = Manifold::compile_pixel_bands(&field, [width as u32, 1], 8);
+    let program = crate::Lattice::new([width as u32, 1]).compile_pixels(&field);
     let pitch = width + 13;
     let raster = Raster::new(
         &program,
@@ -108,7 +108,7 @@ fn flat_interval_covers_partial_rows_around_a_complete_band() {
 fn a_shallow_dense_plane_divides_into_spans() {
     let width = 16 * Manifold::SPAN_WORDS;
     let field = crate::Kernel::x().add(&crate::Kernel::y().mul(&crate::Kernel::constant(0.5)));
-    let program = Manifold::compile_pixel_bands(&field, [width as u32, 3], 8);
+    let program = crate::Lattice::new([width as u32, 3]).compile_pixels(&field);
     let plane = PitchedPlane {
         width,
         height: 3,

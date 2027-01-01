@@ -15,7 +15,14 @@ pub(super) fn write(out: &mut Vec<u8>, a: &ExprArena, root: ExprId) {
     crate::codegen::linker::wire::write_bound_term(out, a, root);
 }
 
-pub(super) use crate::codegen::jit_cache::archive::number;
+pub(super) fn number(b: &mut &[u8]) -> u32 {
+    u32::from_le_bytes(
+        b.split_off(..4)
+            .expect("short scene word")
+            .try_into()
+            .unwrap(),
+    )
+}
 
 pub(super) fn read(input: &mut &[u8], a: ExprArena) -> Kernel {
     let (a, root) = crate::codegen::linker::wire::read_bound_term(input, a, |pk| {
