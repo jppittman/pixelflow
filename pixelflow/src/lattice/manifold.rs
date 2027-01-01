@@ -157,6 +157,10 @@ pub struct DiscreteArgument {
 
 impl DiscreteArgument {
     /// Borrow this snapshot together with its full binding identity.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by webgpu backend and unit tests")
+    )]
     #[must_use]
     pub(crate) fn binding(&self) -> (BufferDecl, &[f32]) {
         (self.param.declaration(), &self.samples)
