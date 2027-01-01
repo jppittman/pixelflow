@@ -16,7 +16,8 @@
 //!   `v1alpha5` manifests into [`LinkRegistry`].
 
 pub mod dynamic_link;
-pub(crate) mod factored;
+#[doc(hidden)]
+pub mod factored;
 #[cfg(unix)]
 pub mod loader;
 pub mod object;

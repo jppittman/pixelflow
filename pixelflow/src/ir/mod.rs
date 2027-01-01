@@ -16,6 +16,9 @@
 // `store.rs`, `kernel.rs` and `arena.rs` now name `std` unconditionally.
 // Whether to restore the guarantee is an open decision; see the
 // `no-default-features` job in `.github/workflows/rust.yaml`.
+/// Largest index representable exactly in `f32` (`2^24`).
+pub const EXACT_F32_INDEX: usize = 1 << f32::MANTISSA_DIGITS;
+
 /// Exact dyadic rationals — the constant domain the e-graph folds in, so
 /// that folding cannot contradict the algebraic rewrites. See the module docs.
 pub mod dyadic;
@@ -125,3 +128,25 @@ pub use shift::ShiftCount;
 /// Not for anything else. See the module doc for why.
 #[doc(hidden)]
 pub mod internal_test_support;
+
+pub(crate) mod internal {
+    use super::{ExprArena, ExprId, Monoid, OpKind, arena, dag};
+
+    pub const AXIS_ALL: [arena::Axis; arena::COORD_AXES] = arena::Axis::ALL;
+
+    pub fn monoid_op(m: Monoid) -> OpKind {
+        m.op()
+    }
+
+    pub fn monoid_of(op: OpKind) -> Option<Monoid> {
+        Monoid::of(op)
+    }
+
+    pub fn node_index<T>(node: dag::Node<'_, T>) -> u32 {
+        node.index()
+    }
+
+    pub fn push_placeholder(arena: &mut ExprArena, identity: u64) -> ExprId {
+        arena.push_placeholder(identity)
+    }
+}
