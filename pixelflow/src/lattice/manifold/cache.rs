@@ -378,18 +378,18 @@ impl Resident {
         self.table.as_deref()
     }
 
-    pub(super) fn prepare(&self, values: &[f32], region: PlaneRegion) {
+    pub(super) fn prepare(&self, values: &[f32], range: IndexRange) {
         if let Some(first) = self
             .inputs
             .iter()
             .position(|p| !p.plane.tiles.complete() && p.needed(values))
         {
-            self.populate(first, values, region);
+            self.populate(first, values, range);
         }
     }
 
     #[inline(never)]
-    fn populate(&self, first: usize, values: &[f32], region: PlaneRegion) {
+    fn populate(&self, first: usize, values: &[f32], range: IndexRange) {
         // Continue across planes before rechecking overlapping requests.
         // A full batch drains in encounter order so the oldest tile gets
         // checked first. No allocation, waiting or repeated projection.
@@ -402,7 +402,7 @@ impl Resident {
                 continue;
             }
             let extent = plane.extent.map(|n| n as usize);
-            input.reader.window.visit(region, values, extent, |rect| {
+            input.reader.window.visit(range, values, extent, |rect| {
                 plane.fill(rect, |index| {
                     pending[len] = Some((plane, index));
                     len += 1;
