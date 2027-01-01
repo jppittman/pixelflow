@@ -353,7 +353,23 @@ impl Manifold {
         let linked = crate::codegen::jit_cache::compile(kernel, shape).unwrap_or_else(|error| {
             panic!("Manifold: CPU output `{output}` failed to compile: {error:?}")
         });
-        Self::from_link(kernel, shape, linked)
+        let program = Self::from_link(kernel, shape, linked);
+        // Pre-compile the dense linearized entry for the compiled shape so the
+        // first dense `collapse_rows` at `extent` allocates nothing per frame.
+        if let jit_cache::DensePlan::Linearize(lin) =
+            jit_cache::dense_plan(extent, jit_cache::TailPadding::Exact)
+            && let Ok(dense_linked) =
+                jit_cache::FrameImages::new(None).linearized(kernel, shape, lin)
+        {
+            program.codes.check_link(&dense_linked);
+            let mut table = program
+                .codes
+                .compiled
+                .write()
+                .expect("Manifold: code table poisoned");
+            table.linearized.push((lin, dense_linked.kernel));
+        }
+        program
     }
 
     /// Compile a lattice and keep the listed subregion shapes resident.
@@ -508,6 +524,7 @@ impl SourceProgram {
                 compiled: RwLock::new(ShapeCache {
                     schedule: None,
                     entries: compiled,
+                    linearized: Vec::new(),
                 }),
             }),
             extent,
@@ -677,6 +694,7 @@ struct ShapeCache {
     // ownership also distinguishes producer caches across model fits.
     schedule: Option<Arc<SearchModel>>,
     entries: Vec<(LatticeShape, Arc<CompiledKernel>)>,
+    linearized: Vec<(jit_cache::Linearize, Arc<CompiledKernel>)>,
 }
 
 impl Codes {
@@ -731,6 +749,35 @@ impl Codes {
         // same policy. Keep a single entry in this manifold.
         if !table.entries.iter().any(|(s, _)| *s == shape) {
             table.entries.push((shape, Arc::clone(&linked.kernel)));
+        }
+        f(&linked.kernel)
+    }
+
+    /// Run `f` on the contravariantly linearized 1D code for a dense `shape`,
+    /// compiling and caching it on first use.
+    fn with_linearized<R>(
+        &self,
+        shape: LatticeShape,
+        lin: jit_cache::Linearize,
+        f: impl FnOnce(&Arc<CompiledKernel>) -> R,
+    ) -> R {
+        let policy = {
+            let table = self.compiled.read().expect("Manifold: code table poisoned");
+            if let Some((_, code)) = table.linearized.iter().find(|(k, _)| *k == lin) {
+                return f(code);
+            }
+            table.schedule.clone()
+        };
+        let linked = jit_cache::FrameImages::new(policy.as_deref())
+            .linearized(self.source.kernel(), shape, lin)
+            .expect("Manifold: linearized dense kernel failed to compile");
+        self.check_link(&linked);
+        let mut table = self
+            .compiled
+            .write()
+            .expect("Manifold: code table poisoned");
+        if !table.linearized.iter().any(|(k, _)| *k == lin) {
+            table.linearized.push((lin, Arc::clone(&linked.kernel)));
         }
         f(&linked.kernel)
     }
@@ -906,11 +953,87 @@ impl Manifold {
             tables,
             uniforms: uniforms.as_ptr(),
         };
+        // Dense 2D collapse (`stride == width`) with no resident pre-compiled
+        // entry can be contravariantly linearized onto a 1D `[W * H, 1]` sweep
+        // with at most 1 tail store instead of `H` per-row tail stores.
+        if stride == region.width
+            && !self.codes.resident.iter().any(|(s, _)| *s == shape)
+            && let jit_cache::DensePlan::Linearize(lin) =
+                jit_cache::dense_plan(shape.extent(), jit_cache::TailPadding::Exact)
+        {
+            self.codes.with_linearized(shape, lin, |code| {
+                // SAFETY: `stride == width`, so `out` is contiguous for
+                // `W * H == lin.len` elements. The directory owners outlive the
+                // call and the link matches.
+                unsafe { code.call_tables(context, out, lin.len as usize) }
+            });
+            return;
+        }
         self.codes.with(shape, |code| {
             // SAFETY: the directory owners outlive the call. Each extent
             // matches the link and the caller checked output capacity.
             unsafe { code.call_tables(context, out, stride) }
         });
+    }
+
+    /// Collapse a dense `region` into a freshly allocated buffer whose backing
+    /// length is rounded up to a multiple of the active SIMD lane width so the
+    /// sweep emits zero tail stores, then truncate back to `width * rows`.
+    ///
+    /// Returns `None` when 2D collapse is preferable (e.g. `width % L == 0` or
+    /// wide rows where Y-LICM dominates), or when the manifold uses a scheduled
+    /// projection, page layout, cover, resident shape, or closed linked source.
+    pub(super) fn collapse_padded(&self, region: PlaneRegion) -> Option<Vec<f32>> {
+        let (Ok(w), Ok(h)) = (u32::try_from(region.width), u32::try_from(region.rows)) else {
+            return None;
+        };
+        if w == 0 || h == 0 || self.projected_on(region).is_some() {
+            return None;
+        }
+        let shape = LatticeShape::new([w, h]);
+        if self.codes.resident.iter().any(|(s, _)| *s == shape) {
+            return None;
+        }
+        let plan = jit_cache::dense_plan([w, h], jit_cache::TailPadding::Pad);
+        if matches!(plan, jit_cache::DensePlan::Rows2D) {
+            return None;
+        }
+        let uniforms = self
+            .uniforms
+            .values()
+            .unwrap_or_else(|open| panic!("Manifold: {open}"));
+        let tables = self.directory.bases();
+        if let Some(cache) = &self.cache {
+            cache.prepare(uniforms, region);
+        }
+        let context = CallContext {
+            tables,
+            uniforms: uniforms.as_ptr(),
+        };
+        let logical_len = region.width.checked_mul(region.rows)?;
+        // SAFETY: restore caller's FP mode after the collapse.
+        let _guard = unsafe { crate::FastMathGuard::new() };
+        match plan {
+            jit_cache::DensePlan::Rows2D => None,
+            jit_cache::DensePlan::Pad1D(padded_len) => {
+                let mut buffer = alloc::vec![0.0f32; padded_len as usize];
+                self.codes.with(LatticeShape::new([padded_len, 1]), |code| {
+                    // SAFETY: `buffer` holds `padded_len` writable `f32`s.
+                    unsafe { code.call_tables(context, buffer.as_mut_ptr(), padded_len as usize) }
+                });
+                buffer.truncate(logical_len);
+                Some(buffer)
+            }
+            jit_cache::DensePlan::Linearize(lin) => {
+                let mut buffer = alloc::vec![0.0f32; lin.len as usize];
+                self.codes.with_linearized(shape, lin, |code| {
+                    // SAFETY: `buffer` holds `lin.len` writable `f32`s.
+                    unsafe { code.call_tables(context, buffer.as_mut_ptr(), lin.len as usize) }
+                });
+                buffer.truncate(logical_len);
+                Some(buffer)
+            }
+        }
     }
 }
 
@@ -1438,5 +1561,96 @@ mod tests {
         // neighbour's.
         block.set(handles[ARGUMENTS - 1], 3.0).expect("declared");
         assert_eq!(bound.with_uniforms(&block).eval(), ARGUMENTS as f32 + 2.0);
+    }
+
+    #[test]
+    fn dense_linearized_collapse_matches_pitched_2d_and_preserves_dwrt_and_padding() {
+        let shift = Uniform::new(0.25);
+        // `DX(x^2 * y) + DY(x * y^2) + shift = 2*x*y + 2*x*y + shift = 4*x*y + shift`.
+        // If contramap ran before `lower_dwrt`, `DX`/`DY` would differentiate through
+        // `floor(i / W)` and fail or produce wrong values.
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let dwrt_kernel = x
+            .mul(&x)
+            .mul(&y)
+            .dx()
+            .add(&x.mul(&y).mul(&y).dy())
+            .add(&shift.kernel());
+
+        let cases = [
+            ("coord", coordinate_kernel(), false),
+            ("dwrt", dwrt_kernel, true),
+        ];
+
+        for (name, kernel, has_uniform) in cases {
+            for (width, rows) in [
+                (1usize, 17usize),
+                (2, 13),
+                (3, 100),
+                (5, 9),
+                (7, 11),
+                (37, 11),
+            ] {
+                let program = Manifold::compile(&kernel, [width as u32, rows as u32]);
+                let bound = if has_uniform {
+                    let mut block = program.block();
+                    block.set(shift, 0.5).unwrap();
+                    program.with_uniforms(&block)
+                } else {
+                    program.clone()
+                };
+
+                // 1. Dense exact collapse (`stride == width`, caller-supplied buffer).
+                let mut dense = vec![-1.0f32; width * rows];
+                bound.collapse_rows(PlaneRegion::new(width, rows), &mut dense, width);
+
+                // 2. Pitched collapse (`stride > width`) — padding must never be written.
+                let stride = width + 5;
+                const SENTINEL: f32 = -777.0;
+                let mut pitched = vec![SENTINEL; stride * rows];
+                bound.collapse_rows(PlaneRegion::new(width, rows), &mut pitched, stride);
+
+                // 3. Owned padded `Lattice::collapse` (zero-tail backing allocation).
+                let baked = crate::Lattice::frame(width, rows).collapse(&bound);
+                assert_eq!(
+                    baked.buffer().len(),
+                    width * rows,
+                    "{name} {width}x{rows}: logical length preserved"
+                );
+
+                for r in 0..rows {
+                    let dense_row = &dense[r * width..(r + 1) * width];
+                    let baked_row = &baked.buffer()[r * width..(r + 1) * width];
+                    let (pitched_row, pad) = pitched[r * stride..(r + 1) * stride].split_at(width);
+                    assert_eq!(
+                        dense_row, pitched_row,
+                        "{name} {width}x{rows} row {r}: dense != pitched"
+                    );
+                    assert_eq!(
+                        baked_row, pitched_row,
+                        "{name} {width}x{rows} row {r}: padded bake != pitched"
+                    );
+                    assert!(
+                        pad.iter().all(|&v| v == SENTINEL),
+                        "{name} {width}x{rows} row {r}: padding overwritten"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn padded_1d_bake_preserves_logical_length_and_matches_exact_samples() {
+        let kernel = Kernel::x()
+            .mul(&Kernel::constant(3.0))
+            .add(&Kernel::constant(1.0));
+        for width in [1usize, 3, 5, 7, 17, 37] {
+            let baked = crate::Lattice::index(width).bake(&kernel);
+            assert_eq!(baked.buffer().len(), width);
+            for (x, &v) in baked.buffer().iter().enumerate() {
+                assert_eq!(v, x as f32 * 3.0 + 1.0, "width={width} x={x}");
+            }
+        }
     }
 }
