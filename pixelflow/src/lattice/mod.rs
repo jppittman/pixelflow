@@ -149,7 +149,7 @@ pub mod quotient;
 pub use backend::Evaluated;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use backend::Metal;
-pub use backend::Pixels;
+
 #[cfg(target_arch = "wasm32")]
 pub use backend::WebGpu;
 pub use backend::{Borrowed, Collapse, LatticeBackend, LatticeKernel, Placement};
@@ -478,7 +478,7 @@ mod native_exports;
 /// Platform-specific exports for the crate root.
 #[doc(hidden)]
 pub mod exports {
-    pub use super::Pixels;
+
     pub use super::native_exports::*;
     pub use super::uniform::{
         ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments,

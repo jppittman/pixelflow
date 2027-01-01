@@ -62,7 +62,7 @@ impl From<Automatic> for Sampling {
 // body that holds a word is a function of bit patterns and not of the plane,
 // whatever real it makes of them. The words are found where they begin, which
 // is one of three places: every other op that yields a word takes one. How a
-// word leaves is no guide, because `Bits::into_kernel` hands it on as a real
+// word leaves is no guide, because `Kernel::<Word>::into_kernel` hands it on as a real
 // with no conversion to see.
 fn continuous(a: &ExprArena, r: ExprId) -> bool {
     let begins_a_word = |n: Node<'_, ExprData>| {
@@ -92,7 +92,7 @@ fn continuous(a: &ExprArena, r: ExprId) -> bool {
 /// or in a kernel it calls: an interpolated real has other bits, so no such
 /// call is resampled.
 ///
-/// A value reaches a word if a `Bits` is above it, if it is an argument of a
+/// A value reaches a word if a `Kernel<Word>` is above it, if it is an argument of a
 /// callee that reads words, or if it is in the body of a callee whose own
 /// result does. That is more than the values whose bits are certainly read,
 /// and errs toward exact evaluation.
@@ -951,7 +951,7 @@ mod tests {
         let eager = plan.pixel_program(size);
         let lattice = Lattice::new(size);
         let programs = [
-            lattice.compile(&crate::Pixels(&f)).unwrap(),
+            lattice.compile_samples(&f),
             lattice.compile(&eager),
             lattice.compile(&open).with_cache(&cache),
         ];
@@ -1067,11 +1067,8 @@ mod tests {
         );
         let lattice = Lattice::new(size);
         let programs = [
-            lattice.compile(&crate::Pixels(&field)).unwrap(),
-            lattice
-                .compile(&crate::Pixels(&open))
-                .unwrap()
-                .with_cache(&cache),
+            lattice.compile_samples(&field),
+            lattice.compile_samples(&open).with_cache(&cache),
         ];
         for v in [0., 4., -2.] {
             let [a, b] = programs.each_ref().map(|p| {
@@ -1367,7 +1364,7 @@ mod tests {
         let lattice = Lattice::new(extent);
         let render = |k: &Kernel, centered: bool, t: f32| {
             let program = if centered {
-                lattice.compile(&crate::Pixels(k)).unwrap()
+                lattice.compile_samples(k)
             } else {
                 lattice.compile(k)
             };
@@ -1405,7 +1402,7 @@ mod tests {
         let lattice = Lattice::new(EXTENT);
         let render = |k: &Kernel, centered: bool, t: f32| {
             let program = if centered {
-                lattice.compile(&crate::Pixels(k)).unwrap()
+                lattice.compile_samples(k)
             } else {
                 lattice.compile(k)
             };
@@ -1693,9 +1690,9 @@ mod tests {
         let one = crate::Cost::constant(1);
         let signed = word.clone().int();
         let three = crate::Int::constant(3);
-        let seven = crate::Bits::constant(7);
+        let seven = crate::Kernel::<crate::Word>::word(7);
         let left = Kernel::x().lt(&Kernel::constant(9.0));
-        let chosen = crate::Bits::select(&left, &seven, &crate::Bits::constant(1));
+        let chosen = left.select(&seven, &crate::Kernel::<crate::Word>::word(1));
         let matrix = crate::BitMatrix::constant([1, 3, 7, 15, 31, 63, 127, 255]);
         for (name, word) in [
             ("a saturating sum", cost.add(&one).bits()),
@@ -1726,7 +1723,7 @@ mod tests {
             ),
             (
                 "a fold to the parity",
-                crate::Bits::xor_over(0..40, |_| word.clone()),
+                crate::Kernel::<crate::Word>::xor_over(0..40, |_| word.clone()),
             ),
             ("an unconverted truncation", truncated.clone()),
             ("a masked truncation", truncated.and(&seven)),
@@ -1738,12 +1735,12 @@ mod tests {
             assert_eq!(planes(read), 0, "a real of {name}");
         }
 
-        // No table and no `Bits`: the word is truncated from the coordinate
+        // No table and no `Kernel<Word>`: the word is truncated from the coordinate
         // and leaves as a real, by value or by its bits.
         let parity = Kernel::x()
             .trunc_to_int()
             .xor(&Kernel::y().trunc_to_int())
-            .and(&crate::Bits::constant(1))
+            .and(&crate::Kernel::<crate::Word>::word(1))
             .int()
             .to_real();
         let smooth = expensive(Kernel::x());

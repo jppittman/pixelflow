@@ -1,6 +1,6 @@
 //! Packed GF(2) row contraction. Storage is independent of traversal.
 use super::{Contraction, Gf2, read};
-use crate::ir::{Bits, Int, Kernel, LatticeShape, arena::BufferDecl};
+use crate::ir::{Int, Kernel, LatticeShape, Word, arena::BufferDecl};
 
 /// `A[m,k] B[k,n]` over GF(2). One word holds 32 consecutive columns,
 /// least significant bit first. No row padding or implicit tail bits.
@@ -57,11 +57,11 @@ impl PackedRows {
     /// A single word of A is shared across the 32 terms in the inner sum.
     #[must_use]
     pub fn kernel(self) -> Kernel {
-        let out = Bits::xor_over(0..self.left.width, |word| {
+        let out = Kernel::<Word>::xor_over(0..self.left.width, |word| {
             let a = read(self.left, word, &Kernel::y());
             let start = word.mul(&Kernel::constant(32.0));
             let term = |i: u32| {
-                let bit = a.shr(i).and(&Bits::constant(1));
+                let bit = a.shr(i).and(&Kernel::<Word>::word(1));
                 let mask = Int::constant(0).sub(&bit.int()).bits();
                 let row = start.add(&Kernel::constant(i as f32));
                 let rhs = read(self.right, &Kernel::x(), &row);

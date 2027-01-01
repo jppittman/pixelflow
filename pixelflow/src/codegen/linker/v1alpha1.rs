@@ -194,7 +194,7 @@ impl fmt::Display for AbiVersion {
 /// taken apart at the wrong offsets, so they are refused by version.
 ///
 /// `v1alpha4` came when a signature's range began to name every sort. Before
-/// it, a kernel whose root was a word op outside `IAdd`, the shifts, `Bits`
+/// it, a kernel whose root was a word op outside `IAdd`, the shifts, `Kernel<Word>`
 /// and `TruncToInt`, an `If`, a `BitAnd`/`BitOr`, a fold or a reference was
 /// signed `Real` whatever it produced. The range is hashed into
 /// [`PortableKey`], which is the name a `Ref` crosses a link by, so the same
@@ -1843,7 +1843,7 @@ impl Sorts {
             // A fold is its identity combined with its body. An arithmetic or
             // a word monoid has one carrier, which is its identity's. The
             // bitwise or and and are shared by masks and words (`ANY` is the
-            // quantifier on masks and `Bits::or_over` on words), with the
+            // quantifier on masks and `Kernel::<Word>::or_over` on words), with the
             // mask identity for both, so there the body names the sort, as it
             // does in the same fold unrolled.
             ExprData::Fold(header) => {
@@ -2661,15 +2661,15 @@ mod tests {
     /// or of the identity and that body answers in.
     #[test]
     fn a_fold_and_a_reference_have_the_sort_of_what_they_stand_for() {
-        use crate::ir::{Bits, Int, KernelStore};
+        use crate::ir::{Int, Kernel, KernelStore, Word};
         let sum = Kernel::sum_over(4, |i| i.mul(&Kernel::x()));
         let any = Kernel::any_over(4, |i| i.lt(&Kernel::x()));
         let count = Int::sum_over(0..4, |i| i.trunc_to_int().int())
             .bits()
             .into_kernel();
         let all = Kernel::all_over(4, |i| i.lt(&Kernel::x()));
-        let reached = Bits::or_over(0..4, |i| i.trunc_to_int()).into_kernel();
-        let parity = Bits::xor_over(0..4, |i| i.trunc_to_int()).into_kernel();
+        let reached = Kernel::<Word>::or_over(0..4, |i| i.trunc_to_int()).into_kernel();
+        let parity = Kernel::<Word>::xor_over(0..4, |i| i.trunc_to_int()).into_kernel();
         for (kernel, sort) in [
             (sum, RangeSort::Real),
             (any, RangeSort::Mask),

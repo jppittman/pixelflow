@@ -322,15 +322,20 @@ mod cpu {
     impl crate::lattice::backend::Storage for crate::Cpu {
         type State<T> = State;
 
-        fn pixels(
+        fn prepare_word(
             &self,
             kernel: &Kernel,
             extent: [u32; 2],
         ) -> Result<Manifold, alloc::boxed::Box<dyn core::error::Error>> {
-            Ok(Manifold::compile(
-                &crate::lattice::backend::sample_centers(kernel),
-                extent,
-            ))
+            // Raster pulls full bands and one possible tail. Make their
+            // shapes resident before the first bound snapshot is drawn.
+            let [width, height] = extent;
+            let rows = Manifold::DEFAULT_BAND_ROWS;
+            let bands = [rows.min(height), height % rows]
+                .into_iter()
+                .filter(|&h| h != 0 && h != height)
+                .map(|h| [width, h]);
+            Ok(Manifold::compile_regions(kernel, extent, bands))
         }
 
         fn words(
@@ -462,12 +467,13 @@ impl Manifold {
     /// Matching collapses bypass the dynamic shape lock, including on first use.
     /// Other shapes retain the usual on-demand compilation behavior.
     #[must_use]
-    pub fn compile_regions(
-        kernel: &Kernel,
+    pub fn compile_regions<T>(
+        kernel: &Kernel<T>,
         extent: [u32; 2],
         regions: impl IntoIterator<Item = [u32; 2]>,
     ) -> Self {
-        Self::regions_with(kernel, extent, regions, jit_cache::compile).scheduled(kernel)
+        let field = kernel.expression();
+        Self::regions_with(&field, extent, regions, jit_cache::compile).scheduled(&field)
     }
 
     pub(super) fn regions_with(

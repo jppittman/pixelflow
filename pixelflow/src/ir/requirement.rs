@@ -14,6 +14,8 @@ pub enum Domain {
 /// The outer group is immutable for a specialization. The remainder are frame arguments.
 #[derive(Clone, Debug)]
 pub struct Requirement {
+    /// Declared range of the result, when constrained.
+    pub output: Option<Domain>,
     /// Input domains in lowering order.
     pub inputs: Vec<Domain>,
     /// Length of the outer group.
@@ -118,6 +120,8 @@ impl From<Domain> for Interval {
 
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Precision {
+    /// A checked bound on the result of every certified implementation.
+    pub output: Option<Interval>,
     /// Domains in declaration order, including specialized operands.
     pub inputs: Vec<Interval>,
     /// Number of leading specialized operands.
@@ -128,12 +132,20 @@ pub struct Precision {
     pub alternatives: Vec<Certificate>,
 }
 
+// The high bit of the input count marks a trailing result interval.
+// Unrestricted entries retain their existing canonical bytes.
+pub(crate) const HAS_OUTPUT: u64 = 1 << 63;
+
 impl Precision {
     /// Canonical bytes shared by identity, the macro and build-local images.
     pub fn write(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&(self.inputs.len() as u64).to_le_bytes());
+        let mut count = self.inputs.len() as u64;
+        if self.output.is_some() {
+            count |= HAS_OUTPUT;
+        }
+        out.extend_from_slice(&count.to_le_bytes());
         out.extend_from_slice(&(self.scheduled as u64).to_le_bytes());
-        for input in &self.inputs {
+        for input in self.inputs.iter().chain(&self.output) {
             let (tag, [lo, hi]) = match *input {
                 Interval::Count(b) => (0, b),
                 Interval::Real(b) => (1, b),
@@ -181,10 +193,12 @@ impl Precision {
         }
         let number = |b: &mut &[u8]| u64::from_le_bytes(take(b));
         let size = |b: &mut &[u8]| usize::try_from(number(b)).expect("oversized precision record");
-        let count = size(input);
+        let header = number(input);
+        let has_output = header & HAS_OUTPUT != 0;
+        let count = usize::try_from(header & !HAS_OUTPUT).expect("oversized input count");
         let scheduled = size(input);
         assert!(count <= input.len() / 9, "truncated precision inputs");
-        let inputs = (0..count)
+        let mut inputs: Vec<_> = (0..count + usize::from(has_output))
             .map(|_| {
                 let [tag] = take(input);
                 let pair = [
@@ -198,6 +212,7 @@ impl Precision {
                 }
             })
             .collect();
+        let output = has_output.then(|| inputs.pop().expect("missing result interval"));
         let abs_error = (
             number(input),
             NonZeroU64::new(number(input)).expect("zero error denominator"),
@@ -231,6 +246,7 @@ impl Precision {
             })
             .collect();
         let proof = Self {
+            output,
             inputs,
             scheduled,
             abs_error,
@@ -255,7 +271,7 @@ impl Precision {
             self.alternatives.len(),
             "missing precision certificate"
         );
-        for interval in &self.inputs {
+        for interval in self.inputs.iter().chain(&self.output) {
             match *interval {
                 Interval::Count([lo, hi]) => assert!(
                     lo <= hi && u64::from(hi) <= crate::ir::Fold::EXACT_BOUND,
@@ -286,6 +302,7 @@ mod tests {
     use super::*;
     fn proof() -> Precision {
         Precision {
+            output: None,
             inputs: alloc::vec![
                 Interval::Count([0, 7]),
                 Interval::Real([-1f32, 2.0].map(f32::to_bits))

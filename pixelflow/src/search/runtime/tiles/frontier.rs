@@ -1572,6 +1572,7 @@ fn static_discovery_prices_nested_precision_and_keeps_the_resolved_field() {
     let x = a.push_uniform(slot);
     let sum = a.push_binary(OpKind::Add, x, x);
     let req = Requirement {
+        output: None,
         inputs: vec![Domain::Count([0, 255])],
         scheduled: 0,
         abs_error: (0, 1.try_into().unwrap()),

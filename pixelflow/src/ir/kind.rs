@@ -974,7 +974,7 @@ impl OpKind {
     /// [`Self::Float`] and the word arithmetic after it
     /// ([`Self::BitXor`]..[`Self::Sar`]) act on words, which a kernel body
     /// cannot spell: they arise from lowering passes (`Gather`/`Reduce`/
-    /// transcendental expansion) and from a [`Bits`](crate::ir::Bits) value.
+    /// transcendental expansion) and from a `Kernel<Word>` value.
     #[must_use]
     const fn is_dsl_method(self) -> bool {
         matches!(
@@ -1287,7 +1287,7 @@ impl OpKind {
             }
             (Lit::Int(a), Lit::Int(b)) => return self.eval_integers(a, b).map(Lit::Int),
             // `ANY`'s identity beside a word: a word fold under `ANY`
-            // (`Bits::or_over`) unrolls to an or with the clear mask, and an
+            // (`Kernel::<Word>::or_over`) unrolls to an or with the clear mask, and an
             // identity gives back the other operand, whatever its sort.
             (Lit::Int(word), Lit::Mask(false)) | (Lit::Mask(false), Lit::Int(word)) => {
                 return matches!(self, Self::BitOr).then_some(Lit::Int(word));

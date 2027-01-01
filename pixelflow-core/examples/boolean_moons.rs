@@ -10,7 +10,7 @@
 //! ordered XORs is the sparse model's forward pass on a fresh set of points.
 
 use pixelflow_core::{
-    Bits, Cost, DiscreteArgument, IndexRange, Int, Kernel, Lattice, Manifold, WordParam, WordValues,
+    Cost, DiscreteArgument, IndexRange, Int, Kernel, Lattice, Manifold, Word, WordParam, WordValues,
 };
 use std::hint::black_box;
 use std::time::Instant;
@@ -29,7 +29,7 @@ fn k(i: usize) -> Kernel {
 fn table(x: usize, y: usize) -> WordParam {
     WordParam::new([x as u32, y as u32])
 }
-fn compile(b: Bits, x: usize, y: usize) -> Manifold {
+fn compile(b: Kernel<Word>, x: usize, y: usize) -> Manifold {
     Manifold::compile(&b.into_kernel(), [x as u32, y as u32])
 }
 fn run<const LEN: usize>(m: &Manifold, inputs: &[DiscreteArgument], width: usize) -> [u32; LEN] {
@@ -39,14 +39,14 @@ fn run<const LEN: usize>(m: &Manifold, inputs: &[DiscreteArgument], width: usize
         .collapse(&m.with_inputs(inputs));
     result
 }
-fn at(p: WordParam, i: usize, j: usize) -> Bits {
+fn at(p: WordParam, i: usize, j: usize) -> Kernel<Word> {
     p.at(&k(i), &k(j))
 }
-fn index(bits: Bits) -> Kernel {
+fn index(bits: Kernel<Word>) -> Kernel {
     bits.int().to_real()
 }
-fn inv(a: &Bits) -> Bits {
-    a.xor(&Bits::constant(u32::MAX))
+fn inv(a: &Kernel<Word>) -> Kernel<Word> {
+    a.xor(&Kernel::<Word>::word(u32::MAX))
 }
 
 // A byte packs X in the low nibble and Y in the high nibble. Each
@@ -76,7 +76,7 @@ fn encoder(points: WordParam) -> Manifold {
     let word = (0..8)
         .map(|shift| {
             let xy = points.at(&Kernel::x(), &k(shift));
-            let nibble = Bits::select(&upper, &xy.shr(4), &xy);
+            let nibble = upper.select(&xy.shr(4), &xy);
             split.lookup(&row, &nibble).shl(shift as u32)
         })
         .reduce(|a, b| a.or(&b))
@@ -119,22 +119,22 @@ fn backward(state: WordParam, labels: WordParam) -> Manifold {
     let tail = inv(&al).and(&bl);
     let err = inv(&inv(&ah).and(&bh).xor(&tied.and(&tail)));
     let high = y.ge(&k(4));
-    let h = Bits::select(&high, &Bits::constant(u32::MAX), &tied);
-    let u = Bits::select(&high, &bh.xor(&tail), &bl).and(&h);
-    let v = Bits::select(&high, &inv(&ah.xor(&tail)), &inv(&al)).and(&h);
+    let h = high.select(&Kernel::<Word>::word(u32::MAX), &tied);
+    let u = high.select(&bh.xor(&tail), &bl).and(&h);
+    let v = high.select(&inv(&ah.xor(&tail)), &inv(&al)).and(&h);
     let delta = u.xor(&v);
     let swap = label.and(&delta);
     let block = high.select(y.sub(&k(3)), y.clone());
-    let exclusive = Bits::select(&block.lt(&k(2)), &u.xor(&swap), &v.xor(&swap));
-    let response = Bits::select(&block.lt(&k(3)), &exclusive, &delta.xor(&h));
-    compile(Bits::select(&y.lt(&k(1)), &err, &response), W, FLAG_ROWS)
+    let exclusive = Kernel::select(&block.lt(&k(2)), &u.xor(&swap), &v.xor(&swap));
+    let response = Kernel::select(&block.lt(&k(3)), &exclusive, &delta.xor(&h));
+    compile(Kernel::select(&y.lt(&k(1)), &err, &response), W, FLAG_ROWS)
 }
 
 // One column of a projection for a single score plane and key block.
 // The second call conditions on the first call's winning intervals.
 // Pack (number fixed, number affected) in fields of 12 bits. Adding
 // across all three blocks cannot carry into the next field.
-fn tally(mask: &Bits, error: &Bits) -> Int {
+fn tally(mask: &Kernel<Word>, error: &Kernel<Word>) -> Int {
     mask.popcount()
         .add(&mask.and(error).popcount().bits().shl(12).int())
 }
@@ -156,8 +156,8 @@ fn votes(
     });
     compile(total.bits(), D, 12)
 }
-fn rank(t: Bits, id: &Bits) -> Cost {
-    let n = t.and(&Bits::constant(4095)).int();
+fn rank(t: Kernel<Word>, id: &Kernel<Word>) -> Cost {
+    let n = t.and(&Kernel::<Word>::word(4095)).int();
     let missing = n.sub(&Int::constant(1)).sar(31).bits();
     let cost = Int::constant(BIAS).add(&n).sub(&t.shr(12).shl(1).int());
     cost.bits().shl(8).or(id).or(&missing).cost()
@@ -175,7 +175,7 @@ fn peaks(totals: WordParam) -> Manifold {
             .add(&totals.at(i, &base.add(&k(2))).int());
         let sole = totals.at(i, &x.add(&k(4)));
         rank(
-            Bits::select(&x.lt(&k(2)), &all.bits(), &sole),
+            Kernel::select(&x.lt(&k(2)), &all.bits(), &sole),
             &i.trunc_to_int(),
         )
     });
@@ -192,7 +192,7 @@ fn correction(features: WordParam, flags: WordParam, edit: WordParam) -> Manifol
             .and(&flags.at(i, &flag));
         tally(&mask, &flags.at(i, &k(0)))
     });
-    compile(rank(total.bits(), &Bits::constant(0)).bits(), 1, 1)
+    compile(rank(total.bits(), &Kernel::<Word>::word(0)).bits(), 1, 1)
 }
 
 struct Engine {

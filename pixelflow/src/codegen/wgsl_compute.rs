@@ -98,7 +98,6 @@ pub(crate) fn cost_model() -> &'static crate::search::egraph::CostModel {
 #[derive(Clone, Copy)]
 pub(super) enum ComputeKind {
     RealIndices,
-    WordPixels,
     WordIndices,
 }
 
@@ -217,10 +216,9 @@ impl ComputeSpec<'_> {
                 p + 3
             )?;
         }
-        let (sort, ty, center_offset) = match self.kind {
-            ComputeKind::RealIndices => (Sort::Real, "f32", None),
-            ComputeKind::WordIndices => (Sort::Word, "u32", None),
-            ComputeKind::WordPixels => (Sort::Word, "u32", Some(0.5f32)),
+        let (sort, ty) = match self.kind {
+            ComputeKind::RealIndices => (Sort::Real, "f32"),
+            ComputeKind::WordIndices => (Sort::Word, "u32"),
         };
         let store = match dispatch {
             DispatchGrid::Grid2D {
@@ -258,7 +256,7 @@ impl ComputeSpec<'_> {
         let tgx = mapped.push_uniform(tgx_id);
         let tgy = mapped.push_uniform(tgy_id);
         let var_lane = mapped.push_var(0);
-        let (mut px, mut py, per_tg_shape, preamble) = match dispatch {
+        let (px, py, per_tg_shape, preamble) = match dispatch {
             DispatchGrid::Grid2D {
                 rows_per_thread, ..
             } => {
@@ -308,11 +306,6 @@ impl ComputeSpec<'_> {
                 (x_coord, y_coord, LatticeShape::new([LANES, 1]), pre)
             }
         };
-        if let Some(half) = center_offset {
-            let h_lit = mapped.push_lit(Lit::Real(half));
-            px = mapped.push_binary(OpKind::Add, px, h_lit);
-            py = mapped.push_binary(OpKind::Add, py, h_lit);
-        }
         let mapped_root = mapped.substitute_vars_with(root, &[(0, px), (1, py)]);
 
         let lanes = core::num::NonZeroU32::new(LANES).expect("nonzero lanes");
@@ -434,7 +427,7 @@ mod tests {
                 tables: &[(0, 8)],
                 planes: &[],
             },
-            ComputeKind::WordPixels,
+            ComputeKind::WordIndices,
         )
         .unwrap();
         assert!(wgsl.contains("1065353216u"), "{wgsl}");
@@ -458,7 +451,7 @@ mod tests {
                 tables: &[],
                 planes: &[],
             },
-            ComputeKind::WordPixels,
+            ComputeKind::WordIndices,
         )
         .unwrap();
         assert!(wgsl.contains("= countOneBits(v"), "{wgsl}");
@@ -505,6 +498,9 @@ mod tests {
             width: 4,
             height: 2,
         });
+        let half = a.push_lit(crate::ir::Lit::Real(0.5));
+        let x = a.push_binary(OpKind::Add, x, half);
+        let y = a.push_binary(OpKind::Add, y, half);
         let gathered = a.push_gather(table, x, y);
         let root = a.push_unary(OpKind::TruncToInt, gathered);
         let wgsl = compute(
@@ -515,7 +511,7 @@ mod tests {
                 tables: &[(0, 8)],
                 planes: &[],
             },
-            ComputeKind::WordPixels,
+            ComputeKind::WordIndices,
         )
         .unwrap();
         assert!(
@@ -698,7 +694,7 @@ mod tests {
                 tables: &[],
                 planes: &[],
             },
-            kind: ComputeKind::WordPixels,
+            kind: ComputeKind::WordIndices,
             options: WgslOptions::default(),
             runs: VerticalRuns::Multi,
         }
@@ -725,7 +721,7 @@ mod tests {
                 tables: &[],
                 planes: &[],
             },
-            kind: ComputeKind::WordPixels,
+            kind: ComputeKind::WordIndices,
             options: WgslOptions::default(),
             runs: VerticalRuns::Multi,
         }

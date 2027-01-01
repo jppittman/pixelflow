@@ -116,9 +116,9 @@ fn main() -> std::io::Result<()> {
     let [x, y] = [Kernel::x(), Kernel::y()].map(|p| p.add(&k(0.5)));
     let image = Lattice::frame(560, 640).bake(&portrait.at(x, y).packed_for::<Rgba8>());
     let bytes: Vec<_> = image
-        .buffer()
+        .expect("bake packed words")
         .iter()
-        .flat_map(|p| p.to_bits().to_le_bytes())
+        .flat_map(|p| p.to_le_bytes())
         .collect();
     std::fs::write(output, bytes)
 }

@@ -24,7 +24,7 @@ use proc_macro::TokenStream;
 ///   (see *Binding times* below).
 /// - A `pub fn Pack(r: f32, g: f32) -> u32` declares a word-valued field
 ///   function. In Rust, `Pack.at(r, g)` accepts scalar literals and owned or borrowed
-///   kernels and returns `Bits`. `Pack.kernel()` gives the same function as a `KernelFn`
+///   kernels and returns `Kernel<Word>`. `Pack.kernel()` gives the same function as a `KernelFn`
 ///   for further composition. Any number of scalar field arguments is allowed.
 ///   Arguments are grafted at construction so they retain their own uniforms.
 /// - An item returning a library field such as `Pair` composes host values.

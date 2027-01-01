@@ -73,7 +73,8 @@ fn bench_metal_isa_comparison() {
         );
     };
     let bench_u32 = |name: &str, kernel: &Kernel, shape: LatticeShape| {
-        let mut gpu = Program::pixels(kernel, shape).unwrap();
+        let mut gpu =
+            Program::words(&crate::lattice::backend::sample_centers(kernel), shape).unwrap();
         let mut times = Vec::with_capacity(ITERS);
         for i in 0..WARM + ITERS {
             let (_, t) = gpu.profile().unwrap();
@@ -203,7 +204,11 @@ fn metal_product_fold_matmul_and_native_dot_match_rust() {
         |row, k| da.kernel().at(k, row).bits(),
         |k, col| db.kernel().at(col, k).bits(),
     );
-    let mut gpu_s = Program::pixels(c_signed.canonical(), c_signed.shape()).unwrap();
+    let mut gpu_s = Program::words(
+        &crate::lattice::backend::sample_centers(c_signed.canonical()),
+        c_signed.shape(),
+    )
+    .unwrap();
     let got_s = gpu_s.collapse().unwrap();
     for row in [0, 7, 63] {
         for col in [0, 31, 32, 63] {
@@ -228,7 +233,11 @@ fn metal_product_fold_matmul_and_native_dot_match_rust() {
         |row, k| da.kernel().at(k, row).bits(),
         |k, col| db.kernel().at(col, k).bits(),
     );
-    let mut gpu_u = Program::pixels(c_unsigned.canonical(), c_unsigned.shape()).unwrap();
+    let mut gpu_u = Program::words(
+        &crate::lattice::backend::sample_centers(c_unsigned.canonical()),
+        c_unsigned.shape(),
+    )
+    .unwrap();
     let got_u = gpu_u.collapse().unwrap();
     for row in [0, 7, 63] {
         for col in [0, 31, 32, 63] {
@@ -259,7 +268,11 @@ fn pixel_runs_preserve_coordinates_and_caller_uniforms() {
         .trunc_to_int()
         .into_kernel();
     for height in [24, 23] {
-        let mut gpu = Program::pixels(&field, LatticeShape::new([37, height])).unwrap();
+        let mut gpu = Program::words(
+            &crate::lattice::backend::sample_centers(&field),
+            LatticeShape::new([37, height]),
+        )
+        .unwrap();
         for v in [3u32, 17] {
             gpu.set(offset, v as f32).unwrap();
             let pixels = gpu.collapse().unwrap();
@@ -314,7 +327,8 @@ fn metal_native_popcount_and_addsat_match_rust() {
         let w = pattern(&mut a, 0x9E37_79B1u32 as i32);
         let root = a.push_unary(OpKind::Popcount, w);
         let kernel = Kernel::from_parts(a, root);
-        let mut gpu = Program::pixels(&kernel, shape).unwrap();
+        let mut gpu =
+            Program::words(&crate::lattice::backend::sample_centers(&kernel), shape).unwrap();
         let got = gpu.collapse().unwrap();
         for y in 0..4u32 {
             for x in 0..16u32 {
@@ -335,7 +349,8 @@ fn metal_native_popcount_and_addsat_match_rust() {
         let w2 = pattern(&mut a, 0x3000_0005u32 as i32);
         let root = a.push_binary(OpKind::UAddSat, w1, w2);
         let kernel = Kernel::from_parts(a, root);
-        let mut gpu = Program::pixels(&kernel, shape).unwrap();
+        let mut gpu =
+            Program::words(&crate::lattice::backend::sample_centers(&kernel), shape).unwrap();
         let got = gpu.collapse().unwrap();
         for y in 0..4u32 {
             for x in 0..16u32 {
@@ -365,11 +380,12 @@ fn metal_native_popcount_and_addsat_match_rust() {
             term.cost()
         });
         let kernel = sum.bits().into_kernel();
-        let mut gpu = Program::pixels(&kernel, shape).unwrap();
+        let mut gpu =
+            Program::words(&crate::lattice::backend::sample_centers(&kernel), shape).unwrap();
         let got = gpu.collapse().unwrap();
         for y in 0..4u32 {
             for x in 0..16u32 {
-                // `Program::pixels` samples at pixel centers `(x + 0.5, y + 0.5)`.
+                // `sample_centers` samples at pixel centers `(x + 0.5, y + 0.5)`.
                 let want = (0..6u32)
                     .map(|i| (x + i + y + 1).wrapping_mul(0x1000_0001))
                     .fold(0u32, u32::saturating_add);
@@ -895,7 +911,11 @@ mod table_bindings {
         let cell = Kernel::y().mul(&Kernel::constant(0.125)).floor();
         let pixels = field.add(&cell).trunc_to_int().into_kernel();
         for height in [24, 23] {
-            let mut gpu = Program::pixels(&pixels, LatticeShape::new([8, height])).unwrap();
+            let mut gpu = Program::words(
+                &crate::lattice::backend::sample_centers(&pixels),
+                LatticeShape::new([8, height]),
+            )
+            .unwrap();
             let (rows, remainder) = gpu.collapse().unwrap().as_chunks::<8>();
             assert!(remainder.is_empty());
             assert_eq!(rows.len(), height as usize);

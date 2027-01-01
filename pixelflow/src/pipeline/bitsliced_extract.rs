@@ -24,7 +24,7 @@
 use std::ops::Range;
 
 use crate::search::egraph::native::{CostModel, EClassId, EGraph, ENode, Extraction};
-use crate::{Bits, Kernel, Manifold, PlaneRegion, WordParam, WordValues};
+use crate::{Kernel, Manifold, PlaneRegion, Word, WordParam, WordValues};
 
 /// Number of `u64` words per bit-sliced lane pack (`8 × 64 = 512` parallel lanes,
 /// mapping directly to 1× AVX-512 `zmm` or 4× NEON `v128` registers).
@@ -1431,7 +1431,7 @@ pub fn run_bitsliced_latency_hill_climb<'g>(
 
 // ============================================================================
 // Self-Hosted Compiler Kernel: Bit-Sliced GF(2) Reachability + Boolean
-// Derivatives compiled by PixelFlow's own JIT (`Bits` + `WordParam` + `Manifold`)
+// Derivatives compiled by PixelFlow's own JIT (`Kernel<Word>` + `WordParam` + `Manifold`)
 // ============================================================================
 
 /// Number of `u32` words per lattice row in the PixelFlow-JIT-compiled
@@ -1494,7 +1494,7 @@ impl CompiledBitSlicedReachability {
         let row = Kernel::y().floor();
 
         // Step kernel: `active'(x, c) = active(x, c) | OR_{k} (active(x, pc_k) & sel(x, pn_k))`
-        let propagated = Bits::or_over(0..max_in as u32, |k| {
+        let propagated = Kernel::<Word>::or_over(0..max_in as u32, |k| {
             let pc = pclass_param.at(k, &row).int().to_real();
             let pn = pnode_param.at(k, &row).int().to_real();
             active_param.at(&col, &pc).and(&sel_param.at(&col, &pn))
@@ -1510,7 +1510,7 @@ impl CompiledBitSlicedReachability {
         let cur = active_param.at(&col, &row);
         let base = base_param.at(&col, &row);
         let valid = valid_param.at(&col, &Kernel::constant(0.0));
-        let all_ones = Bits::constant(u32::MAX);
+        let all_ones = Kernel::<Word>::word(u32::MAX);
 
         let enter_expr = cur.and(&base.xor(&all_ones)).and(&valid).into_kernel();
         let leave_expr = base.and(&cur.xor(&all_ones)).and(&valid).into_kernel();
@@ -1778,7 +1778,7 @@ mod tests {
         // Reference: Rust bit-sliced structural engine.
         let ref_res = bs.eval_batch_structural(&choice, batch);
 
-        // Self-hosted: PixelFlow JIT-compiled `Manifold` over `Bits` + `WordParam`!
+        // Self-hosted: PixelFlow JIT-compiled `Manifold` over `Kernel<Word>` + `WordParam`!
         let compiled = CompiledBitSlicedReachability::compile(&bs);
         let (jit_active, jit_enter, jit_leave) =
             compiled.run_reachability_and_derivatives(&choice, batch, ref_res.valid_mask);

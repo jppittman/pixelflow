@@ -436,6 +436,7 @@ mod tests {
         let sum = a.push_monoid_fold((Monoid::SUM, b), [Bound::Lit(0), Bound::Lit(2)], i);
         let root = a.push_binary(O::Add, sum, i);
         let req = Requirement {
+            output: None,
             inputs: vec![],
             scheduled: 0,
             abs_error: (0, 1.try_into().unwrap()),
@@ -464,6 +465,7 @@ mod tests {
             product,
         );
         let req = Requirement {
+            output: None,
             inputs: vec![],
             scheduled: 0,
             abs_error: (0, 1.try_into().unwrap()),
@@ -493,6 +495,7 @@ mod tests {
         let i = a.push_var(b.var());
         let root = a.push_monoid_fold((Monoid::SUM, b), [Bound::Lit(2), Bound::Value(upper)], i);
         let mut req = Requirement {
+            output: None,
             inputs: vec![Domain::Count([3, 9])],
             scheduled: 1,
             abs_error: (0, 1.try_into().unwrap()),
@@ -544,6 +547,7 @@ mod tests {
             index,
         );
         let req = Requirement {
+            output: None,
             inputs: vec![],
             scheduled: 0,
             abs_error: (0, 1.try_into().unwrap()),
@@ -573,6 +577,7 @@ mod tests {
         );
         let root = arena.push_binary(O::Add, a, b);
         let req = Requirement {
+            output: None,
             inputs: vec![],
             scheduled: 0,
             abs_error: (0, 1.try_into().unwrap()),

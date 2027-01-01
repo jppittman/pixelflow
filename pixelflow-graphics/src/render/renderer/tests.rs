@@ -605,7 +605,7 @@ fn unbound(extent: [u32; 2]) -> Scene<Rgba8> {
     let open = Uniform::open(&ABSENT).kernel();
     let color = Rgba::from(&[(); 4].map(|()| open.clone()));
     let words = color.packed_for::<Rgba8>();
-    let program = pixelflow_core::Manifold::compile(&words, extent);
+    let program = pixelflow_core::Lattice::new(extent).compile(&words).unwrap();
     Scene::from(PackedFrame::<Rgba8>::from_bound(program))
 }
 

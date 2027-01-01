@@ -680,8 +680,10 @@ mod tests {
 
         let color = Rgba::new(Kernel::x().mul(&k(0.1)), Kernel::y().mul(&k(0.1)), 0.0, 1.0);
         let pulled = m.pull(&color);
-        let packed = Lattice::eval_at(&pulled.packed_for::<crate::Rgba8>(), 7.0, 2.0);
-        let [cr, cg, cb, ca] = packed.to_bits().to_le_bytes();
+        let packed = Lattice::frame(1, 1)
+            .bake(&pulled.packed_for::<crate::Rgba8>().at(7.0, 2.0))
+            .unwrap()[0];
+        let [cr, cg, cb, ca] = packed.to_le_bytes();
         // (7 - 2) * 0.1 = 0.5 -> 127, (2 - (-3)) * 0.1 = 0.5 -> 127
         assert!((i16::from(cr) - 127).abs() <= 1, "cr={cr}");
         assert!((i16::from(cg) - 127).abs() <= 1, "cg={cg}");

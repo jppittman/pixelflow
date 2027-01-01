@@ -380,8 +380,8 @@ mod tests {
             .disperse([&x, &y], &world)
             .packed_for::<Rgba8>(),
         );
-        assert_eq!(base.buffer(), pulled.buffer());
-        assert_eq!(base.buffer(), chrom.buffer());
+        assert_eq!(base.as_ref().unwrap(), pulled.as_ref().unwrap());
+        assert_eq!(base.unwrap(), chrom.unwrap());
     }
 
     #[test]
@@ -479,8 +479,10 @@ mod tests {
         }
         .disperse([&x, &y], &world);
         // At x = 10: ox = (10 - 5) / 5 * 2 = 2 -> R samples x=12 (0.6), G x=10 (0.5), B x=8 (0.4).
-        let packed = Lattice::eval_at(&disp.packed_for::<Rgba8>(), 10.0, 0.0);
-        let [r, g, b, a] = packed.to_bits().to_le_bytes();
+        let packed = Lattice::frame(1, 1)
+            .bake(&disp.packed_for::<Rgba8>().at(10.0, 0.0))
+            .unwrap()[0];
+        let [r, g, b, a] = packed.to_le_bytes();
         assert!((i16::from(r) - 153).abs() <= 1, "r={r}");
         assert!((i16::from(g) - 127).abs() <= 1, "g={g}");
         assert!((i16::from(b) - 102).abs() <= 1, "b={b}");

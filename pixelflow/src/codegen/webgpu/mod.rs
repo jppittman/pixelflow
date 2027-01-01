@@ -189,7 +189,7 @@ impl Backend for WebGpuCompiler<'_> {
             Target::Compute(compute_kind) => {
                 let base_kind = match compute_kind {
                     ComputeKind::RealIndices => KIND_COMPUTE_REAL,
-                    ComputeKind::WordPixels | ComputeKind::WordIndices => KIND_COMPUTE_WORD,
+                    ComputeKind::WordIndices => KIND_COMPUTE_WORD,
                 };
                 (
                     base_kind | args_flag,
@@ -266,8 +266,8 @@ mod resident {
     impl crate::lattice::backend::Storage for crate::WebGpu {
         type State<T> = State<T>;
 
-        fn pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
-            Program::pixels(kernel, LatticeShape::new(extent))
+        fn prepare_word(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
+            Program::words(kernel, LatticeShape::new(extent))
         }
 
         fn words(field: &mut Program<u32>) -> Result<Vec<u32>, Error> {
@@ -304,9 +304,9 @@ impl Program {
 }
 
 impl Program<u32> {
-    /// Compile a packed-word compute kernel sampled at pixel centers.
-    pub(crate) fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
-        Self::build(kernel, shape, Target::Compute(ComputeKind::WordPixels))
+    /// Compile a word kernel at lattice indices.
+    fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+        Self::build(kernel, shape, Target::Compute(ComputeKind::WordIndices))
     }
 }
 

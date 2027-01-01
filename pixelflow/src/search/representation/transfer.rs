@@ -206,6 +206,17 @@ impl Bounds {
             if u128::from(x) * u128::from(q.get()) > u128::from(y) * u128::from(p) {
                 return false;
             }
+            // The original range proof encloses the source plus each
+            // certified error. A replacement can reuse that proof only
+            // within an already certified margin (zero for counts).
+            if contract.output.is_some()
+                && !contract.alternatives.iter().any(|arm| {
+                    let (n, d) = arm.error;
+                    u128::from(x) * u128::from(d) <= u128::from(n) * u128::from(y)
+                })
+            {
+                return false;
+            }
             // The largest adjacent Q14 difference times the Q20
             // remainder, plus half a rounding unit, must fit a signed word.
             strategy == Strategy::Nearest
@@ -397,11 +408,28 @@ mod tests {
     use super::*;
     fn proof(d: u64) -> Precision {
         Precision {
+            output: None,
             inputs: vec![],
             scheduled: 0,
             abs_error: (1, d.try_into().unwrap()),
             alternatives: vec![],
         }
+    }
+    #[test]
+    fn lookup_cannot_spend_error_outside_the_result_interval() {
+        let f = Bounds::derive([0, 0, 3, -2]).unwrap();
+        let mut p = proof(510);
+        p.output = Some(crate::ir::requirement::Interval::Real([0, 1f32.to_bits()]));
+        p.alternatives.push(Certificate {
+            encoding: Encoding::Binary32,
+            error: (0, 1),
+        });
+        assert!(f.choose(Strategy::Linear, &p).is_none());
+        p.alternatives[0].error = (1, 1020);
+        assert_eq!(
+            f.choose(Strategy::Linear, &p),
+            f.choose(Strategy::Linear, &proof(1020))
+        );
     }
     #[test]
     fn derivative_bounds_set_both_resolutions_and_track_the_contract() {

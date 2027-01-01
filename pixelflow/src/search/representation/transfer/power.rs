@@ -560,6 +560,7 @@ mod tests {
     #[test]
     fn proof_requires_a_common_clamp_and_positive_guard() {
         let mut req = Requirement {
+            output: None,
             inputs: vec![],
             scheduled: 0,
             abs_error: (1, 1024.try_into().unwrap()),

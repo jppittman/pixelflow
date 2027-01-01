@@ -542,12 +542,7 @@ mod tests {
             p.hit(&dot).over(0x00ff00, &halo)
         });
         let field = crate::render::packed::packed_kernel(&surface.select(&sky), [0, 8, 16, 24]);
-        let image = Lattice::frame(9, 1).bake(&field);
-        let words = image
-            .buffer()
-            .iter()
-            .map(|v| v.to_bits())
-            .collect::<Vec<_>>();
+        let words = Lattice::frame(9, 1).bake(&field).unwrap();
         assert_eq!(
             words,
             [
@@ -684,12 +679,8 @@ mod tests {
         let back = Rgba::rgb(0x000000);
         let lit = paint_bloom(0xff0000, &d, 4.0, &back);
         let packed = crate::render::packed::packed_kernel(&lit, [0, 8, 16, 24]);
-        let row = Lattice::frame(7, 1).bake(&packed);
-        let reds: Vec<u8> = row
-            .buffer()
-            .iter()
-            .map(|p| p.to_bits().to_le_bytes()[0])
-            .collect();
+        let row = Lattice::frame(7, 1).bake(&packed).unwrap();
+        let reds: Vec<u8> = row.iter().map(|p| p.to_le_bytes()[0]).collect();
         assert_eq!(reds[0], 255);
         assert_eq!(reds[2], 255);
         assert!(

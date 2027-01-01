@@ -20,7 +20,7 @@
 
 use std::sync::Arc;
 
-use crate::{Bits, DiscreteParam, Kernel, Manifold, PlaneRegion, WordParam, WordValues};
+use crate::{DiscreteParam, Kernel, Manifold, PlaneRegion, Word, WordParam, WordValues};
 
 use crate::pipeline::bitsliced_extract::{
     BitMask, BitSlicedEGraph, CompactMove, JIT_WORDS, MASK_WORDS, MAX_BATCH_MOVES,
@@ -209,7 +209,7 @@ impl SelfHostedStructuralEngine {
 
         // 1. Reachability step:
         //    `active'(x, c) = active(x, c) | OR_k (active(x, pc_k) & sel(x, pn_k))`
-        let reach_prop = Bits::or_over(0..in_max, |k| {
+        let reach_prop = Kernel::<Word>::or_over(0..in_max, |k| {
             let pc = pclass_param.at(k, &row).int().to_real();
             let pn = pnode_param.at(k, &row).int().to_real();
             active_param.at(&col, &pc).and(&sel_param.at(&col, &pn))
@@ -221,7 +221,7 @@ impl SelfHostedStructuralEngine {
         //    `acyclic'(x, c) = acyclic(x, c) | (active(x, c) & OR_j (sel(x, cn_j) & AND_a acyclic(x, ch_{a, cn_j})))`
         //    Leaves have all `arity_max` child entries pointing to sentinel row `max_classes` (all 1s),
         //    so leaves peel automatically on iteration 1.
-        let acyclic_prop = Bits::or_over(0..cn_max, |j| {
+        let acyclic_prop = Kernel::<Word>::or_over(0..cn_max, |j| {
             let n = class_node_param.at(j, &row).int().to_real();
             let mut term = sel_param.at(&col, &n);
             for a in 0..cap.max_arity {
@@ -245,7 +245,7 @@ impl SelfHostedStructuralEngine {
         let cur = active_param.at(&col, &row);
         let base = base_param.at(&col, &row);
         let valid = valid_param.at(&col, &Kernel::constant(0.0));
-        let all_ones = Bits::constant(u32::MAX);
+        let all_ones = Kernel::<Word>::word(u32::MAX);
 
         let enter_expr = cur.and(&base.xor(&all_ones)).and(&valid).into_kernel();
         let leave_expr = base.and(&cur.xor(&all_ones)).and(&valid).into_kernel();

@@ -5,7 +5,7 @@
 //! target, so there is no tolerance anywhere in this file.
 
 use pixelflow_core::{
-    BitMatrix, Bits, Cost, IndexRange, Int, Kernel, Lattice, Manifold, WordParam, WordValues,
+    BitMatrix, Cost, IndexRange, Int, Kernel, Lattice, Manifold, Word, WordParam, WordValues,
 };
 
 /// A small deterministic generator: xorshift32.
@@ -34,12 +34,12 @@ fn words_of(manifold: &Manifold) -> Vec<u32> {
     out
 }
 
-/// Byte `j` of a lookup row of four words, as `Bits::lookup` defines it.
+/// Byte `j` of a lookup row of four words, as `Kernel::<Word>::lookup` defines it.
 fn row_byte(row: &[u32], j: u32) -> u32 {
     row[(j / 4) as usize] >> (8 * (j % 4)) & 0xff
 }
 
-/// `Bits::lookup`'s meaning, written out: each byte of `x` through row
+/// `Kernel::<Word>::lookup`'s meaning, written out: each byte of `x` through row
 /// `row` (floored and clamped) of `table`.
 fn lookup(table: &[u32], row: f32, x: u32) -> u32 {
     let rows = table.len() / 4;
@@ -261,12 +261,12 @@ fn the_word_folds_agree_with_scalar_folds() {
             ),
             (
                 "xor",
-                Bits::xor_over(0..end, term),
+                Kernel::<Word>::xor_over(0..end, term),
                 terms.iter().fold(0, |a, &w| a ^ w),
             ),
             (
                 "or",
-                Bits::or_over(0..end, term),
+                Kernel::<Word>::or_over(0..end, term),
                 terms.iter().fold(0, |a, &w| a | w),
             ),
         ];
@@ -422,12 +422,12 @@ fn reachability_is_an_or_of_ands_and_not_an_exclusive_or() {
     let rows = WordParam::new([1, N as u32]);
     let edge = WordParam::new([N as u32, N as u32]);
     let path = |k: &Kernel| edge.at(k, &row()).and(&rows.at(&Kernel::constant(0.0), k));
-    let bind = |fold: Bits| {
+    let bind = |fold: Kernel<Word>| {
         let kernel = rows.capture(edge.capture(fold.into_kernel(), &edges), &adjacency);
         words_of(&Manifold::compile(&kernel, [1, N as u32]))
     };
-    let reached = bind(Bits::or_over(0..N as u32, path));
-    let cancelled = bind(Bits::xor_over(0..N as u32, path));
+    let reached = bind(Kernel::<Word>::or_over(0..N as u32, path));
+    let cancelled = bind(Kernel::<Word>::xor_over(0..N as u32, path));
 
     let expected: Vec<u32> = (0..N)
         .map(|i| {
@@ -472,7 +472,7 @@ fn one_threshold_classifier_step_agrees_with_scalar_rust() {
             weight
                 .at(j, &origin)
                 .xor(&sample.at(j, s))
-                .xor(&Bits::constant(u32::MAX))
+                .xor(&Kernel::<Word>::word(u32::MAX))
                 .popcount()
         })
     };
@@ -480,13 +480,13 @@ fn one_threshold_classifier_step_agrees_with_scalar_rust() {
     let scores = Manifold::compile(&scores, [1, SAMPLES]);
 
     let w = weight.at(&column(), &origin);
-    let flips = Bits::or_over(0..SAMPLES, |s| {
+    let flips = Kernel::<Word>::or_over(0..SAMPLES, |s| {
         let missed = score(s)
             .to_real()
             .le(&Kernel::constant(THRESHOLD as f32))
             .and(&label.at(&origin, s).into_kernel());
         let disagreement = w.xor(&sample.at(&column(), s));
-        Bits::select(&missed, &disagreement, &Bits::constant(0))
+        missed.select(&disagreement, &Kernel::<Word>::word(0))
     });
     let step = w.xor(&flips).into_kernel();
     let step = label.capture(sample.capture(step, &samples), &labels);
@@ -622,8 +622,9 @@ fn boolean_coordinate_descent_scores_every_flip_exactly() {
     let flips = WordParam::new([2, 3]);
     let [zero, one, two, three] = [0.0, 1.0, 2.0, 3.0].map(Kernel::constant);
 
-    let z =
-        |j: &Kernel, w: &Kernel| Bits::xor_over(0..bits, |i| matrix.at(i, j).and(&input.at(w, i)));
+    let z = |j: &Kernel, w: &Kernel| {
+        Kernel::<Word>::xor_over(0..bits, |i| matrix.at(i, j).and(&input.at(w, i)))
+    };
     let gate = |p: &Kernel, w: &Kernel| {
         let left = p.mul(&two);
         [z(&left, w), z(&left.add(&one), w)]
@@ -634,7 +635,7 @@ fn boolean_coordinate_descent_scores_every_flip_exactly() {
     let p = Kernel::y().div(&three).floor();
     let flip = row().sub(&p.mul(&three));
     let improvement = Int::sum_over(0..words, |w| {
-        let answer = Bits::xor_over(0..gates, |p| {
+        let answer = Kernel::<Word>::xor_over(0..gates, |p| {
             let [a, b] = gate(p, w);
             out.at(&zero, p).and(&a.and(&b))
         });
@@ -684,7 +685,7 @@ fn boolean_coordinate_descent_scores_every_flip_exactly() {
 /// picks.
 type Columns = [u8; 8];
 type Join = fn(u8, u8) -> u8;
-type Product = fn(&BitMatrix, &Bits) -> Bits;
+type Product = fn(&BitMatrix, &Kernel<Word>) -> Kernel<Word>;
 const XOR: Join = |a, b| a ^ b;
 const OR: Join = |a, b| a | b;
 const PRODUCTS: [(&str, Product, Join); 2] = [
@@ -832,7 +833,7 @@ fn each_word_of_a_bit_matrix_product_varies_on_its_own() {
     for (name, product, join) in PRODUCTS {
         for combination in 0..INDICES.pow(3) {
             let kinds = [1, INDICES, INDICES * INDICES].map(|by| combination / by % INDICES);
-            let sum = Bits::xor_over(0..TERMS, |term| {
+            let sum = Kernel::<Word>::xor_over(0..TERMS, |term| {
                 let [m0, m1, x] =
                     [0, 1, 2].map(|i| params[i].at(&index(kinds[i], term), &Kernel::constant(0.0)));
                 product(&BitMatrix::from_words([m0, m1]), &x)
@@ -871,11 +872,12 @@ fn each_bit_matrix_product_is_linear_over_its_own_sum() {
     // The row's byte in every position.
     let y = row().trunc_to_int().int();
     let y = y.mul(&Int::constant(0x0101_0101)).bits();
-    let side = |k: Bits| {
+    let side = |k: Kernel<Word>| {
         let kernel = input.capture(k.into_kernel(), &every_byte());
         words_of(&Manifold::compile(&kernel, [64, 256]))
     };
-    let sums: [fn(&Bits, &Bits) -> Bits; 2] = [Bits::xor, Bits::or];
+    let sums: [fn(&Kernel<Word>, &Kernel<Word>) -> Kernel<Word>; 2] =
+        [Kernel::<Word>::xor, Kernel::<Word>::or];
     for (own, (name, product, _)) in PRODUCTS.into_iter().enumerate() {
         let ax_ay = (product(&matrix, &x), product(&matrix, &y));
         for (other, sum) in sums.into_iter().enumerate() {
@@ -931,7 +933,7 @@ fn two_paths_cancel_under_xor_and_not_under_or() {
     edges[1] = 1 << 3;
     edges[2] = 1 << 3;
     let edges = BitMatrix::constant(edges);
-    let start = Bits::constant(1);
+    let start = Kernel::<Word>::word(1);
     for (product, expected) in [
         (BitMatrix::or_of_ands as Product, 1 << 3),
         (BitMatrix::xor_of_ands, 0),
@@ -985,7 +987,7 @@ fn a_blocked_closure_reaches_what_a_search_reaches() {
 
     let extent = [2 * BLOCKS as u32, BLOCKS as u32];
     let table = WordParam::new(extent);
-    let square = Bits::or_over(0..BLOCKS as u32, |k| {
+    let square = Kernel::<Word>::or_over(0..BLOCKS as u32, |k| {
         let first = k.add(k);
         let second = first.add(&Kernel::constant(1.0));
         BitMatrix::from_words([first, second].map(|w| table.at(&w, &row())))

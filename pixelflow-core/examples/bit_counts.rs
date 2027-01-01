@@ -13,7 +13,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use pixelflow_core::{Bits, IndexRange, Int, Kernel, Lattice, Manifold, WordParam};
+use pixelflow_core::{IndexRange, Int, Kernel, Lattice, Manifold, Word, WordParam};
 
 const WIDTH: usize = 512;
 const HEIGHT: usize = 8;
@@ -48,8 +48,9 @@ fn main() {
     let table = WordParam::new([TERMS, 1]);
     let word = |k: &Kernel| table.at(k, &Kernel::constant(0.0));
 
-    let summed =
-        |term: fn(&Bits) -> Int| (1..SUMMED).fold(term(&x), |sum, i| sum.add(&term(&x.shr(i))));
+    let summed = |term: fn(&Kernel<Word>) -> Int| {
+        (1..SUMMED).fold(term(&x), |sum, i| sum.add(&term(&x.shr(i))))
+    };
     let scalar = |x: u32, term: fn(u32) -> u32| {
         (0..SUMMED).fold(0u32, |sum, i| sum.wrapping_add(term(x >> i)))
     };
@@ -65,7 +66,7 @@ fn main() {
         Case {
             name: "summed",
             counts: SUMMED,
-            kernel: summed(Bits::popcount),
+            kernel: summed(Kernel::<Word>::popcount),
             expected: &|i, y| scalar(x_at(i, y), u32::count_ones),
         },
         Case {

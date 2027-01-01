@@ -60,7 +60,11 @@ impl Staged {
         analyzed: &AnalyzedKernel,
     ) -> syn::Result<TokenStream> {
         let mut site = Staged::default();
-        let result = kernel_from(lower_entry(entry, analyzed, &mut site)?);
+        let root = lower_entry(entry, analyzed, &mut site)?;
+        let result = kernel_from(
+            root,
+            super::host::number_result(entry, analyzed, &site.scalars).as_ref(),
+        );
         let statements = site.statements;
         let parameters = bind_parameters(parameter_list(name, &site.scalars).as_ref());
         Ok(emitted! {
@@ -166,8 +170,8 @@ impl Staged {
             impl #name {
                 /// Apply the word kernel to scalar fields in the caller's scope.
                 #[must_use]
-                #vis fn at(self, #(#names: impl ::core::convert::Into<::pixelflow_core::Kernel>),*) -> ::pixelflow_core::Bits {
-                    ::pixelflow_core::Bits::build_word(
+                #vis fn at(self, #(#names: impl ::core::convert::Into<::pixelflow_core::Kernel>),*) -> ::pixelflow_core::Kernel<::pixelflow_core::Word> {
+                    ::pixelflow_core::Kernel::<::pixelflow_core::Word>::build_word(
                         [#(&::core::convert::Into::<::pixelflow_core::Kernel>::into(#names)),*],
                         |mut __arena, [#(#names),*]| {
                             #(#statements)*
@@ -176,7 +180,7 @@ impl Staged {
                 }
 
                 /// The same entry as a composable N-ary function.
-                #vis fn kernel(self) -> ::pixelflow_core::KernelFn<#n, impl Fn([::pixelflow_core::Kernel; #n]) -> ::pixelflow_core::Bits> {
+                #vis fn kernel(self) -> ::pixelflow_core::KernelFn<#n, impl Fn([::pixelflow_core::Kernel; #n]) -> ::pixelflow_core::Kernel<::pixelflow_core::Word>> {
                     ::pixelflow_core::KernelFn::new(move |[#(#names),*]| self.at(#(#names),*))
                 }
             }

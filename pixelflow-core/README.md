@@ -113,7 +113,7 @@ when compiling packed fields.
 ## More operations
 
 - [Kernel composition](../pixelflow-ir/src/kernel.rs) includes comparisons,
-  `select`, symbolic derivatives, bounded reductions and `Bits` for word operations.
+  `select`, symbolic derivatives, bounded reductions and `Kernel<Word>` for word operations.
 - [Midpoint quadrature](src/quadrature.rs) uses finite sums to approximate
   integrals and pixel averages. The caller chooses the sample count.
 - [Static field discovery](src/lattice/materialize.rs) identifies work that

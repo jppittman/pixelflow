@@ -750,13 +750,16 @@ fn read_precision(cur: &mut Cursor<'_>, node_offset: usize) -> Result<Precision,
         offset: node_offset,
         reason: WireErrorKind::InvalidPrecision,
     };
-    let count = usize::try_from(cur.read_u64()?).map_err(|_| invalid())?;
+    use crate::ir::requirement::HAS_OUTPUT;
+    let header = cur.read_u64()?;
+    let has_output = header & HAS_OUTPUT != 0;
+    let count = usize::try_from(header & !HAS_OUTPUT).map_err(|_| invalid())?;
     let scheduled = usize::try_from(cur.read_u64()?).map_err(|_| invalid())?;
     if scheduled > count || count > cur.remaining() / 9 {
         return Err(invalid());
     }
     let mut inputs = Vec::with_capacity(count);
-    for _ in 0..count {
+    for _ in 0..count + usize::from(has_output) {
         let tag = cur.read_u8()?;
         let lo = cur.read_u32()?;
         let hi = cur.read_u32()?;
@@ -779,6 +782,11 @@ fn read_precision(cur: &mut Cursor<'_>, node_offset: usize) -> Result<Precision,
         };
         inputs.push(interval);
     }
+    let output = if has_output {
+        Some(inputs.pop().ok_or_else(invalid)?)
+    } else {
+        None
+    };
     let n = cur.read_u64()?;
     let d = NonZeroU64::new(cur.read_u64()?).ok_or_else(invalid)?;
     let arms = usize::try_from(cur.read_u64()?).map_err(|_| invalid())?;
@@ -816,6 +824,7 @@ fn read_precision(cur: &mut Cursor<'_>, node_offset: usize) -> Result<Precision,
         });
     }
     Ok(Precision {
+        output,
         inputs,
         scheduled,
         abs_error: (n, d),
@@ -1232,6 +1241,7 @@ mod tests {
         let alt0 = a.push_binary(OpKind::Add, as_f, x);
         let alt1 = a.push_binary(OpKind::Mul, x, as_f);
         let proof = Arc::new(Precision {
+            output: Some(Interval::Real([(-42.0f32).to_bits(), 42.0f32.to_bits()])),
             inputs: alloc::vec![
                 Interval::Real([0.0f32.to_bits(), 1.0f32.to_bits()]),
                 Interval::Count([0, 16]),

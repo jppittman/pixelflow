@@ -39,12 +39,12 @@
 - A skipped arm cannot issue a trapping gather. Mixed SIMD masks require the work of both demanded arms.
 
 ## Contract
-- `Pixels::slots` maps each caller argument into `args`. [Bindings](../../../../pixelflow/src/ir/bindings.rs)
+- `Graph::slots` maps each caller argument into `args`. [Bindings](../../../../pixelflow/src/ir/bindings.rs)
   preserve captured defaults and refuse to expose a block containing an unset open argument.
-- `Pixels::wasm` emits portable SIMD128 importing shared `env.memory`. `minimum_pages` sizes it
+- `Graph::wasm` emits portable SIMD128 importing shared `env.memory`. `minimum_pages` sizes it
   in 64 KiB pages. `collapse(first_row, exclusive_end, tables, args, output)` takes byte addresses
   and writes a stripe.
-- `Pixels::wgsl` emits a fullscreen triangle and fragment shader. Bindings 0 and 1 hold arguments
+- `Graph::wgsl` emits a fullscreen triangle and fragment shader. Bindings 0 and 1 hold arguments
   and tables respectively. The low byte of the packed result is red.
 - `executable` uses a separate table directory, sample origin and output pitch.
   The [wasm32 executable adapter](executable.rs) exposes this form through `crate::emit`, probing

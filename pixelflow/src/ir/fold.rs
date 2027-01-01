@@ -62,14 +62,14 @@ impl Monoid {
     pub const ALL: Self = Self(OpKind::BitAnd);
     /// `+` on 32-bit words, wrapping, identity `0`: a sum of integers, exact
     /// modulo 2³². The body is a word (a [`Lit::Int`], an integer op, a
-    /// [`Bits`](crate::ir::Bits)), as `ANY`'s is a mask; a real's bits would be
+    /// [`Word`](crate::ir::Word)), as `ANY`'s is a mask; a real's bits would be
     /// added as the integer that shares them, so the only way to one from
     /// outside this crate is [`Int::sum_over`](crate::ir::Int::sum_over), whose
     /// body is typed.
     pub(crate) const ISUM: Self = Self(OpKind::IAdd);
     /// Bitwise `⊕` on 32-bit words, identity `0`: parity, and addition in any
     /// field of characteristic two. The body is a word, as for `ISUM`, and
-    /// [`Bits::xor_over`](crate::ir::Bits::xor_over) is the way to one.
+    /// `Kernel::<Word>::xor_over` is the way to one.
     pub(crate) const XOR: Self = Self(OpKind::BitXor);
     /// `+` on unsigned 32-bit words, saturating at `2³² − 1`, identity `0`: a
     /// sum of costs, where one too large to hold is the greatest cost. The

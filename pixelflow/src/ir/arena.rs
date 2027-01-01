@@ -3399,6 +3399,7 @@ mod composition_tests {
         use core::cell::Cell;
         let mut src = ExprArena::new();
         let spec = Precision {
+            output: None,
             inputs: vec![],
             scheduled: 0,
             abs_error: (1, core::num::NonZeroU64::MIN),

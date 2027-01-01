@@ -1,7 +1,7 @@
 //! Integration tests for `pixelflow-graphics`'s refined RGBA primitives
 //! (`Channel`, `Byte`, `RgbaBytes`, `channel_from_byte`).
 
-use pixelflow_core::{Bits, Cost, Kernel, Lattice, contraction, inner_product};
+use pixelflow_core::{Cost, Kernel, Lattice, Word, contraction, inner_product};
 use pixelflow_graphics::colors::{
     Byte, Channel, Rgba, RgbaBytes, channel_from_byte, normalize_byte, quantize_truncating,
 };
@@ -18,11 +18,10 @@ fn rgba_bytes_packs_to_four_u8_lanes_and_round_trips() {
     assert_eq!(Rgba8::from(bytes), px);
 
     let color = Rgba::from(bytes);
-    let frame = Lattice::frame(4, 1).bake(&color.packed_for::<Rgba8>());
-    assert_eq!(
-        frame.buffer()[0].to_bits().to_le_bytes(),
-        [0x12, 0x34, 0x56, 0x78]
-    );
+    let frame = Lattice::frame(4, 1)
+        .bake(&color.packed_for::<Rgba8>())
+        .unwrap();
+    assert_eq!(frame[0].to_le_bytes(), [0x12, 0x34, 0x56, 0x78]);
 }
 
 #[test]
@@ -62,16 +61,20 @@ fn rgba_and_bgra_packing_agree_with_the_host_off_the_grid() {
     ];
     for (r, g, b, a, want) in cases {
         let color = Rgba::new(r, g, b, a);
-        let rgba_frame = Lattice::frame(4, 1).bake(&color.packed_for::<Rgba8>());
-        let bgra_frame = Lattice::frame(4, 1).bake(&color.packed_for::<Bgra8>());
+        let rgba_frame = Lattice::frame(4, 1)
+            .bake(&color.packed_for::<Rgba8>())
+            .unwrap();
+        let bgra_frame = Lattice::frame(4, 1)
+            .bake(&color.packed_for::<Bgra8>())
+            .unwrap();
         let host_rgba = Rgba8::from_rgba(r, g, b, a);
         let host_bgra = Bgra8::from_rgba(r, g, b, a);
 
-        assert_eq!(rgba_frame.buffer()[0].to_bits(), host_rgba.to_u32());
-        assert_eq!(rgba_frame.buffer()[0].to_bits().to_le_bytes(), want);
-        assert_eq!(bgra_frame.buffer()[0].to_bits(), host_bgra.to_u32());
+        assert_eq!(rgba_frame[0], host_rgba.to_u32());
+        assert_eq!(rgba_frame[0].to_le_bytes(), want);
+        assert_eq!(bgra_frame[0], host_bgra.to_u32());
         assert_eq!(
-            bgra_frame.buffer()[0].to_bits().to_le_bytes(),
+            bgra_frame[0].to_le_bytes(),
             [want[2], want[1], want[0], want[3]]
         );
     }
@@ -109,8 +112,8 @@ fn generic_inner_product_across_semirings_and_packed_rgba_luma() {
     let weights = u32::from_le_bytes([54, 184, 18, 0]);
     let luma_256 = inner_product::<contraction::DotUnsigned>(
         1,
-        |_| Bits::constant(px.0),
-        |_| Bits::constant(weights),
+        |_| Kernel::<Word>::word(px.0),
+        |_| Kernel::<Word>::word(weights),
     );
     let raw = Lattice::eval_at(&luma_256.bits().into_kernel(), 0.0, 0.0).to_bits();
     assert_eq!(raw, 100 * 54 + 200 * 184 + 50 * 18);

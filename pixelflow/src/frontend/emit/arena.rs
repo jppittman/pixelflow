@@ -105,7 +105,10 @@ pub(super) fn arena_to_tokens(
             let #var = #expr;
         }
     });
-    let kernel = super::host::kernel_from(result.map(|id| var_of(arena.at(id))));
+    let kernel = super::host::kernel_from(
+        result.map(|id| var_of(arena.at(id))),
+        context.number.as_ref(),
+    );
     emitted! {{
         let mut __arena = ::pixelflow_core::__macro::ir::arena::ExprArena::new();
         #parameters
@@ -151,6 +154,22 @@ fn reached<'a>(arena: &'a ExprArena, roots: &[ExprId]) -> Vec<Node<'a, ExprData>
     arena.dag().iter().filter(|n| reached[*n]).collect()
 }
 
+pub(super) fn precision(
+    proof: &crate::ir::requirement::Precision,
+    kids: impl Iterator<Item = Ident>,
+) -> TokenStream {
+    let mut bytes = Vec::new();
+    proof.write(&mut bytes);
+    let record = proc_macro2::Literal::byte_string(&bytes);
+
+    emitted! {{
+        let mut __record=&#record[..];
+        let __proof=::pixelflow_core::__macro::ir::requirement::Precision::read(&mut __record);
+        ::core::assert!(__record.is_empty(),"trailing precision bytes");
+        __arena.push_precision(__proof.into(),&[#(#kids),*])
+    }}
+}
+
 /// One node, built in `__arena` from the nodes before it. `var_of` names the
 /// variable holding a node.
 fn node(
@@ -160,16 +179,7 @@ fn node(
 ) -> TokenStream {
     match (n.get(), &*n.kids()) {
         (ExprData::Precision(proof), children) => {
-            let mut bytes = Vec::new();
-            proof.write(&mut bytes);
-            let record = proc_macro2::Literal::byte_string(&bytes);
-            let kids = children.iter().copied().map(var_of);
-            emitted! {{
-                let mut __record=&#record[..];
-                let __proof=::pixelflow_core::__macro::ir::requirement::Precision::read(&mut __record);
-                ::core::assert!(__record.is_empty(),"trailing precision bytes");
-                __arena.push_precision(__proof.into(),&[#(#kids),*])
-            }}
+            precision(proof, children.iter().copied().map(var_of))
         }
         (ExprData::Var(i), _) => emitted! { __arena.push_var(#i) },
         (ExprData::Placeholder(identity), _) => {

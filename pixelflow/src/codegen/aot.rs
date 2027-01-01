@@ -208,7 +208,7 @@ mod tests {
     use super::*;
     use crate::codegen::emit::native_ops;
     use crate::codegen::isa::{self, Feature, Target};
-    use crate::ir::{BitMatrix, Bits, Int, OpKind};
+    use crate::ir::{BitMatrix, Int, Kernel, OpKind, Word};
 
     const MIX: [u32; 2] = [0x9e37_79b1, 0x5bd1_e995];
     const EXTENT: [u32; 2] = [64, 1024];
@@ -220,8 +220,8 @@ mod tests {
     }
 
     /// [`mixed`], as a kernel of an integer-valued index.
-    fn mixed_kernel(index: &Kernel) -> Bits {
-        let times = |word: Bits, by: u32| word.int().mul(&Int::constant(by as i32)).bits();
+    fn mixed_kernel(index: &Kernel) -> Kernel<Word> {
+        let times = |word: Kernel<Word>, by: u32| word.int().mul(&Int::constant(by as i32)).bits();
         let spread = times(index.trunc_to_int(), MIX[0]);
         times(spread.xor(&spread.shr(15)), MIX[1])
     }
@@ -243,7 +243,7 @@ mod tests {
         }
     }
 
-    type Product = fn(&BitMatrix, &Bits) -> Bits;
+    type Product = fn(&BitMatrix, &Kernel<Word>) -> Kernel<Word>;
 
     /// A pseudorandom matrix by a pseudorandom word at every sample.
     fn product_kernel(matrix: Matrix, product: Product) -> Kernel {
@@ -257,7 +257,7 @@ mod tests {
         let matrix = BitMatrix::from_words([first, second].map(|index| mixed_kernel(&index)));
         product(
             &matrix,
-            &mixed_kernel(&sample).xor(&Bits::constant(u32::MAX)),
+            &mixed_kernel(&sample).xor(&Kernel::<Word>::word(u32::MAX)),
         )
         .into_kernel()
     }

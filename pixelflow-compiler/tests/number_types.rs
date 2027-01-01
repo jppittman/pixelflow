@@ -27,6 +27,7 @@ kernel! {
     pub fn posed(pose: Pose) -> f32 { pose.pulse * pose.glow + pose.height + X }
     pub fn settled(pulse: Pulse) -> f32 { settle(pulse) }
     pub fn quieted(pulse: Pulse) -> Pulse { settle(pulse) }
+    pub fn scaled(k: impl Fn(f32, f32) -> f32) -> Pulse { Pulse::clamp(k(X,Y)) }
     pub fn held(level: f32) -> f32 { Pulse::clamp(level) }
     /// Numbers known at expansion are checked there.
     pub fn known() -> f32 {
@@ -63,7 +64,11 @@ fn a_clamp_in_a_body_holds_the_range() {
         assert_eq!(at(&held(level), 0.0), held_at);
     }
     assert_eq!(at(&settled(Pulse::of(2.0)), 0.0), 1.0);
-    assert_eq!(at(&quieted(Pulse::of(2.0)), 0.0), 1.0);
+    let ordinary: Kernel<Pulse> = quieted(Pulse::of(2.0)).by_ref().linked();
+    let staged: Kernel<Pulse> = scaled(Kernel::x()).by_ref().linked();
+    assert_eq!(at(&ordinary.real(), 0.0), 1.0);
+    assert_eq!(at(&staged.real(), 5.0), 2.0);
+    let _ = Lattice::new([1, 1]).compile(&ordinary);
 }
 
 #[test]
@@ -220,5 +225,41 @@ mod lowercase {
     #[test]
     fn a_type_may_be_called_value() {
         assert_eq!(at(&both(value::of(0.5), number::of(2.0)), 0.0), 2.5);
+    }
+}
+
+mod result_contract {
+    use super::*;
+    kernel! {
+        pub type Channel = { v in Real | 0 <= v and v <= 1 };
+        pub type Byte = { v in Count | 0 <= v and v <= 255 };
+        pub fn unit(x: Channel) -> Channel where abs_error <= 0 { x }
+        pub fn byte(x: Byte) -> Byte where abs_error <= 0 { x as f32 }
+        pub fn widened(x: Channel) -> Real where abs_error <= 0 { x }
+    }
+
+    #[test]
+    fn named_results_survive_pullback_selection_and_linking() {
+        let channel: Kernel<Channel> = unit(Channel::of(0.5));
+        let pulled: Kernel<Channel> = channel.by_ref().at(Kernel::y(), Kernel::x());
+        let other = unit(Channel::of(0.25));
+        let selected: Kernel<Channel> = Kernel::x().lt(&Kernel::constant(1.)).select(pulled, other);
+        let linked: Kernel<Channel> = selected.linked();
+        let grid = Lattice::frame(2, 1);
+        let field = grid.compile(&linked);
+        assert_eq!(grid.collapse(&field).buffer(), &[0.5, 0.25]);
+        let count: Kernel<Byte> = byte(Byte::of(255)).by_ref().linked();
+        assert_eq!(grid.bake(&count).buffer(), &[255., 255.]);
+    }
+
+    #[test]
+    fn result_bounds_participate_in_link_identity() {
+        let x = Channel::of(0.5);
+        let bounded = unit(x);
+        let widened = widened(x);
+        assert_ne!(
+            bounded.link_signature().expanded.key,
+            widened.link_signature().expanded.key
+        );
     }
 }

@@ -301,8 +301,8 @@ mod resident {
     impl crate::lattice::backend::Storage for crate::Metal {
         type State<T> = State<T>;
 
-        fn pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
-            Program::pixels(kernel, LatticeShape::new(extent))
+        fn prepare_word(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
+            Program::words(kernel, LatticeShape::new(extent))
         }
 
         fn words(field: &mut Program<u32>) -> Result<Vec<u32>, Error> {
@@ -350,51 +350,20 @@ impl Program<u32> {
         Self::words(&kernel, product.shape())
     }
 
-    fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    pub(crate) fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Metal::words())
     }
 
-    /// Reference dispatch for schedule comparisons on identical inputs.
     #[cfg(feature = "schedule-experiment")]
-    pub(crate) fn frame_pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
-        Self::build(
-            kernel,
-            shape,
-            Metal {
-                sort: Sort::Word,
-                destination: Destination::Plane,
-                sampling: Sampling::Reference,
-            },
-        )
-    }
-
-    /// Compile a packed word kernel sampled at pixel centers.
-    pub(crate) fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
-        Self::pixels_with_run_model(kernel, shape, metal_search_model())
-    }
-
-    /// Compile pixels with trial run-height prices. Other stages retain their production models.
-    pub(crate) fn pixels_with_run_model(
-        kernel: &Kernel,
-        shape: LatticeShape,
-        model: &SearchModel,
-    ) -> Result<Self, Error> {
-        Self::priced_pixels(kernel, shape, Prices::run_only(model))
-    }
-
     fn priced_pixels(
         kernel: &Kernel,
         shape: LatticeShape,
         prices: Prices<'_>,
     ) -> Result<Self, Error> {
         Self::link(
-            kernel,
+            &crate::lattice::backend::sample_centers(kernel),
             shape,
-            Metal {
-                sort: Sort::Word,
-                destination: Destination::Plane,
-                sampling: Sampling::Pixels,
-            },
+            Metal::words(),
             None,
             prices,
         )
@@ -417,11 +386,10 @@ impl Program<Surface> {
     /// Compile a BGRA word kernel for direct presentation at pixel centers.
     pub(crate) fn bgra(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
         Self::build(
-            kernel,
+            &crate::lattice::backend::sample_centers(kernel),
             LatticeShape::new(extent),
             Metal {
                 sort: Sort::Word,
-                sampling: Sampling::Pixels,
                 destination: Destination::Texture,
             },
         )
@@ -575,17 +543,9 @@ enum Destination {
     Texture,
 }
 
-enum Sampling {
-    Indices,
-    Pixels,
-    #[cfg(feature = "schedule-experiment")]
-    Reference,
-}
-
 struct Metal {
     destination: Destination,
     sort: Sort,
-    sampling: Sampling,
 }
 fn metal_search_model() -> &'static SearchModel {
     static MODEL: std::sync::LazyLock<crate::search::egraph::decision::SearchModel> =
@@ -730,7 +690,6 @@ impl Metal {
         Self {
             sort: Sort::Real,
             destination: Destination::Plane,
-            sampling: Sampling::Indices,
         }
     }
 }
@@ -743,12 +702,6 @@ impl Linked<'_> {
         shape: LatticeShape,
     ) -> Result<Pipeline, Error> {
         let ty = self.target.sort.msl();
-        let center_offset = match self.target.sampling {
-            Sampling::Indices => None,
-            Sampling::Pixels => Some(0.5f32),
-            #[cfg(feature = "schedule-experiment")]
-            Sampling::Reference => Some(0.5f32),
-        };
         let [w, h] = shape.extent();
         // For 2D kernels with folds (e.g. matmul / byte-dot / GF(2) / min-plus
         // contractions), tile each threadgroup as `[2 * lanes, 4]` so
@@ -825,13 +778,8 @@ impl Linked<'_> {
         } else {
             (var_lane, mapped.push_lit(crate::ir::Lit::Real(0.0)))
         };
-        let mut px = mapped.push_binary(OpKind::Add, tgx, local_x);
-        let mut py = mapped.push_binary(OpKind::Add, tgy, local_y);
-        if let Some(half) = center_offset {
-            let h_lit = mapped.push_lit(crate::ir::Lit::Real(half));
-            px = mapped.push_binary(OpKind::Add, px, h_lit);
-            py = mapped.push_binary(OpKind::Add, py, h_lit);
-        }
+        let px = mapped.push_binary(OpKind::Add, tgx, local_x);
+        let py = mapped.push_binary(OpKind::Add, tgy, local_y);
         let mapped_root = mapped.substitute_vars_with(root, &[(0, px), (1, py)]);
 
         let per_tg_shape = match &grid {
@@ -1085,8 +1033,10 @@ fn measure<const N: usize>(
 #[cfg(feature = "schedule-experiment")]
 pub fn compare_pixels(name: &str, kernel: &Kernel, shape: LatticeShape) -> Result<(), Error> {
     use std::time::Instant;
-    let mut baseline = Program::frame_pixels(kernel, shape)?;
-    let mut selected = Program::pixels(kernel, shape)?;
+    let centered = crate::lattice::backend::sample_centers(kernel);
+    let mut baseline = Program::words(&centered, shape)?;
+    let mut selected =
+        Program::priced_pixels(kernel, shape, Prices::run_only(metal_search_model()))?;
     let expected = baseline.collapse()?;
     let actual = selected.collapse()?;
     if let Some(i) = expected.iter().zip(actual).position(|(a, b)| a != b) {

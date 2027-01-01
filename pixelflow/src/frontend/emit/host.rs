@@ -123,10 +123,62 @@ pub(crate) fn emit_kernel(
     }
 }
 
+/// A ranged f32 newtype is checked by semantic analysis. Its body
+/// already denotes f32 operations and permits no additional error.
+pub(super) fn number_result(
+    entry: Callable<'_>,
+    analyzed: &AnalyzedKernel,
+    scalars: &[Scalar],
+) -> Option<crate::ir::requirement::Precision> {
+    use crate::ir::requirement::{Certificate, Domain, Encoding, Precision};
+    let name = entry.name?;
+    let f = analyzed.def.fns().iter().find(|f| f.name == *name)?;
+    let ty = analyzed.def.number(analyzed.def.number_named(&f.ret)?);
+    let range = *analyzed.ranges.get(&Name::of(&ty.name))?;
+    let inputs = scalars
+        .iter()
+        .map(|s| {
+            match s {
+                Scalar::Count(_) => Domain::Count([0, crate::ir::Fold::EXACT_BOUND as u32]),
+                Scalar::Param(_, a) | Scalar::Field(_, _, a) => match *a {
+                    Admits::Finite => Domain::Real([f32::MIN, f32::MAX]),
+                    Admits::Within(bounds) => Domain::Real(bounds),
+                    Admits::Count(bounds) => Domain::Count(bounds),
+                    Admits::Whole(last) => Domain::Count([0, last]),
+                },
+            }
+            .into()
+        })
+        .collect();
+    Some(Precision {
+        inputs,
+        scheduled: 0,
+        output: Some(Domain::Real(range).into()),
+        abs_error: (0, core::num::NonZeroU64::MIN),
+        alternatives: vec![Certificate {
+            encoding: Encoding::Binary32,
+            error: (0, 1),
+        }],
+    })
+}
+
 /// Finish both emission sites with the same result handles.
-pub(super) fn kernel_from(result: Value<Ident>) -> TokenStream {
+pub(super) fn kernel_from(
+    result: Value<Ident>,
+    number: Option<&crate::ir::requirement::Precision>,
+) -> TokenStream {
     match result {
-        Value::Term(root) => emitted!(::pixelflow_core::Kernel::from_parts(__arena, #root)),
+        Value::Term(root) => {
+            let Some(proof) = number else {
+                return emitted!(::pixelflow_core::Kernel::from_parts(__arena,#root));
+            };
+            let checked = super::arena::precision(proof, [root.clone(), root].into_iter());
+            emitted! {{
+                let __result = #checked;
+                ::pixelflow_core::Kernel::certified(::pixelflow_core::Kernel::from_parts(__arena,__result))
+            }}
+        }
+
         Value::Record(_, fields) => {
             let roots = fields.iter();
             emitted!(::pixelflow_core::RecordKernel::from_parts(__arena, &[#(#roots),*]))
@@ -151,6 +203,7 @@ fn entry_arena(
 ) -> syn::Result<(TokenStream, Vec<Scalar>)> {
     let lowered = Expansion::lower(entry, analyzed)?;
     let context = EntryContext {
+        number: number_result(entry, analyzed, &lowered.scalars),
         scheduled: 0,
         arguments: lowered
             .scalars
@@ -262,6 +315,7 @@ pub(super) fn parameter_list(of: &Ident, scalars: &[Scalar]) -> Option<TokenStre
 /// What an entry's arena is emitted against: the argument each declared
 /// uniform defaults to, in declaration order.
 pub(super) struct EntryContext {
+    pub(super) number: Option<crate::ir::requirement::Precision>,
     pub(super) scheduled: usize,
     pub(super) arguments: Vec<TokenStream>,
     /// The `&'static` list of the parameters they are, one each.
@@ -300,6 +354,15 @@ fn emit_entry(entry: &FnItem, body: &TokenStream, analyzed: &AnalyzedKernel) -> 
         Some(id) => {
             let name = &analyzed.def.record(id).name;
             quote!(::pixelflow_core::RecordKernel<#name>)
+        }
+        None if analyzed.def.number_named(&entry.ret).is_some_and(|id| {
+            analyzed
+                .ranges
+                .contains_key(&Name::of(&analyzed.def.number(id).name))
+        }) =>
+        {
+            let ty = &entry.ret;
+            quote!(::pixelflow_core::Kernel<#ty>)
         }
         None => quote!(::pixelflow_core::Kernel),
     };
@@ -539,8 +602,18 @@ fn emit_number(number: &NumberItem, range: Option<[f32; 2]>) -> TokenStream {
         Some([lo, hi]) => format!("A number in {lo}..={hi}."),
         None => "A finite number.".to_string(),
     };
+    let refinement = range.map(|[lo, hi]| {
+        let [lo, hi] = [lo, hi].map(f32::to_bits);
+        quote! {
+            impl ::pixelflow_core::Refinement for #name {
+                const DOMAIN: ::pixelflow_core::__macro::ir::requirement::Interval =
+                    ::pixelflow_core::__macro::ir::requirement::Interval::Real([#lo,#hi]);
+            }
+        }
+    });
     quote! {
         mod #module {
+            #refinement
             #[doc = #summary]
             #[repr(transparent)]
             #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -684,6 +757,11 @@ fn emit_refinement(item: &RefinementItem) -> TokenStream {
                         }
                     }
 
+                    impl ::pixelflow_core::Refinement for #name {
+                        const DOMAIN: ::pixelflow_core::__macro::ir::requirement::Interval =
+                            ::pixelflow_core::__macro::ir::requirement::Interval::Count([#lo, #hi]);
+                    }
+
                     impl ::core::convert::From<#name> for f32 {
                         fn from(__value: #name) -> f32 {
                             __value.0 as f32
@@ -750,6 +828,11 @@ fn emit_refinement(item: &RefinementItem) -> TokenStream {
                                 which: #which,
                             })
                         }
+                    }
+
+                    impl ::pixelflow_core::Refinement for #name {
+                        const DOMAIN: ::pixelflow_core::__macro::ir::requirement::Interval =
+                            ::pixelflow_core::__macro::ir::requirement::Interval::Real([#lo_bits, #hi_bits]);
                     }
 
                     impl ::core::convert::From<#name> for f32 {
@@ -891,6 +974,7 @@ fn contracted(
         }
     }
     let context = EntryContext {
+        number: None,
         scheduled: req.scheduled,
         arguments: args,
         parameters: parameter_list(&entry.name, &frame),
@@ -910,7 +994,15 @@ fn contracted(
         .collect();
     let (outer, inner) = params.split_at(req.scheduled);
     let types = entry.params[req.scheduled..].iter().map(|p| &p.ty);
-    let result = quote!(::pixelflow_core::Kernel);
+    let (result, body) = if req.output.is_some() {
+        let ty = &entry.ret;
+        (
+            quote!(::pixelflow_core::Kernel<#ty>),
+            quote!(::pixelflow_core::Kernel::<#ty>::certified({ #body })),
+        )
+    } else {
+        (quote!(::pixelflow_core::Kernel), body)
+    };
     let (ret, params, body) = if outer.is_empty() {
         (result, inner, quote!(#(#checks)* #body))
     } else {

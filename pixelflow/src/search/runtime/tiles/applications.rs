@@ -1862,6 +1862,7 @@ mod tests {
         let x = source.push_uniform(slot);
         let sum = source.push_binary(OpKind::Add, x, x);
         let req = Requirement {
+            output: None,
             inputs: vec![Domain::Count([0, 255])],
             scheduled: 0,
             abs_error: (0, 1.try_into().unwrap()),

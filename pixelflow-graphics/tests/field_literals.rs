@@ -27,10 +27,7 @@ kernel! {
 fn pixels(color: &Color, shifts: [u32; 4]) -> Vec<u32> {
     Lattice::frame(17, 1)
         .bake(&packed_kernel(color, shifts))
-        .buffer()
-        .iter()
-        .map(|v| v.to_bits())
-        .collect()
+        .unwrap()
 }
 
 #[test]

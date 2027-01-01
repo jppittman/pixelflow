@@ -5,7 +5,7 @@ and extent to an execution target.
 
 ## Owns
 - [Target adapters](mod.rs) specialize a field for the requested extent.
-  For packed fields, `grid.compile(&Pixels(&kernel))` returns a fallible
+  For packed fields, `grid.compile(&kernel)` returns a fallible
   `Manifold<B>` on every backend. The lattice type selects the backend.
   `block()` and `set_uniforms()` share one binding contract. A snapshot
   belongs to the manifold that created its layout. Device handles remain
@@ -47,7 +47,7 @@ kernel requires an immutable host capture, cached once per shared result.
   The lattice does not acquire a window or run its event loop.
 
 ## Contract
-- [`Lattice::compile`](mod.rs) accepts a scalar kernel or a packed `Pixels` demand.
+- [`Lattice::compile`](mod.rs) accepts a kernel with its declared result type.
   Baking a packed demand materializes its words on the host.
   `bake_pixels` shifts the field by half a sample. Ordinary bake uses indices.
 - `LatticeKernel<B>` selects `Program` and `Table` for a supported result.

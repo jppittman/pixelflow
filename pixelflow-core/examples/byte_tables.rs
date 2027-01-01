@@ -9,7 +9,7 @@
 //!
 //! `cargo run -p pixelflow-core --example byte_tables`
 
-use pixelflow_core::{Bits, IndexRange, Kernel, Lattice, Manifold, WordParam, WordValues};
+use pixelflow_core::{IndexRange, Kernel, Lattice, Manifold, Word, WordParam, WordValues};
 
 /// `a·b` in GF(2⁸) under the AES polynomial, by shift and add.
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
@@ -53,7 +53,7 @@ fn main() {
     let x = input.at(&Kernel::x(), &Kernel::constant(0.0));
     let low = Kernel::y().floor().mul(&Kernel::constant(2.0));
     let high = low.add(&Kernel::constant(1.0));
-    let product: Bits = tables
+    let product: Kernel<Word> = tables
         .lookup(&low, &x)
         .xor(&tables.lookup(&high, &x.shr(4)));
     let bits = product.popcount();

@@ -1070,7 +1070,7 @@ pub(crate) mod tests {
     #[test]
     fn a_product_never_merges_a_guard_over_a_lookups_row() {
         use crate::ir::arena::{BufferDecl, BufferIdentity};
-        use crate::ir::{Bits, Kernel, kind::OpKind};
+        use crate::ir::{Kernel, Word, kind::OpKind};
 
         let table = BufferDecl {
             id: BufferIdentity::mint(),
@@ -1078,7 +1078,7 @@ pub(crate) mod tests {
             height: 128,
         };
         let looked = |i: &Kernel| {
-            Bits::lookup(table, i, &Kernel::x().trunc_to_int())
+            Kernel::<Word>::lookup(table, i, &Kernel::x().trunc_to_int())
                 .int()
                 .to_real()
         };
@@ -1123,7 +1123,7 @@ pub(crate) mod tests {
     fn a_lookup_is_a_shuffle_only_where_the_target_and_the_row_allow() {
         use crate::codegen::program::ScheduledOp;
         use crate::ir::arena::{BufferDecl, BufferIdentity};
-        use crate::ir::{Bits, Kernel};
+        use crate::ir::{Kernel, Word};
 
         let table = BufferDecl {
             id: BufferIdentity::mint(),
@@ -1131,8 +1131,8 @@ pub(crate) mod tests {
             height: 8,
         };
         let x = Kernel::x().trunc_to_int();
-        let by_row = Bits::lookup(table, &Kernel::y().floor(), &x).into_kernel();
-        let by_lane = Bits::lookup(table, &Kernel::x().floor(), &x).into_kernel();
+        let by_row = Kernel::<Word>::lookup(table, &Kernel::y().floor(), &x).into_kernel();
+        let by_lane = Kernel::<Word>::lookup(table, &Kernel::x().floor(), &x).into_kernel();
         let lowered = |kernel: &Kernel, native| {
             legalization(TWO_BATCHES, FOUR_LANES, native)
                 .then(Lower(crate::codegen::program::XorLayout::Rows))
@@ -1225,9 +1225,10 @@ pub(crate) mod tests {
         let native = OpSet::EMPTY.with(OpKind::BitMatXor).with(OpKind::BitMatOr);
         let by_row = Kernel::y().trunc_to_int();
         let by_lane = Kernel::x().trunc_to_int();
-        let lowered = |words: [&crate::ir::Bits; 2], product: fn(&BitMatrix, &_) -> _| {
+        let lowered = |words: [&crate::ir::Kernel<crate::ir::Word>; 2],
+                       product: fn(&BitMatrix, &_) -> _| {
             let matrix = BitMatrix::from_words([words[0].clone(), words[1].shl(9)]);
-            let kernel: crate::ir::Bits = product(&matrix, &by_lane);
+            let kernel: crate::ir::Kernel<crate::ir::Word> = product(&matrix, &by_lane);
             legalization(TWO_BATCHES, FOUR_LANES, native)
                 .then(Lower(crate::codegen::program::XorLayout::Rows))
                 .run(kernel.into_kernel().term())

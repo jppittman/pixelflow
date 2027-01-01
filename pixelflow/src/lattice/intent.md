@@ -22,7 +22,7 @@
   [Product schedules](quotient.rs) run ordered mixed-radix stages over one immutable input snapshot. [Indexed actions](quotient/action.rs) use the
   period and monoid supplied by the caller. [Backend prices](../../../pixelflow/src/search/egraph/quotient/pricing.rs) govern discovery and compare the resulting direct, partition and periodic options.
 - [Records](record.rs) project scalar kernels. [RecordManifold](manifold/record.rs) shares comparison units across projections and binds one snapshot to each. `requires` reports the tables still needed after compilation.
-- [Word tables](words.rs) are inputs whose samples are words. `WordParam` reads them as `Bits` through `at` and `lookup`. `capture` fixes the table. `WordValues` rebinds it per call
+- [Word tables](words.rs) are inputs whose samples are words. `WordParam` reads them as `Kernel<Word>` through `at` and `lookup`. `capture` fixes the table. `WordValues` rebinds it per call
   without a recompile. The byte table example shows both.
 
 - [Shared planes](manifold/cache/resident.rs) are weakly indexed. A digest narrows the candidates. [Prices](../../../pixelflow/src/search/runtime/tiles/cache_cost.rs) can decline a comparison. A hit still

@@ -13,7 +13,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use pixelflow_core::{BitMatrix, Bits, IndexRange, Int, Kernel, Lattice, Manifold, WordParam};
+use pixelflow_core::{BitMatrix, IndexRange, Int, Kernel, Lattice, Manifold, Word, WordParam};
 
 const WIDTH: usize = 512;
 const HEIGHT: usize = 8;
@@ -28,8 +28,8 @@ const SAMPLES: usize = 41;
 const CALLS: u32 = 16;
 
 type Rule = (
-    fn(&BitMatrix, &Bits) -> Bits,
-    fn(std::ops::Range<u32>, &dyn Fn(&Kernel) -> Bits) -> Bits,
+    fn(&BitMatrix, &Kernel<Word>) -> Kernel<Word>,
+    fn(std::ops::Range<u32>, &dyn Fn(&Kernel) -> Kernel<Word>) -> Kernel<Word>,
     fn(u32, u32) -> u32,
 );
 
@@ -38,7 +38,7 @@ const RULES: [(&str, Rule); 2] = [
         "xor",
         (
             BitMatrix::xor_of_ands,
-            |range, body| Bits::xor_over(range, body),
+            |range, body| Kernel::<Word>::xor_over(range, body),
             |a, b| a ^ b,
         ),
     ),
@@ -46,7 +46,7 @@ const RULES: [(&str, Rule); 2] = [
         "or",
         (
             BitMatrix::or_of_ands,
-            |range, body| Bits::or_over(range, body),
+            |range, body| Kernel::<Word>::or_over(range, body),
             |a, b| a | b,
         ),
     ),
@@ -69,7 +69,7 @@ struct Case {
     name: &'static str,
     /// Products in each lane.
     products: u32,
-    kernel: Bits,
+    kernel: Kernel<Word>,
     expected: Box<dyn Fn(u32, u32) -> u32>,
 }
 
@@ -95,7 +95,7 @@ fn main() {
         };
         let (by_row, by_term, fixed) = (at.clone(), at.clone(), at);
         // The operand shifted by each count, through `term`, joined.
-        let joined = |term: &dyn Fn(Bits) -> Bits| {
+        let joined = |term: &dyn Fn(Kernel<Word>) -> Kernel<Word>| {
             (1..JOINED).fold(term(x.clone()), |sum, i| {
                 let next = term(x.shr(i));
                 if rule == "xor" {
@@ -143,7 +143,8 @@ fn main() {
                 name: "one per lane",
                 products: JOINED,
                 kernel: joined(&|x| {
-                    let own = BitMatrix::from_words([x.clone(), x.xor(&Bits::constant(FLIP))]);
+                    let own =
+                        BitMatrix::from_words([x.clone(), x.xor(&Kernel::<Word>::word(FLIP))]);
                     product(&own, &x)
                 }),
                 expected: Box::new(move |i, y| {

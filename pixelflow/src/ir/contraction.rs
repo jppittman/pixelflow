@@ -2,13 +2,13 @@
 //! Its canonical term is an ordinary bounded reduction. In particular a
 //! contraction can itself be an operand without an intermediate buffer.
 use crate::ir::{
-    BitMatrix, Bits, Cost, ExprArena, Int, Kernel, KnownRange, LatticeShape, Monoid,
+    BitMatrix, Cost, ExprArena, Int, Kernel, KnownRange, LatticeShape, Monoid, Word,
     arena::BufferDecl,
 };
 use core::marker::PhantomData;
 
 mod sealed {
-    use crate::ir::{Bits, Cost, Int, Kernel};
+    use crate::ir::{Cost, Int, Kernel, Word};
     pub trait Sealed {}
     pub trait Element {
         fn encode(self) -> Kernel;
@@ -22,7 +22,7 @@ mod sealed {
             kernel
         }
     }
-    impl Element for Bits {
+    impl Element for Kernel<Word> {
         fn encode(self) -> Kernel {
             self.into_kernel()
         }
@@ -53,7 +53,7 @@ use sealed::Element;
 pub trait WordElement: Element {}
 impl WordElement for Int {}
 impl WordElement for Cost {}
-impl WordElement for Bits {}
+impl WordElement for Kernel<Word> {}
 
 /// The operand types, multiplication and reduction law travel together.
 pub trait Algebra: sealed::Sealed {
@@ -117,21 +117,35 @@ pub struct Blocks<A>(PhantomData<A>);
 algebra!(Real, Kernel, Kernel, Kernel, SUM, Kernel::mul);
 algebra!(Wrapping, Int, Int, Int, ISUM, Int::mul);
 algebra!(MinPlus, Cost, Cost, Cost, UMIN, Cost::add);
-algebra!(Gf2, Bits, Bits, Bits, XOR, Bits::and);
-algebra!(Boolean, Bits, Bits, Bits, ANY, Bits::and);
+algebra!(
+    Gf2,
+    Kernel<Word>,
+    Kernel<Word>,
+    Kernel<Word>,
+    XOR,
+    Kernel::<Word>::and
+);
+algebra!(
+    Boolean,
+    Kernel<Word>,
+    Kernel<Word>,
+    Kernel<Word>,
+    ANY,
+    Kernel::<Word>::and
+);
 algebra!(
     Blocks<Gf2>,
     BitMatrix,
-    Bits,
-    Bits,
+    Kernel<Word>,
+    Kernel<Word>,
     XOR,
     BitMatrix::xor_of_ands
 );
 algebra!(
     Blocks<Boolean>,
     BitMatrix,
-    Bits,
-    Bits,
+    Kernel<Word>,
+    Kernel<Word>,
     ANY,
     BitMatrix::or_of_ands
 );
@@ -140,17 +154,17 @@ macro_rules! dot_algebra {
     ($name:ty, $dot:ident) => {
         impl sealed::Sealed for $name {}
         impl Algebra for $name {
-            type Left = Bits;
-            type Right = Bits;
+            type Left = Kernel<Word>;
+            type Right = Kernel<Word>;
             type Output = Int;
             const SUM: Monoid = Monoid::ISUM;
-            fn product(a: Bits, b: Bits) -> Int {
+            fn product(a: Kernel<Word>, b: Kernel<Word>) -> Int {
                 a.$dot(&b, &Int::constant(0))
             }
             fn fold_over(
                 extent: u32,
-                left: impl FnOnce(&Kernel) -> Bits,
-                right: impl FnOnce(&Kernel) -> Bits,
+                left: impl FnOnce(&Kernel) -> Kernel<Word>,
+                right: impl FnOnce(&Kernel) -> Kernel<Word>,
             ) -> Kernel {
                 let zero = Int::constant(0).encode();
                 Kernel::fold_over(&zero, 0..extent, |k, acc| {
@@ -322,7 +336,7 @@ impl Contraction<Gf2> {
 
 impl<A> Contraction<A>
 where
-    A: Algebra<Left = Bits, Right = Bits, Output = Int>,
+    A: Algebra<Left = Kernel<Word>, Right = Kernel<Word>, Output = Int>,
 {
     /// Multiply two matrices of 4-byte-packed words (`M × K_words` by
     /// `K_words × N`, inner byte dimension `4 * K_words`). Shapes are in words
@@ -356,7 +370,7 @@ where
     }
 }
 
-fn read(buffer: BufferDecl, x: &Kernel, y: &Kernel) -> Bits {
+fn read(buffer: BufferDecl, x: &Kernel, y: &Kernel) -> Kernel<Word> {
     let mut arena = ExprArena::new();
     let id = arena.declare_buffer(buffer);
     let x = arena.splice_term(x.term());
@@ -367,7 +381,7 @@ fn read(buffer: BufferDecl, x: &Kernel, y: &Kernel) -> Bits {
 
 impl<A> Contraction<Blocks<A>>
 where
-    Blocks<A>: Algebra<Left = BitMatrix, Right = Bits>,
+    Blocks<A>: Algebra<Left = BitMatrix, Right = Kernel<Word>>,
 {
     /// Multiply two packed bit matrices. Each buffer word is four adjacent
     /// columns of eight rows, least significant byte first. Shapes are in

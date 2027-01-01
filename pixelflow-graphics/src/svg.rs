@@ -1129,10 +1129,8 @@ mod tests {
         let dec_packed = Rgba::from(decoded)
             .over(&Rgba::clear())
             .packed_for::<Rgba8>();
-        let orig_px = Lattice::new(extent).bake(&orig_packed);
-        let dec_px = Lattice::new(extent).bake(&dec_packed);
-        let orig_bits: Vec<u32> = orig_px.buffer().iter().map(|w| w.to_bits()).collect();
-        let dec_bits: Vec<u32> = dec_px.buffer().iter().map(|w| w.to_bits()).collect();
+        let orig_bits = Lattice::new(extent).bake(&orig_packed).unwrap();
+        let dec_bits = Lattice::new(extent).bake(&dec_packed).unwrap();
         assert_eq!(orig_bits, dec_bits);
     }
 }

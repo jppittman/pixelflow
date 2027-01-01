@@ -22,7 +22,7 @@
 //! let _channel = channel_from_byte(Channel::of(0.5));
 //! ```
 use crate::render::Pixel;
-use pixelflow::Bits;
+use pixelflow::Word;
 use pixelflow_core::{DiscreteManifold, Kernel, KernelFn};
 
 fn k(v: f32) -> Kernel {
@@ -93,7 +93,7 @@ pub fn normalize_byte(b: Byte) -> Channel {
 ///
 /// # Panics
 /// If the format does not assign four distinct byte lanes.
-pub fn color_cube_for<P: Pixel>() -> KernelFn<4, impl Fn([Kernel; 4]) -> Bits> {
+pub fn color_cube_for<P: Pixel>() -> KernelFn<4, impl Fn([Kernel; 4]) -> Kernel<Word>> {
     ColorCube
         .kernel()
         .at(byte_order(crate::render::pixel::packed_shifts_of::<P>(
@@ -222,20 +222,19 @@ impl Rgba {
     /// Pack a finished color for the caller's pixel format.
     /// Panics if the format has no valid four-byte layout.
     #[must_use]
-    pub fn packed_for<P: Pixel>(&self) -> Kernel {
+    pub fn packed_for<P: Pixel>(&self) -> Kernel<Word> {
         self.pack_with(color_cube_for::<P>())
     }
 
-    pub(crate) fn packed(&self, shifts: [u32; 4]) -> Kernel {
+    pub(crate) fn packed(&self, shifts: [u32; 4]) -> Kernel<Word> {
         self.pack_with(ColorCube.kernel().at(byte_order(shifts)))
     }
 
-    fn pack_with(&self, cube: KernelFn<4, impl Fn([Kernel; 4]) -> Bits>) -> Kernel {
+    fn pack_with(&self, cube: KernelFn<4, impl Fn([Kernel; 4]) -> Kernel<Word>>) -> Kernel<Word> {
         self.fold(
             &|channels| cube.apply(channels.clone()),
-            &|mask, yes: Bits, no| Bits::select(mask, &yes, &no),
+            &|mask, yes: Kernel<Word>, no| mask.select(&yes, &no),
         )
-        .into_kernel()
     }
 
     /// A straight RGBA sample over a premultiplied (or opaque) background.
@@ -485,9 +484,9 @@ mod tests {
     fn row<P: Pixel>(color: &Rgba) -> Vec<[u8; 4]> {
         Lattice::frame(5, 1)
             .bake(&color.packed_for::<P>())
-            .buffer()
+            .unwrap()
             .iter()
-            .map(|pixel| pixel.to_bits().to_le_bytes())
+            .map(|pixel| pixel.to_le_bytes())
             .collect()
     }
 

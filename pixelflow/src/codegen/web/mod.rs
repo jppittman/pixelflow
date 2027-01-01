@@ -7,33 +7,28 @@ pub use wasm::{cost_model, cost_vector, search_model};
 type Error = Box<dyn std::error::Error>;
 
 /// A browser program with its linked input data.
-pub struct Pixels {
-    graph: Graph,
+pub struct Graph {
     /// Read-only tables in little-endian order.
     pub tables: Vec<u8>,
     /// Canonical slot for each caller argument.
     pub slots: Vec<usize>,
     /// The argument block, holding captured constants. The host sets the
-    /// caller's at [`Pixels::slots`]; it gives up no values while one that was
+    /// caller's at [`Graph::slots`]; it gives up no values while one that was
     /// declared without any is unset, and refuses one the argument does not
     /// take.
     pub args: crate::ir::Bindings,
-}
-
-struct Graph {
     arena: ExprArena,
     root: ExprId,
     extent: [u32; 2],
-    tables: Vec<(u32, u32)>,
+    offsets: Vec<(u32, u32)>,
     words: u32,
     profile: SimdProfile,
 }
 
-impl Pixels {
+impl Graph {
     /// Shared memory required by the SIMD module, in 64 KiB Wasm pages.
     pub fn minimum_pages(&self) -> Result<u64, Error> {
-        let g = &self.graph;
-        wasm::minimum_pages(g.extent, g.words, g.arena.uniforms().len())
+        wasm::minimum_pages(self.extent, self.words, self.arena.uniforms().len())
     }
 
     /// Emit a Wasm SIMD module importing shared `env.memory`.
@@ -41,17 +36,16 @@ impl Pixels {
     /// takes byte addresses. Output begins at the first pixel of the supplied
     /// stripe.
     pub fn wasm(&self) -> Result<Vec<u8>, Error> {
-        self.wasm_for(self.graph.profile)
+        self.wasm_for(self.profile)
     }
 
     /// Emit a Wasm SIMD module for an explicit [`SimdProfile`] importing
     /// shared `env.memory`.
     pub(crate) fn wasm_for(&self, profile: SimdProfile) -> Result<Vec<u8>, Error> {
-        let g = &self.graph;
         wasm::pixels(
-            g.arena.term(g.root),
-            LatticeShape::new(g.extent),
-            &g.tables,
+            self.arena.term(self.root),
+            LatticeShape::new(self.extent),
+            &self.offsets,
             wasm::Target {
                 abi: wasm::Abi::Linear {
                     pages: self.minimum_pages()?,
@@ -65,13 +59,16 @@ impl Pixels {
     /// Emit a fullscreen triangle and fragment shader. The low byte is red.
     /// Storage bindings 0 and 1 hold canonical arguments and tables respectively.
     pub fn wgsl(&self) -> Result<String, Error> {
-        let g = &self.graph;
-        crate::codegen::wgsl::pixels(&g.arena, g.root, &g.tables)
+        crate::codegen::wgsl::pixels(&self.arena, self.root, &self.offsets)
     }
 }
 
-struct Browser(SimdProfile);
-impl crate::codegen::backend::Backend for Browser {
+struct Browser<'a> {
+    profile: SimdProfile,
+    kernel: &'a Kernel,
+    args: &'a [Uniform],
+}
+impl crate::codegen::backend::Backend for Browser<'_> {
     type Program = Graph;
     type Error = Error;
     fn extract_rows(
@@ -84,7 +81,7 @@ impl crate::codegen::backend::Backend for Browser {
         Ok(crate::codegen::schedule::Rows::independent(lanes, model).extract(kernel, shape)?)
     }
     fn search_model(&self) -> &'static crate::search::egraph::decision::SearchModel {
-        self.0.search_model()
+        self.profile.search_model()
     }
     fn emit(
         &self,
@@ -92,24 +89,39 @@ impl crate::codegen::backend::Backend for Browser {
         root: ExprId,
         shape: LatticeShape,
     ) -> Result<Self::Program, Error> {
-        let mut words = 0u32;
+        let slots = slots(arena.uniforms(), self.args)?;
+        crate::ir::OpenArguments::none_beyond(arena.uniforms(), self.args)?;
         let mut tables = Vec::new();
+        let mut offsets = Vec::new();
+        let mut words = 0u32;
         for b in arena.buffers() {
             let len = b
                 .width
                 .checked_mul(b.height)
                 .filter(|&n| n > 0)
                 .ok_or("invalid table extent")?;
-            tables.push((words, len));
+            let (_, data) = self
+                .kernel
+                .buffer_data()
+                .find(|(id, _)| *id == b.id)
+                .ok_or("missing browser table")?;
+            if len != u32::try_from(data.len())? {
+                return Err("browser table length mismatch".into());
+            }
+            offsets.push((words, len));
             words = words.checked_add(len).ok_or("table overflow")?;
+            tables.extend(data.iter().flat_map(|x| x.to_le_bytes()));
         }
         Ok(Graph {
             arena: arena.clone(),
             root,
             extent: shape.extent(),
-            tables,
+            offsets,
             words,
-            profile: self.0,
+            profile: self.profile,
+            tables,
+            slots,
+            args: crate::ir::Bindings::new(arena.uniforms()),
         })
     }
 }
@@ -135,32 +147,17 @@ impl SimdProfile {
         kernel: &Kernel,
         extent: [u32; 2],
         args: &[Uniform],
-    ) -> Result<Pixels, Error> {
+    ) -> Result<Graph, Error> {
         if extent.contains(&0) {
             return Err("empty browser lattice".into());
         }
         let shape = LatticeShape::new(extent);
-        let plan = &kernel.link_signature().expanded;
-        let slots = slots(&plan.uniforms, args)?;
-        crate::ir::OpenArguments::none_beyond(&plan.uniforms, args)?;
-        let mut tables = Vec::new();
-        for b in &plan.buffers {
-            let (_, data) = kernel
-                .buffer_data()
-                .find(|(id, _)| *id == b.id)
-                .ok_or("missing browser table")?;
-            if b.width.checked_mul(b.height) != Some(u32::try_from(data.len())?) {
-                return Err("browser table length mismatch".into());
-            }
-            tables.extend(data.iter().flat_map(|x| x.to_le_bytes()));
-        }
-        let graph = crate::codegen::backend::Backend::compile(&Browser(self), kernel, shape)?;
-        Ok(Pixels {
-            graph,
-            tables,
-            slots,
-            args: crate::ir::Bindings::new(&plan.uniforms),
-        })
+        let backend = Browser {
+            profile: self,
+            kernel,
+            args,
+        };
+        crate::codegen::backend::Backend::compile(&backend, kernel, shape)
     }
 
     /// Emit the JIT entry for a table directory, sample origin and row stride
@@ -211,7 +208,7 @@ pub(crate) fn host_profile() -> SimdProfile {
 
 /// Compile a packed-word field sampled at pixel centers for portable Wasm
 /// SIMD128. Arguments are linked by identity.
-pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pixels, Error> {
+pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Graph, Error> {
     SimdProfile::Baseline.pixels(kernel, extent, args)
 }
 
@@ -790,7 +787,7 @@ mod tests {
         let (x, zero) = (a.push_var(0), a.push_const(0.));
         let word = a.push_gather(input, x, zero);
         let word = Kernel::from_parts(a, word).bits();
-        let found = crate::ir::Bits::lookup(table, row, &word);
+        let found = crate::ir::Kernel::<crate::ir::Word>::lookup(table, row, &word);
         let mut a = ExprArena::new();
         a.declare_buffer(table);
         let counted = a.splice_term(found.popcount().bits().into_kernel().term());

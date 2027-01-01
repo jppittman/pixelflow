@@ -10,7 +10,7 @@
 //!
 //! A colour is an [`Rgba`] tree rather than an array, so a *choice* between
 //! colours reaches here as one node and leaves as one `If` on the packed
-//! words ([`pixelflow::ir::Bits::select`] — the blend the hardware already
+//! words ([`Kernel::select`] — the blend the hardware already
 //! does). That is the difference between a scene the emitter can short-circuit
 //! and one it cannot: with four `If`s sharing a mask, everything either arm
 //! computes is shared from each `If`'s point of view, and none of it can be
@@ -21,7 +21,7 @@
 //! nothing about colour. This is where byte lanes and pixel formats begin.
 
 use core::marker::PhantomData;
-use pixelflow::Kernel;
+use pixelflow::{Kernel, Word};
 #[cfg(test)]
 use pixelflow_core::{IndexRange, Lattice};
 use pixelflow_core::{Manifold, UniformBlock};
@@ -51,7 +51,7 @@ use crate::render::pixel::packed_shifts_of;
 /// changes no pixel and why the goldens do not move
 /// (`selecting_packed_words_is_selecting_the_channels`).
 #[must_use]
-pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel {
+pub fn packed_kernel(color: &Rgba, shifts: [u32; 4]) -> Kernel<Word> {
     color.packed(shifts)
 }
 
@@ -111,7 +111,7 @@ impl<P: Pixel> PackedManifold<P> {
 
     /// Compile a previously packed field whose pixel words match `P`.
     #[must_use]
-    pub fn compile_field(field: &Kernel, extent: [u32; 2]) -> Self {
+    pub fn compile_field(field: &Kernel<Word>, extent: [u32; 2]) -> Self {
         let _ = packed_shifts_of::<P>("PackedManifold::compile_field");
         let band_y = pixelflow_core::Uniform::new(0.0);
         let half = Kernel::constant(0.5);
@@ -119,17 +119,10 @@ impl<P: Pixel> PackedManifold<P> {
             Kernel::x().add(&half),
             Kernel::y().add(&band_y.kernel()).add(&half),
         );
-        let [w, h] = extent;
-        let band = Manifold::DEFAULT_BAND_ROWS;
-        let mut shapes = Vec::new();
-        if h >= band {
-            shapes.push([w, band]);
-        }
-        if h % band != 0 {
-            shapes.push([w, h % band]);
-        }
         Self {
-            program: Manifold::compile_regions(&shifted, extent, shapes),
+            program: pixelflow_core::Lattice::new(extent)
+                .compile(&shifted)
+                .expect("compile packed field"),
             origins: Some(std::sync::Arc::new(BandOrigins {
                 row_x: None,
                 band_y,
@@ -158,7 +151,7 @@ impl<P: Pixel> PackedManifold<P> {
     ///
     /// Panics if `P` has no packed RGBA form, `max_span` is zero, or compilation fails.
     #[must_use]
-    pub fn compile_field_resizable(field: &Kernel, max_span: u32) -> Self {
+    pub fn compile_field_resizable(field: &Kernel<Word>, max_span: u32) -> Self {
         let _ = packed_shifts_of::<P>("PackedManifold::compile_field_resizable");
         assert!(
             max_span > 0,
@@ -411,9 +404,9 @@ mod comparison {
         let cpu = PackedManifold::<Bgra8>::compile_field(&kernel, extent);
         let cpu_compile = start.elapsed();
         let start = Instant::now();
-        let mut gpu = Lattice::new(extent)
-            .on(Metal)
-            .compile(&pixelflow_core::Pixels(&kernel))?;
+        let half = Kernel::constant(0.5);
+        let kernel = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
+        let mut gpu = Lattice::new(extent).on(Metal).compile(&kernel)?;
         let gpu_compile = start.elapsed();
         eprintln!(
             "workers={workers} build={build:?} cpu_compile={cpu_compile:?} metal_compile={gpu_compile:?}"
@@ -505,11 +498,11 @@ mod comparison {
         let time = Uniform::new(0.);
         let color = Rgba::from(psychedelic::channels(w, h, time));
         let kernel = packed_kernel(&color, [16, 8, 0, 24]);
-        let cpu = Lattice::new(extent).compile(&pixelflow_core::Pixels(&kernel))?;
+        let half = Kernel::constant(0.5);
+        let kernel = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
+        let cpu = Lattice::new(extent).compile(&kernel)?;
         let mut args = cpu.block();
-        let mut gpu = Lattice::new(extent)
-            .on(Metal)
-            .compile(&pixelflow_core::Pixels(&kernel))?;
+        let mut gpu = Lattice::new(extent).on(Metal).compile(&kernel)?;
         let mut plane = vec![0; (w * h) as usize];
         for (frame, t) in times.into_iter().enumerate() {
             args.set(time, t)?;

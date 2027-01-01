@@ -12,7 +12,7 @@
 //!
 //! // A field like any other: place it, compose it, compile the scene.
 //! let sprite = LOGO.at(Kernel::x(), Kernel::y()).over(&Rgba::rgb(0xffffff));
-//! let pixels = Lattice::new(LOGO.extent()).bake(&sprite.packed_for::<Rgba8>());
+//! let pixels = Lattice::new(LOGO.extent()).bake(&sprite.packed_for::<Rgba8>()).unwrap();
 //! # drop(pixels);
 //! ```
 //!

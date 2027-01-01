@@ -13,7 +13,6 @@ use syn::{Ident, LitInt, Token, braced, parenthesized, parse::ParseStream};
 mod kw {
     syn::custom_keyword!(and);
     syn::custom_keyword!(abs_error);
-    syn::custom_keyword!(Real);
 }
 
 /// Whether `s` starts a named numeric refinement alias:
@@ -63,10 +62,13 @@ pub(super) fn starts(s: ParseStream, refinements: &BTreeMap<String, Domain>) -> 
     // explicit contract distinguishes it from an ordinary named result.
     if args.is_empty() && s.peek(Token![->]) {
         s.parse::<Token![->]>()?;
-        if !s.peek(kw::Real) {
+        if !s.peek(Ident) {
             return Ok(false);
         }
-        s.parse::<kw::Real>()?;
+        let result: Ident = s.parse()?;
+        if result != "Real" && !refinements.contains_key(&result.to_string()) {
+            return Ok(false);
+        }
         return Ok(s.peek(Token![where]));
     }
     if s.peek(syn::token::Paren) {
@@ -135,7 +137,17 @@ pub(super) fn parse(s: ParseStream, refinements: &BTreeMap<String, Domain>) -> s
         group()?;
     }
     s.parse::<Token![->]>()?;
-    s.parse::<kw::Real>()?;
+    let result: Ident = s.parse()?;
+    let output = if result == "Real" {
+        None
+    } else {
+        Some(*refinements.get(&result.to_string()).ok_or_else(|| {
+            syn::Error::new(
+                result.span(),
+                format!("unknown result refinement `{result}`"),
+            )
+        })?)
+    };
     s.parse::<Token![where]>()?;
     s.parse::<kw::abs_error>()?;
     s.parse::<Token![<=]>()?;
@@ -152,7 +164,11 @@ pub(super) fn parse(s: ParseStream, refinements: &BTreeMap<String, Domain>) -> s
     let mut entry = super::items::convert_fn(syn::parse2(quote! {
         #(#attrs)* #vis fn #name(#(#params),*) -> f32 #body
     })?)?;
+    if output.is_some() {
+        entry.ret = syn::parse_quote!(#result);
+    }
     entry.requirement = Some(Requirement {
+        output,
         inputs,
         scheduled: if curried { first } else { 0 },
         abs_error: (numerator, denominator),

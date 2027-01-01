@@ -123,14 +123,14 @@ fn all_packed_boolean_residuals_on_four_atoms_preserve_the_full_domain() {
 
 #[test]
 fn typed_word_cut_changes_the_shared_extracted_program_when_xor_is_repriced() {
-    use crate::ir::{Bits, Kernel, LatticeShape};
+    use crate::ir::{Kernel, LatticeShape, Word};
     use crate::search::egraph::CostModel;
     use crate::search::runtime::{runtime_optimizer, seed_with_witness};
 
     let a = Kernel::x().bits();
     let b = Kernel::y().bits();
     let c = Kernel::x().mul(&Kernel::y()).bits();
-    let invert = Bits::constant(u32::MAX);
+    let invert = Kernel::<Word>::word(u32::MAX);
     // all-equal(a,b,c) = (a & b & c) | !(a | b | c)
     // = !((a XOR c) | (b XOR c)).
     let original = a

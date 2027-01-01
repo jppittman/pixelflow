@@ -5,9 +5,8 @@
 //! end (the `kernel!` macro) produces and the thing consumers compose — `sum`,
 //! `at`, `select`, arithmetic — and read through [`Kernel::term`]; it has no
 //! arena form (docs/compiler/2026-12-14-one-term-two-phases.md). This is the
-//! "JIT-first" surface: programs are built as `Kernel` values (our own AST),
-//! type-checked and monomorphized by our codegen at `compile` time, never
-//! encoded in Rust's type system.
+//! authoring surface. The type parameter carries the result contract.
+//! The target chooses a representation from the certified alternatives.
 //!
 //! Composition shares: a combinator holds its operands by handle and builds
 //! one node, so building a kernel costs its size, never the square of it. The
@@ -314,9 +313,83 @@ impl From<ScheduleParam> for ScheduleRange {
 }
 
 /// A composed expression fragment: the front-end value.
-#[derive(Clone)]
-pub struct Kernel {
+pub struct Kernel<T = Real> {
     inner: Arc<KernelData>,
+    result: core::marker::PhantomData<fn() -> T>,
+}
+
+/// A real-valued field, with representation selected during lowering.
+pub enum Real {}
+
+/// Exact bitwise algebra of a word. Storage is chosen by the destination.
+pub enum Word {}
+
+/// The value set named by a scalar refinement in `kernel!`.
+pub trait Refinement {
+    /// Inclusive limits of the result in its declared algebra.
+    const DOMAIN: crate::ir::requirement::Interval;
+}
+
+impl<T: Refinement> Kernel<T> {
+    /// Construction hook for a bounded entry emitted by `kernel!`.
+    #[doc(hidden)]
+    pub fn certified(field: Kernel) -> Self {
+        let ExprData::Precision(proof) = field.root().get() else {
+            panic!("refined entry has no precision proof");
+        };
+        assert_eq!(
+            proof.output,
+            Some(T::DOMAIN),
+            "refined entry has a different result domain"
+        );
+        field.typed()
+    }
+
+    /// Forget the name when arithmetic widens the range. The term retains its proof.
+    #[must_use]
+    pub fn real(&self) -> Kernel {
+        self.expression()
+    }
+}
+
+impl<T> Clone for Kernel<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            result: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<T> Kernel<T> {
+    fn typed<U>(self) -> Kernel<U> {
+        Kernel {
+            inner: self.inner,
+            result: core::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn expression(&self) -> Kernel {
+        self.clone().typed()
+    }
+
+    /// Pull back the domain without changing the result type.
+    #[must_use]
+    pub fn at(&self, x: impl Into<Kernel>, y: impl Into<Kernel>) -> Self {
+        self.expression().pullback(x, y).typed()
+    }
+
+    /// Name a definition while retaining its result contract.
+    #[must_use]
+    pub fn by_ref(&self) -> Self {
+        self.expression().reference_field().typed()
+    }
+
+    /// Resolve definitions while retaining the result contract.
+    #[must_use]
+    pub fn linked(&self) -> Self {
+        self.expression().resolve_field().typed()
+    }
 }
 
 impl From<f32> for Kernel {
@@ -325,8 +398,8 @@ impl From<f32> for Kernel {
     }
 }
 
-impl From<&Kernel> for Kernel {
-    fn from(field: &Kernel) -> Self {
+impl<T> From<&Kernel<T>> for Kernel<T> {
+    fn from(field: &Kernel<T>) -> Self {
         field.clone()
     }
 }
@@ -615,6 +688,7 @@ impl Kernel {
         buffers: BTreeMap<BufferIdentity, Arc<[f32]>>,
     ) -> Self {
         Self {
+            result: core::marker::PhantomData,
             inner: Arc::new(KernelData {
                 signature: std::sync::OnceLock::new(),
                 operations: std::sync::OnceLock::new(),
@@ -651,7 +725,9 @@ impl Kernel {
         };
         Self::wrap(rooted, env, BTreeMap::new())
     }
+}
 
+impl<T> Kernel<T> {
     /// The root expression node handle. Lays the term out as one graph on
     /// the first call ([`Kernel::rooted`]).
     #[must_use]
@@ -725,6 +801,26 @@ impl Kernel {
             .map(|&decl| Uniform { decl })
     }
 
+    /// The link depends only on the immutable term and its named bodies.
+    /// Share it across clones, lattice extents and compilation targets.
+    #[must_use]
+    pub fn link_signature(&self) -> &LinkSignature {
+        self.inner.signature.get_or_init(|| {
+            let linked = self.root().names_a_kernel().then(|| self.linked());
+            let field = linked.as_ref().unwrap_or(self);
+            alloc::boxed::Box::new(LinkSignature {
+                expanded: field.term().canonical(),
+                has_reductions: field
+                    .root()
+                    .descendants()
+                    .any(|n| matches!(*n, ExprData::Fold(_))),
+                composition: linked.as_ref().map(|_| self.term().composition_key()),
+            })
+        })
+    }
+}
+
+impl Kernel {
     // ─────────────────────────── leaves ───────────────────────────
 
     /// The X coordinate.
@@ -868,6 +964,7 @@ impl Kernel {
     ) -> Self {
         let layout = Memo::empty();
         Self {
+            result: core::marker::PhantomData,
             inner: Arc::new(KernelData {
                 signature: std::sync::OnceLock::new(),
                 operations: std::sync::OnceLock::new(),
@@ -1095,15 +1192,13 @@ impl Kernel {
     /// Truncate toward zero to a lane-wide `i32`, entering the BIT domain
     /// (`cvttps2dq` / `fcvtzs`).
     ///
-    /// Returns [`Bits`], not `Kernel`, because the result is a bit pattern
+    /// Returns [`Kernel<Word>`], not `Kernel`, because the result is a bit pattern
     /// rather than a number: multiplying it by `2.0` is meaningless, and with
     /// one shared type that mistake compiles and yields plausible pixels. The
     /// type is the enforcement — see "Denote before you build" in AGENTS.md.
     #[must_use]
-    pub fn trunc_to_int(&self) -> Bits {
-        Bits {
-            inner: self.map(OpKind::TruncToInt),
-        }
+    pub fn trunc_to_int(&self) -> Kernel<Word> {
+        self.map(OpKind::TruncToInt).typed()
     }
 
     /// The same 32 bits, read as a word: a reinterpretation, not a
@@ -1111,10 +1206,8 @@ impl Kernel {
     /// which a buffer holds as the reals that share their bits, is read as
     /// words; [`Kernel::trunc_to_int`] is the conversion.
     #[must_use]
-    pub fn bits(&self) -> Bits {
-        Bits {
-            inner: self.map(OpKind::Bits),
-        }
+    pub fn bits(&self) -> Kernel<Word> {
+        self.map(OpKind::Bits).typed()
     }
 
     // ─────────────────────────── control ──────────────────────────
@@ -1124,8 +1217,17 @@ impl Kernel {
     /// Lowers to [`OpKind::If`]. The method keeps its name until Phase B of
     /// docs/language/2026-09-25-the-language-is-kernel.md renames it `if`.
     #[must_use]
-    pub fn select(&self, if_true: impl Into<Kernel>, if_false: impl Into<Kernel>) -> Self {
-        self.combine3(&if_true.into(), &if_false.into(), OpKind::If)
+    pub fn select<T>(
+        &self,
+        if_true: impl Into<Kernel<T>>,
+        if_false: impl Into<Kernel<T>>,
+    ) -> Kernel<T> {
+        self.combine3(
+            &if_true.into().typed(),
+            &if_false.into().typed(),
+            OpKind::If,
+        )
+        .typed()
     }
     /// `clamp(self, lo, hi)` = `min(max(self, lo), hi)`.
     ///
@@ -1621,7 +1723,7 @@ impl Kernel {
     /// third or fourth coordinate is a [`Uniform`], and it needs no
     /// substitution: it is already the same value everywhere.
     #[must_use]
-    pub fn at(&self, cx: impl Into<Kernel>, cy: impl Into<Kernel>) -> Self {
+    fn pullback(&self, cx: impl Into<Kernel>, cy: impl Into<Kernel>) -> Self {
         let (cx, cy) = (&cx.into(), &cy.into());
         {
             let root = self.root();
@@ -1754,24 +1856,6 @@ impl Kernel {
 
     // ───────────────────────── back end ───────────────────────────
 
-    /// The link depends only on the immutable term and its named bodies.
-    /// Share it across clones, lattice extents and compilation targets.
-    #[must_use]
-    pub fn link_signature(&self) -> &LinkSignature {
-        self.inner.signature.get_or_init(|| {
-            let linked = self.root().names_a_kernel().then(|| self.linked());
-            let field = linked.as_ref().unwrap_or(self);
-            alloc::boxed::Box::new(LinkSignature {
-                expanded: field.term().canonical(),
-                has_reductions: field
-                    .root()
-                    .descendants()
-                    .any(|n| matches!(*n, ExprData::Fold(_))),
-                composition: linked.as_ref().map(|_| self.term().composition_key()),
-            })
-        })
-    }
-
     /// This kernel with every [`Ref`](ExprData::Ref) and
     /// [`Apply`](ExprData::Apply) resolved to its referent:
     /// `⟦k.linked()⟧ = ⟦k⟧`. A reader that wants a fact a name hides — a
@@ -1779,7 +1863,7 @@ impl Kernel {
     /// kernel. A kernel that names nothing is its own link, returned as it
     /// is; the tabulations it carries come along either way.
     #[must_use]
-    pub fn linked(&self) -> Kernel {
+    fn resolve_field(&self) -> Kernel {
         if !self.root().names_a_kernel() {
             return self.clone();
         }
@@ -1834,7 +1918,7 @@ impl Kernel {
     /// chooses its binder without seeing through it — so what expansion
     /// would put back is an index nothing binds, or the wrong fold's.
     #[must_use]
-    pub fn by_ref(&self) -> Self {
+    fn reference_field(&self) -> Self {
         let open = self.root().free_index();
         assert!(
             open.is_none(),
@@ -1901,6 +1985,7 @@ impl Kernel {
             }
         };
         Self {
+            result: core::marker::PhantomData,
             inner: Arc::new(KernelData {
                 signature: std::sync::OnceLock::new(),
                 operations: std::sync::OnceLock::new(),
@@ -2083,26 +2168,7 @@ impl ExprArena {
     }
 }
 
-/// A kernel whose lanes are BIT PATTERNS rather than numbers — the discrete
-/// half of the language, entered by [`Kernel::trunc_to_int`].
-///
-/// [`Kernel`] carries continuous values; `Bits` carries the integer/bitwise
-/// domain. Keeping them apart is load-bearing rather than tidy: with a single
-/// type, `Kernel::x().shl(8)` shifts an IEEE-754 *representation* and
-/// `trunc_to_int().mul(2.0)` does float arithmetic on an `i32` bit pattern.
-/// Both compile, neither is meaningful, and both produce plausible-looking
-/// output — the worst failure mode there is. Only the operations that are
-/// meaningful on bit patterns exist here.
-///
-/// This types the *conversion* boundary. Comparison masks are also bit
-/// patterns and still travel as `Kernel` — typing those too is the general
-/// case, tracked separately.
-#[derive(Clone)]
-pub struct Bits {
-    inner: Kernel,
-}
-
-impl Bits {
+impl Kernel<Word> {
     /// Construction hook for type-checked word entries emitted by kernel!.
     /// Splice each field once, preserving shared uniforms and backing tables.
     #[doc(hidden)]
@@ -2117,9 +2183,7 @@ impl Bits {
             arena.splice_term(field.term())
         });
         let (arena, root) = body(arena, args);
-        Self {
-            inner: Kernel::from_parts_carrying(arena, root, tables),
-        }
+        Kernel::from_parts_carrying(arena, root, tables).typed()
     }
 
     /// `self << bits` — a logical shift of the lane's bit pattern.
@@ -2133,73 +2197,41 @@ impl Bits {
     /// has no bits there.
     #[must_use]
     pub fn shl(&self, bits: u32) -> Self {
-        Self {
-            inner: shifted(&self.inner, OpKind::Shl, bits),
-        }
+        shifted(&self.expression(), OpKind::Shl, bits).typed()
     }
 
     /// Bitwise OR of two lane patterns.
     #[must_use]
     pub fn or(&self, rhs: &Self) -> Self {
-        Self {
-            inner: self.inner.or(&rhs.inner),
-        }
+        self.expression().or(&rhs.expression()).typed()
     }
 
     /// Bitwise AND of two lane patterns.
     #[must_use]
     pub fn and(&self, rhs: &Self) -> Self {
-        Self {
-            inner: self.inner.and(&rhs.inner),
-        }
+        self.expression().and(&rhs.expression()).typed()
     }
 
-    /// `mask ? if_true : if_false` — a choice between two lane patterns.
-    ///
-    /// The same IR node as [`Kernel::select`], because there was never a
-    /// second one to write: `If`'s lane-varying path is a bitwise blend on every backend
-    /// (`andps`/`andnps`/`orps`, `vpternlogd 0xCA`, `BSL`), so a choice
-    /// between patterns is the instruction that already exists. What is new
-    /// is the type, and it is the whole point — a colour packed into a word
-    /// can now be chosen as ONE value rather than a channel at a time.
-    ///
-    /// An associated function, not a method, and the mask stays a [`Kernel`]:
-    /// a comparison mask is a bit pattern that still travels as a `Kernel`
-    /// (see this type's docs), so `mask.select(..)` is already taken and means
-    /// a choice between *numbers*. Naming the domain of the arms — which is
-    /// the domain of the result — is what says which of the two this is.
-    #[must_use]
-    pub fn select(mask: &Kernel, if_true: &Self, if_false: &Self) -> Self {
-        Self {
-            inner: mask.select(&if_true.inner, &if_false.inner),
-        }
-    }
-
-    /// Reinterpret as a [`Kernel`] for storage or as a kernel root.
-    ///
-    /// The lanes still hold a bit pattern; this is the deliberate, named exit
-    /// from the bit domain, taken when the pattern IS the output (a packed
-    /// pixel written to a frame buffer).
+    /// View the same bit pattern as an unrefined scalar expression.
+    /// For word output, pass the typed kernel directly to the lattice.
     #[must_use]
     pub fn into_kernel(self) -> Kernel {
-        self.inner
+        self.typed()
     }
 
     /// The word `word`, in every lane.
     #[must_use]
-    pub fn constant(word: u32) -> Self {
-        Self {
-            inner: Kernel::literal(Lit::Int(word as i32)),
-        }
+    pub fn word(word: u32) -> Self {
+        Kernel::literal(Lit::Int(word as i32)).typed()
     }
 
     /// Bitwise exclusive or of two lane patterns: addition in GF(2), lane by
     /// lane and bit by bit. A NOT is the exclusive or with `u32::MAX`.
     #[must_use]
     pub fn xor(&self, rhs: &Self) -> Self {
-        Self {
-            inner: self.inner.combine(&rhs.inner, OpKind::BitXor),
-        }
+        self.expression()
+            .combine(&rhs.expression(), OpKind::BitXor)
+            .typed()
     }
 
     /// `self >> bits`, zeros shifted in.
@@ -2209,22 +2241,20 @@ impl Bits {
     /// Panics if `bits` is not below [`ShiftCount::WORD_BITS`].
     #[must_use]
     pub fn shr(&self, bits: u32) -> Self {
-        Self {
-            inner: shifted(&self.inner, OpKind::Shr, bits),
-        }
+        shifted(&self.expression(), OpKind::Shr, bits).typed()
     }
 
     /// The number of bits set, `0..=32`.
     #[must_use]
     pub fn popcount(&self) -> Int {
         Int {
-            inner: self.inner.map(OpKind::Popcount),
+            inner: self.expression().map(OpKind::Popcount),
         }
     }
 
     fn dot(&self, other: &Self, acc: &Int, op: OpKind) -> Int {
         Self::build_word(
-            [&acc.inner, &self.inner, &other.inner],
+            [&acc.inner, &self.expression(), &other.expression()],
             |mut arena, [acc, a, b]| {
                 let root = arena.push_ternary(op, acc, a, b);
                 (arena, root)
@@ -2257,7 +2287,9 @@ impl Bits {
     /// The same bits, read as a two's complement integer.
     #[must_use]
     pub fn int(self) -> Int {
-        Int { inner: self.inner }
+        Int {
+            inner: self.expression(),
+        }
     }
 
     /// A sixteen-entry byte table applied to each byte of `x`: byte `k` of
@@ -2276,7 +2308,7 @@ impl Bits {
     #[must_use]
     pub fn lookup(table: BufferDecl, row: &Kernel, x: &Self) -> Self {
         assert_lookup_table(&table);
-        Self::build_word([row, &x.inner], |mut arena, [row, x]| {
+        Self::build_word([row, &x.expression()], |mut arena, [row, x]| {
             let slot = arena.declare_buffer(table);
             let buffer = arena.push_buffer(slot);
             let root = arena.push_ternary(OpKind::Lookup, buffer, row, x);
@@ -2287,14 +2319,16 @@ impl Bits {
     /// The same bits, read as an unsigned cost that saturates.
     #[must_use]
     pub fn cost(self) -> Cost {
-        Cost { inner: self.inner }
+        Cost {
+            inner: self.expression(),
+        }
     }
 
     /// `⊕_{i ∈ range} body(i)`: the exclusive or of a word per index, `0`
     /// over an empty range. The sum in GF(2): a row of a
     /// bit matrix applied to a packed vector is the exclusive or of the
     /// columns its set bits pick. Paths that two terms share cancel; when
-    /// they must not, [`Bits::or_over`] is the fold.
+    /// they must not, [`Kernel::<Word>::or_over`] is the fold.
     ///
     /// The index is a real, as every fold's is; `trunc_to_int` makes a word
     /// of it.
@@ -2304,14 +2338,12 @@ impl Bits {
     /// As [`Kernel::over`].
     #[must_use]
     pub fn xor_over(range: core::ops::Range<u32>, body: impl FnOnce(&Kernel) -> Self) -> Self {
-        Self {
-            inner: Kernel::over(Monoid::XOR, range, |i| body(i).inner),
-        }
+        Kernel::over(Monoid::XOR, range, |i| body(i).into_kernel()).typed()
     }
 
     /// `⋁_{i ∈ range} body(i)`: the bitwise or of a word per index, `0` over
     /// an empty range. Reachability over a Boolean matrix is the or of ands:
-    /// a bit set by two terms stays set, where [`Bits::xor_over`] would
+    /// a bit set by two terms stays set, where [`Kernel::<Word>::xor_over`] would
     /// cancel it.
     ///
     /// It folds under [`Monoid::ANY`], the one monoid whose operation is a
@@ -2324,13 +2356,11 @@ impl Bits {
     /// As [`Kernel::over`].
     #[must_use]
     pub fn or_over(range: core::ops::Range<u32>, body: impl FnOnce(&Kernel) -> Self) -> Self {
-        Self {
-            inner: Kernel::over(Monoid::ANY, range, |i| body(i).inner),
-        }
+        Kernel::over(Monoid::ANY, range, |i| body(i).into_kernel()).typed()
     }
 }
 
-/// Words in a [`Bits::lookup`] row: sixteen bytes.
+/// Words in a [`Kernel::<Word>::lookup`] row: sixteen bytes.
 pub(crate) const LOOKUP_WORDS: u32 = 4;
 
 /// Refuse a table that is not [`LOOKUP_WORDS`] wide: the one check, made
@@ -2386,9 +2416,9 @@ fn shifted(value: &Kernel, op: OpKind, bits: u32) -> Kernel {
 /// `(A·B)·x = A·(B·x)`:
 ///
 /// ```
-/// use pixelflow::{BitMatrix, Bits};
+/// use pixelflow::{BitMatrix, Kernel, Word};
 /// let a = BitMatrix::constant([2, 4, 8, 16, 32, 64, 128, 0]);
-/// let b = BitMatrix::pack([1, 3, 7, 15, 31, 63, 127, 255]).map(Bits::constant);
+/// let b = BitMatrix::pack([1, 3, 7, 15, 31, 63, 127, 255]).map(Kernel::<Word>::word);
 /// let ab = BitMatrix::from_words(b.map(|word| a.or_of_ands(&word)));
 /// ```
 ///
@@ -2401,7 +2431,7 @@ fn shifted(value: &Kernel, op: OpKind, bits: u32) -> Kernel {
 /// ```
 #[derive(Clone)]
 pub struct BitMatrix {
-    words: [Bits; 2],
+    words: [Kernel<Word>; 2],
 }
 
 impl BitMatrix {
@@ -2419,12 +2449,12 @@ impl BitMatrix {
     /// The matrix with these columns, column 0 first, in every lane.
     #[must_use]
     pub fn constant(columns: [u8; 8]) -> Self {
-        Self::from_words(Self::pack(columns).map(Bits::constant))
+        Self::from_words(Self::pack(columns).map(Kernel::<Word>::word))
     }
 
     /// The matrix `words` holds, in the order [`BitMatrix::pack`] gives them.
     #[must_use]
-    pub const fn from_words(words: [Bits; 2]) -> Self {
+    pub const fn from_words(words: [Kernel<Word>; 2]) -> Self {
         Self { words }
     }
 
@@ -2433,7 +2463,7 @@ impl BitMatrix {
     ///
     /// `A·(x ⊕ y) = A·x ⊕ A·y`, exactly.
     #[must_use]
-    pub fn xor_of_ands(&self, x: &Bits) -> Bits {
+    pub fn xor_of_ands(&self, x: &Kernel<Word>) -> Kernel<Word> {
         self.product(x, OpKind::BitMatXor)
     }
 
@@ -2442,16 +2472,14 @@ impl BitMatrix {
     ///
     /// `A·(x ∨ y) = A·x ∨ A·y`, exactly.
     #[must_use]
-    pub fn or_of_ands(&self, x: &Bits) -> Bits {
+    pub fn or_of_ands(&self, x: &Kernel<Word>) -> Kernel<Word> {
         self.product(x, OpKind::BitMatOr)
     }
 
-    fn product(&self, x: &Bits, op: OpKind) -> Bits {
+    fn product(&self, x: &Kernel<Word>, op: OpKind) -> Kernel<Word> {
         let [m0, m1] = &self.words;
-        let operands = [m0, m1, x].map(|word| word.inner.clone());
-        Bits {
-            inner: Kernel::apply(op, operands.into()),
-        }
+        let operands = [m0, m1, x].map(|word| word.expression());
+        Kernel::apply(op, operands.into()).typed()
     }
 }
 
@@ -2459,8 +2487,8 @@ impl BitMatrix {
 /// arithmetic: every operation is exact modulo 2³² and the same on every
 /// target, for every pattern of its operands.
 ///
-/// The arithmetic half of the word domain, as [`Bits`] is the bitwise half;
-/// they are one lane, and [`Int::bits`] and [`Bits::int`] cross between them
+/// The arithmetic half of the word domain, as [`Kernel<Word>`] is the bitwise half;
+/// they are one lane, and [`Int::bits`] and [`Kernel::<Word>::int`] cross between them
 /// at no cost. A count of set bits and a dot product of small
 /// integers are `Int`s; a cost, which must not wrap, is a [`Cost`]. [`Int::to_real`] is the conversion to a
 /// number.
@@ -2529,8 +2557,8 @@ impl Int {
 
     /// The same bits, as a word.
     #[must_use]
-    pub fn bits(self) -> Bits {
-        Bits { inner: self.inner }
+    pub fn bits(self) -> Kernel<Word> {
+        self.inner.typed()
     }
 
     /// The nearest real (`IntToFloat`): exact below 2²⁴ in magnitude.
@@ -2572,7 +2600,7 @@ impl Int {
 /// [`Int`] is the other algebra on the same lane: it is signed and it wraps,
 /// so adding under it can turn the dearest cost into the cheapest, and its
 /// `min` calls every cost from `2³¹` up negative. The two are different types
-/// for that reason. [`Bits`] is the way between them, spelled out:
+/// for that reason. [`Kernel<Word>`] is the way between them, spelled out:
 /// `int.bits().cost()`.
 ///
 /// ```
@@ -2601,7 +2629,7 @@ impl Cost {
     /// exceeds.
     #[must_use]
     pub fn constant(value: u32) -> Self {
-        Bits::constant(value).cost()
+        Kernel::<Word>::word(value).cost()
     }
 
     /// `self + rhs`, and `u32::MAX` where that is more than `u32::MAX`.
@@ -2622,8 +2650,8 @@ impl Cost {
 
     /// The same bits, as a word.
     #[must_use]
-    pub fn bits(self) -> Bits {
-        Bits { inner: self.inner }
+    pub fn bits(self) -> Kernel<Word> {
+        self.inner.typed()
     }
 
     /// `Σ_{i ∈ range} body(i)`, stopping at `u32::MAX`, and `0` over an empty
@@ -2691,7 +2719,7 @@ mod tests {
 
     /// The count is still checked at runtime; the OPERAND no longer needs
     /// checking, because `Kernel::x().shl(32)` does not compile at all now —
-    /// `shl` exists only on [`Bits`], which only `trunc_to_int` produces.
+    /// `shl` exists only on [`Kernel<Word>`], which only `trunc_to_int` produces.
     #[test]
     #[should_panic(expected = "32-bit lane")]
     fn shl_past_the_lane_is_refused() {

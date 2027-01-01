@@ -624,9 +624,9 @@ mod tests {
         let mixed = front.mix(0.25, &back);
         assert_eq!(mixed.fold(&|_| 1, &|_, a, b| a + b), 1);
         let field = crate::render::packed::packed_kernel(&mixed, [0, 8, 16, 24]);
-        let pixels = bake(&field, 2, 1);
-        assert_eq!(pixels[0].to_bits(), 0xdfbf003f);
-        assert_eq!(pixels[1].to_bits(), 0xffbf3f00);
+        let pixels = pixelflow_core::Lattice::frame(2, 1).bake(&field).unwrap();
+        assert_eq!(pixels[0], 0xdfbf003f);
+        assert_eq!(pixels[1], 0xffbf3f00);
     }
 
     /// The camera's rays are unit length.

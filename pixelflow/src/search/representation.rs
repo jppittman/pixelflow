@@ -711,6 +711,7 @@ pub fn defer(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<(ExprAr
         }
     }
     let proof = Precision {
+        output: req.output.map(Into::into),
         inputs: req.inputs.iter().copied().map(Into::into).collect(),
         scheduled: req.scheduled,
         abs_error: req.abs_error,
@@ -720,15 +721,75 @@ pub fn defer(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<(ExprAr
     Ok((arena, result))
 }
 
-fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Selection>> {
-    for d in &req.inputs {
-        let valid = match *d {
-            Domain::Count([l, h]) => l <= h && u64::from(h) <= crate::ir::Fold::EXACT_BOUND,
-            Domain::Real([l, h]) => l.is_finite() && h.is_finite() && l <= h,
+/// Bound the mathematical source independently of any candidate's encoding.
+/// Unsupported operations cannot certify a narrower result.
+fn output_enclosure(
+    src: &ExprArena,
+    root: ExprId,
+    req: &Requirement,
+) -> crate::search::egraph::enclosure::Enclosure {
+    use crate::search::egraph::enclosure::Enclosure as E;
+    let mut facts = src.dag().side_table(E::ALL);
+    for n in src.dag().iter() {
+        facts[n] = match (n.get(), &*n.kids()) {
+            (ExprData::Uniform(slot), _) => match req.inputs[slot.0 as usize] {
+                Domain::Count([lo, hi]) => E::integer(lo.into(), hi.into()),
+                Domain::Real(pair) => E::bounded(pair.map(f64::from), 0.),
+            },
+            (ExprData::Const(Lit::Real(v)), _) => E::exact(*v),
+            (ExprData::Op(O::Add), &[a, b]) => facts[a] + facts[b],
+            (ExprData::Op(O::Sub), &[a, b]) => facts[a] - facts[b],
+            (ExprData::Op(O::Mul), &[a, b]) => facts[a] * facts[b],
+            (ExprData::Op(O::Min), &[a, b]) => facts[a].min(facts[b]),
+            (ExprData::Op(O::Max), &[a, b]) => facts[a].max(facts[b]),
+            (ExprData::Op(O::If), &[_, a, b]) => facts[a].hull(facts[b]),
+            _ => E::ALL,
         };
-        if !valid {
-            return Err("invalid input domain");
+    }
+    facts[src.at(root)]
+}
+
+fn satisfies_output(
+    source: crate::search::egraph::enclosure::Enclosure,
+    output: Domain,
+    error: (u64, u64),
+) -> bool {
+    if !source.is_finite_ordered() {
+        return false;
+    }
+    let (p, q) = error;
+    match output {
+        Domain::Count([lo, hi]) => {
+            source.integral
+                && p == 0
+                && source.lower() >= f64::from(lo)
+                && source.upper() <= f64::from(hi)
         }
+        Domain::Real([lo, hi]) => {
+            let margin = if p == 0 {
+                0.
+            } else {
+                ((p as f64).next_up() / (q as f64).next_down()).next_up()
+            };
+            let bounds = crate::search::egraph::enclosure::Enclosure::bounded(
+                [source.lower(), source.upper()],
+                margin,
+            );
+            bounds.lower() >= f64::from(lo) && bounds.upper() <= f64::from(hi)
+        }
+    }
+}
+
+fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Selection>> {
+    let valid = |d: &Domain| match *d {
+        Domain::Count([l, h]) => l <= h && u64::from(h) <= crate::ir::Fold::EXACT_BOUND,
+        Domain::Real([l, h]) => l.is_finite() && h.is_finite() && l <= h,
+    };
+    if !req.inputs.iter().all(valid) {
+        return Err("invalid input domain");
+    }
+    if req.output.as_ref().is_some_and(|d| !valid(d)) {
+        return Err("invalid output domain");
     }
     if req.inputs.len() != src.uniforms().len() || req.scheduled > req.inputs.len() {
         return Err("contract and argument layout disagree");
@@ -804,6 +865,13 @@ fn candidates(src: &ExprArena, root: ExprId, req: &Requirement) -> Result<Vec<Se
                 // diagnostic if the entire set of representations is illegal.
                 failure.get_or_insert(reason);
             }
+        }
+    }
+    if let Some(output) = req.output {
+        let source = output_enclosure(src, root, req);
+        legal.retain(|c| satisfies_output(source, output, c.error));
+        if legal.is_empty() {
+            return Err("cannot prove the declared result refinement");
         }
     }
     if legal.is_empty() {
@@ -1024,7 +1092,7 @@ pub(crate) fn lower_projection(
     terms: &[ProjectionTerm],
 ) -> (Encoding, crate::ir::Kernel) {
     use crate::ir::{
-        Bits, Kernel,
+        Kernel, Word,
         contraction::{DotSigned, DotUnsigned, DotUnsignedSigned, inner_product},
     };
 
@@ -1053,9 +1121,9 @@ pub(crate) fn lower_projection(
         }
 
         if all_exact_int {
-            let pack = |v_signed: bool, w_signed: bool| -> (Bits, Bits) {
-                let mask = Bits::constant(255);
-                let mut packed_v: Option<Bits> = None;
+            let pack = |v_signed: bool, w_signed: bool| -> (Kernel<Word>, Kernel<Word>) {
+                let mask = Kernel::<Word>::word(255);
+                let mut packed_v: Option<Kernel<Word>> = None;
                 let mut w_bytes = [0u8; 4];
                 for (lane, t) in terms.iter().enumerate() {
                     w_bytes[lane] = if w_signed {
@@ -1077,7 +1145,7 @@ pub(crate) fn lower_projection(
                 }
                 (
                     packed_v.expect("2..=4 terms"),
-                    Bits::constant(u32::from_le_bytes(w_bytes)),
+                    Kernel::<Word>::word(u32::from_le_bytes(w_bytes)),
                 )
             };
 
@@ -1153,6 +1221,33 @@ mod tests {
     use crate::ir::arena::{UniformDecl, UniformIdentity};
 
     #[test]
+    fn every_implementation_must_meet_the_declared_output_interval() {
+        let mut a = ExprArena::new();
+        let slot = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: None,
+        });
+        let x = a.push_uniform(slot);
+        let sum = a.push_binary(O::Add, x, x);
+        let mut req = Requirement {
+            inputs: vec![Domain::Count([0, 255])],
+            output: Some(Domain::Count([0, 255])),
+            scheduled: 0,
+            abs_error: (0, 1.try_into().unwrap()),
+        };
+        assert_eq!(
+            defer(&a, sum, &req).err(),
+            Some("cannot prove the declared result refinement")
+        );
+        req.output = Some(Domain::Count([0, 510]));
+        let (arena, result) = defer(&a, sum, &req).unwrap();
+        let ExprData::Precision(proof) = arena.at(result).get() else {
+            panic!("missing proof")
+        };
+        assert_eq!(proof.output, req.output.map(Into::into));
+    }
+
+    #[test]
     fn repricing_bit_routing_preserves_the_exact_error_contract() {
         let mut a = ExprArena::new();
         let slot = a.declare_uniform(UniformDecl {
@@ -1164,6 +1259,7 @@ mod tests {
         let two = a.push_const(2.);
         let root = a.push_binary(O::Mul, value, two);
         let req = Requirement {
+            output: None,
             inputs: vec![Domain::Count([0, 255])],
             scheduled: 0,
             abs_error: (0, 1.try_into().unwrap()),
@@ -1187,6 +1283,7 @@ mod tests {
         // Exact sum 25,165,827. The order-independent bound for the word
         // accumulator is 3 × 16,777,218. Its largest decode ulp is four.
         let mut req = Requirement {
+            output: None,
             inputs: vec![],
             scheduled: 0,
             abs_error: (4, 1.try_into().unwrap()),
@@ -1208,6 +1305,7 @@ mod tests {
         let x = a.push_uniform(slot);
         let root = a.push_binary(O::Mul, x, x);
         let mut req = Requirement {
+            output: None,
             inputs: vec![Domain::Real([0., 3.])],
             scheduled: 0,
             abs_error: (1, 255.try_into().unwrap()),
@@ -1248,6 +1346,7 @@ mod tests {
         let sum = a.push_binary(O::Add, x, x);
 
         let req = Requirement {
+            output: None,
             inputs: vec![Domain::Count([0, 120])],
             scheduled: 0,
             abs_error: (1, 1.try_into().unwrap()),
@@ -1305,6 +1404,7 @@ mod tests {
         let root = a.push_binary(O::Add, s1, t3);
 
         let req = Requirement {
+            output: None,
             inputs: vec![
                 Domain::Count([0, 255]),
                 Domain::Count([0, 255]),
@@ -1376,6 +1476,7 @@ mod tests {
         let root = a.push_binary(O::Add, xy, z);
 
         let req = Requirement {
+            output: None,
             inputs: vec![
                 Domain::Count([0, 1]),
                 Domain::Count([0, 1]),

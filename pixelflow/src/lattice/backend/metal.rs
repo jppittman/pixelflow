@@ -56,9 +56,9 @@ impl Lattice<Metal> {
     /// Prepare packed BGRA output for a platform-owned texture.
     pub fn compile_surface(
         &self,
-        kernel: &Kernel,
+        kernel: &Kernel<crate::Word>,
     ) -> Result<crate::Manifold<Metal, Surface>, Box<dyn core::error::Error>> {
-        Program::bgra(kernel, self.extent)
+        Program::bgra(&kernel.expression(), self.extent)
     }
 }
 

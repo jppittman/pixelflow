@@ -368,6 +368,7 @@ impl super::Derivatives {
         let axis = a.push_var(0);
         let producer = local.splice_replacing(&a, cut, &[(axis, unit)]);
         let request = crate::ir::requirement::Requirement {
+            output: None,
             inputs: vec![],
             scheduled: 0,
             abs_error: contract.abs_error,

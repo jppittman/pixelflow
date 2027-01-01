@@ -1,7 +1,7 @@
 //! The word arithmetic computes what its meaning says, on the JIT: `BitXor`,
 //! `ISub`, `IMul`, `IMin`, `IMax`, `Sar`, `Popcount`, `UAddSat`, `UMin`,
 //! `BitMatXor`, `BitMatOr`, and the folds that wrap (`Int::sum_over`), that
-//! take parity (`Bits::xor_over`), that take the or (`ANY`, on words), and that
+//! take parity (`Kernel::<Word>::xor_over`), that take the or (`ANY`, on words), and that
 //! sum and compare costs (`Cost::sum_over`, `Cost::min_over`).
 //!
 //! Each op is total on 32-bit words and has one answer on every target, so
@@ -11,7 +11,7 @@
 //! runs straight through the emitter and through the optimizing entry.
 
 use crate::ir::fold::{Binder, Bound, Monoid};
-use crate::ir::{Bits, Cost, ExprArena, ExprData, ExprId, Int, Lit, OpKind};
+use crate::ir::{Cost, ExprArena, ExprData, ExprId, Int, Kernel, Lit, OpKind, Word};
 
 use super::lanes;
 use lanes::{SAMPLES, SEED, binary, check, every_kind_of_pattern, shift_by, xorshift};
@@ -255,10 +255,10 @@ fn fold_of_words(
     }
 }
 
-/// The algebra a word fold folds under: `Int::sum_over`, `Bits::xor_over`,
+/// The algebra a word fold folds under: `Int::sum_over`, `Kernel::<Word>::xor_over`,
 /// `Cost::sum_over` and `Cost::min_over` are the only ways to the four word
 /// monoids.
-fn folds_under(word: &Bits) -> Monoid {
+fn folds_under(word: &Kernel<Word>) -> Monoid {
     let kernel = word.clone().into_kernel();
     let node = kernel.term().node();
     let (ExprData::Fold(_), &[_, step, ..]) = (node.get(), &*node.kids()) else {
@@ -284,11 +284,11 @@ fn a_word_fold_is_the_loop_it_says() {
         ),
         (
             "xor",
-            folds_under(&Bits::xor_over(0..2, |_| Bits::constant(1))),
+            folds_under(&Kernel::<Word>::xor_over(0..2, |_| Kernel::<Word>::word(1))),
             0,
             |a, b| a ^ b,
         ),
-        // `Bits::or_over`: the or of words is `ANY`'s bitwise or, from the
+        // `Kernel::<Word>::or_over`: the or of words is `ANY`'s bitwise or, from the
         // all-clear lane.
         ("or", Monoid::ANY, 0, |a, b| a | b),
         (

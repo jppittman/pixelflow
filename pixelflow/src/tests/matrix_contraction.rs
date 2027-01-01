@@ -88,7 +88,7 @@ fn rectangular_gf2_and_boolean_products() {
 }
 
 use crate::ir::{
-    Bits, Cost, Int, Kernel, LatticeShape,
+    Cost, Int, Kernel, LatticeShape, Word,
     contraction::{Algebra, MinPlus, Real, Wrapping},
 };
 
@@ -146,7 +146,7 @@ fn algebra_controls_multiply_and_identity() {
         |_| Cost::constant(u32::MAX - 2),
     );
     check_point(&min, u32::MAX - 2);
-    let operand = |_: &Kernel| Bits::constant(0xa51d_73ab);
+    let operand = |_: &Kernel| Kernel::<Word>::word(0xa51d_73ab);
     check_point(
         &Contraction::<Gf2>::contract(
             crate::ir::contraction::Domain {
@@ -218,7 +218,7 @@ fn procedural_matmul_composes_without_a_buffer() {
 #[test]
 fn byte_dot_product_contractions_match_exact_arithmetic() {
     use crate::ir::contraction::{Domain, DotSigned, DotUnsigned, DotUnsignedSigned};
-    use crate::ir::{Bits, Kernel, LatticeShape};
+    use crate::ir::{Kernel, LatticeShape, Word};
 
     let a_word: u32 = 0xFF80_7F01;
     let b_word: u32 = 0xFE81_80FF;
@@ -228,8 +228,8 @@ fn byte_dot_product_contractions_match_exact_arithmetic() {
         shape: LatticeShape::POINT,
         inner,
     };
-    let lhs = |_: &Kernel| Bits::constant(a_word);
-    let rhs = |_: &Kernel| Bits::constant(b_word);
+    let lhs = |_: &Kernel| Kernel::<Word>::word(a_word);
+    let rhs = |_: &Kernel| Kernel::<Word>::word(b_word);
 
     fn run<A: crate::ir::contraction::Algebra>(c: &Contraction<A>) -> i32 {
         let linked = jit_cache::compile(c.canonical(), c.shape()).unwrap();

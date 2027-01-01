@@ -27,7 +27,7 @@
   A changed expression is relinked to preserve the declared uniforms. A declined or unchanged result
   keeps the lowered arena. A record replays the union of roots and defers field selection.
 - Staged kernel arguments accept `Into<Kernel>` and are admitted before application.
-  A word entry exposes `at` returning `Bits` and `kernel` for composition.
+  A word entry exposes `at` returning `Kernel<Word>` and `kernel` for composition.
   Library fields supply conversions, `select` and `at`. Their scalar coordinates and masks retain captured tables.
 
 ## Enforced by

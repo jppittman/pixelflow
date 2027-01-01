@@ -21,9 +21,9 @@ fn main() -> std::io::Result<()> {
     let rgba = channels.packed_for::<pixelflow_graphics::Rgba8>();
     let pixels = Lattice::new([w, h]).bake(&rgba);
     let bytes: Vec<u8> = pixels
-        .buffer()
+        .expect("bake packed words")
         .iter()
-        .flat_map(|word| word.to_bits().to_le_bytes())
+        .flat_map(|word| word.to_le_bytes())
         .collect();
     std::fs::write(&output, bytes)?;
     eprintln!("{w}x{h} RGBA8 -> {output}");

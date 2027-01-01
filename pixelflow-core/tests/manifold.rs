@@ -1,14 +1,16 @@
 //! The same packed field and frame bindings on every lattice.
-use pixelflow_core::{IndexRange, Kernel, Lattice, LatticeBackend, Manifold, Pixels, Uniform};
+use pixelflow_core::{IndexRange, Kernel, Lattice, LatticeBackend, Manifold, Uniform, Word};
 
 fn prepare<B: LatticeBackend>(grid: Lattice<B>) -> Manifold<B> {
     let offset = Uniform::new(3.);
     let field = Kernel::x()
         .add(&Kernel::y())
         .add(&offset.kernel())
-        .trunc_to_int()
-        .into_kernel();
-    let mut compiled: Manifold<B> = grid.compile(&Pixels(&field)).unwrap();
+        .trunc_to_int();
+    let half = Kernel::constant(0.5);
+    let field: Kernel<Word> = field.at(Kernel::x().add(&half), Kernel::y().add(&half));
+    let field: Kernel<Word> = field.by_ref().linked();
+    let mut compiled: Manifold<B> = grid.compile(&field).unwrap();
     assert_eq!(compiled.extent(), grid.extent);
     assert_eq!(compiled.uniforms().len(), 1);
     let mut frame = compiled.block();
@@ -49,7 +51,11 @@ mod device {
 
 #[test]
 fn packed_fields_reject_empty_extents() {
-    assert!(Lattice::frame(0, 1).compile(&Pixels(&Kernel::x())).is_err());
+    assert!(
+        Lattice::frame(0, 1)
+            .compile(&Kernel::x().trunc_to_int())
+            .is_err()
+    );
 }
 
 #[test]
@@ -57,10 +63,11 @@ fn baking_packed_words_preserves_pixel_centers() {
     let field = Kernel::x()
         .add(&Kernel::y())
         .add(&Kernel::constant(11.))
-        .trunc_to_int()
-        .into_kernel();
+        .trunc_to_int();
+    let half = Kernel::constant(0.5);
+    let field: Kernel<Word> = field.at(Kernel::x().add(&half), Kernel::y().add(&half));
     let grid: Lattice = [37, 3].into();
-    assert_eq!(grid.bake(&Pixels(&field)).unwrap(), expected());
+    assert_eq!(grid.bake(&field).unwrap(), expected());
 }
 
 #[test]
@@ -70,4 +77,10 @@ fn rejects_an_unrelated_snapshot() {
     let mut left = prepare(grid);
     let right = prepare(grid);
     left.set_uniforms(&right.block());
+}
+
+#[test]
+fn word_output_does_not_imply_pixel_coordinates() {
+    let word = Kernel::x().add(&Kernel::y()).trunc_to_int();
+    assert_eq!(Lattice::frame(2, 2).bake(&word).unwrap(), [0, 1, 1, 2]);
 }

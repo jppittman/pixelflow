@@ -2057,7 +2057,7 @@ mod tests {
     #[test]
     fn a_table_op_is_its_neon_instructions() {
         use crate::ir::arena::{BufferDecl, BufferIdentity};
-        use crate::ir::{Bits, Kernel};
+        use crate::ir::{Kernel, Word};
         const TWO_REGISTERS: u32 = 0x0000_03FF;
         const THREE_REGISTERS: u32 = 0x001F_03FF;
 
@@ -2077,7 +2077,7 @@ mod tests {
             height: 2,
         };
         let x = Kernel::x().bits();
-        let lookup = Bits::lookup(table, &Kernel::constant(1.0), &x).into_kernel();
+        let lookup = Kernel::<Word>::lookup(table, &Kernel::constant(1.0), &x).into_kernel();
         holds(lookup, 0x4e02_0020, THREE_REGISTERS);
         for encoding in [0x4e20_5820, 0x6e20_2820, 0x6e60_2820] {
             holds(x.popcount().bits().into_kernel(), encoding, TWO_REGISTERS);
@@ -2091,7 +2091,7 @@ mod tests {
     #[test]
     fn a_lookup_is_its_x86_instructions() {
         use crate::ir::arena::{BufferDecl, BufferIdentity};
-        use crate::ir::{Bits, Kernel};
+        use crate::ir::{Kernel, Word};
         const VPSHUFB: u8 = 0x00;
         const BROADCAST_ROW: u8 = 0x5A;
         const VPMULLD: u8 = 0x40;
@@ -2121,7 +2121,7 @@ mod tests {
             height: 2,
         };
         let x = Kernel::x().bits();
-        let lookup = Bits::lookup(table, &Kernel::constant(1.0), &x).into_kernel();
+        let lookup = Kernel::<Word>::lookup(table, &Kernel::constant(1.0), &x).into_kernel();
         let avx2 = compile_for::<avx2::Avx2>(lookup.term(), POINT).expect("AVX2 emit");
         let avx512 = compile_for::<avx512::Avx512>(lookup.term(), POINT).expect("AVX-512 emit");
         for (tier, code, count) in [

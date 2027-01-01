@@ -607,6 +607,12 @@ impl<'a> Items<'a> {
         for param in &f.params {
             params.push(self.param_type(param, role)?);
         }
+        if self.def.refinement_named(&f.ret).is_some() && f.requirement.is_none() {
+            return Err(syn::Error::new_spanned(
+                &f.ret,
+                "a refined result requires bounded inputs and an abs_error requirement",
+            ));
+        }
         let ret = self.return_type(&f.ret, role)?;
         if role == Role::Entry && matches!(ret, Ty::Field(_) | Ty::U32) {
             self.refuse_an_unchecked_input(f)?;
@@ -681,6 +687,9 @@ impl<'a> Items<'a> {
         }
         if let Some(ty @ (Ty::Field(_) | Ty::Number(_) | Ty::Enum(_))) = self.declared(ty) {
             return Ok(ty);
+        }
+        if self.def.refinement_named(ty).is_some() && role == Role::Entry {
+            return Ok(Ty::F32);
         }
         Ty::of_a_value(ty, "a kernel `fn` returns")
     }

@@ -150,10 +150,10 @@ pub(super) use host::Buffer;
 
 /// Execution storage stays inside the lattice implementation.
 pub trait Storage: Sized {
-    fn pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> PixelResult<crate::Manifold<Self>>
+    fn prepare_word(&self, kernel: &Kernel, extent: [u32; 2]) -> WordResult<crate::Manifold<Self>>
     where
         Self: LatticeBackend;
-    fn words(field: &mut crate::Manifold<Self>) -> PixelResult<alloc::vec::Vec<u32>>
+    fn words(field: &mut crate::Manifold<Self>) -> WordResult<alloc::vec::Vec<u32>>
     where
         Self: LatticeBackend;
     type State<T>;
@@ -201,6 +201,19 @@ impl<B: LatticeBackend> LatticeKernel<B> for Kernel {
     }
 }
 
+impl<B: LatticeBackend, R: crate::Refinement> LatticeKernel<B> for Kernel<R> {
+    type Program = B::Real;
+    type Table = B::Baked;
+
+    fn prepare(&self, grid: &Lattice<B>) -> Self::Program {
+        grid.backend.compile(&self.expression(), grid.extent)
+    }
+
+    fn tabulate(&self, grid: &Lattice<B>) -> Self::Table {
+        grid.backend.bake(&self.expression(), grid.extent)
+    }
+}
+
 /// Exclusive CPU storage for a dense rectangular restriction of the index domain.
 pub struct Borrowed<'a, T = f32> {
     origin_x: usize,
@@ -244,20 +257,17 @@ impl<B: LatticeBackend> Lattice<B> {
     }
 }
 
-type PixelResult<T> = Result<T, Box<dyn core::error::Error>>;
+type WordResult<T> = Result<T, Box<dyn core::error::Error>>;
 
-/// A packed word field sampled at pixel centers.
-pub struct Pixels<'a>(pub &'a Kernel);
-
-impl<B: LatticeBackend> LatticeKernel<B> for Pixels<'_> {
-    type Program = PixelResult<crate::Manifold<B>>;
-    type Table = PixelResult<alloc::vec::Vec<u32>>;
+impl<B: LatticeBackend> LatticeKernel<B> for crate::Kernel<crate::Word> {
+    type Program = WordResult<crate::Manifold<B>>;
+    type Table = WordResult<alloc::vec::Vec<u32>>;
 
     fn prepare(&self, grid: &Lattice<B>) -> Self::Program {
         if grid.extent.contains(&0) {
-            return Err("empty pixel lattice".into());
+            return Err("empty word lattice".into());
         }
-        grid.backend.pixels(self.0, grid.extent)
+        grid.backend.prepare_word(&self.expression(), grid.extent)
     }
 
     fn tabulate(&self, grid: &Lattice<B>) -> Self::Table {
@@ -265,7 +275,7 @@ impl<B: LatticeBackend> LatticeKernel<B> for Pixels<'_> {
     }
 }
 
-pub(super) fn sample_centers(field: &Kernel) -> Kernel {
+pub(crate) fn sample_centers(field: &Kernel) -> Kernel {
     let center = Kernel::constant(super::PIXEL_CENTER);
     field.at(Kernel::x().add(&center), Kernel::y().add(&center))
 }

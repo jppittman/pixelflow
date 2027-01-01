@@ -4,7 +4,7 @@
 //! that shares its bits: every CPU path from the host slice to the lane moves
 //! bits and never does arithmetic on them (`DiscreteParam::capture`, the
 //! gather, `collapse_int_rows`). `WordParam` is that parameter typed as words,
-//! so a reader gets [`Bits`] and a writer gives `u32`s, and the reinterpretation
+//! so a reader gets [`Kernel<Word>`] and a writer gives `u32`s, and the reinterpretation
 //! is written once, here.
 //!
 //! The table is an operand either way: [`WordParam::capture`] closes a kernel
@@ -15,7 +15,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::manifold::{DiscreteArgument, DiscreteParam};
-use crate::{Bits, Kernel};
+use crate::{Kernel, Word};
 
 /// A discrete parameter whose samples are 32-bit words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,19 +35,19 @@ impl WordParam {
     /// The word at column `x`, row `y`, each floored and clamped to the
     /// table as any table read clamps.
     #[must_use]
-    pub fn at(self, x: &Kernel, y: &Kernel) -> Bits {
+    pub fn at(self, x: &Kernel, y: &Kernel) -> Kernel<Word> {
         self.0.nearest().at(x, y).bits()
     }
 
     /// Each byte of `x` mapped through row `row` of this table, read as
-    /// sixteen bytes ([`Bits::lookup`]).
+    /// sixteen bytes ([`Kernel::<Word>::lookup`]).
     ///
     /// # Panics
     ///
     /// Panics unless the table is four words wide.
     #[must_use]
-    pub fn lookup(self, row: &Kernel, x: &Bits) -> Bits {
-        Bits::lookup(self.0.declaration(), row, x)
+    pub fn lookup(self, row: &Kernel, x: &Kernel<Word>) -> Kernel<Word> {
+        Kernel::<Word>::lookup(self.0.declaration(), row, x)
     }
 
     /// `kernel`, closed over `words` as this table's fixed contents.

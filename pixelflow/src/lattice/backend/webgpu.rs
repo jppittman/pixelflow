@@ -56,9 +56,9 @@ impl Lattice<WebGpu> {
     /// Prepare packed RGBA output for a browser-owned WebGPU canvas surface.
     pub fn compile_surface(
         &self,
-        kernel: &Kernel,
+        kernel: &Kernel<crate::Word>,
     ) -> Result<crate::Manifold<WebGpu, Surface>, Error> {
-        Program::rgba(kernel, self.extent)
+        Program::rgba(&kernel.expression(), self.extent)
     }
 }
 

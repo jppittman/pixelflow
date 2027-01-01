@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 
 use crate::ir::{ExprData, OpKind};
-use crate::{BitMatrix, Bits, Cost, Kernel, Manifold, PlaneRegion, WordParam, WordValues};
+use crate::{BitMatrix, Cost, Kernel, Manifold, PlaneRegion, Word, WordParam, WordValues};
 
 use crate::pipeline::bitsliced_extract::BitSlicedEGraph;
 use crate::pipeline::global_refinement::CompactGraphView;
@@ -163,7 +163,7 @@ impl SelfHostedBitMatrixReachability {
 
         // Boolean semiring reachability step:
         //   state'(x, r) = state(x, r) | OR_k (A_{r, src(k,r)} ·_OR state(x, src(k,r)))
-        let or_step = Bits::or_over(0..in_max, |k| {
+        let or_step = Kernel::<Word>::or_over(0..in_max, |k| {
             let src = src_block_param.at(k, &row).int().to_real();
             let m0 = mat_lo_param.at(k, &row);
             let m1 = mat_hi_param.at(k, &row);
@@ -175,7 +175,7 @@ impl SelfHostedBitMatrixReachability {
 
         // Labeled GF(2) XOR control (demonstrates path cancellation on diamonds):
         //   step_xor(x, r) = XOR_k (A_{r, src(k,r)} ·_XOR state(x, src(k,r)))
-        let xor_step = Bits::xor_over(0..in_max, |k| {
+        let xor_step = Kernel::<Word>::xor_over(0..in_max, |k| {
             let src = src_block_param.at(k, &row).int().to_real();
             let m0 = mat_lo_param.at(k, &row);
             let m1 = mat_hi_param.at(k, &row);
@@ -867,9 +867,9 @@ impl SelfHostedTropicalSlackEngine {
         // 1b. Forward critical-path arrival chunk step (Min-Max-Plus semiring):
         //     `own +_sat umax(fwd[ch_0], ..., fwd[ch_{k-1}])`, using the exact
         //     order-reversing involution `umax(a, b) = ~umin(~a, ~b)` via
-        //     `Bits::xor(&Bits::constant(u32::MAX))` + `Cost::min`. Preserves
+        //     `Kernel::<Word>::xor(&Kernel::<Word>::word(u32::MAX))` + `Cost::min`. Preserves
         //     `0` as identity for empty slots and `u32::MAX` as impossible sentinel!
-        let all_ones = Bits::constant(u32::MAX);
+        let all_ones = Kernel::<Word>::word(u32::MAX);
         let best_cp_in_chunk = Cost::min_over(0..tile, |j| {
             let n = fwd_chunk_node_param.at(j, &row).int().to_real();
             let own = node_cost_param.at(&col, &n).cost();
