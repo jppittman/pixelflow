@@ -821,9 +821,6 @@ impl Manifold {
         self.codes.resident.iter().map(|(_, code)| code.as_ref())
     }
 
-    /// Group multiple cache lines per ticket to amortize dispatch and kernel setup.
-    pub(crate) const SPAN_WORDS: usize = 4096 / size_of::<u32>();
-
     /// Use a prepared row prefix when it can cover a short device pull.
     /// A resident singleton guarantees every remainder can be covered.
     pub(crate) fn row_prefix(&self, width: usize) -> usize {

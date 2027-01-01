@@ -37,8 +37,6 @@ pub mod lattice;
 #[doc(hidden)]
 pub mod pipeline;
 
-pub(crate) mod raster;
-
 #[cfg(not(feature = "pipeline"))]
 pub(crate) mod search;
 #[cfg(feature = "pipeline")]
