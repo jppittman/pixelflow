@@ -383,16 +383,19 @@ impl<T> PortTarget<T> for Counted<T> {
 }
 
 /// Far more requests than any ring holds, so every edge fills and the senders feel it.
+/// The request count is what fills a ring, so the frames stay small: what a frame costs
+/// to draw is not under test, and at 200 pixels a side this took 20 seconds.
 #[test]
 fn requests_past_every_ring_are_all_answered() {
     const FRAMES: usize = 200;
+    const MAX_SIDE: u32 = 24;
     for workers in [1, 4] {
         let queue = queue(workers);
         let (reply, frames) = mpsc::channel();
         let (renderer, _seat) = start(&queue, 4, reply);
         let sender = std::thread::spawn(move || {
             for i in 0..FRAMES {
-                let size = 1 + (i as u32 * 37) % 200;
+                let size = 1 + (i as u32 * 37) % MAX_SIDE;
                 renderer
                     .send(Message::Data(tagged(size, i)))
                     .expect("a renderer");
