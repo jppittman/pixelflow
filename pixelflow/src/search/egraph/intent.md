@@ -73,8 +73,7 @@
 
 ## Decided in
 [Search decisions](../../../../docs/compiler/2026-12-22-search-decision-matrices.md)
-· [Proposed rule kernels and equality coordinates](../../../../docs/compiler/2026-12-23-rewrite-rules-are-kernels.md#known-equalities-give-sparse-coordinates)
-· [Rule families from algebraic normal forms](../../../../docs/compiler/2027-01-01-rule-families-from-anf.md)
+· [Proposed rule kernels and equality coordinates](../../../../docs/compiler/2026-12-23-rewrite-rules-are-kernels.md#known-equalities-give-sparse-coordinates) · [Rule families from algebraic normal forms](../../../../docs/compiler/2027-01-01-rule-families-from-anf.md)
 · [Optimizer laws](../../../../docs/DENOTATION.md#8-the-optimizer-and-the-as-if-contract)
 · [DAG demand](../../../../docs/compiler/2026-09-07-demand-is-a-dag-property.md)
 · [Finite folds](../../../../docs/MASTER_PLAN.md#inverse-images-of-a-finite-fold)
