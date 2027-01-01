@@ -988,7 +988,7 @@ const fn lanes_of<B: Physical>() -> u32 {
 fn select_for<B: IsaBackend, M: Prices + ColumnPrices>(
     prices: &M,
 ) -> impl Pass<Input = crate::codegen::schedule::Ready, Output = Function<B>> + '_ {
-    SelectFor::<B,M>(PhantomData, prices)
+    SelectFor::<B, M>(PhantomData, prices)
 }
 
 struct SelectFor<'a, B, M>(PhantomData<B>, &'a M);
@@ -996,7 +996,8 @@ impl<B: IsaBackend, M: Prices + ColumnPrices> Pass for SelectFor<'_, B, M> {
     type Input = crate::codegen::schedule::Ready;
     type Output = Function<B>;
     fn run(self, input: Self::Input) -> Result<Self::Output, CompileError> {
-        crate::codegen::selection::Select(select::Selector::<B, M>::new(self.1, input.width())).run(input)
+        crate::codegen::selection::Select(select::Selector::<B, M>::new(self.1, input.width()))
+            .run(input)
     }
 }
 
@@ -1010,7 +1011,7 @@ fn compile_on<B: Physical, M: Prices + ColumnPrices>(
         lanes_of::<B>(),
         "schedule and emitter widths differ"
     );
-    let pool = match link {
+    let pool = match &link {
         Link::Entry(defs) if !defs.is_empty() => {
             regalloc::resource::Pool::<B>::with_file(B::CALLER_FILE)
         }
@@ -3483,7 +3484,7 @@ mod tests {
             model_for::<B>(),
         )
         .run(term)?;
-        compile_on::<B, _>(schedule, model_for::<B>(), Link::Entry(&Default::default()))
+        compile_on::<B, _>(schedule, model_for::<B>(), Link::Entry(Default::default()))
     }
 
     /// Helper: check `LinearScan` FMA re-tying on any x86 tier (`Avx2` or
@@ -4413,7 +4414,7 @@ mod tests {
             "expected ScheduledOp::LoadContiguous in grid-scheduled Gather"
         );
 
-        let machine = Link::Entry(&Default::default())
+        let machine = Link::Entry(Default::default())
             .machine(target, scoped, target.search_model())
             .expect("emit LoadContiguous");
         let loaded = machine.load().expect("load executable");
@@ -4997,7 +4998,7 @@ mod tests {
                 model_for::<B>(),
             )
             .then(crate::codegen::selection::Select(
-                select::Selector::<B, _>::new(model_for::<B>(),shape.extent()[0]),
+                select::Selector::<B, _>::new(model_for::<B>(), shape.extent()[0]),
             ))
             .run(kernel.term())
             .expect("select");

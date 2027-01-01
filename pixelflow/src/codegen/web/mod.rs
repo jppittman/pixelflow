@@ -1209,6 +1209,9 @@ mod tests {
                         assert.equal(out[row * 7 + i], want, `row=${row} col=${i}`);
                     }
                 }
+                for (let pad=14; pad<out.length; pad++) {
+                    assert.equal(out[pad], -999, `tail clobbered at word ${pad}`);
+                }
             "#;
             run_simd(&module, script);
         }

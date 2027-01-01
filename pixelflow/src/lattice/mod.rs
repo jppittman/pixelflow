@@ -141,7 +141,6 @@ pub const PIXEL_CENTER: f32 = 0.5;
 pub struct Cpu;
 
 mod backend;
-pub(crate) use backend::sample_centers;
 mod record;
 pub use record::{Record, RecordField, RecordKernel, RecordTable};
 pub(crate) mod materialize;
@@ -152,7 +151,7 @@ pub use backend::Evaluated;
 pub use backend::Metal;
 #[cfg(target_arch = "wasm32")]
 pub use backend::WebGpu;
-pub use backend::{Borrowed, Collapse, LatticeBackend, LatticeKernel, Placement};
+pub use backend::{Borrowed, Collapse, LatticeBackend, LatticeKernel, Pixels, Placement};
 
 /// A finite box domain over the two coordinate axes (X, Y): the indices
 /// `[0, extent[0]) × [0, extent[1])` and nothing else.

@@ -458,28 +458,14 @@ impl Manifold {
     }
 
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
-        assert!(!extent.contains(&0), "empty pixel lattice");
-        let band_y = crate::ir::Uniform::new(0.0);
-        let half = Kernel::constant(0.5);
-        let shifted = kernel.at(
-            Kernel::x().add(&half),
-            Kernel::y().add(&band_y.kernel()).add(&half),
-        );
-        let [w, h] = extent;
-        let band = jit_cache::DEFAULT_BAND_ROWS;
-        let mut shapes = Vec::new();
-        if h >= band {
-            shapes.push([w, band]);
-        }
-        if h % band != 0 {
-            shapes.push([w, h % band]);
-        }
-        let mut program = Self::compile_regions(&shifted, extent, shapes);
+        let plan = PixelPlan::new(kernel);
+        let band_y = plan.band_y;
+        let mut program = Self::compile_regions(&plan.field, extent, plan.regions(extent));
         let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel manifold");
         if codes.link.offset(band_y.identity()).is_ok() {
             codes.band_y = Some(band_y);
         }
-        codes.band_rows = band;
+        codes.band_rows = jit_cache::DEFAULT_BAND_ROWS;
         program
     }
 
@@ -907,7 +893,7 @@ impl Manifold {
         self.codes.row_x
     }
 
-    /// The band-start uniform injected by [`Lattice::compile_pixels`], if any.
+    /// The band-start uniform injected by [`Lattice::compile`] for [`crate::Pixels`], if any.
     pub(crate) fn band_y(&self) -> Option<crate::ir::Uniform> {
         self.codes.band_y
     }
@@ -1014,10 +1000,7 @@ impl Manifold {
                         buffer_decls: &self.codes.slots,
                         table_bases: tables,
                     },
-                    crate::codegen::linker::factored::OutputPlane {
-                        ptr: out,
-                        stride: region.width,
-                    },
+                    out,
                 );
             }
             return;
@@ -1645,5 +1628,32 @@ mod tests {
                 assert_eq!(v, x as f32 * 3.0 + 1.0, "width={width} x={x}");
             }
         }
+    }
+}
+
+/// The CPU pixel contramap and its resident regions. Build-time and live
+/// compilation must agree on every slot, including the internal band origin.
+pub(crate) struct PixelPlan {
+    pub(crate) field: Kernel,
+    band_y: crate::Uniform,
+}
+
+impl PixelPlan {
+    pub(crate) fn new(kernel: &Kernel) -> Self {
+        let band_y = crate::Uniform::new(0.);
+        let half = Kernel::constant(crate::lattice::PIXEL_CENTER);
+        let field = kernel.at(
+            Kernel::x().add(&half),
+            Kernel::y().add(&band_y.kernel()).add(&half),
+        );
+        Self { field, band_y }
+    }
+
+    pub(crate) fn regions(&self, [w, h]: [u32; 2]) -> impl Iterator<Item = [u32; 2]> {
+        let band = jit_cache::DEFAULT_BAND_ROWS;
+        [band, h % band]
+            .into_iter()
+            .filter(move |&n| n > 0 && n < h)
+            .map(move |n| [w, n])
     }
 }

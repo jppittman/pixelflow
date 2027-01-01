@@ -333,7 +333,7 @@ fn nested_definitions_bind_arguments_and_captures() {
             let mut out = [0_f32; 32];
             // SAFETY: one uniform, no tables, and two rows of sixteen samples.
             unsafe {
-                code.call(ctx.as_ptr(), out.as_mut_ptr(), 16);
+                code.call(ctx.as_ptr(), out.as_mut_ptr());
             }
             for (i, v) in out.into_iter().enumerate() {
                 assert_eq!(

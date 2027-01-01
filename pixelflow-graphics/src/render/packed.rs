@@ -107,7 +107,7 @@ impl<P: Pixel> PackedManifold<P> {
     pub fn compile_field(field: &Kernel, extent: [u32; 2]) -> Self {
         let _ = packed_shifts_of::<P>("PackedManifold::compile_field");
         Self {
-            program: Lattice::new(extent).compile_pixels(field),
+            program: Lattice::new(extent).compile(&pixelflow_core::Pixels(field)),
             _pixel: PhantomData,
         }
     }
@@ -304,7 +304,9 @@ mod comparison {
         let cpu = PackedManifold::<Bgra8>::compile_field(&kernel, extent);
         let cpu_compile = start.elapsed();
         let start = Instant::now();
-        let mut gpu = Lattice::new(extent).on(PlatformGpu).compile_pixels(&kernel)?;
+        let mut gpu = Lattice::new(extent)
+            .on(PlatformGpu)
+            .compile(&pixelflow_core::Pixels(&kernel))?;
         let gpu_compile = start.elapsed();
         eprintln!(
             "workers={workers} build={build:?} cpu_compile={cpu_compile:?} metal_compile={gpu_compile:?}"
@@ -396,9 +398,11 @@ mod comparison {
         let time = Uniform::new(0.);
         let color = Rgba::from(psychedelic::channels(w, h, time));
         let kernel = packed_kernel(&color, [16, 8, 0, 24]);
-        let cpu = Lattice::new(extent).compile_pixels(&kernel);
+        let cpu = Lattice::new(extent).compile(&pixelflow_core::Pixels(&kernel));
         let mut args = cpu.block();
-        let mut gpu = Lattice::new(extent).on(PlatformGpu).compile_pixels(&kernel)?;
+        let mut gpu = Lattice::new(extent)
+            .on(PlatformGpu)
+            .compile(&pixelflow_core::Pixels(&kernel))?;
         let mut plane = vec![0; (w * h) as usize];
         for (frame, t) in times.into_iter().enumerate() {
             args.set(time, t)?;

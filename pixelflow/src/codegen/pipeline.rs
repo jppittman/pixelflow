@@ -285,7 +285,7 @@ impl Prepared<'_> {
             );
         }
         let machine =
-            emit::Link::Entry(&definitions).machine(target, self.schedule, self.model.as_ref())?;
+            emit::Link::Entry(definitions).machine(target, self.schedule, self.model.as_ref())?;
         Ok((machine, self.tables))
     }
 }

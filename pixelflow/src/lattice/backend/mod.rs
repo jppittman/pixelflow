@@ -234,14 +234,26 @@ impl<B: LatticeBackend> Lattice<B> {
     pub fn compile<K: LatticeKernel<B>>(&self, kernel: &K) -> K::Program {
         kernel.prepare(self)
     }
+}
 
-    /// Specialize the entire packed output without sampling it.
-    pub fn compile_pixels(&self, kernel: &Kernel) -> B::Pixels {
-        self.backend.compile_pixels(kernel, self.extent)
+/// A field of packed pixel words evaluated at pixel centers.
+/// The lattice owns the execution schedule and the output storage.
+pub struct Pixels<'a>(pub &'a Kernel);
+
+impl<B: LatticeBackend> LatticeKernel<B> for Pixels<'_> {
+    type Program = B::Pixels;
+    type Table = B::Baked;
+
+    fn prepare(&self, grid: &Lattice<B>) -> Self::Program {
+        grid.backend.compile_pixels(self.0, grid.extent)
+    }
+
+    fn tabulate(&self, grid: &Lattice<B>) -> Self::Table {
+        grid.bake_pixels(self.0)
     }
 }
 
-pub(crate) fn sample_centers(field: &Kernel) -> Kernel {
+pub(super) fn sample_centers(field: &Kernel) -> Kernel {
     let center = Kernel::constant(super::PIXEL_CENTER);
     field.at(Kernel::x().add(&center), Kernel::y().add(&center))
 }

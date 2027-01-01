@@ -58,8 +58,8 @@ pub use lattice::BilinearSampler;
 pub use lattice::exports::*;
 pub(crate) use lattice::manifold::PlaneRegion;
 pub use lattice::{
-    Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, LatticeKernel, Record, RecordField,
-    RecordKernel, RecordTable,
+    Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, LatticeKernel, Pixels, Record,
+    RecordField, RecordKernel, RecordTable,
 };
 
 /// Internal plumbing for `pixelflow-compiler`, `pixelflow-svg`, `pixelflow-graphics`, and `pfc`.

@@ -55,13 +55,6 @@ pub(crate) struct CallerBindings<'a> {
     pub(crate) table_bases: *const *const f32,
 }
 
-/// Strided output plane written by a cut stage or final residual.
-#[derive(Clone, Copy)]
-pub(crate) struct OutputPlane {
-    pub(crate) ptr: *mut f32,
-    pub(crate) stride: usize,
-}
-
 struct StageRunner<'a> {
     stages: &'a CutStages,
     width: usize,
@@ -71,7 +64,7 @@ struct StageRunner<'a> {
 }
 
 impl StageRunner<'_> {
-    unsafe fn run(&mut self, stage: &jit_cache::Linked, out: OutputPlane) {
+    unsafe fn run(&mut self, stage: &jit_cache::Linked, out: *mut f32) {
         self.scratch.uniform_values.clear();
         for decl in &stage.uniforms {
             let val =
@@ -139,7 +132,7 @@ impl StageRunner<'_> {
         // SAFETY: `table_ptrs`, `uniform_values`, and `out` are live
         // for the synchronous call and match `stage`'s linked slot schema.
         unsafe {
-            stage.kernel.call_tables(ctx, out.ptr, out.stride);
+            stage.kernel.call_tables(ctx, out);
         }
     }
 }
@@ -392,7 +385,7 @@ impl CutStages {
     ///
     /// # Safety
     ///
-    /// - `out.ptr` must be writable for `(region.rows - 1) * out.stride + region.width`
+    /// - `out` must be writable for `region.rows * region.width`
     ///   4-byte elements.
     /// - `bindings.table_bases` must point to at least `bindings.buffer_decls.len()`
     ///   valid buffer base pointers (matching `bindings.buffer_decls`) that outlive
@@ -402,7 +395,7 @@ impl CutStages {
         &self,
         region: PlaneRegion,
         bindings: CallerBindings<'_>,
-        out: OutputPlane,
+        out: *mut f32,
     ) {
         let width = region.width;
         let rows = region.rows;
@@ -427,13 +420,7 @@ impl CutStages {
                 let mut scalar = [0.0_f32; 1];
                 // SAFETY: caller pointers are valid and `scalar` holds 1 element.
                 unsafe {
-                    runner.run(
-                        stage,
-                        OutputPlane {
-                            ptr: scalar.as_mut_ptr(),
-                            stride: 1,
-                        },
-                    );
+                    runner.run(stage, scalar.as_mut_ptr());
                 }
                 runner.scratch.const_values.push((*uid, scalar[0]));
             }
@@ -449,13 +436,7 @@ impl CutStages {
                     // SAFETY: `strip_ptr` points to `width` disjoint floats;
                     // X cuts never read X strips so there is no aliasing.
                     unsafe {
-                        runner.run(
-                            stage,
-                            OutputPlane {
-                                ptr: strip_ptr,
-                                stride: width,
-                            },
-                        );
+                        runner.run(stage, strip_ptr);
                     }
                 }
             }
@@ -471,13 +452,7 @@ impl CutStages {
                     // SAFETY: `strip_ptr` points to `rows` disjoint floats;
                     // Y cuts never read Y strips so there is no aliasing.
                     unsafe {
-                        runner.run(
-                            stage,
-                            OutputPlane {
-                                ptr: strip_ptr,
-                                stride: 1,
-                            },
-                        );
+                        runner.run(stage, strip_ptr);
                     }
                 }
             }
@@ -1052,7 +1027,7 @@ mod tests {
         let mut out = vec![0.0_f32; w * h];
         // SAFETY: `uniforms` and `out` are valid for `w * h` elements.
         unsafe {
-            linked.kernel.call_tables(ctx, out.as_mut_ptr(), w);
+            linked.kernel.call_tables(ctx, out.as_mut_ptr());
         }
         out
     }
@@ -1281,7 +1256,7 @@ mod tests {
         let mut expected = vec![0.0_f32; w * h];
         // SAFETY: buffers match extent.
         unsafe {
-            reference.kernel.call_tables(ctx, expected.as_mut_ptr(), w);
+            reference.kernel.call_tables(ctx, expected.as_mut_ptr());
         }
 
         let max_err = out

@@ -271,18 +271,18 @@ pub struct Targets;
 impl crate::LatticeBackend for Targets {
     type Baked = crate::DiscreteManifold;
     type Real = Result<Artifact, Box<dyn std::error::Error>>;
-    type Pixels = Self::Real;
+    type Pixels = Result<Vec<Artifact>, Box<dyn std::error::Error>>;
 
     fn bake(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Baked {
         crate::Cpu.bake(kernel, extent)
     }
 
     fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels {
-        Self::emit(
-            &crate::lattice::sample_centers(kernel),
-            extent,
-            Some(kernel),
-        )
+        let plan = crate::lattice::manifold::PixelPlan::new(kernel);
+        core::iter::once(extent)
+            .chain(plan.regions(extent))
+            .map(|shape| Self::emit(&plan.field, shape, Some(kernel)))
+            .collect()
     }
 
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real {
@@ -390,18 +390,24 @@ mod tests {
     #[test]
     fn packed_lattice_emits_plane_and_surface_programs() {
         let k = Kernel::x().add(&Kernel::y());
-        let a = crate::Lattice::new([19, 7])
+        let images = crate::Lattice::new([19, 73])
             .on(Targets)
-            .compile_pixels(&k)
+            .compile(&crate::Pixels(&k))
             .unwrap();
+        let live = crate::Lattice::new([19, 73]).compile(&crate::Pixels(&k));
+        assert_eq!(images.len(), live.resident_entries().count());
+        let a = &images[0];
         assert!(a.web_gpu.1.contains("@compute"));
-        let texture = a.surface.expect("packed programs include presentation");
+        let texture = a
+            .surface
+            .as_ref()
+            .expect("packed programs include presentation");
         assert!(texture.metal.0.contains("texture2d<float, access::write>"));
         assert!(texture.web_gpu.1.contains("@fragment"));
         assert_eq!(
             a.digest,
             crate::codegen::jit_cache::key_digest(
-                &crate::lattice::sample_centers(&k),
+                &crate::lattice::manifold::PixelPlan::new(&k).field,
                 LatticeShape::new(a.extent)
             )
         );

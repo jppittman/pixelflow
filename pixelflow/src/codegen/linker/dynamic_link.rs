@@ -431,7 +431,7 @@ impl LinkRegistry {
         let kernel = match target {
             DeviceTarget::Samples => kernel,
             DeviceTarget::Pixels | DeviceTarget::Surface => {
-                sampled = crate::lattice::sample_centers(kernel);
+                sampled = crate::lattice::manifold::PixelPlan::new(kernel).field;
                 &sampled
             }
         };

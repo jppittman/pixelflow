@@ -89,7 +89,7 @@
 use super::monotone::MonotoneQuad;
 use super::outline::{Outline, Point, Segment};
 use pixelflow_core::{
-    DiscreteManifold, DiscreteParam, Kernel, Lattice, Manifold, Monoid, PlaneRegion, ScheduleParam,
+    DiscreteManifold, DiscreteParam, IndexRange, Kernel, Lattice, Manifold, Monoid, ScheduleParam,
     ScheduleRange, Uniform,
 };
 use std::sync::Arc;
@@ -493,7 +493,7 @@ impl GlyphProgram {
             let half = constant(PIXEL_HALF);
             kernel = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
         }
-        let manifold = Manifold::compile(&kernel, extent);
+        let manifold = Lattice::new(extent).compile(&kernel);
         Self {
             manifold,
             pieces,
@@ -544,13 +544,12 @@ impl GlyphProgram {
                 let half = constant(PIXEL_HALF);
                 kernel = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
             }
-            let compiled =
-                Manifold::compile(&kernel, [self.extent[0] as u32, self.extent[1] as u32]);
-            compiled.collapse_rows(
-                PlaneRegion::new(self.extent[0], self.extent[1]),
-                out,
-                self.extent[0],
-            );
+            let compiled = Lattice::new(
+                self.extent
+                    .map(|n| u32::try_from(n).expect("glyph extent fits u32")),
+            )
+            .compile(&kernel);
+            self.write(&compiled, out);
             return;
         }
         let rows = pack_piece_rows(&glyph_pieces, PIECE_TABLE_CAPACITY);
@@ -567,6 +566,12 @@ impl GlyphProgram {
         );
     }
 
+    fn write(&self, program: &Manifold, out: &mut [f32]) {
+        let [width, height] = self.extent;
+        let n = width.checked_mul(height).expect("glyph plane overflow");
+        Lattice::from_buffer(IndexRange::new(0, 0, width, height), &mut out[..n]).collapse(program);
+    }
+
     fn collapse_bound(&self, bindings: GlyphBindings, out: &mut [f32]) {
         let scheduled = self
             .manifold
@@ -580,11 +585,7 @@ impl GlyphProgram {
         let bound = scheduled
             .with_uniforms(&block)
             .with_inputs(&[self.pieces.snapshot(Arc::new(bindings.rows))]);
-        bound.collapse_rows(
-            PlaneRegion::new(self.extent[0], self.extent[1]),
-            out,
-            self.extent[0],
-        );
+        self.write(&bound, out);
     }
 }
 

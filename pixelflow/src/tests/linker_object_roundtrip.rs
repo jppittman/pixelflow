@@ -295,7 +295,7 @@ fn linker_rebinds_a_schedule_over_a_compiled_child() {
             bound.resident_entries().next().unwrap().as_bytes().as_ptr()
         ));
         let mut out = [0.; 32];
-        bound.collapse_rows(crate::PlaneRegion::new(16, 2), &mut out, 16);
+        bound.collapse_rows(crate::PlaneRegion::new(16, 2), &mut out);
         for (index, value) in out.into_iter().enumerate() {
             let expected: u32 = (0..n).map(|i| i + (index % 16) as u32 + 7).sum();
             assert_eq!(value, expected as f32);
@@ -400,7 +400,7 @@ fn version_mismatch_and_opaque_unit_behavior() {
         .expect("a linked entry must remain resident");
     assert_eq!(entry.as_bytes(), resident.as_bytes());
     let mut samples = vec![0.; width * height];
-    program.collapse_rows(crate::PlaneRegion::new(width, height), &mut samples, width);
+    program.collapse_rows(crate::PlaneRegion::new(width, height), &mut samples);
     for (index, value) in samples.iter().enumerate() {
         assert_eq!(
             *value,
@@ -415,7 +415,7 @@ fn version_mismatch_and_opaque_unit_behavior() {
         resident.as_bytes()
     );
     let mut actual = vec![0.; samples.len()];
-    imported.collapse_rows(crate::PlaneRegion::new(width, height), &mut actual, width);
+    imported.collapse_rows(crate::PlaneRegion::new(width, height), &mut actual);
     assert_eq!(actual, samples);
     global.unregister(key).expect("remove test image");
 

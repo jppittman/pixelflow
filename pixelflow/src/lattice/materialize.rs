@@ -956,7 +956,7 @@ mod tests {
         let eager = plan.pixel_program(size);
         let lattice = Lattice::new(size);
         let programs = [
-            lattice.compile_pixels(&f),
+            lattice.compile(&crate::Pixels(&f)),
             lattice.compile(&eager),
             lattice.compile(&open).with_cache(&cache),
         ];
@@ -1072,8 +1072,8 @@ mod tests {
         );
         let lattice = Lattice::new(size);
         let programs = [
-            lattice.compile_pixels(&field),
-            lattice.compile_pixels(&open).with_cache(&cache),
+            lattice.compile(&crate::Pixels(&field)),
+            lattice.compile(&crate::Pixels(&open)).with_cache(&cache),
         ];
         for v in [0., 4., -2.] {
             let [a, b] = programs.each_ref().map(|p| {
@@ -1369,7 +1369,7 @@ mod tests {
         let lattice = Lattice::new(extent);
         let render = |k: &Kernel, centered: bool, t: f32| {
             let program = if centered {
-                lattice.compile_pixels(k)
+                lattice.compile(&crate::Pixels(k))
             } else {
                 lattice.compile(k)
             };
@@ -1407,7 +1407,7 @@ mod tests {
         let lattice = Lattice::new(EXTENT);
         let render = |k: &Kernel, centered: bool, t: f32| {
             let program = if centered {
-                lattice.compile_pixels(k)
+                lattice.compile(&crate::Pixels(k))
             } else {
                 lattice.compile(k)
             };
