@@ -34,3 +34,15 @@ pub fn scalar(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         .static_kernel()
         .into()
 }
+
+mod record;
+#[proc_macro]
+pub fn coordinates(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    assert!(input.is_empty());
+    let fields = Lattice::new([32, 16])
+        .on(Targets)
+        .compile(&record::field())
+        .expect("compile record");
+    assert_eq!(fields.len(), 2);
+    pixelflow::__private::aot::Artifact::static_units(&fields).into()
+}

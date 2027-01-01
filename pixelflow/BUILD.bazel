@@ -460,7 +460,8 @@ rust_test(
 
 kernel_proc_macro(
     name = "linked_fixture",
-    srcs = ["tests/support/linked_fixture.rs"],
+    crate_root = "tests/support/linked_fixture.rs",
+    srcs = ["tests/support/linked_fixture.rs", "tests/support/record.rs"],
     edition = "2024",
     visibility = ["//visibility:private"],
     deps = [":pixelflow"],
@@ -468,7 +469,8 @@ kernel_proc_macro(
 
 rust_test(
     name = "linked_resize",
-    srcs = ["tests/linked_resize.rs"],
+    crate_root = "tests/linked_resize.rs",
+    srcs = ["tests/linked_resize.rs", "tests/support/record.rs"],
     edition = "2024",
     crate_features = _DEVICE_FEATURES,
     proc_macro_deps = [":linked_fixture"],

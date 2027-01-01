@@ -74,9 +74,12 @@ impl Schedule {
 }
 
 impl Manifold {
-    pub(super) fn scheduled(self, kernel: &Kernel) -> Self {
+    pub(in crate::lattice) fn scheduled(self, kernel: &Kernel) -> Self {
         let [w, h] = self.extent;
-        if self.state.codes.parameters != 0 || !self.state.codes.resident.is_empty() {
+        if self.state.codes.parameters != 0
+            // Imported entries have already been scheduled by the AOT linker.
+            || self.state.codes.resident.iter().any(|(shape,_)|shape.width_slot().is_none())
+        {
             return self;
         }
         let selected = if h == 1 && self.uniforms().is_empty() {
@@ -169,7 +172,9 @@ impl Manifold {
         if tables.size().0 == 0 {
             return None;
         }
-        let residual = if self.state.codes.resident.is_empty() {
+        let residual = if self.has_spans() {
+            Self::spans(&field, self.extent)
+        } else if self.state.codes.resident.is_empty() {
             Self::compile_output(&field, self.extent, "index residual")
         } else {
             // Compile the selected residual, without recursively planning another one.
@@ -199,7 +204,13 @@ impl Manifold {
         .then(|| plan.collapse(&[]))
     }
 
-    pub(super) fn projected_on(&self, region: PlaneRegion) -> Option<&Manifold> {
+    /// Fill the tables a band reads, which the first one drawn would
+    /// otherwise do while the rest waited for it.
+    pub(crate) fn tabulate_pixels(&self) {
+        self.projected_on(PlaneRegion::new(1, 1));
+    }
+
+    pub(crate) fn projected_on(&self, region: PlaneRegion) -> Option<&Manifold> {
         let Schedule::Indexed { plan, indices, .. } = self.schedule()? else {
             return None;
         };
@@ -217,8 +228,7 @@ impl Manifold {
                     let mut block = plan.residual.block();
                     for &u in &plan.args {
                         let slot = self
-                            .state
-                            .codes
+                            .uniforms
                             .link
                             .offset(u.identity())
                             .expect("linked argument");

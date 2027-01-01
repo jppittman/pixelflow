@@ -476,13 +476,7 @@ impl LinkRegistry {
     ) -> Option<Vec<(LatticeShape, Arc<CompiledKernel>)>> {
         let state = self.state.read().expect("LinkRegistry: lock poisoned");
         if let Some(owner) = state.imported_entry(kernel) {
-            return Some(
-                state
-                    .spans
-                    .get(&owner)
-                    .expect("linked kernel lacks resident spans")
-                    .clone(),
-            );
+            return state.spans.get(&owner).cloned();
         }
         if state.spans.is_empty() {
             return None;

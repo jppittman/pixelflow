@@ -228,7 +228,7 @@ impl CutStages {
             warp_kernels: [Kernel::x(), Kernel::y()],
         };
         let root_out = variance::table(kernel.term().node().dag())[kernel.term().node()];
-        let residual_kernel = split.split_kernel(kernel, &root_warp, root_out);
+        let residual_kernel = split.split_kernel(kernel, &root_warp, root_out)?;
 
         if split.const_cuts.is_empty() && split.x_cuts.is_empty() && split.y_cuts.is_empty() {
             return Ok(None);
@@ -491,7 +491,31 @@ impl Splitter {
     /// nested callees' strict spatial cuts, without inlining their residuals)
     /// into `self.const_cuts`, `self.x_cuts`, and `self.y_cuts`, and returning
     /// the residual [`Kernel`].
-    fn split_kernel(&mut self, kernel: &Kernel, warp: &WarpContext, top_out: Variance) -> Kernel {
+    fn split_kernel(
+        &mut self,
+        kernel: &Kernel,
+        warp: &WarpContext,
+        top_out: Variance,
+    ) -> Result<Kernel, CompileError> {
+        // Differentiate before splitting this definition. Replacing any
+        // operand with a strip read would destroy its derivative.
+        let lowered;
+        let kernel = if kernel
+            .root()
+            .descendants()
+            .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt)))
+        {
+            let mut arena = ExprArena::new();
+            let root = arena.splice_term(kernel.term());
+            let root = crate::ir::passes::link_derivative_operands(&mut arena, root);
+            let root = crate::ir::passes::lower_dwrt(&mut arena, root)
+                .map_err(crate::search::runtime::OptimizationError::Derivative)?;
+            let (arena, root) = arena.compact(root);
+            lowered = Kernel::from_parts(arena, root).with_reachable_buffers_from(kernel);
+            &lowered
+        } else {
+            kernel
+        };
         let term = kernel.term();
         let root = term.node();
         let dag = root.dag();
@@ -504,7 +528,7 @@ impl Splitter {
             || !out.without(Variance::COORDS).is_const()
             || out == Variance::CONST
         {
-            return kernel.clone();
+            return Ok(kernel.clone());
         }
 
         // Pass 1: Top-down liveness and local spatial cut boundary discovery
@@ -604,7 +628,7 @@ impl Splitter {
                     } else {
                         top_out
                     };
-                    let child_res = self.split_kernel(k.kernel(), warp, child_top_out);
+                    let child_res = self.split_kernel(k.kernel(), warp, child_top_out)?;
                     res_arena.push_ref(KernelStore::intern(&child_res))
                 }
                 ExprData::Apply(k) if k.body().is_some() => {
@@ -617,7 +641,7 @@ impl Splitter {
                     } else {
                         top_out
                     };
-                    let child_res = self.split_kernel(k.kernel(), &child_warp, child_top_out);
+                    let child_res = self.split_kernel(k.kernel(), &child_warp, child_top_out)?;
                     let m_wx = mapped[crate::ir::internal::node_index(wx) as usize]
                         .unwrap_or_else(|| res_arena.push_const(0.0));
                     let m_wy = mapped[crate::ir::internal::node_index(wy) as usize]
@@ -693,7 +717,7 @@ impl Splitter {
         let res_root =
             mapped[crate::ir::internal::node_index(root) as usize].expect("root must be mapped");
         let (compacted, compacted_root) = res_arena.compact(res_root);
-        Kernel::from_parts(compacted, compacted_root)
+        Ok(Kernel::from_parts(compacted, compacted_root))
     }
 }
 

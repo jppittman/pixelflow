@@ -30,7 +30,7 @@ impl LatticeBackend for Cpu {
     type Real = Manifold;
 
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Manifold {
-        Manifold::spans(kernel, extent)
+        Manifold::spans(kernel, extent).scheduled(kernel)
     }
 }
 
@@ -113,6 +113,13 @@ impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
         }
         // SAFETY: the guard restores the calling thread's previous mode.
         let _guard = unsafe { crate::FastMathGuard::new() };
+        if self.has_spans() {
+            let region = crate::PlaneRegion::new(range.x0().checked_add(range.width()).expect("X overflow"),range.y0().checked_add(range.rows()).expect("Y overflow"));
+            if let Some(bound)=self.projected_on(region) {
+                Lattice::from_buffer(range,words).collapse(bound);
+                return;
+            }
+        }
         if !self.has_spans() {
             self.write_region(range, words);
             return;

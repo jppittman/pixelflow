@@ -414,17 +414,43 @@ impl Pixel for Bgra8 {
 // Platform-specific type aliases
 // =============================================================================
 
-/// The platform's framebuffer pixel format, and with it the byte order every
-/// packed kernel packs for ([`Pixel::packed_shifts`]). BGRA on both
-/// desktops: what an X11 `ZPixmap` is on little-endian, and what the macOS
-/// window server composites an `IOSurface` as natively
-/// (`docs/runtime/2026-12-11-zero-copy-presentation.md` §3.9).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub type PlatformPixel = Bgra8;
+/// Expose a generic pixel field author to [`crate::platform_pixel!`].
+/// Only the target-selected specialization is invoked during expansion.
+#[macro_export]
+macro_rules! pixel_author {
+    ($author:ident) => {
+        #[proc_macro]
+        pub fn bgra8(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+            $author::<$crate::render::Bgra8>(input)
+        }
+        #[proc_macro]
+        pub fn rgba8(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+            $author::<$crate::render::Rgba8>(input)
+        }
+    };
+}
 
-/// See the desktop variant.
+// A proc macro runs on the build machine. Expand the callback in the
+// application crate so the target supplies the same pixel as its window.
+macro_rules! platform {
+    ($pixel:ident,$entry:ident) => {
+        /// Native framebuffer format for this target.
+        pub type PlatformPixel = $pixel;
+
+        /// Ask a host proc macro to pack an authored field for this target.
+        #[macro_export]
+        macro_rules! platform_pixel {
+            ($compiler:ident, $field:ident) => {
+                $compiler::$entry!($field)
+            };
+        }
+    };
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+platform!(Bgra8, bgra8);
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub type PlatformPixel = Rgba8;
+platform!(Rgba8, rgba8);
 
 // =============================================================================
 // Tests

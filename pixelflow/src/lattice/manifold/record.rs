@@ -94,14 +94,32 @@ fn split<R: Record>(record: &RecordKernel<R>) -> RecordKernel<R> {
     })
 }
 
+// A record uses exactly the same output sharing and splitting at build time.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl<R: Record> LatticeKernel<crate::codegen::aot::Targets> for RecordKernel<R> {
+    type Program =
+        Result<Vec<crate::codegen::aot::Artifact>, alloc::boxed::Box<dyn std::error::Error>>;
+    type Table = RecordTable<R>;
+
+    fn prepare(&self, grid: &Lattice<crate::codegen::aot::Targets>) -> Self::Program {
+        split(self)
+            .outputs
+            .iter()
+            .map(|(_, field)| grid.compile(field))
+            .collect()
+    }
+
+    fn tabulate(&self, grid: &Lattice<crate::codegen::aot::Targets>) -> Self::Table {
+        Lattice::new(grid.extent).bake(self)
+    }
+}
+
 impl<R: Record> LatticeKernel<Cpu> for RecordKernel<R> {
     type Program = RecordManifold<R>;
     type Table = RecordTable<R>;
 
     fn prepare(&self, grid: &Lattice) -> Self::Program {
-        self.prepare_with(grid, |name, kernel| {
-            Manifold::compile_output(kernel, grid.extent, name).scheduled(kernel)
-        })
+        self.prepare_with(grid, |_, kernel| grid.compile(kernel))
     }
 
     fn tabulate(&self, grid: &Lattice) -> Self::Table {
@@ -201,7 +219,7 @@ impl<R: Record> RecordManifold<R> {
                 values.unwrap_or_else(|open| panic!("RecordManifold::with_uniforms: {open}"));
             let local = UniformBlock {
                 values,
-                link: Arc::clone(&plane.program.state.codes.link),
+                link: Arc::clone(&plane.program.uniforms.link),
             };
             Plane {
                 program: plane.program.with_uniforms(&local),

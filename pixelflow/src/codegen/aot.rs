@@ -137,6 +137,25 @@ struct SurfaceCode {
 }
 
 impl Artifact {
+    /// Install a set of definitions used by authored kernels with live
+    /// bindings, such as a record's shared outputs.
+    pub fn static_units<'a>(artifacts: impl IntoIterator<Item = &'a Artifact>) -> TokenStream {
+        let mut keys = std::collections::BTreeSet::new();
+        let descriptors = artifacts
+            .into_iter()
+            .filter(|a| keys.insert(a.contract.portable_key))
+            .map(|a| a.static_unit(quote!(::pixelflow::__private)));
+        quote! {{
+            static INSTALL: ::std::sync::Once = ::std::sync::Once::new();
+            INSTALL.call_once(||{
+                static DESCRIPTORS:&[::pixelflow::__private::StaticUnitDesc]=&[#(#descriptors),*];
+                // SAFETY: static bytes and ABI come from the same compiler.
+                unsafe {::pixelflow::__private::linker::register_static_units(DESCRIPTORS)}
+                    .expect("install linked kernel definitions");
+            });
+        }}
+    }
+
     /// Embed the linked entry and its immutable arguments once per expansion.
     pub fn static_kernel(&self) -> TokenStream {
         let (ty, import) = if self.surface.is_some() {

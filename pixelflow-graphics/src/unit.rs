@@ -416,7 +416,7 @@ mod tests {
             assert!((v_p2[i] - ai * ai).abs() < 1e-5);
             assert!((v_p3[i] - ai.powf(2.5)).abs() < 1e-3);
             assert!((v_lo[i] - ai.min(bi)).abs() < 1e-6);
-            assert!((v_hi[i] - ai.max(bi)).abs() < 1e-6);
+            assert!((v_hi[i] - ai.max(bi)).abs() < 1e-6, "max({ai},{bi}) at {i} was {}", v_hi[i]);
         }
 
         // Exact zero base under small fractional exponent stays 0.0.

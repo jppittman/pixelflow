@@ -1441,7 +1441,9 @@ fn unary(b: &mut Builder<Neon>, op: UnaryOp, src: Value<Vector>) -> Value<Vector
         UnaryOp::Recip => {
             let estimate = lanewise(b, Lanewise::Frecpe, src);
             let step = alu(b, Alu::Frecps, src, estimate);
-            return alu(b, Alu::Fmul, estimate, step);
+            let refined = alu(b, Alu::Fmul, estimate, step);
+            let step = alu(b, Alu::Frecps, src, refined);
+            return alu(b, Alu::Fmul, refined, step);
         }
     };
     lanewise(b, single, src)

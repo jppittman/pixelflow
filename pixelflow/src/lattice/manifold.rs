@@ -503,7 +503,8 @@ impl Manifold {
         assert!(!extent.contains(&0), "empty lattice");
         let origin = [crate::ScheduleParam::new(0), crate::ScheduleParam::new(0)];
         let registry = crate::codegen::linker::LinkRegistry::global();
-        let mut program = if let Some(entries) = registry.spans(kernel) {
+        let spans = registry.spans(kernel);
+        let mut program = if let Some(entries) = spans {
             let public = &kernel.link_signature().expanded;
             let mut uniforms = public.uniforms.clone();
             uniforms.extend(origin.map(|param| param.decl()));
@@ -518,6 +519,19 @@ impl Manifold {
                 .make_resident();
             program
         } else {
+            // A foreign object may export only an exact-shape entry.
+            let shape = LatticeShape::new(extent);
+            if let Some(code) = registry.lookup_compiled_kernel(kernel, shape) {
+                let mut exact = Self::from_link(kernel, shape, jit_cache::explicit(kernel, code));
+                Arc::get_mut(&mut exact.state.codes)
+                    .expect("new fixed entry")
+                    .make_resident();
+                return exact;
+            }
+            assert!(
+                !matches!(kernel.root().get(),crate::ir::ExprData::Ref(k) if k.import().is_some()),
+                "linked kernel has no realization for this extent"
+            );
             if let Some(program) = Self::factored(kernel, extent, "lattice") {
                 return program;
             }
@@ -577,6 +591,13 @@ impl Manifold {
         {
             return Err("invalid lattice extent".into());
         }
+        if extent != self.extent
+            && let Directory::Scheduled { tables, .. } = &self.state.directory
+        {
+            // The finite projection only covers its original domain. The
+            // resident sweep covers every other extent without new code.
+            self.state.directory = Directory::Shared(Arc::clone(tables));
+        }
         self.extent = extent;
         Ok(())
     }
@@ -590,7 +611,10 @@ impl Manifold {
     pub(crate) fn span_at(&self, x: usize, y: usize, count: usize) -> Self {
         let codes = &self.state.codes;
         let layout = codes.spans.as_ref().expect("span schedule");
-        let public = self.uniforms.values().expect("incomplete frame arguments");
+        let public = self
+            .uniforms
+            .values()
+            .unwrap_or_else(|open| panic!("Manifold: {open}"));
         let mut values = layout.template.clone();
         assert!((1..=Self::SPAN_WORDS).contains(&count));
         values
@@ -1227,15 +1251,18 @@ impl Manifold {
     }
 
     unsafe fn collapse_at(&self, region: PlaneRegion, origin: [usize; 2], out: *mut f32) {
+        if origin == [0, 0]
+            && !self.has_spans()
+            && let Some(bound) = self.projected_on(region)
+        {
+            // SAFETY: the prepared residual fills this same checked region.
+            unsafe { bound.collapse(region, out) };
+            return;
+        }
         if self.has_spans() && !Arc::ptr_eq(&self.uniforms.link, &self.state.codes.link) {
             // SAFETY: the caller validated this dense output region.
             let dst = unsafe { core::slice::from_raw_parts_mut(out, region.width * region.rows) };
             crate::Lattice::from_buffer(crate::IndexRange::new(origin[0],origin[1],region.width,region.rows),dst).collapse(self);
-            return;
-        }
-        if let Some(bound) = self.projected_on(region) {
-            // SAFETY: the prepared residual fills this same checked region.
-            unsafe { bound.collapse(region, out) };
             return;
         }
         let uniforms = self

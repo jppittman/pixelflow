@@ -56,6 +56,12 @@ pub struct Picker {
 }
 
 impl Surface {
+    /// The reply sampled at the same discrete coordinates as a pointer batch.
+    #[must_use]
+    pub fn pointer_field(&self, count: usize) -> RecordKernel<Reply> {
+        Picker::coordinates(&self.reply, count).1
+    }
+
     /// Compile once per active batch size. Skip empty batches.
     #[must_use]
     pub fn pointers(&self, count: usize) -> Picker {
@@ -77,6 +83,15 @@ impl Surface {
 }
 
 impl Picker {
+    fn coordinates(
+        field: &RecordKernel<Reply>,
+        count: usize,
+    ) -> ([DiscreteParam; 2], RecordKernel<Reply>) {
+        assert!(count > 0, "empty pointer batch");
+        let axes = [(); 2].map(|_| DiscreteParam::new(Lattice::index(count).extent));
+        (axes, field.at(axes[0].nearest(), axes[1].nearest()))
+    }
+
     fn new(field: &RecordKernel<Reply>, count: usize) -> Self {
         Self::prepare(field, count, |grid, reply| grid.compile(reply))
     }
@@ -86,13 +101,9 @@ impl Picker {
         count: usize,
         prepare: impl FnOnce(&Lattice, &RecordKernel<Reply>) -> RecordManifold<Reply>,
     ) -> Self {
-        assert!(count > 0, "empty pointer batch");
+        let (axes, field) = Self::coordinates(field, count);
         let grid = Lattice::index(count);
-        let axes = [
-            DiscreteParam::new(grid.extent),
-            DiscreteParam::new(grid.extent),
-        ];
-        let program = prepare(&grid, &field.at(axes[0].nearest(), axes[1].nearest()));
+        let program = prepare(&grid, &field);
         Self {
             grid,
             axes: axes.map(|axis| program.requires(axis).then_some(axis)),

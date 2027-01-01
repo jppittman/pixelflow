@@ -123,6 +123,12 @@ impl AudioScene {
         window
     }
 
+    /// The signal and its initial pull size for build-time compilation.
+    #[must_use]
+    pub fn signal(&self) -> (Lattice, &Kernel) {
+        (Lattice::index(BLOCK_SAMPLES), &self.signal)
+    }
+
     /// Extract the signal, for a build whose host cannot afford to.
     #[must_use]
     pub fn export(&self) -> Vec<u8> {
@@ -146,7 +152,11 @@ impl AudioScene {
     /// Panics if the signal cannot be compiled, or was not the one exported.
     #[must_use]
     pub fn prepare(&self, rate: NonZeroU32) -> AudioTarget {
-        let signal = Lattice::compile_row(&self.signal, BLOCK_SAMPLES as u32, self.image);
+        let (grid, field) = self.signal();
+        let signal = match self.image {
+            Some(image) => Lattice::compile_row(field, BLOCK_SAMPLES as u32, Some(image)),
+            None => grid.compile(field),
+        };
         let mut arguments = signal.block();
         start::set_rate(&mut arguments, rate);
         let sampled = self

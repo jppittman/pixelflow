@@ -70,3 +70,31 @@ fn bind_and_resize_a_captured_scalar() {
         }
     }
 }
+
+#[path = "support/record.rs"]
+mod record;
+
+#[test]
+fn bind_and_resize_a_linked_record() {
+    linked_fixture::coordinates!();
+    let field = record::field();
+    for [w, h] in [[1, 1], [37, 21], [1025, 7]] {
+        let grid = Lattice::new([w, h]);
+        let program = grid.compile(&field);
+        let table = grid.collapse(&program);
+        for (k, name) in ["x", "y", "alias"].into_iter().enumerate() {
+            let plane = table.project(pixelflow::RecordField::new(k));
+            for (i, &v) in plane.buffer().iter().enumerate() {
+                let i = i as u32;
+                assert_eq!(
+                    v,
+                    if name == "y" {
+                        (i / w) as f32
+                    } else {
+                        (i % w + 43) as f32
+                    }
+                );
+            }
+        }
+    }
+}
