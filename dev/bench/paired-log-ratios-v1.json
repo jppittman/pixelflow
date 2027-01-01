@@ -88,5 +88,77 @@
       "mean": -0.011042350032307515,
       "sd": 0.004075532920047429
     }
+  ],
+  "[\"core-term\", \"build_scene\", \"terminal_render_2000x960/1_threads\"]": [
+    {
+      "head": "c2c8e816a711091c957124abf4f60a511932c867",
+      "base": "637a104a0f24f76c12b76a10a856380854472793",
+      "n": 2,
+      "mean": 0.22259610139917174,
+      "sd": 0.01630534242053092
+    }
+  ],
+  "[\"pixelflow-graphics\", \"frame_bake\", \"packed_vs_four_plane_2560x1584/packed_kernel_direct_write\"]": [
+    {
+      "head": "c2c8e816a711091c957124abf4f60a511932c867",
+      "base": "637a104a0f24f76c12b76a10a856380854472793",
+      "n": 2,
+      "mean": 0.00045746057958791496,
+      "sd": 0.00045928845599116656
+    }
+  ],
+  "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_map_size_10\"]": [
+    {
+      "head": "c2c8e816a711091c957124abf4f60a511932c867",
+      "base": "637a104a0f24f76c12b76a10a856380854472793",
+      "n": 2,
+      "mean": -0.05406722127027582,
+      "sd": 0.0
+    }
+  ],
+  "[\"core-term\", \"build_scene\", \"terminal_render_2000x960/12_threads\"]": [
+    {
+      "head": "c2c8e816a711091c957124abf4f60a511932c867",
+      "base": "637a104a0f24f76c12b76a10a856380854472793",
+      "n": 2,
+      "mean": 0.2981637495192636,
+      "sd": 0.02913310768728575
+    }
+  ],
+  "[\"pixelflow-graphics\", \"frame_bake\", \"packed_kernel_hot_loop\"]": [
+    {
+      "head": "c2c8e816a711091c957124abf4f60a511932c867",
+      "base": "637a104a0f24f76c12b76a10a856380854472793",
+      "n": 2,
+      "mean": 0.0018396579083605098,
+      "sd": 0.0015826602753775175
+    }
+  ],
+  "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_map_size_100\"]": [
+    {
+      "head": "c2c8e816a711091c957124abf4f60a511932c867",
+      "base": "637a104a0f24f76c12b76a10a856380854472793",
+      "n": 2,
+      "mean": -0.05406722127027582,
+      "sd": 0.0
+    }
+  ],
+  "[\"pixelflow-graphics\", \"frame_bake\", \"packed_vs_four_plane_2560x1584/four_plane_per_pixel_pack\"]": [
+    {
+      "head": "c2c8e816a711091c957124abf4f60a511932c867",
+      "base": "637a104a0f24f76c12b76a10a856380854472793",
+      "n": 2,
+      "mean": -5.063586177070058e-05,
+      "sd": 0.0009080630903065698
+    }
+  ],
+  "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_map_size_1000\"]": [
+    {
+      "head": "c2c8e816a711091c957124abf4f60a511932c867",
+      "base": "637a104a0f24f76c12b76a10a856380854472793",
+      "n": 2,
+      "mean": 0.0,
+      "sd": 0.0
+    }
   ]
 }
