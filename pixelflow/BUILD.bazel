@@ -1,6 +1,7 @@
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//bazel/rust_layer:defs.bzl", "rust_layer", "rust_layer_facade")
+load("//bazel/rust_layer:transition.bzl", "platform_build")
 
 objc_library(
     name = "pf_metal",
@@ -328,6 +329,20 @@ rust_test(
     rustc_env = {"CARGO_BIN_EXE_pfc": "$(rootpath :pfc)"},
     visibility = ["//visibility:public"],
     deps = [":pixelflow"],
+)
+
+platform_build(
+    name = "pixelflow_wasi",
+    platform = "//:wasi_threads",
+    tags = ["manual"],
+    target = ":pixelflow",
+)
+
+platform_build(
+    name = "pixelflow_linux_arm64",
+    platform = "//:linux_aarch64",
+    tags = ["manual"],
+    target = ":pixelflow",
 )
 
 rust_test(
