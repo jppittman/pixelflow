@@ -304,6 +304,38 @@ impl PlaneRegion {
 
 use super::PIXEL_CENTER;
 
+/// Fixed cacheline-aligned sequential chunk width for 1D row streaming
+/// (64 elements = 256 bytes = 4 cache lines, a multiple of every SIMD width).
+pub(crate) const ROW_CHUNK: u32 = 64;
+
+/// Fixed sequential chunk shape a compiled manifold collapses in.
+///
+/// Full chunks write directly into the caller's slice; any uneven remainder
+/// renders one more chunk into scratch storage and copies the live prefix.
+#[derive(Clone, Copy)]
+pub(crate) enum Chunk {
+    /// 1D sequential strip `[width, 1]` translated along X by `offset_x`.
+    Row {
+        width: u32,
+        offset_x: Option<crate::ir::Uniform>,
+    },
+    /// 2D row-major band `[width, rows]` translated along Y by `offset_y`.
+    Band {
+        width: u32,
+        rows: u32,
+        offset_y: Option<crate::ir::Uniform>,
+    },
+}
+
+impl Chunk {
+    pub(crate) fn offset_uniform(self) -> Option<crate::ir::Uniform> {
+        match self {
+            Self::Row { offset_x, .. } => offset_x,
+            Self::Band { offset_y, .. } => offset_y,
+        }
+    }
+}
+
 /// **A manifold is a [`Kernel`] compiled at a lattice's shape** — the thing
 /// you can sample over a domain, and the only compiled object a consumer
 /// names.
@@ -412,22 +444,6 @@ impl Manifold {
         program
     }
 
-    /// [`Self::compile_regions`] for a line pulled in blocks of any size: one
-    /// term for every region. Searching per region would let the block size
-    /// pick the form, and equal forms round differently. `x / d` is a division
-    /// in a short block and a product with a reciprocal estimate in a long one.
-    fn compile_blocks(
-        field: &Kernel,
-        extent: [u32; 2],
-        regions: impl IntoIterator<Item = [u32; 2]>,
-    ) -> Self {
-        let (arena, root) = term::extract(field, extent);
-        let term = term::capture(field, Kernel::from_parts(arena, root));
-        Self::regions_with(&term, extent, regions, |k, s| {
-            jit_cache::FrameImages::new(None).extracted(k, s)
-        })
-    }
-
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
         assert!(!extent.contains(&0), "empty pixel lattice");
         let band_y = crate::ir::Uniform::new(0.0);
@@ -437,20 +453,21 @@ impl Manifold {
             Kernel::y().add(&band_y.kernel()).add(&half),
         );
         let [w, h] = extent;
-        let band = jit_cache::DEFAULT_BAND_ROWS;
-        let mut shapes = Vec::new();
-        if h >= band {
-            shapes.push([w, band]);
-        }
-        if h % band != 0 {
-            shapes.push([w, h % band]);
-        }
-        let mut program = Self::compile_regions(&shifted, extent, shapes);
+        let band = jit_cache::DEFAULT_BAND_ROWS.min(h);
+        let mut program = Self::regions_with(&shifted, [w, band], [], jit_cache::compile);
+        program.extent = extent;
+        let mut program = program.scheduled(&shifted);
         let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel manifold");
-        if codes.link.offset(band_y.identity()).is_ok() {
-            codes.band_y = Some(band_y);
-        }
-        codes.band_rows = band;
+        let offset_y = codes
+            .link
+            .offset(band_y.identity())
+            .is_ok()
+            .then_some(band_y);
+        codes.chunk = Some(Chunk::Band {
+            width: w,
+            rows: band,
+            offset_y,
+        });
         program
     }
 
@@ -536,9 +553,7 @@ impl SourceProgram {
                 captured,
                 parameters,
                 link,
-                row_x: None,
-                band_y: None,
-                band_rows: extent[1],
+                chunk: None,
                 resident: Vec::new(),
                 compiled: RwLock::new(ShapeCache {
                     schedule: None,
@@ -564,18 +579,21 @@ impl Manifold {
     /// Rows per parallel claim chosen by the CPU backend's schedule.
     #[must_use]
     pub fn band_rows(&self) -> usize {
-        self.codes.band_rows as usize
+        match self.codes.chunk {
+            Some(Chunk::Band { rows, .. }) => rows as usize,
+            _ => self.extent[1] as usize,
+        }
     }
 
     /// Number of caller-declared uniform arguments (excluding internal band/row offsets).
     #[must_use]
     pub fn user_uniform_count(&self) -> usize {
-        let internal = [self.codes.row_x, self.codes.band_y];
+        let internal = self.codes.chunk.and_then(Chunk::offset_uniform);
         self.codes
             .link
             .decls
             .iter()
-            .filter(|d| !internal.iter().flatten().any(|u| u.identity() == d.id))
+            .filter(|d| !internal.is_some_and(|u| u.identity() == d.id))
             .count()
     }
 
@@ -700,9 +718,7 @@ struct Codes {
     /// and checked to be when a new shape is compiled.
     slots: Arc<[BufferDecl]>,
     link: Arc<Link>,
-    row_x: Option<crate::ir::Uniform>,
-    band_y: Option<crate::ir::Uniform>,
-    band_rows: u32,
+    chunk: Option<Chunk>,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     compiled: RwLock<ShapeCache>,
 }
@@ -817,32 +833,9 @@ impl Manifold {
         self.codes.resident.iter().map(|(_, code)| code.as_ref())
     }
 
-    /// Use a prepared row prefix when it can cover a short device pull.
-    /// A resident singleton guarantees every remainder can be covered.
-    pub(crate) fn row_prefix(&self, width: usize) -> usize {
-        let mut best = 0;
-        let mut singleton = false;
-        for (shape, _) in &self.codes.resident {
-            let [w, h] = shape.extent();
-            if h == 1 && w as usize <= width {
-                best = best.max(w as usize);
-                singleton |= w == 1;
-            }
-        }
-        if singleton {
-            return best;
-        }
-        width
-    }
-
-    /// The row-start uniform injected by [`Lattice::compile_row`], if any.
-    pub(crate) fn row_x(&self) -> Option<crate::ir::Uniform> {
-        self.codes.row_x
-    }
-
-    /// The band-start uniform injected by [`Lattice::compile_pixels`], if any.
-    pub(crate) fn band_y(&self) -> Option<crate::ir::Uniform> {
-        self.codes.band_y
+    /// The fixed sequential chunk shape this manifold collapses in, if any.
+    pub(crate) fn chunk(&self) -> Option<Chunk> {
+        self.codes.chunk
     }
 
     /// Take a snapshot of the scalar arguments for this frame.
@@ -1020,55 +1013,52 @@ impl Manifold {
     }
 }
 
-fn row_regions(width: u32) -> impl Iterator<Item = [u32; 2]> {
-    (0..width.ilog2()).map(|shift| [1 << shift, 1])
-}
-
 impl crate::Lattice {
-    /// Extract `field` over a row of `width` samples, for a program on another
-    /// host to link with [`compile_row`](Self::compile_row).
+    /// Extract `field` over a fixed sequential row chunk, for a program on
+    /// another host to link with [`compile_row`](Self::compile_row).
     pub fn export_row(field: &Kernel, width: u32, out: &mut Vec<u8>) {
+        assert!(width > 0, "empty row lattice");
         let row_x = crate::ir::Uniform::new(0.0);
         let shifted = field.at(Kernel::x().add(&row_x.kernel()), Kernel::y());
         let slots = &shifted.link_signature().expanded;
         term::word(out, slots.key.len());
         out.extend_from_slice(&slots.key);
-        let (arena, root) = term::extract(&shifted, [width, 1]);
+        let (arena, root) = term::extract(&shifted, [ROW_CHUNK, 1]);
         term::write(out, &arena, root);
     }
 
-    /// Compile a row of `width` samples for
-    /// [`collapse_row`](Self::collapse_row). The powers of two below `width`
-    /// stay resident and cover any shorter block. All of them share one
-    /// extraction, the exported one if there is an `image`, so a sample does
-    /// not depend on the block it is pulled in.
+    /// Compile a row stream of `width` nominal samples as one fixed
+    /// cacheline-aligned `[ROW_CHUNK, 1]` chunk kernel. Full chunks write
+    /// directly into the destination slice; uneven tails render one chunk into
+    /// stack scratch storage and copy the live prefix, so every sample runs
+    /// through the exact same compiled code regardless of pull size.
     ///
     /// # Panics
-    /// Panics if `image` was exported from another field.
+    /// Panics if `width == 0` or `image` was exported from another field.
     #[must_use]
     pub fn compile_row(field: &Kernel, width: u32, image: Option<&[u8]>) -> Manifold {
-        let extent = [width, 1];
-        let regions = row_regions(width);
+        assert!(width > 0, "empty row lattice");
         let row_x = crate::ir::Uniform::new(0.0);
         let shifted = field.at(Kernel::x().add(&row_x.kernel()), Kernel::y());
+        let chunk_shape = [ROW_CHUNK, 1];
         let mut program = if let Some(mut bytes) = image {
             let linked = term::bind(&shifted, &mut bytes);
             assert!(bytes.is_empty(), "trailing bytes in a row image");
-            linked_row(&linked, width)
+            Manifold::regions_with(&linked, chunk_shape, [], |k, s| {
+                jit_cache::FrameImages::new(None).extracted(k, s)
+            })
         } else {
-            Manifold::compile_blocks(&shifted, extent, regions)
+            Manifold::regions_with(&shifted, chunk_shape, [], jit_cache::compile)
         };
-        Arc::get_mut(&mut program.codes)
-            .expect("fresh row program")
-            .row_x = Some(row_x);
+        program.extent = [width, 1];
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh row program");
+        let offset_x = codes.link.offset(row_x.identity()).is_ok().then_some(row_x);
+        codes.chunk = Some(Chunk::Row {
+            width: ROW_CHUNK,
+            offset_x,
+        });
         program
     }
-}
-
-fn linked_row(linked: &Kernel, width: u32) -> Manifold {
-    Manifold::regions_with(linked, [width, 1], row_regions(width), |k, s| {
-        jit_cache::FrameImages::new(None).extracted(k, s)
-    })
 }
 
 #[cfg(test)]
@@ -1555,6 +1545,46 @@ mod tests {
             for (x, &v) in baked.buffer().iter().enumerate() {
                 assert_eq!(v, x as f32 * 3.0 + 1.0, "width={width} x={x}");
             }
+        }
+    }
+
+    #[test]
+    fn single_chunk_row_and_pixel_compiles_reuse_one_kernel_without_dynamic_entries() {
+        let field = coordinate_kernel();
+        let row = crate::Lattice::compile_row(&field, 256, None);
+        assert_eq!(row.resident_entries().count(), 1);
+        for len in [1usize, 7, 63, 64, 65, 130] {
+            let mut out = vec![f32::NAN; len];
+            crate::Lattice::from_buffer(crate::IndexRange::new(5, 0, len, 1), &mut out)
+                .collapse(&row);
+            for (i, &got) in out.iter().enumerate() {
+                assert_eq!(got, expected(i + 5, 0), "row len={len} i={i}");
+            }
+        }
+        assert!(row.codes.compiled.read().unwrap().entries.is_empty());
+
+        for (w, h) in [(13usize, 3usize), (13, 8), (13, 19)] {
+            let pixels = crate::Lattice::frame(w, h).compile_pixels(&field);
+            assert_eq!(pixels.resident_entries().count(), 1);
+            let mut full = vec![f32::NAN; w * h];
+            crate::Lattice::from_buffer(crate::IndexRange::new(0, 0, w, h), &mut full)
+                .collapse(&pixels);
+            let mut banded = vec![f32::NAN; w * h];
+            let step = pixels.band_rows();
+            for (b, chunk) in banded.chunks_mut(w * step).enumerate() {
+                let y0 = b * step;
+                let rows = chunk.len() / w;
+                crate::Lattice::from_buffer(crate::IndexRange::new(0, y0, w, rows), chunk)
+                    .collapse(&pixels);
+            }
+            assert_eq!(full, banded, "{w}x{h} full vs banded");
+            for r in 0..h {
+                for c in 0..w {
+                    let want = (c as f32 + 0.5) * 100.0 + (r as f32 + 0.5);
+                    assert_eq!(full[r * w + c], want, "{w}x{h} ({c},{r})");
+                }
+            }
+            assert!(pixels.codes.compiled.read().unwrap().entries.is_empty());
         }
     }
 }
