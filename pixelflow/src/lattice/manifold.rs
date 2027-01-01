@@ -1643,7 +1643,7 @@ mod tests {
         assert!(row.codes.compiled.read().unwrap().entries.is_empty());
 
         for (w, h) in [(13usize, 3usize), (13, 8), (13, 19)] {
-            let pixels = crate::Lattice::frame(w, h).compile_pixels(&field);
+            let pixels = crate::Lattice::frame(w, h).compile(&crate::Pixels(&field));
             assert_eq!(pixels.resident_entries().count(), 1);
             let mut full = vec![f32::NAN; w * h];
             crate::Lattice::from_buffer(crate::IndexRange::new(0, 0, w, h), &mut full)
