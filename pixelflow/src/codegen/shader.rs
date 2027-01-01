@@ -13,7 +13,7 @@ use crate::codegen::{
 };
 use crate::ir::kind::OpSet;
 use crate::ir::passes::LoweringTarget;
-use crate::ir::{ExprArena, ExprId, LatticeShape, Lit};
+use crate::ir::{LatticeShape, Lit};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -41,12 +41,19 @@ pub(crate) trait Dialect {
     /// Reinterpret a `u32` as the `i32` with its bits. [`Dialect::TO_BITS`] is
     /// the way back.
     const TO_SIGNED: &'static str;
+    /// Scalar float cast spelling (`"float"` in MSL, `"f32"` in WGSL).
+    const CAST_FLOAT: &'static str;
     fn declare(line: usize, sort: Sort) -> String;
     fn select(no: String, yes: String, cond: String) -> String;
     /// Unsigned 32-bit saturating add, for dialects whose [`Dialect::NATIVE`]
     /// holds `UAddSat`.
     fn saturating_add(_a: String, _b: String) -> String {
         crate::codegen::selection::not_native("a saturating add")
+    }
+    /// 4-byte dot-product accumulate (`IDot` / `UDot` / `UIDot`), for dialects
+    /// whose [`Dialect::NATIVE`] holds the corresponding op.
+    fn dot(_kind: crate::codegen::program::DotKind, _args: [String; 3]) -> String {
+        crate::codegen::selection::not_native("a byte dot product")
     }
     /// Base-10 logarithm of `x` (`log10(x)` in MSL; WGSL has no `log10` builtin
     /// and overrides with `log2(x) * LOG10_2`).
@@ -61,52 +68,102 @@ pub(crate) trait Dialect {
     /// The 32-bit word at 2D coordinates `(x, y)`, clamped independently per
     /// axis into the table's `[width, height]` extent.
     fn gather_2d(&self, slot: usize, x: String, y: String) -> String;
+    /// Emit one store at `[col, row]` for a shader ISA kernel.
+    fn store(&self, at: [&str; 2], value: &str) -> String;
+    /// Contiguous wide load for `load_sweep` on a thread-per-lane ISA.
+    fn load_sweep(&self, slot: usize, counter: &str) -> String {
+        self.gather(slot, format!("{}({counter} + lane)", Self::CAST_FLOAT))
+    }
 }
 
-pub(crate) struct Sample {
-    pub body: String,
-    pub value: String,
+/// Per-threadgroup ISA configuration for [`emit`].
+pub(crate) struct WideSpec {
+    pub shape: LatticeShape,
+    pub lanes: core::num::NonZeroU32,
+    pub tg_base: u64,
+    pub want: Sort,
+    pub product: bool,
 }
 
-pub(crate) fn sample<D: Dialect>(
-    arena: &ExprArena,
-    root: ExprId,
+/// Compile a shader ISA kernel through [`Select`] with `spec.lanes` threads
+/// per vector and `spec.shape` as the per-threadgroup lattice.
+///
+/// The caller contramaps `(X, Y)` onto the linear lane index `Var(0) ∈ 0..lanes`
+/// (and optional row index `Var(1) ∈ 0..rows`) before calling this. `tg_x` and
+/// `tg_y` sit at `tg_base` and `tg_base + 1` in the uniform block.
+pub(crate) fn emit<D: Dialect>(
+    term: crate::ir::Term<'_>,
+    spec: WideSpec,
     dialect: D,
-    want: Sort,
-) -> Result<Sample, Box<dyn std::error::Error>> {
+) -> Result<String, Box<dyn std::error::Error>> {
     let target = Shader {
         dialect,
+        origin_base: spec.tg_base,
+        lanes: spec.lanes.get(),
+        want: spec.want,
+        error: None,
         lines: Vec::new(),
         declarations: String::new(),
         blocks: vec![0],
-        output: None,
     };
     let native = Native::from(Shader::<D>::NATIVE).with_lowering(LoweringTarget::GPU);
-    let rows = Rows::independent(core::num::NonZeroU32::MIN, D::search_model());
-    let ready = rows.prepare(
-        native,
-        arena.term(root).into(),
-        LatticeShape::new([1, 1]).into(),
-    )?;
-    assert!(
-        ready.definitions.is_empty(),
-        "unexpected shader batch definitions"
-    );
-    let (body, lane) = Select(target).run(ready.schedule)?;
-    let value = match want {
-        Sort::Real if lane.sort == Sort::Mask => {
-            return Err("shader expected Real, got Mask".into());
-        }
-        Sort::Real => lane.real::<D>(),
-        Sort::Word => lane.bits::<D>(),
-        Sort::Mask => lane.mask::<D>(),
+    let model = D::search_model();
+    let rows = Rows {
+        target: crate::search::runtime::RowTarget {
+            lanes: spec.lanes,
+            product: spec.product,
+            calls: None,
+        },
+        model,
+        projections: None,
     };
-    Ok(Sample { body, value })
+    let body = if spec.product {
+        let mut search =
+            crate::search::runtime::RowSearch::new(term, spec.shape).with_search(model);
+        let slots = crate::codegen::backend::Slots {
+            buffers: &term.env().buffers,
+            uniforms: &term.env().uniforms,
+        };
+        let choice = rows.select(&mut search, None, slots)?;
+        let (arena, root) = &*choice.program.term;
+        let ready = rows.prepare(
+            native,
+            crate::codegen::schedule::rows::RowBody {
+                term: arena.term(*root),
+                product: choice.program.product,
+            },
+            spec.shape.into(),
+        )?;
+        assert!(
+            ready.definitions.is_empty(),
+            "unexpected shader batch definitions"
+        );
+        let (body, error) = Select(target).run(ready.schedule)?;
+        if let Some(err) = error {
+            return Err(err.into());
+        }
+        body
+    } else {
+        let ready = rows.prepare(native, term.into(), spec.shape.into())?;
+        assert!(
+            ready.definitions.is_empty(),
+            "unexpected shader batch definitions"
+        );
+        let (body, error) = Select(target).run(ready.schedule)?;
+        if let Some(err) = error {
+            return Err(err.into());
+        }
+        body
+    };
+    Ok(body)
 }
 
 struct Shader<D> {
     dialect: D,
-    output: Option<Lane>,
+    origin_base: u64,
+    lanes: u32,
+    want: Sort,
+    error: Option<&'static str>,
     lines: Vec<String>,
     declarations: String,
     blocks: Vec<usize>,
@@ -117,7 +174,7 @@ enum Address {
     Arguments,
     Origin,
     Table(usize),
-    Output,
+    Output { row: Index, col: Index },
 }
 #[derive(Clone, Copy)]
 struct Lane {
@@ -266,11 +323,12 @@ impl Index {
 
 enum Loop {
     Sample,
+    Sweep(Lane),
     Fold(Lane, Vec<Lane>),
 }
 
 impl<D: Dialect> Selection for Shader<D> {
-    type Output = (String, Lane);
+    type Output = (String, Option<&'static str>);
     type Index = Index;
     type Lane = Lane;
     type Pointer = Address;
@@ -313,6 +371,24 @@ impl<D: Dialect> Selection for Shader<D> {
     fn table(&mut self, slot: u16) -> Result<Address, CompileError> {
         Ok(Address::Table(usize::from(slot)))
     }
+    fn load_sweep(&mut self, base: Address, counter: Index) -> Result<Lane, CompileError> {
+        if self.lanes == 1 {
+            let index = self.coordinate(counter);
+            return self.lane(LaneOp::LoadContiguous { base, index });
+        }
+        let Address::Table(slot) = base else {
+            panic!("expected a table")
+        };
+        let expr = match counter {
+            Index::Literal(i) => format!("{i}u"),
+            Index::Counter(c) => {
+                self.read(c);
+                c.name()
+            }
+        };
+        let word = self.dialect.load_sweep(slot, &expr);
+        Ok(self.word(word))
+    }
     fn lane(&mut self, op: LaneOp<Lane, Address>) -> Result<Lane, CompileError> {
         let expr = match op {
             LaneOp::Const(Lit::Real(v)) if v.is_finite() && !v.is_subnormal() => literal(v),
@@ -324,7 +400,13 @@ impl<D: Dialect> Selection for Shader<D> {
             }
             // A word, a mask, or a real no float literal denotes: its bits.
             LaneOp::Const(v) => return Ok(self.word(format!("{}u", v.bits()))),
-            LaneOp::Lanes => "0.0f".into(),
+            LaneOp::Lanes => {
+                if self.lanes == 1 {
+                    "0.0f".into()
+                } else {
+                    format!("{}(lane)", D::CAST_FLOAT)
+                }
+            }
             LaneOp::Unary(op, a) => {
                 self.read(a);
                 let x = a.real::<D>();
@@ -516,14 +598,18 @@ impl<D: Dialect> Selection for Shader<D> {
                 )));
             }
             LaneOp::Uniform { base, element } => match base {
-                Address::Arguments => self
-                    .dialect
-                    .uniform(usize::try_from(element).expect("shader uniform slot overflow")),
-                Address::Origin => match element {
-                    0 => "xy.x".into(),
-                    1 => "xy.y".into(),
-                    _ => panic!("invalid axis"),
-                },
+                Address::Arguments => {
+                    if element == self.origin_base {
+                        "xy.x".into()
+                    } else if element == self.origin_base + 1 {
+                        "xy.y".into()
+                    } else {
+                        self.dialect.uniform(
+                            usize::try_from(element).expect("shader uniform slot overflow"),
+                        )
+                    }
+                }
+                Address::Origin => "0.0f".into(),
                 _ => panic!("invalid uniform base"),
             },
             LaneOp::Gather { base, index }
@@ -558,7 +644,15 @@ impl<D: Dialect> Selection for Shader<D> {
                 self.read(b);
                 return Ok(self.word(D::saturating_add(a.bits::<D>(), b.bits::<D>())));
             }
-            LaneOp::Dot(..) => crate::codegen::selection::not_native("a byte dot product"),
+            LaneOp::Dot(kind, acc, a, b) => {
+                self.read(acc);
+                self.read(a);
+                self.read(b);
+                return Ok(self.word(D::dot(
+                    kind,
+                    [acc.bits::<D>(), a.bits::<D>(), b.bits::<D>()],
+                )));
+            }
             LaneOp::MatrixRows { .. }
             | LaneOp::MatrixProduct { .. }
             | LaneOp::LanewiseMatrixProduct { .. }
@@ -592,12 +686,16 @@ impl<D: Dialect> Selection for Shader<D> {
         scope: LoopScope,
         index: Index,
     ) -> Result<(Loop, Index), CompileError> {
-        assert_eq!(scope.count, Count::Exact(1));
-        Ok((Loop::Sample, index))
+        if scope.count == Count::Exact(1) {
+            return Ok((Loop::Sample, index));
+        }
+        let counter = self.feedback(Sort::Word, format!("{}u", index.literal()));
+        self.lines.push(D::LOOP.into());
+        self.blocks.push(self.lines.len());
+        Ok((Loop::Sweep(counter), Index::Counter(counter)))
     }
     fn output(&mut self, row: Index, col: Index) -> Address {
-        assert_eq!((row.literal(), col.literal()), (0, 0));
-        Address::Output
+        Address::Output { row, col }
     }
     fn begin_columns(
         &mut self,
@@ -605,11 +703,21 @@ impl<D: Dialect> Selection for Shader<D> {
         row: Index,
         index: Index,
     ) -> Result<LoopHeader<Loop, Index, Address>, CompileError> {
-        assert_eq!((scope.count, row.literal()), (Count::Exact(1), 0));
+        if scope.count == Count::Exact(1) {
+            return Ok(LoopHeader {
+                head: Loop::Sample,
+                counter: index,
+                state: Address::Output { row, col: index },
+            });
+        }
+        let counter = self.feedback(Sort::Word, format!("{}u", index.literal()));
+        self.lines.push(D::LOOP.into());
+        self.blocks.push(self.lines.len());
+        let idx = Index::Counter(counter);
         Ok(LoopHeader {
-            head: Loop::Sample,
-            counter: index,
-            state: Address::Output,
+            head: Loop::Sweep(counter),
+            counter: idx,
+            state: Address::Output { row, col: idx },
         })
     }
     fn repeat(
@@ -619,7 +727,26 @@ impl<D: Dialect> Selection for Shader<D> {
         end: Index,
         _: Option<Address>,
     ) -> Result<(), CompileError> {
-        assert!(matches!(head, Loop::Sample) && step.literal() == end.literal());
+        match head {
+            Loop::Sample => {
+                assert_eq!(step.literal(), end.literal());
+            }
+            Loop::Sweep(counter) => {
+                let Index::Counter(next) = step else {
+                    panic!("expected an advanced sweep counter")
+                };
+                self.read(next);
+                let limit = end.literal();
+                self.lines.push(format!(
+                    "{} = {}; if ({} >= {limit}u) {{ break; }} }}",
+                    counter.name(),
+                    next.name(),
+                    next.name(),
+                ));
+                self.blocks.pop().expect("missing shader sweep block");
+            }
+            Loop::Fold(..) => panic!("repeat on fold loop"),
+        }
         Ok(())
     }
     fn store(
@@ -628,14 +755,45 @@ impl<D: Dialect> Selection for Shader<D> {
         values: &[Lane],
         lanes: u32,
     ) -> Result<Address, CompileError> {
-        assert!(matches!(out, Address::Output));
-        assert_eq!((values.len(), lanes), (1, 1));
-        self.read(values[0]);
-        assert!(
-            self.output.replace(values[0]).is_none(),
-            "multiple shader results"
-        );
-        Ok(out)
+        let Address::Output { row, col } = out else {
+            panic!("expected output address")
+        };
+        assert_eq!(lanes, self.lanes);
+        let row_expr = match row {
+            Index::Literal(r) => format!("{r}u"),
+            Index::Counter(c) => {
+                self.read(c);
+                c.name()
+            }
+        };
+        let base_col = match col {
+            Index::Literal(c) => format!("{c}u"),
+            Index::Counter(c) => {
+                self.read(c);
+                c.name()
+            }
+        };
+        for (i, &lane) in values.iter().enumerate() {
+            self.read(lane);
+            let value = match self.want {
+                Sort::Real if lane.sort == Sort::Mask => {
+                    self.error = Some("shader expected Real, got Mask");
+                    return Ok(out);
+                }
+                Sort::Real => lane.real::<D>(),
+                Sort::Word => lane.bits::<D>(),
+                Sort::Mask => lane.mask::<D>(),
+            };
+            let col_expr = if i == 0 {
+                base_col.clone()
+            } else {
+                format!("({base_col} + {}u)", i as u32 * lanes)
+            };
+            let stmt = self.dialect.store([&col_expr, &row_expr], &value);
+            self.lines.push(stmt);
+        }
+        let next_col = self.advance(col, values.len() as u32 * lanes);
+        Ok(Address::Output { row, col: next_col })
     }
     fn begin_counted(
         &mut self,
@@ -700,10 +858,7 @@ impl<D: Dialect> Selection for Shader<D> {
     }
     fn finish(self, _: Vec<u64>) -> Self::Output {
         assert_eq!(self.blocks, [0]);
-        (
-            self.declarations + &self.lines.join("\n"),
-            self.output.expect("shader has no result"),
-        )
+        (self.declarations + &self.lines.join("\n"), self.error)
     }
 }
 

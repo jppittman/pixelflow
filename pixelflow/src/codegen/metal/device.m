@@ -127,12 +127,15 @@ void *pf_texture(IOSurfaceRef surface, char *message, size_t capacity) {
     }
 }
 
-bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t rows, const float *args,
-                 size_t bytes, void *target, const void **output, double *seconds, char *message, size_t capacity) {
+bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t tile_w, uint32_t tile_h,
+                 uint32_t lanes, const float *args, size_t bytes, void *target, const void **output,
+                 double *seconds, char *message, size_t capacity) {
     @autoreleasepool {
         PFProgram *program = (__bridge PFProgram *)handle;
         id<MTLDevice> device = program.queue.device;
-        size_t size = (size_t)width * height * sizeof(float);
+        size_t elements = (size_t)width * height;
+        size_t padded = ((elements + lanes - 1) / lanes) * lanes;
+        size_t size = padded * sizeof(float);
         if (size > device.maxBufferLength || bytes > device.maxBufferLength) {
             failure(message, capacity, @"Metal buffer exceeds device limit", nil);
             return false;
@@ -176,12 +179,13 @@ bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t rows, c
             }
             [encoder setBuffer:table offset:0 atIndex:slot++];
         }
-        NSUInteger lanes = program.pipeline.threadExecutionWidth;
-        if (!rows || height % rows) {
-            snprintf(message, capacity, "invalid Metal thread height %u for %u rows", rows, height);
+        if (!tile_w || !tile_h || !lanes || lanes > program.pipeline.maxTotalThreadsPerThreadgroup) {
+            [encoder endEncoding];
+            snprintf(message, capacity, "invalid Metal ISA tile %ux%u (%u lanes)", tile_w, tile_h, lanes);
             return false;
         }
-        MTLSize groups = MTLSizeMake(((NSUInteger)width + lanes - 1) / lanes, height / rows, 1);
+        MTLSize groups = MTLSizeMake(((NSUInteger)width + tile_w - 1) / tile_w,
+                                     ((NSUInteger)height + tile_h - 1) / tile_h, 1);
         [encoder dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(lanes, 1, 1)];
         [encoder endEncoding];
         [command commit];
