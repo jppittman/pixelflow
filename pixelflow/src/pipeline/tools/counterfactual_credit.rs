@@ -13,7 +13,7 @@
 //! masked replay of the identical trajectory with `a` skipped — not applied,
 //! not recorded, so the budget slot it would have consumed is spent on
 //! whatever candidate the same scan finds next (`Optimizer::mask` with a
-//! [`pixelflow::search::egraph::native::ApplicationMask`]; see that type's doc,
+//! [`crate::search::egraph::native::ApplicationMask`]; see that type's doc,
 //! and `a_mask_whose_ordinal_never_fires_changes_nothing` in
 //! `pixelflow-search/src/egraph/graph/runner.rs` for the pin that a mask
 //! which skips nothing leaves the run unchanged).
@@ -86,7 +86,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin counterfactual_credit -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- counterfactual_credit \
 //!     --corpus-dir pixelflow-pipeline/data \
 //!     --n-expr-sh 30 --n-expr-dev 30 --n-apps 20 --budget 100 \
 //!     --out-jsonl docs/results/2026-09-01-counterfactual-credit.jsonl \
@@ -94,7 +94,7 @@
 //!     --out-md docs/results/2026-09-01-counterfactual-credit.md
 //! ```
 
-use pixelflow::pipeline::training::stats;
+use crate::pipeline::training::stats;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -102,23 +102,21 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 
-use pixelflow::ir::ExprArena;
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::pipeline::training::guide_linear::{
-    load_linear_guide, per_rule_rate_guide_from_report,
-};
-use pixelflow::pipeline::training::r2g::load_return_guide;
-use pixelflow::search::egraph::native::provenance::{ApplicationId, ENodeId, Origin};
-use pixelflow::search::egraph::native::{
+use crate::ir::ExprArena;
+use crate::pipeline::training::corpus::read_corpus;
+use crate::pipeline::training::guide_linear::{load_linear_guide, per_rule_rate_guide_from_report};
+use crate::pipeline::training::r2g::load_return_guide;
+use crate::search::egraph::native::provenance::{ApplicationId, ENodeId, Origin};
+use crate::search::egraph::native::{
     ApplicationMask, Budget, CandidateFeatures, CostModel, EClassId, EGraph, EpisodeLabels, Firing,
     KeepJournal, Label, MaskScope, Optimizer, REGISTERED_PRIMARY_BUDGET_APPLICATIONS, RuleId,
     RuleSet, Saturation, config_for_node_count, extract_dag,
 };
-use pixelflow::search::nnue::factored::EMBED_DIM;
-use pixelflow::search::nnue::guide::linear::{
+use crate::search::nnue::factored::EMBED_DIM;
+use crate::search::nnue::guide::linear::{
     LinearCandidateGuide, LinearReturnGuide, PerRuleRateGuide,
 };
-use pixelflow::search::nnue::guide::{CandidateSummary, SaturationGuide};
+use crate::search::nnue::guide::{CandidateSummary, SaturationGuide};
 
 /// Per-run safety ceiling for ONE `Optimizer::run` call, masked or not
 /// (`Optimizer::hard_ceiling`). This is a correctness guard (offline
@@ -368,7 +366,7 @@ fn sweep_scores<G: SaturationGuide>(
 struct ExprContext {
     name: String,
     arena: ExprArena,
-    root: pixelflow::ir::ExprId,
+    root: crate::ir::ExprId,
     max_minted: usize,
     egraph: Saturation,
     cost_original: u64,
@@ -447,7 +445,7 @@ fn reachable_canonical_classes(
 fn build_expr_context(
     name: String,
     arena: ExprArena,
-    root: pixelflow::ir::ExprId,
+    root: crate::ir::ExprId,
     budget: usize,
     proxies: &Proxies,
 ) -> ExprContext {
@@ -466,10 +464,10 @@ fn build_expr_context(
         })
         .hard_ceiling(SATURATE_TIMEOUT);
     let mut egraph = optimizer.egraph();
-    let root_class = pixelflow::search::egraph::native::insert(
+    let root_class = crate::search::egraph::native::insert(
         arena.term(root),
         &mut egraph,
-        pixelflow::search::egraph::Vocabulary::Templates,
+        crate::search::egraph::Vocabulary::Templates,
     )
     .expect("insert into e-graph");
     let _ = optimizer.run(&mut egraph, root_class);
@@ -654,10 +652,10 @@ fn masked_replay(
         })
         .hard_ceiling(SATURATE_TIMEOUT);
     let mut egraph = optimizer.egraph();
-    let root_class = pixelflow::search::egraph::native::insert(
+    let root_class = crate::search::egraph::native::insert(
         ctx.arena.term(ctx.root),
         &mut egraph,
-        pixelflow::search::egraph::Vocabulary::Templates,
+        crate::search::egraph::Vocabulary::Templates,
     )
     .expect("insert into e-graph");
     let _ = optimizer.run(&mut egraph, root_class);
@@ -947,8 +945,8 @@ fn opt_json(x: Option<f64>) -> String {
     }
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     let start = Instant::now();
     let ceiling = Duration::from_secs(args.wall_clock_ceiling_secs);
     let load_start = uptime();
@@ -969,7 +967,7 @@ fn main() {
             ood_path.display()
         )
     });
-    let sh_entries: Vec<(String, ExprArena, pixelflow::ir::ExprId)> = ood_entries
+    let sh_entries: Vec<(String, ExprArena, crate::ir::ExprId)> = ood_entries
         .into_iter()
         .filter(|(name, _, _)| name.starts_with("dev_sh_"))
         .collect();

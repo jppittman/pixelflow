@@ -11,18 +11,18 @@
 //! against [`gen_strict_labels`](../gen_strict_labels.rs)'s
 //! `strict_labels_train.jsonl` (TRAIN-family candidates only, by
 //! construction of that file — see its own module doc's "Fence check"
-//! section) to predict [`Label::LoadBearing`](pixelflow::search::egraph::native::Label)
+//! section) to predict [`Label::LoadBearing`](crate::search::egraph::native::Label)
 //! (the strict bound: this application's output node is literally on the
 //! extracted derivation path). It reports held-out (DEV-family) ranking
 //! quality and writes a checkpoint. It does **not** wire the trained weights
-//! into [`pixelflow::search::nnue::guide::Guide`] or run any guided
+//! into [`crate::search::nnue::guide::Guide`] or run any guided
 //! saturation — that is explicitly the next phase (§5's accept/kill
 //! measurement), never bundled into this one per the design doc's own
 //! phase-gate discipline.
 //!
 //! # Why a small linear model, not the full `SaturationHead` candidate tower
 //!
-//! `pixelflow::search::nnue::guide::scoring::SaturationHead`'s candidate-local
+//! `crate::search::nnue::guide::scoring::SaturationHead`'s candidate-local
 //! tower (`forward_candidate`/`compute_candidate_embed`/`score_candidate`,
 //! wired 2026-09-01) is `pub(crate)` to `pixelflow-search` — deliberately: the
 //! module doc for `nnue::guide` says the trait, `CandidateSummary`, and
@@ -34,7 +34,7 @@
 //! needs to construct one — exactly the anti-row this codebase's cost-model
 //! domain doc warns against ("build the enum, if at all, only when a
 //! concrete Phase-3 caller needs it"). This binary instead trains directly
-//! against [`CandidateFeatures`](pixelflow::search::egraph::native::candidate::CandidateFeatures)'s
+//! against [`CandidateFeatures`](crate::search::egraph::native::candidate::CandidateFeatures)'s
 //! own field set as minted into the JSONL (rule identity, one-hop
 //! neighborhood ops, budget fraction, matched-class node count) — the same
 //! information `CandidateSummary::new` would forward into the tower, just
@@ -79,7 +79,7 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin train_guide -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- train_guide \
 //!     --train pixelflow-pipeline/data/strict_labels_train.jsonl \
 //!     --dev pixelflow-pipeline/data/strict_labels_dev.jsonl \
 //!     --out-checkpoint pixelflow-pipeline/data/guide_checkpoint_strict_v1.json \
@@ -95,15 +95,15 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 use serde::Serialize;
 
-use pixelflow::pipeline::schema::{fnv1a64_hex, unix_now_s};
-use pixelflow::pipeline::training::guide_linear::{
+use crate::pipeline::schema::{fnv1a64_hex, unix_now_s};
+use crate::pipeline::training::guide_linear::{
     GuideCheckpoint, Model, Record, Sample, auc_roc, auc_roc_within_groups, average_precision,
     op_index_table, rule_index_table, to_sample,
 };
-use pixelflow::pipeline::training::stats::{
+use crate::pipeline::training::stats::{
     shuffled_indices, sigmoid, spearman, weighted_bce_grad, weighted_bce_loss,
 };
-use pixelflow::search::egraph::native::{RuleId, RuleSet};
+use crate::search::egraph::native::{RuleId, RuleSet};
 
 #[derive(Parser)]
 #[command(name = "train_guide")]
@@ -178,7 +178,7 @@ struct Args {
 // ── Input schema + feature encoding: shared with the skew test ──────────────
 //
 // `Record`/`Sample`/`op_index_table`/`to_sample` moved to
-// `pixelflow::pipeline::training::guide_linear` (2026-09-02) so this trainer
+// `crate::pipeline::training::guide_linear` (2026-09-02) so this trainer
 // and `skew_test_linear_guide` (which checks this binary's forward pass
 // against `nnue::guide::linear::LinearCandidateGuide`'s deployed one) share
 // exactly one definition of "what a JSONL row means as a feature vector" —
@@ -286,10 +286,10 @@ fn load_jsonl(
 }
 
 // `Model` (per-rule bias + bag-of-ops linear term + scalar features) also
-// moved to `pixelflow::pipeline::training::guide_linear` — see this file's
+// moved to `crate::pipeline::training::guide_linear` — see this file's
 // "Input schema + feature encoding" note above.
 // Numerical, shuffle, and correlation helpers live in
-// `pixelflow::pipeline::training::stats`.
+// `crate::pipeline::training::stats`.
 
 /// One rank-based calibration bucket: a slice of samples between two
 /// [`CALIBRATION_QUANTILES`] cut points, ranked by predicted probability.
@@ -536,8 +536,8 @@ fn write_md_report(path: &str, report: &Report) {
 
 // ── main ─────────────────────────────────────────────────────────────────────
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
 
     let (op_names, op_index) = op_index_table();
     let num_ops = op_names.len();
@@ -844,7 +844,7 @@ fn main() {
              (this round's measured median application count, before B was registered) — a \
              train/deploy denominator skew, caught and fixed before this checkpoint (see git \
              history for the placeholder-era numbers).",
-            pixelflow::search::egraph::native::REGISTERED_PRIMARY_BUDGET_APPLICATIONS
+            crate::search::egraph::native::REGISTERED_PRIMARY_BUDGET_APPLICATIONS
         ),
         pos_weight,
         pos_weight_rationale,

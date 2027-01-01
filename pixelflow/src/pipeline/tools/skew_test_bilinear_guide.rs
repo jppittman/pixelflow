@@ -52,8 +52,8 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training \
-//!     --bin skew_test_bilinear_guide -- \
+//! cargo run --release -p pixelflow --features pipeline \
+//!     --bin pipeline -- skew_test_bilinear_guide \
 //!     --dev pixelflow-pipeline/data/strict_labels_dev.jsonl \
 //!     --checkpoint pixelflow-pipeline/data/guide_checkpoint_bilinear_v1.json \
 //!     --report-json docs/results/2026-09-02-skew-test-bilinear-guide.json
@@ -65,11 +65,11 @@ use std::io::{BufRead, BufReader};
 use clap::Parser;
 use serde::Serialize;
 
-use pixelflow::pipeline::training::guide_bilinear::{BilinearGuideCheckpoint, BilinearSample};
-use pixelflow::pipeline::training::guide_linear::Record;
-use pixelflow::search::egraph::native::RuleSet;
-use pixelflow::search::nnue::guide::SaturationGuide;
-use pixelflow::search::nnue::guide::bilinear::{BilinearCandidateGuide, BilinearTrainer};
+use crate::pipeline::training::guide_bilinear::{BilinearGuideCheckpoint, BilinearSample};
+use crate::pipeline::training::guide_linear::Record;
+use crate::search::egraph::native::RuleSet;
+use crate::search::nnue::guide::SaturationGuide;
+use crate::search::nnue::guide::bilinear::{BilinearCandidateGuide, BilinearTrainer};
 
 #[derive(Parser)]
 #[command(name = "skew_test_bilinear_guide")]
@@ -126,8 +126,8 @@ struct SkewReport {
     passed: bool,
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     assert!(
         args.n >= 1000,
         "skew_test_bilinear_guide: --n must be >= 1000 (the registration's bar); got {}",

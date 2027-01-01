@@ -29,8 +29,8 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training \
-//!     --bin strict_label_output_class_recount -- \
+//! cargo run --release -p pixelflow --features pipeline \
+//!     --bin pipeline -- strict_label_output_class_recount \
 //!     --corpus pixelflow-pipeline/data/corpus_dev_ood.bin --name-prefix dev_sh_ \
 //!     --out-json docs/results/2026-09-01-strict-label-constant-output-blindspot.json
 //! ```
@@ -42,9 +42,9 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use serde::Serialize;
 
-use pixelflow::ir::{ExprArena, ExprData, Lit};
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::search::egraph::native::{
+use crate::ir::{ExprArena, ExprData, Lit};
+use crate::pipeline::training::corpus::read_corpus;
+use crate::search::egraph::native::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, ApplicationId, Budget, CostModel, EClassId, EGraph,
     ENode, ENodeId, EpisodeLabels, KeepJournal, Optimizer, Origin, RuleId, RuleSet,
     config_for_node_count, run_anytime_curve,
@@ -238,7 +238,7 @@ fn rule_name(rules: &RuleSet, id: RuleId) -> String {
 }
 
 /// The [`RuleId`] a recorded application carries, or a loud failure.
-fn rule_of(rec: &pixelflow::search::egraph::native::ApplicationRecord) -> RuleId {
+fn rule_of(rec: &crate::search::egraph::native::ApplicationRecord) -> RuleId {
     rec.rule
 }
 
@@ -440,12 +440,12 @@ fn print_table(by_rule: &BTreeMap<RuleId, RuleTally>) {
     }
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     let corpus_path = Path::new(&args.corpus);
     let entries = read_corpus(corpus_path)
         .unwrap_or_else(|e| panic!("failed to read corpus {}: {e}", corpus_path.display()));
-    let selected: Vec<&(String, ExprArena, pixelflow::ir::ExprId)> = entries
+    let selected: Vec<&(String, ExprArena, crate::ir::ExprId)> = entries
         .iter()
         .filter(|(name, _, _)| name.starts_with(&args.name_prefix))
         .take(args.limit.unwrap_or(usize::MAX))

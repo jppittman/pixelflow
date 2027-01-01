@@ -7,7 +7,7 @@
 //!
 //! For each corpus expression this runs the existing, unmodified pipeline
 //! (`SaturationConfig::run` -> `extract_dag` with `CostModel::latency_prior()` ->
-//! `EpisodeLabels::compute`, the steps of [`pixelflow::search::egraph::native::run_episode`])
+//! `EpisodeLabels::compute`, the steps of [`crate::search::egraph::native::run_episode`])
 //! and additionally computes a **strict lower bound**: the hindsight labeler
 //! (`derivation_ancestors`) is a deliberate, documented over-approximation
 //! (see `pixelflow-search/src/egraph/provenance.rs` lines ~214-239 — child
@@ -54,7 +54,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin guide_headroom -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- guide_headroom \
 //!     --corpus-dir pixelflow-pipeline/data --limit 500 \
 //!     --out docs/results/2026-08-30-guide-headroom.json
 //! ```
@@ -65,13 +65,13 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use pixelflow::ir::ExprArena;
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::search::egraph::native::{
+use crate::ir::ExprArena;
+use crate::pipeline::training::corpus::read_corpus;
+use crate::search::egraph::native::{
     CostModel, EGraph, EpisodeLabels, Origin, RuleSet, Saturation, SaturationConfig,
     SaturationStop, extract_dag,
 };
-use pixelflow::search::math::all_rules;
+use crate::search::math::all_rules;
 
 #[derive(Parser)]
 #[command(name = "guide_headroom")]
@@ -186,12 +186,12 @@ struct RuleAgg {
 /// winning extraction.
 fn chosen_node_tags(
     egraph: &EGraph,
-    root: pixelflow::search::egraph::native::EClassId,
+    root: crate::search::egraph::native::EClassId,
     choices: &[Option<usize>],
-) -> Vec<pixelflow::search::egraph::native::ENodeId> {
+) -> Vec<crate::search::egraph::native::ENodeId> {
     use std::collections::BTreeSet;
 
-    let mut visited: BTreeSet<pixelflow::search::egraph::native::EClassId> = BTreeSet::new();
+    let mut visited: BTreeSet<crate::search::egraph::native::EClassId> = BTreeSet::new();
     let mut stack = vec![root];
     let mut result = Vec::new();
 
@@ -249,14 +249,14 @@ fn quantiles(mut xs: Vec<f64>) -> (f64, f64, f64) {
     (q(0.25), q(0.5), q(0.75))
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
 
     let corpus_dir = PathBuf::from(&args.corpus_dir);
     let train_path = corpus_dir.join("corpus_train.bin");
     let dev_path = corpus_dir.join("corpus_dev.bin");
 
-    let mut entries: Vec<(String, ExprArena, pixelflow::ir::ExprId)> = read_corpus(&train_path)
+    let mut entries: Vec<(String, ExprArena, crate::ir::ExprId)> = read_corpus(&train_path)
         .unwrap_or_else(|e| {
             panic!(
                 "guide_headroom: failed to read {}: {e}",
@@ -315,10 +315,10 @@ fn main() {
 
     for (i, (name, arena, root)) in entries.iter().enumerate() {
         let mut egraph = Saturation::over(RuleSet::new(all_rules()));
-        let root_class = pixelflow::search::egraph::native::insert(
+        let root_class = crate::search::egraph::native::insert(
             arena.term(*root),
             &mut egraph,
-            pixelflow::search::egraph::Vocabulary::Templates,
+            crate::search::egraph::Vocabulary::Templates,
         )
         .expect("insert into e-graph");
         let budget = saturation_budget();
@@ -340,7 +340,7 @@ fn main() {
 
         let chosen_tags = chosen_node_tags(&egraph, extraction.root, extraction.choices());
         let mut strict_set: std::collections::BTreeSet<
-            pixelflow::search::egraph::native::ApplicationId,
+            crate::search::egraph::native::ApplicationId,
         > = std::collections::BTreeSet::new();
         for tag in &chosen_tags {
             if let Some(Origin::Rule(app_id)) = egraph.journal().origin(*tag) {

@@ -58,8 +58,8 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training \
-//!     --bin guide_coverage_table -- \
+//! cargo run --release -p pixelflow --features pipeline \
+//!     --bin pipeline -- guide_coverage_table \
 //!     --train pixelflow-pipeline/data/strict_labels_train.jsonl \
 //!     --dev pixelflow-pipeline/data/strict_labels_dev.jsonl \
 //!     --out-md docs/results/2026-09-01-guide-coverage-round1.md \
@@ -69,8 +69,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, Write as _};
 
+use crate::search::egraph::RuleId;
 use clap::Parser;
-use pixelflow::search::egraph::RuleId;
 use serde_json::Value;
 
 #[derive(Parser)]
@@ -422,7 +422,7 @@ struct Mint {
     /// "every rule this mint's OWN records mention," which under-counts
     /// rules with zero applications logged. That under-count is itself
     /// reported, not hidden: see `main`'s cross-check against
-    /// `pixelflow::search::math::all_rules().len()`.
+    /// `crate::search::math::all_rules().len()`.
     rule_names: BTreeMap<RuleId, String>,
     cells: HashMap<Cell, CellCount>,
     rule_totals: HashMap<RuleId, (u64, u64)>,
@@ -913,8 +913,8 @@ fn write_json(path: &str, args: &Args, train: &Mint, dev: &Mint) {
     eprintln!("guide_coverage_table: wrote {path}");
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
 
     let train_records = read_records(&args.train);
     let dev_records = read_records(&args.dev);
@@ -927,7 +927,7 @@ fn main() {
     // Cross-check: how many production rules exist vs how many this mint's
     // own data ever mentions — a rule with zero firings in Round 1's mint
     // is itself a coverage finding (not silently absent from the report).
-    let production_rule_count = pixelflow::search::math::all_rules().len();
+    let production_rule_count = crate::search::math::all_rules().len();
 
     let train_mint = mint_records(&train_records);
     let dev_mint = mint_records(&dev_records);

@@ -3,7 +3,7 @@
 //!
 //! Reads the `r2g_trajectories_{tier}.jsonl` files `gen_r2g_trajectories`
 //! mints (consuming its round-3 `TrajectoryRow::checkpoints` field — every
-//! [`pixelflow::pipeline::training::r2g::BUDGET_LADDER`] rung, not just the
+//! [`crate::pipeline::training::r2g::BUDGET_LADDER`] rung, not just the
 //! original B=100/200) and reports, per `(tier, budget, node-count band)`:
 //!
 //! - the share of expressions with ZERO return spread across all 12
@@ -27,7 +27,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin r2g_spread_vs_budget -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- r2g_spread_vs_budget \
 //!     --data-dir pixelflow-pipeline/data \
 //!     --tiers train,dev,sh,bezier \
 //!     --out-json docs/results/2026-09-01-r2g-spread-vs-budget.json \
@@ -42,7 +42,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use pixelflow::pipeline::training::r2g::{BUDGET_LADDER, TrajectoryRow};
+use crate::pipeline::training::r2g::{BUDGET_LADDER, TrajectoryRow};
 
 #[derive(Parser)]
 #[command(name = "r2g_spread_vs_budget")]
@@ -135,8 +135,8 @@ fn quantiles(mut xs: Vec<f32>) -> (f32, f32, f32) {
     (q(0.25), q(0.5), q(0.75))
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     let data_dir = PathBuf::from(&args.data_dir);
     let tiers: Vec<String> = args
         .tiers

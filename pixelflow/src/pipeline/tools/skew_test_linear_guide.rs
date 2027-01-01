@@ -9,10 +9,10 @@
 //! # What this checks, and why it is two independent code paths
 //!
 //! `train_guide`/`train_guide_r2g` train
-//! `pixelflow::pipeline::training::guide_linear::Model` directly against
+//! `crate::pipeline::training::guide_linear::Model` directly against
 //! [`Record`]/[`Sample`] (JSONL fields in, a logit out — the formula is
 //! objective-agnostic; only the label it was fit to differs). Deploy-side,
-//! `pixelflow::search::nnue::guide::linear`'s [`LinearCandidateGuide`] /
+//! `crate::search::nnue::guide::linear`'s [`LinearCandidateGuide`] /
 //! [`LinearReturnGuide`] are *separate* implementations, in a different
 //! crate, that load the exact same JSON checkpoint and compute a score from
 //! a [`CandidateSummary`] — the type the real guided-saturation loop
@@ -44,13 +44,13 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin skew_test_linear_guide -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- skew_test_linear_guide \
 //!     --model strict \
 //!     --dev pixelflow-pipeline/data/strict_labels_dev.jsonl \
 //!     --checkpoint pixelflow-pipeline/data/guide_checkpoint_strict_v1.json \
 //!     --report-json docs/results/2026-09-01-skew-test-linear-guide.json
 //!
-//! cargo run --release -p pixelflow-pipeline --features training --bin skew_test_linear_guide -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- skew_test_linear_guide \
 //!     --model return \
 //!     --dev pixelflow-pipeline/data/r2g_dev.jsonl \
 //!     --checkpoint pixelflow-pipeline/data/guide_checkpoint_r2g_v1.json \
@@ -63,15 +63,15 @@ use std::io::{BufRead, BufReader};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
-use pixelflow::ir::OpKind;
-use pixelflow::search::egraph::native::{RuleId, RuleSet};
-use pixelflow::search::nnue::factored::EMBED_DIM;
-use pixelflow::search::nnue::guide::{CandidateSummary, SaturationGuide};
+use crate::ir::OpKind;
+use crate::search::egraph::native::{RuleId, RuleSet};
+use crate::search::nnue::factored::EMBED_DIM;
+use crate::search::nnue::guide::{CandidateSummary, SaturationGuide};
 
-use pixelflow::pipeline::training::guide_linear::{
+use crate::pipeline::training::guide_linear::{
     Model, Record, load_linear_guide, op_index_table, to_sample,
 };
-use pixelflow::pipeline::training::r2g::{
+use crate::pipeline::training::r2g::{
     LabelBudget, R2gRecord, RegressionTarget, load_return_guide, target_value,
 };
 
@@ -187,7 +187,7 @@ struct SkewReport {
 
 /// Parse the checkpoint's op-name table and build the trainer-side `Model`
 /// from it. Shared by both `--model` modes: the weight layout is identical
-/// (`pixelflow::search::nnue::guide::linear::LinearWeights`'s formula, one
+/// (`crate::search::nnue::guide::linear::LinearWeights`'s formula, one
 /// definition on the deploy side, one on the trainer side — see module
 /// doc), only the label a checkpoint was fit to differs.
 fn load_trainer_model(checkpoint_path: &str) -> (Model, std::collections::HashMap<String, usize>) {
@@ -472,8 +472,8 @@ fn run_return(args: &Args) {
     });
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     assert!(
         args.n >= 1000,
         "skew_test_linear_guide: --n must be >= 1000 (the mandatory skew test's bar); got {}",

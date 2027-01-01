@@ -103,8 +103,8 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training \
-//!     --bin guide_scope_saturation_delta -- \
+//! cargo run --release -p pixelflow --features pipeline \
+//!     --bin pipeline -- guide_scope_saturation_delta \
 //!     --corpus-dir pixelflow-pipeline/data --limit 0 \
 //!     --out docs/results/2026-08-30-guide-scope-saturation-delta.json
 //! ```
@@ -117,10 +117,10 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use pixelflow::ir::ExprArena;
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::search::egraph::native::{EGraph, ENodeId, Limits, Origin, RuleSet, Saturation};
-use pixelflow::search::math::all_rules;
+use crate::ir::ExprArena;
+use crate::pipeline::training::corpus::read_corpus;
+use crate::search::egraph::native::{EGraph, ENodeId, Limits, Origin, RuleSet, Saturation};
+use crate::search::math::all_rules;
 
 #[derive(Parser)]
 #[command(name = "guide_scope_saturation_delta")]
@@ -459,12 +459,12 @@ fn run_third(order_in_run: usize, total_in_run: usize) -> usize {
     }
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
 
     let corpus_dir = PathBuf::from(&args.corpus_dir);
     let dev_path = corpus_dir.join("corpus_dev.bin");
-    let mut entries: Vec<(String, ExprArena, pixelflow::ir::ExprId)> = read_corpus(&dev_path)
+    let mut entries: Vec<(String, ExprArena, crate::ir::ExprId)> = read_corpus(&dev_path)
         .unwrap_or_else(|e| {
             panic!(
                 "guide_scope_saturation_delta: failed to read {}: {e}",
@@ -517,10 +517,10 @@ fn main() {
 
     for (i, (_name, arena, root)) in entries.iter().enumerate() {
         let mut egraph = Saturation::over(RuleSet::new(all_rules()));
-        let root_class = pixelflow::search::egraph::native::insert(
+        let root_class = crate::search::egraph::native::insert(
             arena.term(*root),
             &mut egraph,
-            pixelflow::search::egraph::Vocabulary::Templates,
+            crate::search::egraph::Vocabulary::Templates,
         )
         .expect("insert into e-graph");
         let _ = root_class; // root only needed to seed the graph; saturation is whole-graph.

@@ -168,7 +168,7 @@ impl SaturationConfig {
     /// needs to vary one of the other two should say so at the call site,
     /// with a reason:
     ///
-    /// ```
+    /// ```text
     /// use pixelflow::search::egraph::native::SaturationConfig;
     /// use std::time::Duration;
     ///
@@ -414,5 +414,20 @@ mod tests {
         let (_name, cfg) = exploration.preset(InputSize { classes: 1 }, &eval);
         assert_eq!(cfg.max_applications, 1);
         assert_eq!(cfg.safety_ceiling, SAFETY_CEILING_FLOOR);
+    }
+}
+
+#[cfg(test)]
+mod compatibility_keeps_the_round_count {
+    #[test]
+    fn compatibility_keeps_the_round_count() {
+        use crate::search::egraph::native::SaturationConfig;
+        use std::time::Duration;
+
+        let config = SaturationConfig {
+            safety_ceiling: Duration::from_secs(60), // offline: measuring caps, not the machine
+            ..SaturationConfig::compatibility(100)
+        };
+        assert_eq!(config.max_iterations, 100);
     }
 }

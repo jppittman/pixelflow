@@ -103,7 +103,7 @@ impl SearchModel {
     /// A scheduler may be called concurrently. It has no graph access or
     /// cache identity, so runtime saturation bypasses the graph cache.
     ///
-    /// ```
+    /// ```text
     /// use pixelflow::search::{Saturate, egraph::decision::{SearchModel, Site}};
     ///
     /// let model = SearchModel::default().with_scheduler(|rows| {
@@ -2026,3 +2026,22 @@ impl Exploration {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod a_scheduler_plugs_into_the_macro_tier {
+    #[test]
+    fn a_scheduler_plugs_into_the_macro_tier() {
+        use crate::search::{
+            Saturate,
+            egraph::decision::{SearchModel, Site},
+        };
+
+        let model = SearchModel::default().with_scheduler(|rows| {
+            if matches!(rows[0].site, Site::Rule(_)) {
+                return (0..rows.len() as u128).rev().collect();
+            }
+            rows.iter().map(|row| row.score).collect()
+        });
+        let _pass = Saturate::macro_tier().with_search(&model);
+    }
+}

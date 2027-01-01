@@ -8,7 +8,7 @@
 //! stride — see [`phase3_unguided_baseline`]'s sampling, restated here so
 //! this binary has no dependency on that one's internal helpers) and the ONE
 //! shared anytime curve definition
-//! ([`pixelflow::search::egraph::native::run_anytime_curve`]). UNGUIDED only, both
+//! ([`crate::search::egraph::native::run_anytime_curve`]). UNGUIDED only, both
 //! arms: no Guide is loaded or trained here.
 //!
 //! For each arm (`base` = `registered_base()`, 62 rules; `batch` = `registered_base() +
@@ -23,7 +23,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin phase3_round2_new_rules -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- phase3_round2_new_rules \
 //!     --corpus-dir pixelflow-pipeline/data --samples 400 \
 //!     --out-md docs/results/2026-09-01-round2-unguided-vs-rulecount.md \
 //!     --out-csv docs/results/2026-09-01-round2-unguided-vs-rulecount-mode-iii.csv
@@ -34,19 +34,19 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use pixelflow::ir::{ExprArena, ExprId};
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::pipeline::training::eval::{loss_pct, stop_name, tier_name};
-use pixelflow::pipeline::training::stats::percentile_sorted;
-use pixelflow::search::egraph::native::{
+use crate::ir::{ExprArena, ExprId};
+use crate::pipeline::training::corpus::read_corpus;
+use crate::pipeline::training::eval::{loss_pct, stop_name, tier_name};
+use crate::pipeline::training::stats::percentile_sorted;
+use crate::search::egraph::native::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, Budget, CostModel, Optimizer, RuleSet, SaturationStop,
     config_for_node_count, run_anytime_curve,
 };
-use pixelflow::search::math::inflate::{RuleSetSpec, build_rule_set, rule_set_fingerprint};
+use crate::search::math::inflate::{RuleSetSpec, build_rule_set, rule_set_fingerprint};
 
-use pixelflow::search::math::round2_rules::experimental_rules;
+use crate::search::math::round2_rules::experimental_rules;
 
-fn registered_base() -> Vec<Box<dyn pixelflow::search::egraph::native::Rewrite>> {
+fn registered_base() -> Vec<Box<dyn crate::search::egraph::native::Rewrite>> {
     build_rule_set(&RuleSetSpec::parse("base").expect("registered baseline")).expect("base rules")
 }
 
@@ -117,7 +117,7 @@ fn median(vals: &[f64]) -> f64 {
 
 fn run_curves(
     sampled: &[&(&'static str, String, ExprArena, ExprId)],
-    rules: fn() -> Vec<Box<dyn pixelflow::search::egraph::native::Rewrite>>,
+    rules: fn() -> Vec<Box<dyn crate::search::egraph::native::Rewrite>>,
     safety_timeout: Duration,
     arm_label: &str,
 ) -> Vec<ExprCurve> {
@@ -284,8 +284,8 @@ fn write_curve_csv(path: &str, grid: &[usize], arms: &[(&str, &Vec<ExprCurve>)])
     eprintln!("phase3_round2_new_rules: wrote {}", out.display());
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     assert!(
         args.samples >= MIN_SAMPLES,
         "phase3_round2_new_rules: --samples {} < the {MIN_SAMPLES} floor — fail loud, \
@@ -384,7 +384,7 @@ fn main() {
     md.push_str(&format!(
         "Agent: rule-batch implementation + unguided curves (docs/archive/plans/2026-09-01-phase3-round2-rule-scaling.md \
          §2.3, §8). Base arm `|R|={base_count}` (`registered_base()`, registered vocabulary); batch arm \
-         `|R|={total_count}` (`registered_base() + pixelflow::search::math::round2_rules::experimental_rules()`, \
+         `|R|={total_count}` (`registered_base() + crate::search::math::round2_rules::experimental_rules()`, \
          `+{batch_count}` new rules, harness-only — excluded from the base arm). Same Round-1 400-expression \
          stratified sample (stride {:.2} over {total_available} TRAIN+DEV expressions), same shared \
          `run_anytime_curve`/`APP_CHECKPOINT_GRID`, deterministic `CostModel::latency_prior()` — UNGUIDED \

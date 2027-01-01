@@ -58,7 +58,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin gen_strict_labels -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- gen_strict_labels \
 //!     --corpus-dir pixelflow-pipeline/data \
 //!     --manifest pixelflow-pipeline/corpus_split.toml \
 //!     --train-limit 300 --dev-limit 100 \
@@ -74,16 +74,16 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use pixelflow::ir::ExprArena;
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::pipeline::training::split::{Family, SplitManifest, Tier, parse_family};
-use pixelflow::pipeline::training::stats::stride_sample;
-use pixelflow::search::egraph::native::{
+use crate::ir::ExprArena;
+use crate::pipeline::training::corpus::read_corpus;
+use crate::pipeline::training::split::{Family, SplitManifest, Tier, parse_family};
+use crate::pipeline::training::stats::stride_sample;
+use crate::search::egraph::native::{
     CandidateFeatures, CostModel, EpisodeLabels, Firing, Label, Limits,
     REGISTERED_PRIMARY_BUDGET_APPLICATIONS, RuleId, RuleSet, Saturation, SaturationStop,
     extract_dag,
 };
-use pixelflow::search::math::all_rules;
+use crate::search::math::all_rules;
 
 /// The canonical label of `id` within `rules`, or a digest placeholder for a
 /// rule this build does not have.
@@ -191,7 +191,7 @@ const SATURATE_MAX_ITERS: usize = 100;
 /// Used only for downstream joinability (e.g. "did this same candidate
 /// appear elsewhere in this expression's replay"), never as a training
 /// feature itself.
-fn key_fingerprint(key: &pixelflow::search::egraph::native::CandidateKey) -> u64 {
+fn key_fingerprint(key: &crate::search::egraph::native::CandidateKey) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut hasher);
     hasher.finish()
@@ -297,7 +297,7 @@ impl SplitStats {
 struct Split<'a> {
     tier: Tier,
     name: &'static str,
-    entries: &'a [(String, ExprArena, pixelflow::ir::ExprId)],
+    entries: &'a [(String, ExprArena, crate::ir::ExprId)],
     out_path: &'a str,
 }
 
@@ -361,10 +361,10 @@ fn mint_split(
         stats.families.insert(family);
 
         let mut egraph = Saturation::over(RuleSet::new(all_rules()));
-        let root_class = pixelflow::search::egraph::native::insert(
+        let root_class = crate::search::egraph::native::insert(
             arena.term(*root),
             &mut egraph,
-            pixelflow::search::egraph::Vocabulary::Templates,
+            crate::search::egraph::Vocabulary::Templates,
         )
         .expect("insert into e-graph");
         // No clock: the run is bounded by its iteration and minted-id limits,
@@ -394,9 +394,8 @@ fn mint_split(
         let labels = EpisodeLabels::compute_strict(&egraph, extraction.root, extraction.choices());
 
         let total_applications = egraph.journal().recorded_count();
-        let mut seen_keys: std::collections::HashSet<
-            pixelflow::search::egraph::native::CandidateKey,
-        > = std::collections::HashSet::new();
+        let mut seen_keys: std::collections::HashSet<crate::search::egraph::native::CandidateKey> =
+            std::collections::HashSet::new();
         let mut expr_positives = 0usize;
 
         for (app_id, record) in egraph.journal().applications() {
@@ -665,8 +664,8 @@ fn write_json_report(path: &str, train: &SplitStats, dev: &SplitStats, rules: &R
     eprintln!("gen_strict_labels: wrote {path}");
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
 
     let manifest = SplitManifest::load(&PathBuf::from(&args.manifest)).unwrap_or_else(|e| {
         panic!(

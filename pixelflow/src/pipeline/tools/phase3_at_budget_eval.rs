@@ -4,7 +4,7 @@
 //! committed registration `docs/archive/plans/2026-09-01-phase3-registration.md`
 //! (nothing in that document is revised here). Every arm of the ablation
 //! ladder goes through the ONE anytime-curve definition
-//! ([`pixelflow::search::egraph::native::anytime`]); the arms differ only in how the
+//! ([`crate::search::egraph::native::anytime`]); the arms differ only in how the
 //! e-graph is advanced between checkpoints:
 //!
 //! | arm | stepper |
@@ -79,7 +79,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin phase3_at_budget_eval -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- phase3_at_budget_eval \
 //!     --out-jsonl docs/results/2026-09-01-phase3-at-budget-eval.jsonl \
 //!     --out-json docs/results/2026-09-01-phase3-at-budget-eval.json \
 //!     --out-md docs/results/2026-09-01-phase3-at-budget-eval-report.md
@@ -93,27 +93,25 @@ use std::time::Duration;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
-use pixelflow::ir::arena::Axis;
-use pixelflow::ir::{ExprArena, ExprData, ExprId, OpKind, ShiftCount};
-use pixelflow::pipeline::journal::append_record;
-use pixelflow::pipeline::schema::fnv1a64_hex;
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::pipeline::training::eval::{stop_name, tier_name};
-use pixelflow::pipeline::training::guide_linear::{
-    load_linear_guide, per_rule_rate_guide_from_report,
-};
-use pixelflow::pipeline::training::r2g::load_return_guide;
-use pixelflow::pipeline::training::split::{assert_train_fence, train_fence_keys};
-use pixelflow::pipeline::training::stats::{percentile_sorted, stride_sample};
-use pixelflow::search::egraph::native::{
+use crate::ir::arena::Axis;
+use crate::ir::{ExprArena, ExprData, ExprId, OpKind, ShiftCount};
+use crate::pipeline::journal::append_record;
+use crate::pipeline::schema::fnv1a64_hex;
+use crate::pipeline::training::corpus::read_corpus;
+use crate::pipeline::training::eval::{stop_name, tier_name};
+use crate::pipeline::training::guide_linear::{load_linear_guide, per_rule_rate_guide_from_report};
+use crate::pipeline::training::r2g::load_return_guide;
+use crate::pipeline::training::split::{assert_train_fence, train_fence_keys};
+use crate::pipeline::training::stats::{percentile_sorted, stride_sample};
+use crate::search::egraph::native::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, ApplicationId, Budget, CostModel, EClassId, EGraph,
     ENode, ENodeId, EpisodeLabels, KeepJournal, Optimizer, Origin, RuleId, RuleSet, ShiftDirection,
     config_for_node_count, run_anytime_curve,
 };
-use pixelflow::search::nnue::guide::linear::{
+use crate::search::nnue::guide::linear::{
     LinearCandidateGuide, LinearReturnGuide, PerRuleRateGuide,
 };
-use pixelflow::search::nnue::guide::{CandidateSummary, SaturationGuide};
+use crate::search::nnue::guide::{CandidateSummary, SaturationGuide};
 
 #[derive(Parser)]
 #[command(name = "phase3_at_budget_eval")]
@@ -823,7 +821,7 @@ fn rule_label_of(rules: &RuleSet, id: RuleId) -> String {
 }
 
 /// The [`RuleId`] a recorded application carries, or a loud failure.
-fn rule_of(rec: &pixelflow::search::egraph::native::ApplicationRecord) -> RuleId {
+fn rule_of(rec: &crate::search::egraph::native::ApplicationRecord) -> RuleId {
     rec.rule
 }
 
@@ -1257,7 +1255,7 @@ struct CurveInput<'a> {
 fn arm_optimizer(input: &CurveInput<'_>, guide: Option<Box<dyn SaturationGuide>>) -> Optimizer {
     Optimizer::production()
         .cost(input.costs.clone())
-        .guide(guide.map(pixelflow::search::nnue::guide::into_policy))
+        .guide(guide.map(crate::search::nnue::guide::into_policy))
         // The enabler and strict-label diagnostics read the journal off the
         // graph after the run, so recording has to be asked for (#1118).
         .observe(Some(Box::new(KeepJournal)))
@@ -1293,13 +1291,13 @@ fn production_probe(arena: &ExprArena, root: ExprId, costs: &CostModel) -> Produ
     let node_count = arena.len();
     let mut optimizer = Optimizer::production().cost(costs.clone());
     let mut egraph = optimizer.egraph();
-    let root_class = pixelflow::search::egraph::native::insert(
+    let root_class = crate::search::egraph::native::insert(
         arena.term(root),
         &mut egraph,
-        pixelflow::search::egraph::Vocabulary::Templates,
+        crate::search::egraph::Vocabulary::Templates,
     )
     .expect("insert into e-graph");
-    let limits = optimizer.limits_for(pixelflow::search::egraph::native::InputSize {
+    let limits = optimizer.limits_for(crate::search::egraph::native::InputSize {
         classes: egraph.num_classes(),
     });
     let out = optimizer.run(&mut egraph, root_class);
@@ -2631,8 +2629,8 @@ fn strata_counts(entries: &[(String, ExprArena, ExprId)]) -> BTreeMap<String, us
     counts
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     // One rule vocabulary for the whole run: every guide is deployed
     // against it, every per-rule table is keyed by an identity drawn from
     // it, and `trig_rule_ids` checks the registered indices still name the

@@ -7,7 +7,7 @@
 //! each other and a few percent above an uncounted build's. A bin opts in
 //! by declaring it:
 //!
-//! ```
+//! ```text
 //! use pixelflow::pipeline::alloc_probe::{self, CountingAlloc};
 //!
 //! #[global_allocator]
