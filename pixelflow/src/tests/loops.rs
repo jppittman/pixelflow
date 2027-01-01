@@ -8,7 +8,7 @@ use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
 
 /// The one sample of a kernel compiled at one point, with `(x, y)` bound as uniforms.
 fn eval_point(result: &CompileResult, x: f32, y: f32) -> f32 {
-    let mut out = [0.0f32; 1];
+    let mut out = [0.0f32; 16];
     let block = [x, y];
     let ctx: [*const f32; 1] = [block.as_ptr()];
     unsafe {
@@ -63,7 +63,7 @@ fn a_fold_result_given_up_after_its_loop_is_read_at_its_value() {
     let down = total(&mut a, &terms);
     let wall = a.push_binary(OpKind::Add, up, down);
     let root = a.push_binary(OpKind::Add, wall, sum);
-    let result = compile(&a, root, LatticeShape::POINT).expect("the kernel compiles");
+    let result = compile(&a, root, LatticeShape::new([16, 1])).expect("the kernel compiles");
 
     let (px, py) = (0.25f32, 0.5f32);
     let fold: f32 = (0..TRIPS).fold(0.0, |acc, i| acc + (px + i as f32));

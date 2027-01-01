@@ -524,13 +524,13 @@ fn compare_zero_both_orders_and_all_edge_values_match_oracle() {
             let neg_one = a.push_const(-1.0);
             let root = a.push_ternary(OpKind::If, cmp, one, neg_one);
 
-            let compiled = compile(&a, root, LatticeShape::new([4, 1]))
+            let compiled = compile(&a, root, LatticeShape::new([16, 1]))
                 .unwrap_or_else(|e| panic!("compile {op:?} lhs={zero_on_lhs}: {e:?}"));
 
             let origin = [0.0f32, 0.0];
             for &val in &inputs {
                 let u_val = [val];
-                let mut out = [0.0f32; 4];
+                let mut out = [0.0f32; 16];
                 let ctx = [u_val.as_ptr(), origin.as_ptr()];
                 unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
                 let cond = if zero_on_lhs {
@@ -551,7 +551,7 @@ fn compare_zero_both_orders_and_all_edge_values_match_oracle() {
             }
 
             {
-                let words = neon_text_words_arena(&a, root, LatticeShape::new([4, 1]));
+                let words = neon_text_words_arena(&a, root, LatticeShape::new([16, 1]));
                 let expected = if zero_on_lhs {
                     lhs_zero_op
                 } else {
@@ -786,11 +786,11 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
                     let f = a.push_const(-1.0);
                     let root = a.push_ternary(OpKind::If, cmp, t, f);
 
-                    let compiled = compile(&a, root, LatticeShape::new([4, 1])).expect("compile");
+                    let compiled = compile(&a, root, LatticeShape::new([16, 1])).expect("compile");
                     let origin = [0.0f32, 0.0];
                     for &v in &test_vals {
                         let u_val = [v];
-                        let mut out = [0.0f32; 4];
+                        let mut out = [0.0f32; 16];
                         let ctx = [u_val.as_ptr(), origin.as_ptr()];
                         unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
                         let cond = if const_on_lhs {
@@ -808,7 +808,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
                     }
 
                     {
-                        let words = neon_text_words_arena(&a, root, LatticeShape::new([4, 1]));
+                        let words = neon_text_words_arena(&a, root, LatticeShape::new([16, 1]));
                         let fac = words
                             .iter()
                             .filter(|&&w| {

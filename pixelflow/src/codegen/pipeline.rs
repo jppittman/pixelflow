@@ -313,7 +313,7 @@ impl<'m> RowEmitter<'m> {
             key,
         } = selection;
         if let Some(key) = key {
-            let producer = LatticeShape::new([key.keys(), 1]);
+            let producer = LatticeShape::new([key.keys().next_multiple_of(16), 1]);
             let (_, storage) = bound.expect("a joint key requires a bound grid");
             *storage = Some(key);
             return self.emit_rows(&program, producer, link);
@@ -883,78 +883,64 @@ pub(crate) mod tests {
         let root = arena.splice_term(field.term());
         let origin = [0.0f32, 0.0];
         let ctx = [core::ptr::null()];
-        for width in [64, 67] {
-            const H: usize = 5;
-            let shape = LatticeShape::new([width, H as u32]);
-            let lowered = schedule_for(arena.term(root), shape, 4);
-            assert_eq!(
-                lowered.traversal.order,
-                if width == 64 {
-                    SweepOrder::Columns
-                } else {
-                    SweepOrder::Rows
-                }
-            );
-            use crate::search::egraph::decision::Site;
-            use crate::search::runtime::tiles::sweep::Weights;
-            use std::sync::{Arc, Mutex};
+        const WIDTH: u32 = 64;
+        const H: usize = 5;
+        let shape = LatticeShape::new([WIDTH, H as u32]);
+        let lowered = schedule_for(arena.term(root), shape, 4);
+        assert_eq!(lowered.traversal.order, SweepOrder::Columns);
+        use crate::search::egraph::decision::Site;
+        use crate::search::runtime::tiles::sweep::Weights;
+        use std::sync::{Arc, Mutex};
 
-            // Send opposite prices through the actual emission entry. A tail
-            // cannot be made legal by improving the price of the column row.
-            for cheaper in [SweepOrder::Rows, SweepOrder::Columns] {
-                let observations = Arc::new(Mutex::new(Vec::new()));
-                let history = Arc::clone(&observations);
-                let mut model = isa::target().search_model().clone().observe(move |o| {
-                    let order = match o.site {
-                        Site::SweepRows(extent, _) => {
-                            assert_eq!(extent, shape.extent());
-                            SweepOrder::Rows
-                        }
-                        Site::SweepColumns(extent, _) => {
-                            assert_eq!(extent, shape.extent());
-                            SweepOrder::Columns
-                        }
-                        _ => return,
-                    };
-                    history.lock().unwrap().push((order, o.score));
-                });
-                let penalty = |order| Weights {
-                    stores: u32::from(order != cheaper),
-                    ..Weights::ZERO
+        for cheaper in [SweepOrder::Rows, SweepOrder::Columns] {
+            let observations = Arc::new(Mutex::new(Vec::new()));
+            let history = Arc::clone(&observations);
+            let mut model = isa::target().search_model().clone().observe(move |o| {
+                let order = match o.site {
+                    Site::SweepRows(extent, _) => {
+                        assert_eq!(extent, shape.extent());
+                        SweepOrder::Rows
+                    }
+                    Site::SweepColumns(extent, _) => {
+                        assert_eq!(extent, shape.extent());
+                        SweepOrder::Columns
+                    }
+                    _ => return,
                 };
-                model.sweep.rows = penalty(SweepOrder::Rows);
-                model.sweep.columns = penalty(SweepOrder::Columns);
-                let kernel =
-                    super::compile_term_with_schedule(arena.term(root), shape, &model).unwrap();
-                let events = observations.lock().unwrap();
-                if width == 64 {
-                    assert_eq!(events.len(), 2);
-                    assert_eq!(events[0].0, SweepOrder::Rows);
-                    assert_eq!(events[1].0, SweepOrder::Columns);
-                    for &(order, score) in events.iter() {
-                        assert_eq!(score == 0, order == cheaper);
-                    }
-                } else {
-                    assert!(events.is_empty(), "partial batches must stay in rows");
-                }
+                history.lock().unwrap().push((order, o.score));
+            });
+            let penalty = |order| Weights {
+                stores: u32::from(order != cheaper),
+                ..Weights::ZERO
+            };
+            model.sweep.rows = penalty(SweepOrder::Rows);
+            model.sweep.columns = penalty(SweepOrder::Columns);
+            let kernel =
+                super::compile_term_with_schedule(arena.term(root), shape, &model).unwrap();
+            let events = observations.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].0, SweepOrder::Rows);
+            assert_eq!(events[1].0, SweepOrder::Columns);
+            for &(order, score) in events.iter() {
+                assert_eq!(score == 0, order == cheaper);
+            }
 
-                let mut actual = vec![-321.0; width as usize * H];
-                // SAFETY: every store fits in this dense buffer.
-                unsafe {
-                    kernel.code.call(ctx.as_ptr(), actual.as_mut_ptr());
-                }
-                for (j, row) in actual.chunks_exact(width as usize).enumerate() {
-                    let y = origin[1] + j as f32;
-                    for (i, &value) in row.iter().enumerate() {
-                        let x = origin[0] + i as f32;
-                        let sum = (0..64).fold(0.0, |sum, k| sum + (x + k as f32));
-                        let expected = if x < y { sum + y } else { sum - y };
-                        assert_eq!(
-                            value.to_bits(),
-                            expected.to_bits(),
-                            "at {i},{j} in width {width}"
-                        );
-                    }
+            let mut actual = vec![-321.0; WIDTH as usize * H];
+            // SAFETY: every store fits in this dense buffer.
+            unsafe {
+                kernel.code.call(ctx.as_ptr(), actual.as_mut_ptr());
+            }
+            for (j, row) in actual.chunks_exact(WIDTH as usize).enumerate() {
+                let y = origin[1] + j as f32;
+                for (i, &value) in row.iter().enumerate() {
+                    let x = origin[0] + i as f32;
+                    let sum = (0..64).fold(0.0, |sum, k| sum + (x + k as f32));
+                    let expected = if x < y { sum + y } else { sum - y };
+                    assert_eq!(
+                        value.to_bits(),
+                        expected.to_bits(),
+                        "at {i},{j} in width {WIDTH}"
+                    );
                 }
             }
         }

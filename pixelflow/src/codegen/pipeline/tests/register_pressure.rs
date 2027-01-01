@@ -35,11 +35,11 @@ const TABLE_LEN: usize = 64;
 const ROWS: usize = 3;
 const ORIGIN: [f32; 2] = [0.0, 0.0];
 
-const WIDTH: usize = 35;
+const WIDTH: usize = 32;
 
 /// Where the guarded `If` turns: halfway through the width so every batch
 /// width (4, 8, 16) sees full batches before, across, and after the edge.
-const EDGE: f32 = ORIGIN[0] + 24.0;
+const EDGE: f32 = ORIGIN[0] + 16.0;
 
 fn width() -> usize {
     WIDTH

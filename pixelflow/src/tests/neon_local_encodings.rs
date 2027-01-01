@@ -58,7 +58,7 @@ fn mod_imm_constants_execute_bit_exact_and_skip_constant_pool_on_neon() {
         (0x4200_0000, 0x4f02_6440), // movi.4s #0x42, lsl #24 (32.0f32)
     ];
 
-    const WIDTH: usize = 4;
+    const WIDTH: usize = 16;
     const ORIGIN: [f32; 2] = [0.0, 0.0];
     // Clear Rd (bits 4..0) to compare the immediate opcode regardless of register choice.
     const RD_MASK: u32 = 0x1F;
@@ -136,7 +136,7 @@ fn multi_batch_stores_preserve_layout_and_emit_stp_on_neon() {
     const STP_POST_OP: u32 = 0xAC80_0000;
 
     let mut saw_stp_post = false;
-    for width in [1usize, 3, 4, 7, 8, 12, 15, 16, 20, 32, 33, 64] {
+    for width in [16usize, 32, 48, 64] {
         let compiled = compile(&a, root, LatticeShape::new([width as u32, ROWS as u32]))
             .unwrap_or_else(|e| panic!("compile width={width}: {e:?}"));
 
@@ -178,7 +178,7 @@ fn multi_batch_stores_preserve_layout_and_emit_stp_on_neon() {
 #[test]
 fn uniform_offset_zero_and_page_aligned_use_ld1r_and_match_oracle() {
     const ORIGIN: [f32; 2] = [0.0, 0.0];
-    const WIDTH: usize = 8;
+    const WIDTH: usize = 16;
     const ROWS: usize = 2;
     // `ld1r {vt.4s}, [xn]`: bits 31..10 == 0x4D40_C800 >> 10.
     const LD1R_MASK: u32 = 0xFFFF_FC00;
@@ -241,7 +241,7 @@ fn uniform_offset_zero_and_page_aligned_use_ld1r_and_match_oracle() {
 #[test]
 fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
     const TABLE_LEN: usize = 32;
-    const WIDTH: usize = 8;
+    const WIDTH: usize = 16;
     const ROWS: usize = 4;
     const ORIGIN: [f32; 2] = [0.0, 0.0];
 

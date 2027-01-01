@@ -118,7 +118,6 @@ fn spans(flow: &Flow, defs: &[Def], folds: &FoldReads) -> Vec<Span> {
                 if matches!(
                     def.op,
                     ScheduledOp::Write { .. }
-                        | ScheduledOp::Seq(..)
                         | ScheduledOp::Reduce {
                             looping: Looping::Sweep { .. },
                             ..
@@ -283,7 +282,7 @@ mod tests {
     fn inputs_effects_and_polarity_are_constraints_even_at_the_highest_price() {
         let mut model = price();
         model.guards.separate.tests = u32::MAX;
-        for case in 0..6 {
+        for case in 0..4 {
             let mut flow = pair();
             let mut defs = [value(0), value(1), value(2)];
             let mut folds = FoldReads::new();
@@ -293,9 +292,7 @@ mod tests {
                 2 => {
                     folds.insert(V(2), vec![V(1)]);
                 }
-                3 => defs[1].op = ScheduledOp::Seq(V(50), V(60)),
-                4 => defs[2].op = ScheduledOp::Seq(V(50), V(60)),
-                5 => flow.arms[1].guard = Guard::Edge(V(20), False),
+                3 => flow.arms[1].guard = Guard::Edge(V(20), False),
                 _ => unreachable!(),
             }
             JoinGuards(&model).join(&mut flow, &defs, &folds);

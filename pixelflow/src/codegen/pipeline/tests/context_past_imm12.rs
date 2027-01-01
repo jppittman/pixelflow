@@ -15,7 +15,7 @@ use crate::ir::{LatticeShape, OpKind};
 
 /// One slot past the scaled immediate's last: 4,096.
 const BUFFERS: usize = 4097;
-const WIDTH: usize = 11;
+const WIDTH: usize = 16;
 const ROWS: usize = 3;
 const ORIGIN: [f32; 2] = [0.0, 0.0];
 

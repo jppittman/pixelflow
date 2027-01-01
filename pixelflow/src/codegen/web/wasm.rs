@@ -963,12 +963,7 @@ impl Selection for Simd<'_> {
             state: Address::Cursor(ptr),
         })
     }
-    fn store(
-        &mut self,
-        address: Address,
-        values: &[Lane],
-        lanes: u32,
-    ) -> Result<Address, CompileError> {
+    fn store(&mut self, address: Address, values: &[Lane]) -> Result<Address, CompileError> {
         let Address::Cursor(ptr) = address else {
             panic!("expected a pixel cursor")
         };
@@ -976,22 +971,11 @@ impl Selection for Simd<'_> {
             panic!("expected one SIMD batch")
         };
         let c = &mut self.code;
-        if lanes == LANES {
-            c.push(LocalGet(ptr));
-            c.push(LocalGet(value.local()));
-            c.push(V128Store(mem(0)));
-        } else {
-            for lane in 0..lanes {
-                c.push(LocalGet(ptr));
-                c.push(LocalGet(value.local()));
-                c.push(V128Store32Lane {
-                    memarg: mem(4 * lane),
-                    lane: lane as u8,
-                });
-            }
-        }
         c.push(LocalGet(ptr));
-        c.push(I32Const((4 * lanes) as i32));
+        c.push(LocalGet(value.local()));
+        c.push(V128Store(mem(0)));
+        c.push(LocalGet(ptr));
+        c.push(I32Const((4 * LANES) as i32));
         c.push(I32Add);
         Ok(Address::Cursor(c.save(ValType::I32)))
     }
@@ -1535,11 +1519,11 @@ mod tests {
                 abi: Abi::Directory,
                 profile,
                 tables: &[],
-                width: 7,
+                width: 8,
                 linear_row_slot: None,
             };
             crate::codegen::schedule::schedule_for_batches(
-                LatticeShape::new([7, 2]),
+                LatticeShape::new([8, 2]),
                 LANES,
                 Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
                 profile.search_model(),

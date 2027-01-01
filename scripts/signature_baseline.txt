@@ -133,9 +133,7 @@ pixelflow/src/bin/train_guide_bilinear.rs train_epoch arguments
 pixelflow/src/codegen/emit/aarch64.rs alu arguments
 pixelflow/src/codegen/emit/aarch64.rs reach arguments
 pixelflow/src/codegen/emit/aarch64.rs repeat arguments
-pixelflow/src/codegen/emit/aarch64.rs store arguments
 pixelflow/src/codegen/emit/mod.rs repeat arguments
-pixelflow/src/codegen/emit/mod.rs store arguments
 pixelflow/src/codegen/emit/regalloc/local.rs plan_carries arguments
 pixelflow/src/codegen/emit/select.rs loop_head arguments
 pixelflow/src/codegen/emit/select.rs loop_params arguments
@@ -154,7 +152,6 @@ pixelflow/src/codegen/emit/x86_64.rs rrrr like
 pixelflow/src/codegen/emit/x86_64.rs scaled4_operand_into arguments
 pixelflow/src/codegen/emit/x86_64.rs scaled4_operand_into like
 pixelflow/src/codegen/emit/x86_64.rs shift arguments
-pixelflow/src/codegen/emit/x86_64.rs store arguments
 pixelflow/src/codegen/emit/x86_64.rs vsib arguments
 pixelflow/src/codegen/emit/x86_64.rs vsib like
 pixelflow/src/codegen/emit/x86_64.rs vsib_scaled4 like
