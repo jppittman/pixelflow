@@ -1,4 +1,16 @@
+load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+
+objc_library(
+    name = "metal_device",
+    srcs = ["src/codegen/metal/device.m"],
+    sdk_frameworks = [
+        "Foundation",
+        "IOSurface",
+        "Metal",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+)
 
 rust_library(
     name = "pixelflow",
@@ -19,6 +31,7 @@ rust_library(
         "hash-memo",
         "schedule-model",
     ] + select({
+        "@platforms//os:macos": ["dag-policy", "metal"],
         "@platforms//os:wasi": [],
         "//conditions:default": ["dag-policy"],
     }),
@@ -39,7 +52,10 @@ rust_library(
         "@crates//:serde_json",
         "@crates//:syn",
         "@crates//:wasm-encoder",
-    ],
+    ] + select({
+        "@platforms//os:macos": [":metal_device"],
+        "//conditions:default": [],
+    }),
 )
 
 rust_library(
