@@ -347,7 +347,7 @@ impl Manifold {
         // Always attempt AC spatial factorization (cost-gated inside
         // `CutStages::try_compile` so trivial kernels produce `None` and
         // degenerate cleanly to the single residual with zero overhead).
-        match crate::codegen::linker::factored::CutStages::try_compile(kernel, extent) {
+        match crate::codegen::internal::factored::CutStages::try_compile(kernel, extent) {
             Ok(Some(cuts)) => {
                 let sig = &kernel.link_signature().expanded;
                 let link = jit_cache::Linked {
@@ -386,10 +386,18 @@ impl Manifold {
         let program = Self::from_link(kernel, shape, linked);
         // Pre-compile the dense linearized entry for the compiled shape so the
         // first dense `collapse_rows` at `extent` allocates nothing per frame.
-        if let jit_cache::DensePlan::Linearize(lin) =
-            jit_cache::dense_plan(extent, jit_cache::TailPadding::Exact)
+        if let crate::codegen::internal::DensePlan::Linearize(lin) =
+            crate::codegen::internal::dense_plan(
+                extent,
+                crate::codegen::internal::TailPadding::Exact,
+            )
             && let Ok(dense_linked) =
-                jit_cache::FrameImages::new(None).linearized(kernel, shape, lin)
+                crate::codegen::internal::FrameImagesInternal::compile_linearized(
+                    &jit_cache::FrameImages::new(None),
+                    kernel,
+                    shape,
+                    lin,
+                )
         {
             program.codes.check_link(&dense_linked);
             let mut table = program
@@ -496,7 +504,7 @@ impl Manifold {
 
 enum CompiledForm {
     Entries(Vec<(LatticeShape, Arc<CompiledKernel>)>),
-    Factored(Box<crate::codegen::linker::factored::CutStages>),
+    Factored(Box<crate::codegen::internal::factored::CutStages>),
 }
 
 impl SourceProgram {
@@ -706,7 +714,7 @@ struct Codes {
     row_x: Option<crate::ir::Uniform>,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     compiled: RwLock<ShapeCache>,
-    cuts: Option<crate::codegen::linker::factored::CutStages>,
+    cuts: Option<crate::codegen::internal::factored::CutStages>,
 }
 
 struct SourceProgram(Kernel);
@@ -723,7 +731,7 @@ struct ShapeCache {
     // ownership also distinguishes producer caches across model fits.
     schedule: Option<Arc<SearchModel>>,
     entries: Vec<(LatticeShape, Arc<CompiledKernel>)>,
-    linearized: Vec<(jit_cache::Linearize, Arc<CompiledKernel>)>,
+    linearized: Vec<(crate::codegen::internal::Linearize, Arc<CompiledKernel>)>,
 }
 
 impl Codes {
@@ -789,7 +797,7 @@ impl Codes {
     fn with_linearized<R>(
         &self,
         shape: LatticeShape,
-        lin: jit_cache::Linearize,
+        lin: crate::codegen::internal::Linearize,
         f: impl FnOnce(&Arc<CompiledKernel>) -> R,
     ) -> R {
         let policy = {
@@ -799,9 +807,13 @@ impl Codes {
             }
             table.schedule.clone()
         };
-        let linked = jit_cache::FrameImages::new(policy.as_deref())
-            .linearized(self.source.kernel(), shape, lin)
-            .expect("Manifold: linearized dense kernel failed to compile");
+        let linked = crate::codegen::internal::FrameImagesInternal::compile_linearized(
+            &jit_cache::FrameImages::new(policy.as_deref()),
+            self.source.kernel(),
+            shape,
+            lin,
+        )
+        .expect("Manifold: linearized dense kernel failed to compile");
         self.check_link(&linked);
         let mut table = self
             .compiled
@@ -942,14 +954,14 @@ impl Manifold {
             // at `stride`.
             unsafe {
                 cuts.collapse(
-                    region,
-                    crate::codegen::linker::factored::CallerBindings {
+                    [region.width, region.rows],
+                    crate::codegen::internal::factored::CallerBindings {
                         uniform_decls: &self.codes.link.decls,
                         uniform_values: uniforms,
                         buffer_decls: &self.codes.slots,
                         table_bases: tables,
                     },
-                    crate::codegen::linker::factored::OutputPlane { ptr: out },
+                    crate::codegen::internal::factored::OutputPlane { ptr: out },
                 );
             }
             return;
@@ -963,8 +975,11 @@ impl Manifold {
         // contravariantly linearized onto a 1D `[W * H, 1]` sweep with at most
         // 1 tail store instead of `H` per-row tail stores.
         if !self.codes.resident.iter().any(|(s, _)| *s == shape)
-            && let jit_cache::DensePlan::Linearize(lin) =
-                jit_cache::dense_plan(shape.extent(), jit_cache::TailPadding::Exact)
+            && let crate::codegen::internal::DensePlan::Linearize(lin) =
+                crate::codegen::internal::dense_plan(
+                    shape.extent(),
+                    crate::codegen::internal::TailPadding::Exact,
+                )
         {
             self.codes.with_linearized(shape, lin, |code| {
                 // SAFETY: `out` is contiguous for `W * H == lin.len` elements.
@@ -998,8 +1013,11 @@ impl Manifold {
         if self.codes.resident.iter().any(|(s, _)| *s == shape) {
             return None;
         }
-        let plan = jit_cache::dense_plan([w, h], jit_cache::TailPadding::Pad);
-        if matches!(plan, jit_cache::DensePlan::Rows2D) {
+        let plan = crate::codegen::internal::dense_plan(
+            [w, h],
+            crate::codegen::internal::TailPadding::Pad,
+        );
+        if matches!(plan, crate::codegen::internal::DensePlan::Rows2D) {
             return None;
         }
         let uniforms = self
@@ -1018,8 +1036,8 @@ impl Manifold {
         // SAFETY: restore caller's FP mode after the collapse.
         let _guard = unsafe { crate::FastMathGuard::new() };
         match plan {
-            jit_cache::DensePlan::Rows2D => None,
-            jit_cache::DensePlan::Pad1D(padded_len) => {
+            crate::codegen::internal::DensePlan::Rows2D => None,
+            crate::codegen::internal::DensePlan::Pad1D(padded_len) => {
                 let mut buffer = alloc::vec![0.0f32; padded_len as usize];
                 self.codes.with(LatticeShape::new([padded_len, 1]), |code| {
                     // SAFETY: `buffer` holds `padded_len` writable `f32`s.
@@ -1028,7 +1046,7 @@ impl Manifold {
                 buffer.truncate(logical_len);
                 Some(buffer)
             }
-            jit_cache::DensePlan::Linearize(lin) => {
+            crate::codegen::internal::DensePlan::Linearize(lin) => {
                 let mut buffer = alloc::vec![0.0f32; lin.len as usize];
                 self.codes.with_linearized(shape, lin, |code| {
                     // SAFETY: `buffer` holds `lin.len` writable `f32`s.

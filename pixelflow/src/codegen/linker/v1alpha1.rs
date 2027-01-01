@@ -24,7 +24,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 
-use crate::ir::arena::{Axis, BufferDecl, ExprArena, UniformDecl};
+use crate::ir::arena::{BufferDecl, ExprArena, UniformDecl};
 use crate::ir::dag::{Node, SideTable};
 use crate::ir::expr::ExprData;
 use crate::ir::fold::FoldHeader;
@@ -915,8 +915,8 @@ impl Factorization {
                     } else {
                         let v = k.variance();
                         Some([
-                            v.depends_on(Axis::ALL[0].var()),
-                            v.depends_on(Axis::ALL[1].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[0].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[1].var()),
                         ])
                     }
                 }
@@ -968,8 +968,8 @@ impl Factorization {
                     } else {
                         let v = k.variance();
                         Some([
-                            v.depends_on(Axis::ALL[0].var()),
-                            v.depends_on(Axis::ALL[1].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[0].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[1].var()),
                         ])
                     }
                 }
@@ -1306,8 +1306,8 @@ fn cost_matrix_with_contracts(
                 } else {
                     let v = k.variance();
                     Some([
-                        v.depends_on(Axis::ALL[0].var()),
-                        v.depends_on(Axis::ALL[1].var()),
+                        v.depends_on(crate::ir::internal::AXIS_ALL[0].var()),
+                        v.depends_on(crate::ir::internal::AXIS_ALL[1].var()),
                     ])
                 }
             }

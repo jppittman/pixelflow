@@ -96,7 +96,12 @@ fn lut(g: &mut EGraph, bits: u32, inputs: &[EClassId]) -> EClassId {
     g.add(ENode::apply(O::BitXor, &[a, m]))
 }
 
-impl Partition {
+trait PartitionExt {
+    fn encode(&self, inputs: &[EClassId], graph: &mut EGraph) -> Vec<EClassId>;
+    fn decoder(&self, bits: u32) -> u32;
+}
+
+impl PartitionExt for Partition {
     // Encode the class ordinal in ceil(log2(count)) shared wires.
     // Unobserved free bits remain independent arguments of each decoder.
     fn encode(&self, inputs: &[EClassId], graph: &mut EGraph) -> Vec<EClassId> {
@@ -196,7 +201,11 @@ fn offer(graph: &mut EGraph, out: EClassId, alt: EClassId) -> bool {
     true
 }
 
-impl Cut {
+trait CutExt {
+    fn align(&self, bound: &[EClassId]) -> (u32, Vec<EClassId>);
+}
+
+impl CutExt for Cut {
     // Move shared identities to the low slots. Remaining slots are local
     // to this reader: their assignments are quantified independently.
     fn align(&self, bound: &[EClassId]) -> (u32, Vec<EClassId>) {

@@ -806,7 +806,7 @@ impl Rewrite for FactorFold {
             .find_map(|spelling| factored(egraph, spelling, distributor, binder, fold.acc()))?;
         let mut plan = PlanBuilder::default();
         let new_step = plan.op(
-            monoid.op(),
+            crate::ir::internal::monoid_op(monoid),
             alloc::vec![HeadRef::Class(acc_class), HeadRef::Class(rest)],
         );
         let folded = plan.fold(
@@ -857,7 +857,7 @@ pub(crate) fn monoid_step(
         let &ENode::Op { op, children } = n else {
             return None;
         };
-        let monoid = Monoid::of(op)?;
+        let monoid = crate::ir::internal::monoid_of(op)?;
         let has_id = egraph.nodes(init).any(|c| {
             c.literal().is_some_and(|lit| {
                 lit == monoid.identity() || (monoid == Monoid::ANY && lit == Lit::Int(0))
