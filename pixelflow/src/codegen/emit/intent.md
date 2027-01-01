@@ -1,14 +1,16 @@
 # pixelflow/src/codegen/emit
 
-**Is.** The native CPU backend that turns a scoped schedule into callable code for the selected ISA.
+**Is.** Instruction selection and emission for a scoped schedule.
 
 [Module map](../../../../docs/MODULES.md) · [Target boundary](../intent.md) · [Machine and backend traits](mod.rs)
 
 ## Owns
-- [Machine dispatch](mod.rs) chooses `Avx2`, `Avx512` or `Neon` from the supplied [target](../isa/intent.md).
-  Each `IsaBackend` supplies a lane representation, a [register file](register_file.rs),
-  instructions over `Stage`, constraints, constant data and encoding.
-- [Native selection](select.rs) implements the [shared selector](../selection.rs) over machine values.
+- [Machine dispatch](dispatch.rs) chooses `Avx2`, `Avx512` or `Neon` from the supplied [target](../isa/intent.md).
+  Each `IsaBackend` selects instructions over virtual values. `Physical` supplies
+  the [register file](register_file.rs), allocation constraints and binary encoding.
+  [Shader dialects](shader.rs) emit [virtual instructions](source.rs) as MSL or WGSL.
+  Device installation belongs to the lattice runtime.
+- [Instruction selection](select.rs) implements the [shared selector](../selection.rs) over machine values.
   The [interleave rows](../../../../pixelflow/src/search/egraph/decision/interleave.rs) compare
   supported groups dividing a full column loop. NEON supports one, two or four vectors. Independent
   grouping leaves product order, reductions and tail stores alone.
@@ -40,7 +42,7 @@
 - The target supplies lane count and `native_ops` to the shared scheduler. [Legalization](../../../../pixelflow/src/ir/passes/words.rs)
   writes an optional operation outside that set, or a lookup or `BitMatOr` whose table varies by lane, as word
   arithmetic. A fold's step is no node, so [selection](../selection.rs) expands a saturating one itself.
-  Every other word operation reaches the encoder as itself. `Link::machine` checks the schedule width and runs `Select<Native<B>> → LinearScan → Assemble`.
+  Every other word operation reaches the encoder as itself. `Link::machine` checks the schedule width and runs `Select<Selector<B>> → LinearScan → Assemble`.
   `Function` carries typed operands. `Selected` and `Bound` distinguish the two instruction stages.
 - The low-level `compile` returns a `CompileResult` with traffic observations.
   `CompiledKernel::call` takes context, output address and pitch for the entire extent.

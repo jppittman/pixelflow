@@ -3,7 +3,8 @@
 //! host checks the source it emits.
 use crate::codegen::shader::{Sort, WideSpec, emit};
 use crate::codegen::wgsl::{
-    MIN_STORAGE_BUFFERS_PER_SHADER_STAGE, TableBindings, Wgsl, WgslCaps, WgslOptions, WgslTarget,
+    MIN_STORAGE_BUFFERS_PER_SHADER_STAGE, TableBindings, WgslBindings, WgslCaps, WgslOptions,
+    WgslTarget,
 };
 
 #[derive(Clone, Copy)]
@@ -233,7 +234,7 @@ impl ComputeSpec<'_> {
                 ComputeStore::Chunked1D { stride, total }
             }
         };
-        let dialect = Wgsl::with_store(self.bindings, arena, store);
+        let dialect = WgslBindings::with_store(self.bindings, arena, store);
         let storage_bindings =
             self.bindings.planes.len() + if dialect.args.is_storage() { 3 } else { 2 };
         self.options

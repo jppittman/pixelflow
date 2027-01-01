@@ -31,13 +31,14 @@ pub mod dag_attention;
 #[cfg(feature = "dag-policy")]
 pub mod dag_query;
 
-mod error;
-// Select native host services separately from the portable browser compiler.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod emit;
+mod error;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[path = "emit/dispatch.rs"]
+mod execution;
 #[cfg(target_arch = "wasm32")]
 #[path = "web/executable.rs"]
-pub mod emit;
+mod execution;
 mod guards;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod isa;
@@ -285,8 +286,8 @@ pub(crate) static PLATFORM_LANES: std::sync::LazyLock<core::num::NonZeroU32> =
     std::sync::LazyLock::new(host_policy::platform_lanes);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
-#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
 mod metal_cost;
+mod msl;
 // AArch64 has a single emission tier, NEON.
 #[cfg(target_arch = "aarch64")]
 mod neon_rows;
@@ -322,7 +323,6 @@ pub mod packed;
 mod pass;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod pipeline;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod prices;
 mod program;
 mod schedule;
@@ -408,7 +408,6 @@ pub mod metal_bench {
 pub mod web;
 
 mod wgsl;
-#[cfg(any(test, target_arch = "wasm32"))]
 mod wgsl_compute;
 pub use crate::ir::key::fnv1a64;
 pub use error::CompileError;

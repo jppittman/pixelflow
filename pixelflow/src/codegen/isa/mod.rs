@@ -30,6 +30,7 @@
 //! See docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md.
 
 pub(crate) mod named_rows;
+pub(crate) use crate::codegen::emit::{Feature, Isa};
 
 use crate::search::egraph::decision::induction;
 use std::fmt;
@@ -91,20 +92,6 @@ use aarch64 as probe;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 compile_error!("pixelflow-codegen emits x86-64 (AVX2, AVX-512) and aarch64 (NEON) code only");
 
-/// The instruction-set tier the JIT emits for. One per process.
-///
-/// Each names one backend in [`crate::codegen::emit`] and one vector width; the two
-/// x86-64 tiers are ordered, and a host that can run `Avx512` can run `Avx2`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Isa {
-    /// x86-64, 256-bit `ymm` kernels: AVX2 with FMA3, the floor.
-    Avx2,
-    /// x86-64, 512-bit `zmm` kernels: AVX-512F with DQ and BW.
-    Avx512,
-    /// aarch64, 128-bit NEON: the architecture's baseline, so its only tier.
-    Neon,
-}
-
 impl Isa {
     /// Every tier. Ahead-of-time code is emitted for each (`crate::codegen::aot`).
     pub const ALL: [Self; 3] = [Self::Avx2, Self::Avx512, Self::Neon];
@@ -163,19 +150,6 @@ impl From<crate::codegen::linker::IsaTag> for Isa {
             crate::codegen::linker::IsaTag::Neon => Self::Neon,
         }
     }
-}
-
-/// A CPU feature that some hosts of a tier have and others lack.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Feature {
-    /// Galois-field instructions. Gracemont has them with AVX2 and no
-    /// AVX-512, and Skylake-X has AVX-512 without them.
-    Gfni,
-    /// The bit count of a 32-bit or 64-bit lane, at 512 bits. The narrower
-    /// forms need AVX512VL, which no tier has, so AVX2 cannot have it.
-    Vpopcntdq,
-    /// ARM `FEAT_DotProd` (`SDOT` / `UDOT` 4-byte dot-product accumulate).
-    DotProd,
 }
 
 /// One CPU feature: the name CPUID spells it by, and the probe for it. Both

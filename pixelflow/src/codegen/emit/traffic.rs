@@ -23,7 +23,7 @@
 use super::Prices;
 use super::asm::Assembled;
 use super::regalloc::{Allocated, Origin};
-use super::{FileId, IsaBackend};
+use super::{FileId, Physical};
 use crate::codegen::selection::Count;
 
 use alloc::vec::Vec;
@@ -199,7 +199,7 @@ impl EmitTraffic {
     /// The function's frame and return are the body's instructions here, so
     /// the scaffold is empty. The allocator records the peak leases and carries.
     #[must_use]
-    pub(super) fn of<B: IsaBackend>(allocated: &Allocated<'_, B>, assembled: &Assembled) -> Self {
+    pub(super) fn of<B: Physical>(allocated: &Allocated<'_, B>, assembled: &Assembled) -> Self {
         let mut scopes = alloc::vec![ScopeTraffic::default(); allocated.scheduled.len()];
         for (scope, &instructions) in scopes.iter_mut().zip(&allocated.scheduled) {
             scope.instructions = instructions;
@@ -311,8 +311,8 @@ mod tests {
     #[test]
     fn simultaneous_leases_include_abi_reads_and_a_destructive_copy() {
         use crate::codegen::emit::{
-            Assemble, FileId, FrameBytes, Isa, IsaBackend, LaneOp, Link, avx2::Avx2 as B, build,
-            regalloc,
+            Assemble, FileId, FrameBytes, Isa, IsaBackend, LaneOp, Link, Physical, avx2::Avx2 as B,
+            build, regalloc,
         };
         use crate::codegen::pass::Pass;
         use crate::codegen::program::BinaryOp;
@@ -365,7 +365,9 @@ mod tests {
 
     #[test]
     fn counted_carries_respond_to_the_active_register_budget() {
-        use crate::codegen::emit::{FileId, Isa, IsaBackend, Link, avx2::Avx2 as B, compile_on};
+        use crate::codegen::emit::{
+            FileId, Isa, IsaBackend, Link, Physical, avx2::Avx2 as B, compile_on,
+        };
         use crate::ir::{Kernel, LatticeShape};
         use crate::search::egraph::decision::SearchModel;
         let kernel = Kernel::x().add(&Kernel::y().sqrt());

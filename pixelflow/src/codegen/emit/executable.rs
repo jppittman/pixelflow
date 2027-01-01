@@ -2,7 +2,7 @@
 //!
 //! This module handles the mmap/mprotect dance to create executable code at runtime.
 
-use super::call::CallContext;
+use crate::codegen::emit::CallContext;
 use crate::codegen::error::CompileError;
 use crate::codegen::linker::{
     AbiKind, ExtentSpec, ImplTarget, IsaTag, KernelFn, LinkerError, NativeImpl,
@@ -230,6 +230,7 @@ trait CodePage: Sized {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "executable/unix.rs"]
 mod unix;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 type NativeCodePage = unix::UnixCodePage;

@@ -1,20 +1,8 @@
-//! JIT code emission for expression DAGs.
+//! Select instructions over virtual values for a scheduled kernel.
 //!
-//! ## Phases
-//!
-//! A schedule becomes machine code in three phases, `Pass`es run in a row
-//! by `Link::machine` on the backend of the tier it names:
-//! - **Selection** (`Select`) walks the scoped schedule and builds a
-//!   `Function`: blocks of instructions over values, which no register has
-//!   been chosen for.
-//! - **Allocation** (a `RegisterAllocator`, `LinearScan`, in `regalloc`) chooses every register and
-//!   frame slot, and inserts the copies, spills and reloads its choices need.
-//! - **Assembly** (`Assemble`, over `asm`) lays the blocks out and encodes
-//!   them.
-//!
-//! The backends (`avx2`, `avx512`, `aarch64`) are `IsaBackend`s: what a
-//! target contributes is its register file and its instructions, and nothing
-//! else about a target reaches selection or allocation.
+//! Every ISA builds a Function through select_for. Physical targets allocate
+//! registers and assemble bytes. Shader targets serialize the same block
+//! structure as source for the device compiler.
 //!
 //! ## The loop nest
 //!
@@ -62,18 +50,19 @@ mod avx2;
 mod avx512;
 mod build;
 mod call;
+
 mod encoded;
-mod executable;
+
 mod regalloc;
 mod register_file;
 mod select;
+pub(super) mod shader;
+mod source;
 mod traffic;
 mod x86_64;
 
-#[cfg(feature = "schedule-model")]
-pub use crate::codegen::pipeline::compile_rows_with_schedule;
+pub use super::execution::*;
 pub use call::CallContext;
-pub use executable::{CompiledKernel, Page, StaticKernel};
 pub(crate) use traffic::Trips;
 pub use traffic::{EmitTraffic, ScopeTraffic};
 
@@ -109,7 +98,8 @@ use alloc::vec::Vec;
 use core::marker::PhantomData;
 
 use crate::codegen::error::CompileError;
-use crate::codegen::isa::{self, Feature, Isa};
+#[cfg(test)]
+use crate::codegen::isa;
 use crate::ir::kind::{OpKind, OpSet};
 
 /// The constant pool's alignment: one NEON pool entry, so every `LDR Qt` from
@@ -147,7 +137,7 @@ trait File: sealed::File + Sized + 'static {
     ///
     /// # Panics
     /// If `lent` is a lease of another file.
-    fn lease<'a, 'm, B: IsaBackend>(lent: &'a Lent<'m, B>) -> &'a Lease<'m, B, Self>;
+    fn lease<'a, 'm, B: Physical>(lent: &'a Lent<'m, B>) -> &'a Lease<'m, B, Self>;
 }
 
 /// `ymm`, `zmm`, `v`.
@@ -177,7 +167,7 @@ impl sealed::File for FlagsFile {}
 
 impl File for VectorFile {
     const ID: FileId = FileId::Vector;
-    fn lease<'a, 'm, B: IsaBackend>(lent: &'a Lent<'m, B>) -> &'a Lease<'m, B, Self> {
+    fn lease<'a, 'm, B: Physical>(lent: &'a Lent<'m, B>) -> &'a Lease<'m, B, Self> {
         match lent {
             Lent::Vector(lease) => lease,
             other => panic!("{other:?} is not a lease of the vector file"),
@@ -186,7 +176,7 @@ impl File for VectorFile {
 }
 impl File for GeneralFile {
     const ID: FileId = FileId::General;
-    fn lease<'a, 'm, B: IsaBackend>(lent: &'a Lent<'m, B>) -> &'a Lease<'m, B, Self> {
+    fn lease<'a, 'm, B: Physical>(lent: &'a Lent<'m, B>) -> &'a Lease<'m, B, Self> {
         match lent {
             Lent::General(lease) => lease,
             other => panic!("{other:?} is not a lease of the general file"),
@@ -195,7 +185,7 @@ impl File for GeneralFile {
 }
 impl File for OpmaskFile {
     const ID: FileId = FileId::Opmask;
-    fn lease<'a, 'm, B: IsaBackend>(lent: &'a Lent<'m, B>) -> &'a Lease<'m, B, Self> {
+    fn lease<'a, 'm, B: Physical>(lent: &'a Lent<'m, B>) -> &'a Lease<'m, B, Self> {
         match lent {
             Lent::Opmask(lease) => lease,
             other => panic!("{other:?} is not a lease of the opmask file"),
@@ -204,7 +194,7 @@ impl File for OpmaskFile {
 }
 impl File for FlagsFile {
     const ID: FileId = FileId::Flags;
-    fn lease<'a, 'm, B: IsaBackend>(lent: &'a Lent<'m, B>) -> &'a Lease<'m, B, Self> {
+    fn lease<'a, 'm, B: Physical>(lent: &'a Lent<'m, B>) -> &'a Lease<'m, B, Self> {
         match lent {
             Lent::Flags(lease) => lease,
             other => panic!("{other:?} is not a lease of the flags file"),
@@ -400,7 +390,7 @@ impl Stage for Observed {
 /// as moves, and the frame's size as a handle the scan fills when it ends.
 struct Bound<'m, B>(!, PhantomData<&'m fn() -> B>);
 
-impl<'m, B: IsaBackend> Stage for Bound<'m, B> {
+impl<'m, B: Physical> Stage for Bound<'m, B> {
     type Write<C: Class> = Out<'m, B, C>;
     type Early<C: Class> = Out<'m, B, C>;
     type Read<C: Class> = In<'m, B, C>;
@@ -561,6 +551,7 @@ struct Cell {
 /// One surviving fold's loop: a contiguous run of blocks from `head` to the
 /// one block that branches back to it.
 struct Loop {
+    count: crate::codegen::selection::Count,
     head: Label,
     /// The enclosing loop, as an index into [`Function::loops`].
     parent: Option<usize>,
@@ -641,54 +632,30 @@ enum Reread {
 type RegisterMask = [u64; 4];
 type Definitions = alloc::collections::BTreeMap<u64, Machine>;
 
-/// Everything about a target that selection needs. The driver and the
-/// allocator are generic over it, and neither names a register, an opcode or an
-/// encoding. The assembler is not generic over it: it imports nothing, and
-/// takes the program a backend's `encode` produces.
+/// Select instructions over virtual values. Rebinding preserves each
+/// instruction's meaning while changing how its operands are represented.
 trait IsaBackend: Sized + 'static {
     type Inst<S: Stage>;
-    /// Exact selected opcode token for an ordered local query. The instruction
-    /// family occupies the high word, its opcode field the low word. Neither
-    /// a virtual value number nor an allocated register enters the token.
-    fn opcode_token(inst: &Self::Inst<Selected>) -> u64;
+
     /// One pool entry: x86 `u32` (each load broadcasts a scalar), aarch64
     /// `[u32; 4]`. It occupies `size_of` bytes of the pool section.
     type Constant: Copy + Ord;
+
     /// What selection keeps for the whole function: aarch64's pool base value;
     /// nothing on x86.
     type Anchors: Default;
+
     /// One IR lane value as this machine holds it: `Value<Vector>` on AVX2
     /// and NEON; a `Vector` or an `Opmask` value on AVX-512.
     type Lane: Copy;
-    /// The allocatable registers, by number, and where the ABI puts the
-    /// arguments.
-    const FILE: RegisterFile;
-    /// Lanes in one vector register of this backend (`vector_bytes / 4`).
-    const LANES: core::num::NonZeroU32 = core::num::NonZeroU32::new(
-        (Self::FILE.vector_bytes() / core::mem::size_of::<f32>() as u64) as u32,
-    )
-    .expect("a SIMD vector holds at least one lane");
-    /// Maximum additional simultaneous general registers that this backend
-    /// needs to address a vector spill outside the immediate range.
-    const VECTOR_SPILL_GPRS: usize = 0;
-    /// Standalone C-ABI entry file: volatile registers plus any callee-saved
-    /// registers lazily preserved by `Enter`/`Ret` if written.
-    const STANDALONE_FILE: RegisterFile = Self::FILE;
-    /// An outer entry may borrow additional registers under its ABI prologue.
-    const CALLER_FILE: RegisterFile = Self::FILE;
-    fn call_live<'a, 'm>(
-        inst: &'a mut Self::Inst<Bound<'m, Self>>,
-    ) -> Option<&'a mut Option<RegisterMask>>;
-    fn encode_caller(
-        inst: &Self::Inst<Bound<'_, Self>>,
-        out: &mut Encoding<'_>,
-        defs: &Definitions,
-    );
+
     /// How many pool entries an instruction can reach. aarch64:
     /// `ldr q, [p, #imm12·16]`, so 4096. x86: `i32::MAX / 4`.
     const POOL_REACH: u64;
+
     /// Implemented store group sizes, in increasing tie order.
     const COLUMN_FACTORS: &'static [u32] = &[1, 2, 4];
+
     /// The optional ops (`Lookup`, `Popcount`, `UAddSat`, the bit matrix
     /// products) every machine of this tier has an instruction for. With what
     /// a target's features add ([`native_ops`]), these are what
@@ -702,6 +669,7 @@ trait IsaBackend: Sized + 'static {
     ) -> Result<Self::Lane, CompileError> {
         panic!("target has no register selector constants")
     }
+
     fn half(
         _b: &mut build::Builder<Self>,
         _op: crate::codegen::program::HalfOp,
@@ -709,17 +677,20 @@ trait IsaBackend: Sized + 'static {
     ) -> Result<Self::Lane, CompileError> {
         panic!("target did not advertise halfword arithmetic")
     }
+
     /// A whole batch starting at an exact, in-bounds word index.
     fn load_batch(
         b: &mut build::Builder<Self>,
         base: Value<Pointer>,
         index: Value<Integer>,
     ) -> Self::Lane;
+
     // Selection. Operands are values; the driver resolved them.
     fn lane(
         b: &mut build::Builder<Self>,
         op: LaneOp<Self::Lane>,
     ) -> Result<Self::Lane, CompileError>;
+
     /// Select a lane op with target-agnostic consumer information from the
     /// schedule. Backends that defer single-use definitions override this;
     /// others inherit [`Self::lane`].
@@ -730,49 +701,59 @@ trait IsaBackend: Sized + 'static {
     ) -> Result<Self::Lane, CompileError> {
         Self::lane(b, op)
     }
+
     /// Whether the most recently selected constant is rematerializable (so the
     /// driver does not count it as an eager scheduled op).
     fn constant_is_rematerializable(b: &build::Builder<Self>) -> bool {
         b.ends_rematerializable()
     }
+
     /// Materialize `lane` as a concrete machine value name when it crosses a
     /// block or loop boundary (branch arguments, loop seeds/latches, stores).
     fn materialize(
         b: &mut build::Builder<Self>,
         lane: Self::Lane,
     ) -> Result<ValueName, CompileError>;
+
     /// A block parameter, read back as a lane.
     fn param_lane(param: ValueName) -> Self::Lane;
+
     fn call(
         b: &mut build::Builder<Self>,
         callee: Callee,
         point: [Self::Lane; 2],
     ) -> Result<Self::Lane, CompileError>;
+
     fn argument(b: &mut build::Builder<Self>, out: Value<Pointer>, axis: u8) -> Self::Lane;
+
     fn context(
         b: &mut build::Builder<Self>,
         ctx: Value<Pointer>,
         slot: u64,
     ) -> Result<Value<Pointer>, CompileError>;
+
     /// Exact lattice indices. Only a coordinate read enters the sample domain.
     fn index(b: &mut build::Builder<Self>, value: u32) -> Value<Integer>;
+
     fn coordinate(b: &mut build::Builder<Self>, index: Value<Integer>) -> Self::Lane;
+
     fn advance(b: &mut build::Builder<Self>, index: Value<Integer>, stride: u32) -> Value<Integer>;
+
     fn repeat(
         b: &mut build::Builder<Self>,
-        index: Value<Integer>,
-        end: Value<Integer>,
+        remaining: core::ops::Range<Value<Integer>>,
         edges: Edges,
     );
+
     /// Starting output address of a column sweep within a pitched row.
     fn address(b: &mut build::Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer>;
+
     /// Write the live lanes and return the address after them.
     fn store(
         b: &mut build::Builder<Self>,
-        base: Value<Pointer>,
-        values: &[Self::Lane],
-        lanes: u32,
+        store: Store<&[Self::Lane]>,
     ) -> Result<Value<Pointer>, CompileError>;
+
     /// End the block: go to `edges.taken` when no lane of `test.cond` selects
     /// `test.dead`'s arm; otherwise fall through to `edges.next`.
     fn branch(
@@ -780,23 +761,15 @@ trait IsaBackend: Sized + 'static {
         test: Test<Self>,
         edges: Edges,
     ) -> Result<(), CompileError>;
+
     /// End the block: go to `to`. A `Fallthrough` when `to` is `next`.
     fn jump(b: &mut build::Builder<Self>, to: Target, next: Label);
+
     /// The entry block's `Enter`, and the backend's per-function values
     /// ([`build::Builder::anchors`]: aarch64's pool base).
     fn enter(b: &mut build::Builder<Self>);
-    fn ret(b: &mut build::Builder<Self>);
 
-    // The allocator's own instructions.
-    // They take a class as data and match it once: `Flags` cannot be copied,
-    // stored or loaded, and each backend refuses it.
-    /// A fresh value holding `src`.
-    fn copy(b: &mut build::Spiller<'_, Self>, src: ValueName) -> ValueName;
-    /// Store `src` to `slot`. When `slot.offset()` does not encode: the slot's
-    /// address into a fresh `Pointer`, then the store through it.
-    fn spill(b: &mut build::Spiller<'_, Self>, src: ValueName, slot: FrameSlot);
-    /// A fresh value of `class`, loaded from `slot`.
-    fn reload(b: &mut build::Spiller<'_, Self>, class: ClassId, slot: FrameSlot) -> ValueName;
+    fn ret(b: &mut build::Builder<Self>);
 
     /// Whether the allocator may place this instruction again where a read
     /// needs its definition, instead of storing it. It must have no effect,
@@ -806,6 +779,62 @@ trait IsaBackend: Sized + 'static {
     /// itself one): pool loads, `movi`/`fmov` immediates, the zero and
     /// all-ones idioms.
     fn rematerializable(inst: &Self::Inst<Selected>) -> bool;
+
+    /// Rebuild `inst` at stage `T`, visiting each operand once, in field
+    /// order. The only per-instruction traversal.
+    fn walk<T: Stage>(inst: &Self::Inst<Selected>, f: &mut impl Rebind<T>) -> Self::Inst<T>;
+}
+
+/// Targets for which PixelFlow owns register allocation and binary encoding.
+trait Physical: IsaBackend {
+    /// Exact selected opcode token for an ordered local query. The instruction
+    /// family occupies the high word, its opcode field the low word. Neither
+    /// a virtual value number nor an allocated register enters the token.
+    fn opcode_token(inst: &Self::Inst<Selected>) -> u64;
+
+    /// The allocatable registers, by number, and where the ABI puts the
+    /// arguments.
+    const FILE: RegisterFile;
+
+    /// Lanes in one vector register of this backend (`vector_bytes / 4`).
+    const LANES: core::num::NonZeroU32 = core::num::NonZeroU32::new(
+        (Self::FILE.vector_bytes() / core::mem::size_of::<f32>() as u64) as u32,
+    )
+    .expect("a SIMD vector holds at least one lane");
+
+    /// Maximum additional simultaneous general registers that this backend
+    /// needs to address a vector spill outside the immediate range.
+    const VECTOR_SPILL_GPRS: usize = 0;
+
+    /// Standalone C-ABI entry file: volatile registers plus any callee-saved
+    /// registers lazily preserved by `Enter`/`Ret` if written.
+    const STANDALONE_FILE: RegisterFile = Self::FILE;
+
+    /// An outer entry may borrow additional registers under its ABI prologue.
+    const CALLER_FILE: RegisterFile = Self::FILE;
+
+    fn call_live<'a, 'm>(
+        inst: &'a mut Self::Inst<Bound<'m, Self>>,
+    ) -> Option<&'a mut Option<RegisterMask>>;
+
+    fn encode_caller(
+        inst: &Self::Inst<Bound<'_, Self>>,
+        out: &mut Encoding<'_>,
+        defs: &Definitions,
+    );
+
+    // The allocator's own instructions.
+    // They take a class as data and match it once: `Flags` cannot be copied,
+    // stored or loaded, and each backend refuses it.
+    /// A fresh value holding `src`.
+    fn copy(b: &mut build::Spiller<'_, Self>, src: ValueName) -> ValueName;
+
+    /// Store `src` to `slot`. When `slot.offset()` does not encode: the slot's
+    /// address into a fresh `Pointer`, then the store through it.
+    fn spill(b: &mut build::Spiller<'_, Self>, src: ValueName, slot: FrameSlot);
+
+    /// A fresh value of `class`, loaded from `slot`.
+    fn reload(b: &mut build::Spiller<'_, Self>, class: ClassId, slot: FrameSlot) -> ValueName;
 
     /// Whether `inst` reads a constant from the pool: the memory read
     /// [`EmitTraffic`] counts as a remat. The zero and all-ones idioms bring a
@@ -827,10 +856,6 @@ trait IsaBackend: Sized + 'static {
         None
     }
 
-    /// Rebuild `inst` at stage `T`, visiting each operand once, in field
-    /// order. The only per-instruction traversal.
-    fn walk<T: Stage>(inst: &Self::Inst<Selected>, f: &mut impl Rebind<T>) -> Self::Inst<T>;
-
     /// Encode one allocated instruction: its bytes, and the label fields in
     /// them.
     fn encode(inst: &Self::Inst<Bound<'_, Self>>, out: &mut Encoding<'_>);
@@ -842,10 +867,16 @@ trait IsaBackend: Sized + 'static {
 type LaneOp<L> = crate::codegen::selection::LaneOp<L, Value<Pointer>>;
 
 /// Write the first `lanes` samples at the current column cursor.
-struct Store<B: IsaBackend> {
+struct Store<V> {
     base: Value<Pointer>,
-    value: B::Lane,
+    value: V,
     lanes: u32,
+}
+
+impl<V> Store<V> {
+    fn new(base: Value<Pointer>, value: V, lanes: u32) -> Self {
+        Self { base, value, lanes }
+    }
 }
 
 /// A branch condition: the lane to test, and the arm that is dead when no
@@ -862,123 +893,61 @@ struct Edges {
     next: Label,
 }
 
-/// The executable and static traffic counts for one compiled program.
-/// [`crate::codegen::lattice::compile`] returns these together for measurement.
-pub struct CompileResult {
-    /// The executable code.
-    pub code: CompiledKernel,
-    /// Frame slots minted: every slot a value or block parameter lives in.
-    pub spill_count: u64,
-    /// The frame's size in bytes, capped at 2 MiB: the encoders address a slot
-    /// through a disp32 / imm12.
-    pub frame_bytes: u64,
-    /// Values computed outside a loop and read inside it: the values that
-    /// live to a loop's latch.
-    pub hoisted_values: u64,
-    /// What was emitted, per scope of the nest — the static half of a cost
-    /// model's inputs. Counted, never optimized: see [`EmitTraffic`].
-    pub traffic: EmitTraffic,
+/// The instruction-set tier the JIT emits for. One per process.
+///
+/// Each names one backend in [`crate::codegen::emit`] and one vector width; the two
+/// x86-64 tiers are ordered, and a host that can run `Avx512` can run `Avx2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Isa {
+    /// x86-64, 256-bit `ymm` kernels: AVX2 with FMA3, the floor.
+    Avx2,
+    /// x86-64, 512-bit `zmm` kernels: AVX-512F with DQ and BW.
+    Avx512,
+    /// aarch64, 128-bit NEON: the architecture's baseline, so its only tier.
+    Neon,
 }
 
-// =============================================================================
-// The one place a target decides anything
-// =============================================================================
-
-pub(crate) fn supports_half(target: isa::Target, batches: u32) -> bool {
-    target.isa() == Isa::Neon && aarch64::Neon::COLUMN_FACTORS.contains(&batches)
-}
-
-static EMISSIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-/// Process-wide number of native machine emissions started, including unsuccessful attempts.
-/// For runtime isolation checks, compare snapshots in a dedicated process.
-#[must_use]
-pub fn emission_count() -> usize {
-    EMISSIONS.load(core::sync::atomic::Ordering::Relaxed)
+/// A CPU feature that some hosts of a tier have and others lack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Feature {
+    /// Galois-field instructions. Gracemont has them with AVX2 and no
+    /// AVX-512, and Skylake-X has AVX-512 without them.
+    Gfni,
+    /// The bit count of a 32-bit or 64-bit lane, at 512 bits. The narrower
+    /// forms need AVX512VL, which no tier has, so AVX2 cannot have it.
+    Vpopcntdq,
+    /// ARM `FEAT_DotProd` (`SDOT` / `UDOT` 4-byte dot-product accumulate).
+    DotProd,
 }
 
 impl Link {
-    /// Both AOT and JIT lower a completed schedule. The emitter owns
-    /// instruction selection, register allocation and assembly only.
-    pub(crate) fn machine<M: Prices + ColumnPrices>(
+    pub(super) fn select_machine<M: Prices + ColumnPrices>(
         self,
-        target: isa::Target,
+        isa: Isa,
         schedule: crate::codegen::schedule::Ready,
         prices: &M,
     ) -> Result<Machine, CompileError> {
-        EMISSIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        match target.isa() {
+        match isa {
             Isa::Avx2 => compile_on::<avx2::Avx2, _>(schedule, prices, self),
             Isa::Avx512 => compile_on::<avx512::Avx512, _>(schedule, prices, self),
             Isa::Neon => compile_on::<aarch64::Neon, _>(schedule, prices, self),
         }
     }
 }
-
-/// Compute the fixed-shape platform cost vector for `target`: its tier's base
-/// vector with each enabled optional CPU feature's native price applied.
-#[must_use]
-fn build_cost_vector(target: isa::Target) -> crate::ir::PlatformCostVector {
-    let base = match target.isa() {
+pub(super) fn base_cost(isa: Isa) -> crate::ir::PlatformCostVector {
+    match isa {
         Isa::Avx2 => avx2::COST_VECTOR,
         Isa::Avx512 => avx512::COST_VECTOR,
         Isa::Neon => aarch64::COST_VECTOR,
-    };
-    target.features().fold(base, apply_feature_cost)
-}
-
-/// Apply the native op cost unlocked by one optional CPU [`Feature`]. Mirrors
-/// [`feature_ops`].
-const fn apply_feature_cost(
-    vec: crate::ir::PlatformCostVector,
-    feature: Feature,
-) -> crate::ir::PlatformCostVector {
-    match feature {
-        // `vgf2p8affineqb` computes BitMatXor in one vector instruction.
-        Feature::Gfni => vec.with_op(OpKind::BitMatXor, 5),
-        // `vpopcntd` computes 16-lane Popcount in one 512-bit vector instruction.
-        Feature::Vpopcntdq => vec.with_op(OpKind::Popcount, 3),
-        // `sdot`/`udot` accumulate a 4-byte dot product in one instruction.
-        // The mixed product has none: `legalize_back` writes it as two signed
-        // ones, an exclusive or, a shift and an add (`MixedDot::ThroughSigned`),
-        // and this is what those cost.
-        Feature::DotProd => vec
-            .with_op(OpKind::IDot, 4)
-            .with_op(OpKind::UDot, 4)
-            .with_op(OpKind::UIDot, 11),
     }
 }
-
-/// Fixed-shape platform cost vector for `target` (including any enabled
-/// optional CPU features such as GFNI and VPOPCNTDQ).
-#[must_use]
-pub(crate) fn cost_vector(target: isa::Target) -> &'static crate::ir::PlatformCostVector {
-    static VECTORS: [std::sync::OnceLock<crate::ir::PlatformCostVector>; isa::Target::SLOT_COUNT] =
-        [const { std::sync::OnceLock::new() }; isa::Target::SLOT_COUNT];
-    VECTORS[target.slot_index()].get_or_init(|| build_cost_vector(target))
-}
-
-pub(crate) fn native_schedule(target: isa::Target) -> crate::codegen::schedule::Native {
-    use crate::codegen::program::XorLayout;
-    let xor = match target.isa() {
-        Isa::Neon => XorLayout::Nibbles,
-        Isa::Avx2 | Isa::Avx512 => XorLayout::Rows,
-    };
-    crate::codegen::schedule::Native::cpu(native_ops(target), xor)
-}
-
-/// The optional word ops `target` has an instruction for: its tier's
-/// ([`IsaBackend::NATIVE`]) and each of its features'.
-#[must_use]
-pub(crate) fn native_ops(target: isa::Target) -> OpSet {
-    let tier = match target.isa() {
+pub(super) fn tier_ops(isa: Isa) -> OpSet {
+    match isa {
         Isa::Avx2 => avx2::Avx2::NATIVE,
         Isa::Avx512 => avx512::Avx512::NATIVE,
         Isa::Neon => aarch64::Neon::NATIVE,
-    };
-    target.features().map(feature_ops).fold(tier, OpSet::union)
+    }
 }
-
 /// The ops an optional CPU feature adds an instruction for, on every tier that
 /// can have it. The backends' [`IsaBackend::lane`] emits them.
 ///
@@ -987,7 +956,7 @@ pub(crate) fn native_ops(target: isa::Target) -> OpSet {
 /// one for an op that is native already, or that another feature serves, does
 /// not fit here. A fold's own saturating add reads [`IsaBackend::NATIVE`]
 /// alone, so a feature that adds `UAddSat` does not reach it.
-const fn feature_ops(feature: Feature) -> OpSet {
+pub(super) const fn feature_ops(feature: Feature) -> OpSet {
     match feature {
         // `vgf2p8affineqb` is the XOR-of-ANDs product. The or-of-ANDs one is no
         // function of parities, so it is not here.
@@ -1000,12 +969,6 @@ const fn feature_ops(feature: Feature) -> OpSet {
 }
 
 /// Lanes in one vector of backend `B`: a lane is one `f32`.
-const fn lanes_of<B: IsaBackend>() -> u32 {
-    B::LANES.get()
-}
-
-/// Lanes in one vector register of `isa`'s backend.
-#[must_use]
 pub(crate) const fn lanes(isa: Isa) -> core::num::NonZeroU32 {
     match isa {
         Isa::Avx2 => avx2::Avx2::LANES,
@@ -1014,7 +977,23 @@ pub(crate) const fn lanes(isa: Isa) -> core::num::NonZeroU32 {
     }
 }
 
-fn compile_on<B: IsaBackend, M: Prices + ColumnPrices>(
+pub(super) fn half_batches(batches: u32) -> bool {
+    aarch64::Neon::COLUMN_FACTORS.contains(&batches)
+}
+
+const fn lanes_of<B: Physical>() -> u32 {
+    B::LANES.get()
+}
+
+/// Build the same virtual instruction selection pass for every target.
+#[must_use]
+fn select_for<B: IsaBackend, M: Prices + ColumnPrices>(
+    prices: &M,
+) -> impl Pass<Input = crate::codegen::schedule::Ready, Output = Function<B>> + '_ {
+    crate::codegen::selection::Select(select::Selector::<B, M>::new(prices))
+}
+
+fn compile_on<B: Physical, M: Prices + ColumnPrices>(
     schedule: crate::codegen::schedule::Ready,
     prices: &M,
     link: Link,
@@ -1033,7 +1012,7 @@ fn compile_on<B: IsaBackend, M: Prices + ColumnPrices>(
     };
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
-    crate::codegen::selection::Select(select::Native::<B, M>::new(prices))
+    select_for::<B, M>(prices)
         .then(regalloc::LinearScan {
             pool: &pool,
             frame: &mut frame,
@@ -1045,14 +1024,14 @@ fn compile_on<B: IsaBackend, M: Prices + ColumnPrices>(
 }
 
 /// Lay the allocated blocks out and encode them: a [`Machine`].
-struct Assemble<'m, B: IsaBackend>(PhantomData<&'m fn() -> B>, Link);
+struct Assemble<'m, B: Physical>(PhantomData<&'m fn() -> B>, Link);
 
 pub(crate) enum Link {
     Entry(Definitions),
     Definition,
 }
 
-impl<'m, B: IsaBackend> Pass for Assemble<'m, B> {
+impl<'m, B: Physical> Pass for Assemble<'m, B> {
     type Input = regalloc::Allocated<'m, B>;
     type Output = Machine;
 
@@ -1090,29 +1069,15 @@ impl<'m, B: IsaBackend> Pass for Assemble<'m, B> {
 pub(crate) struct Machine {
     writes: RegisterMask,
     pub(crate) code: Vec<u8>,
-    spill_count: u64,
+    pub(super) spill_count: u64,
     pub(crate) frame_bytes: u64,
-    hoisted_values: u64,
+    pub(super) hoisted_values: u64,
     pub(crate) traffic: EmitTraffic,
 }
 
 impl AsRef<[u8]> for Machine {
     fn as_ref(&self) -> &[u8] {
         &self.code
-    }
-}
-
-impl Machine {
-    /// Map the code executable: the JIT's ending. Only for the host's tier.
-    pub(crate) fn load(self) -> Result<CompileResult, CompileError> {
-        let code = unsafe { executable::CompiledKernel::from_code(&self.code)? };
-        Ok(CompileResult {
-            code,
-            spill_count: self.spill_count,
-            frame_bytes: self.frame_bytes,
-            hoisted_values: self.hoisted_values,
-            traffic: self.traffic,
-        })
     }
 }
 
@@ -1130,7 +1095,7 @@ mod tests {
     use crate::search::egraph::decision::SearchModel;
 
     /// The model of `B`'s own tier, whatever host runs the test.
-    fn model_for<B: IsaBackend>() -> &'static SearchModel {
+    fn model_for<B: Physical>() -> &'static SearchModel {
         let is_b = |isa: &Isa| super::lanes(*isa) == B::LANES;
         let isa = Isa::ALL.into_iter().find(is_b).expect("B is a tier's");
         isa.guaranteed().search_model()
@@ -1140,7 +1105,7 @@ mod tests {
 
     /// `a` compiled for backend `B` on whatever host runs the test: the
     /// schedule at `B`'s own lane count, then the stages `compile` runs after it.
-    fn compile_for<B: IsaBackend>(
+    fn compile_for<B: Physical>(
         term: crate::ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<CompileResult, CompileError> {
@@ -1284,7 +1249,7 @@ mod tests {
     /// block, and `(x, y)` is where the lattice's sample `(0, 0)` lies. The
     /// pitch is the width, so a sample reads as `out[row * width + col]`.
     fn collapse_into(
-        code: &executable::CompiledKernel,
+        code: &CompiledKernel,
         buffers: &[*const f32],
         uniforms: &[f32],
         origin: [f32; 2],
@@ -1307,14 +1272,14 @@ mod tests {
     }
 
     /// Evaluate a kernel compiled at [`POINT`] at one lattice point.
-    fn eval_point(code: &executable::CompiledKernel, x: f32, y: f32) -> f32 {
+    fn eval_point(code: &CompiledKernel, x: f32, y: f32) -> f32 {
         collapse_into(code, &[], &[], [x, y], POINT)[0]
     }
 
     /// Evaluate a kernel compiled at [`batch`]: one row of `lanes()` samples
     /// from `(x, y)`.
     fn eval_batch(
-        code: &executable::CompiledKernel,
+        code: &CompiledKernel,
         buffers: &[*const f32],
         uniforms: &[f32],
         x: f32,
@@ -3084,7 +3049,7 @@ mod tests {
 
         /// One point of a kernel whose single argument is bound to `u` — the
         /// lattice-invariant third input.
-        fn eval_point_with_arg(code: &executable::CompiledKernel, x: f32, y: f32, u: f32) -> f32 {
+        fn eval_point_with_arg(code: &CompiledKernel, x: f32, y: f32, u: f32) -> f32 {
             collapse_into(code, &[], &[u], [x, y], POINT)[0]
         }
 
@@ -3402,14 +3367,14 @@ mod tests {
 
     /// Run [`regalloc::LinearScan`] over a hand-built [`Function`] and inspect
     /// the allocated instructions directly.
-    fn allocate_and_inspect<B: IsaBackend>(
+    fn allocate_and_inspect<B: Physical>(
         function: Function<B>,
         inspect: impl FnOnce(&regalloc::Allocated<'_, B>, &Machine),
     ) {
         allocate_with_prices(function, model_for::<B>(), inspect);
     }
 
-    fn allocate_with_prices<B: IsaBackend>(
+    fn allocate_with_prices<B: Physical>(
         function: Function<B>,
         prices: &SearchModel,
         inspect: impl FnOnce(&regalloc::Allocated<'_, B>, &Machine),
@@ -3417,7 +3382,7 @@ mod tests {
         allocate_with_file(function, B::FILE, prices, inspect);
     }
 
-    fn allocate_with_file<B: IsaBackend>(
+    fn allocate_with_file<B: Physical>(
         mut function: Function<B>,
         file: register_file::RegisterFile,
         prices: &SearchModel,
@@ -3453,7 +3418,7 @@ mod tests {
 
     /// Helper: compile a [`crate::ir::Term`] to raw [`Machine`] bytes on
     /// backend `B` (without requiring `B` to be the host ISA).
-    fn machine_for<B: IsaBackend>(
+    fn machine_for<B: Physical>(
         term: crate::ir::Term<'_>,
         shape: LatticeShape,
     ) -> Result<Machine, CompileError> {
@@ -3514,8 +3479,9 @@ mod tests {
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_a, v_b, v_c)).expect("fma");
             let keep_bc = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_b, v_c)).expect("b+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, keep_bc)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
-                .expect("store");
+            let _ =
+                <B as IsaBackend>::store(&mut b, Store::new(entry.out, &[out], lanes_of::<B>()))
+                    .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3546,8 +3512,9 @@ mod tests {
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_a, v_b, v_c)).expect("fma");
             let keep_ac = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_a, v_c)).expect("a+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, keep_ac)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
-                .expect("store");
+            let _ =
+                <B as IsaBackend>::store(&mut b, Store::new(entry.out, &[out], lanes_of::<B>()))
+                    .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3578,8 +3545,9 @@ mod tests {
             let (v_x, _unused, v_c) = make_inputs(&mut b, entry);
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_x, v_x, v_c)).expect("x*x+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, v_c)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
-                .expect("store");
+            let _ =
+                <B as IsaBackend>::store(&mut b, Store::new(entry.out, &[out], lanes_of::<B>()))
+                    .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3626,8 +3594,9 @@ mod tests {
             let (v_x, v_y, _unused) = make_inputs(&mut b, entry);
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_x, v_y, v_x)).expect("x*y+x");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, v_x)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
-                .expect("store");
+            let _ =
+                <B as IsaBackend>::store(&mut b, Store::new(entry.out, &[out], lanes_of::<B>()))
+                    .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3668,8 +3637,9 @@ mod tests {
             let ab = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_a, v_b)).expect("a+b");
             let abc = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, ab, v_c)).expect("a+b+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, abc)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
-                .expect("store");
+            let _ =
+                <B as IsaBackend>::store(&mut b, Store::new(entry.out, &[out], lanes_of::<B>()))
+                    .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3711,8 +3681,9 @@ mod tests {
             let sum = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, x, y)).expect("sum");
             let (left, right) = if swap { (y, sum) } else { (sum, y) };
             let out = B::lane(&mut b, LaneOp::MulAdd(left, right, x)).expect("fma");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
-                .expect("store");
+            let _ =
+                <B as IsaBackend>::store(&mut b, Store::new(entry.out, &[out], lanes_of::<B>()))
+                    .expect("store");
             B::ret(&mut b);
             let mut result = None;
             allocate_with_prices(b.finish(), prices, |allocated, _| {
@@ -3785,8 +3756,11 @@ mod tests {
             avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma1, fma2)).expect("sum1");
         let out =
             avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum1, v_c)).expect("out");
-        let _ = avx512::Avx512::store(&mut b, entry.out, &[out], lanes_of::<avx512::Avx512>())
-            .expect("store");
+        let _ = avx512::Avx512::store(
+            &mut b,
+            Store::new(entry.out, &[out], lanes_of::<avx512::Avx512>()),
+        )
+        .expect("store");
         avx512::Avx512::ret(&mut b);
 
         allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4046,8 +4020,11 @@ mod tests {
         .expect("s3");
         let out =
             aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, s3, keep)).expect("out");
-        let _ = aarch64::Neon::store(&mut b, entry.out, &[out], lanes_of::<aarch64::Neon>())
-            .expect("store");
+        let _ = aarch64::Neon::store(
+            &mut b,
+            Store::new(entry.out, &[out], lanes_of::<aarch64::Neon>()),
+        )
+        .expect("store");
         aarch64::Neon::ret(&mut b);
 
         allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4177,8 +4154,9 @@ mod tests {
             let fnma2 = B::lane(&mut b, LaneOp::NegMulAdd(fnma1, v_y, v_c)).expect("c-fnma1*y");
             let sum1 = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fnma1, fnma2)).expect("sum1");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum1, v_c)).expect("out");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
-                .expect("store");
+            let _ =
+                <B as IsaBackend>::store(&mut b, Store::new(entry.out, &[out], lanes_of::<B>()))
+                    .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4209,7 +4187,7 @@ mod tests {
     fn a_grid_read_uses_the_integer_column_on_each_native_tier() {
         use crate::ir::arena::{BufferDecl, BufferIdentity};
 
-        fn selected<B: IsaBackend>() -> Function<B> {
+        fn selected<B: Physical>() -> Function<B> {
             let mut a = ExprArena::new();
             let width = lanes_of::<B>() * 4;
             let buf = a.declare_buffer(BufferDecl {
@@ -4230,7 +4208,7 @@ mod tests {
                 model,
             )
             .then(crate::codegen::selection::Select(
-                select::Native::<B, _>::new(model),
+                select::Selector::<B, _>::new(model),
             ))
             .run(a.term(root))
             .expect("select a pixel-center grid read")
@@ -4276,8 +4254,9 @@ mod tests {
                 },
             )
             .expect("load_contiguous");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[loaded], lanes_of::<B>())
-                .expect("store");
+            let _ =
+                <B as IsaBackend>::store(&mut b, Store::new(entry.out, &[loaded], lanes_of::<B>()))
+                    .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4309,8 +4288,11 @@ mod tests {
                 },
             )
             .expect("load_contiguous");
-            let _ = aarch64::Neon::store(&mut b, entry.out, &[loaded], lanes_of::<aarch64::Neon>())
-                .expect("store");
+            let _ = aarch64::Neon::store(
+                &mut b,
+                Store::new(entry.out, &[loaded], lanes_of::<aarch64::Neon>()),
+            )
+            .expect("store");
             aarch64::Neon::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4461,8 +4443,9 @@ mod tests {
             )
             .expect("s3");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, s3, keep)).expect("out");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
-                .expect("store");
+            let _ =
+                <B as IsaBackend>::store(&mut b, Store::new(entry.out, &[out], lanes_of::<B>()))
+                    .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4519,8 +4502,9 @@ mod tests {
             let mt = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, mask, t)).expect("m+t");
             let mtf = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, mt, f)).expect("m+t+f");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, s, mtf)).expect("out");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
-                .expect("store");
+            let _ =
+                <B as IsaBackend>::store(&mut b, Store::new(entry.out, &[out], lanes_of::<B>()))
+                    .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4578,8 +4562,11 @@ mod tests {
                     flags: f3,
                 }));
                 let coord = B::coordinate(&mut b, final_idx);
-                let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord], lanes_of::<B>())
-                    .expect("store");
+                let _ = <B as IsaBackend>::store(
+                    &mut b,
+                    Store::new(entry.out, &[coord], lanes_of::<B>()),
+                )
+                .expect("store");
                 B::ret(&mut b);
 
                 allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4632,8 +4619,11 @@ mod tests {
                     flags: f3,
                 }));
                 let coord = B::coordinate(&mut b, s2);
-                let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord], lanes_of::<B>())
-                    .expect("store");
+                let _ = <B as IsaBackend>::store(
+                    &mut b,
+                    Store::new(entry.out, &[coord], lanes_of::<B>()),
+                )
+                .expect("store");
                 B::ret(&mut b);
 
                 allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4683,7 +4673,8 @@ mod tests {
             for &v in &vals[1..] {
                 acc = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, acc, v)).expect("add");
             }
-            let _ = Neon::store(&mut b, entry.out, &[acc], lanes_of::<Neon>()).expect("store");
+            let _ = Neon::store(&mut b, Store::new(entry.out, &[acc], lanes_of::<Neon>()))
+                .expect("store");
             Neon::ret(&mut b);
             b.finish()
         };
@@ -4884,8 +4875,9 @@ mod tests {
             B::enter(&mut b);
             let idx = B::index(&mut b, 7);
             let coord = B::coordinate(&mut b, idx);
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord], lanes_of::<B>())
-                .expect("store");
+            let _ =
+                <B as IsaBackend>::store(&mut b, Store::new(entry.out, &[coord], lanes_of::<B>()))
+                    .expect("store");
             B::ret(&mut b);
             let function = b.finish();
 
@@ -4950,7 +4942,7 @@ mod tests {
                 model_for::<B>(),
             )
             .then(crate::codegen::selection::Select(
-                select::Native::<B, _>::new(model_for::<B>()),
+                select::Selector::<B, _>::new(model_for::<B>()),
             ))
             .run(kernel.term())
             .expect("select");

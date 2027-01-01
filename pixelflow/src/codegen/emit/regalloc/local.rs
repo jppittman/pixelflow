@@ -8,7 +8,7 @@
 //! then the one read farthest out.
 //!
 //! **A repeatable definition can stay deferred.** By default, an instruction the backend can
-//! recompute ([`IsaBackend::rematerializable`]: a pool load, a zero, an
+//! recompute ([`Physical::rematerializable`]: a pool load, a zero, an
 //! all-ones) is not placed where it is selected. It is held until a read finds
 //! its value in no register, and is placed again before that read, as often as
 //! that happens. It has no slot and no store. A trial may instead place it
@@ -65,7 +65,7 @@ use super::{Allocated, Emitted, Origin, RegisterAllocator};
 use crate::codegen::emit::asm::Label;
 use crate::codegen::emit::build::{self, Spiller};
 use crate::codegen::emit::{
-    Access, Block, Bound, Class, ClassId, File, FileId, FrameSlot, Function, IsaBackend, Operand,
+    Access, Block, Bound, Class, ClassId, File, FileId, FrameSlot, Function, Operand, Physical,
     Pushed, Rebind, Reread, Selected, Target, Value, ValueName, operands as inst_operands,
 };
 use crate::codegen::error::CompileError;
@@ -101,14 +101,14 @@ struct Life {
     /// nothing evicts it, up to that position.
     carried_until: Option<usize>,
     /// The selected instruction that defines it again, for a value that is
-    /// placed only where a read needs it ([`IsaBackend::rematerializable`]): an
+    /// placed only where a read needs it ([`Physical::rematerializable`]): an
     /// index into the scan's instructions.
     remat: Option<usize>,
     /// Whether its definition can be placed again, known before the scan: such
     /// a value is never stored, so it needs no slot.
     recompute: Recompute,
     /// How a read gets the value when no register holds it
-    /// ([`IsaBackend::reread`]).
+    /// ([`Physical::reread`]).
     reread: Reread,
     /// The general registers lent to nothing right after its definition, by
     /// number: the allocator's record of that point, which a store placed
@@ -163,7 +163,7 @@ struct Liveness {
 }
 
 impl Liveness {
-    fn of<B: IsaBackend>(
+    fn of<B: Physical>(
         function: &Function<B>,
         prices: &Choices<'_, impl Prices>,
     ) -> (Self, Budget) {
@@ -566,7 +566,7 @@ fn plan_carries(
 
 /// The allocator: one scan in layout order, binding every value to leases of
 /// `pool` and slots of `frame`.
-pub(in crate::codegen::emit) struct LinearScan<'m, B: IsaBackend, M> {
+pub(in crate::codegen::emit) struct LinearScan<'m, B: Physical, M> {
     pub(in crate::codegen::emit) pool: &'m Pool<B>,
     pub(in crate::codegen::emit) frame: &'m mut Frame,
     /// Where the frame's size goes when the scan ends: what the `Enter` and
@@ -576,7 +576,7 @@ pub(in crate::codegen::emit) struct LinearScan<'m, B: IsaBackend, M> {
     pub(in crate::codegen::emit) prices: &'m M,
 }
 
-impl<'m, B: IsaBackend, M: Prices> Pass for LinearScan<'m, B, M> {
+impl<'m, B: Physical, M: Prices> Pass for LinearScan<'m, B, M> {
     type Input = Function<B>;
     type Output = Allocated<'m, B>;
 
@@ -585,7 +585,7 @@ impl<'m, B: IsaBackend, M: Prices> Pass for LinearScan<'m, B, M> {
     }
 }
 
-impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B, M> {
+impl<'m, B: Physical, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B, M> {
     /// # Errors
     /// [`CompileError::BudgetExceeded`] when the narrow region passes 4,096 slots
     /// or the frame passes `MAX_FRAME`, or a carry plan exhausts a file.
@@ -818,16 +818,16 @@ type Residents = Vec<(u64, (FileId, u8))>;
 
 /// The values in a register and their leases, in id order: a file's registers
 /// are few, so a search of them is short, and nothing is allocated per value.
-struct Held<'m, B: IsaBackend>(Vec<(u64, Lent<'m, B>)>);
+struct Held<'m, B: Physical>(Vec<(u64, Lent<'m, B>)>);
 
 /// The registers of `leases`, by number, as a mask.
-fn general_mask<B: IsaBackend>(leases: &[Lent<'_, B>]) -> u64 {
+fn general_mask<B: Physical>(leases: &[Lent<'_, B>]) -> u64 {
     leases
         .iter()
         .fold(0, |mask, lent| mask | 1 << lent.number())
 }
 
-impl<'m, B: IsaBackend> Held<'m, B> {
+impl<'m, B: Physical> Held<'m, B> {
     fn at(&self, id: u64) -> Result<usize, usize> {
         self.0.binary_search_by_key(&id, |&(held, _)| held)
     }
@@ -899,7 +899,7 @@ impl<M> Definition<M> {
 }
 
 impl<M: Prices> ValueGraph<M> {
-    fn of<B: IsaBackend>(function: &Function<B>) -> Self {
+    fn of<B: Physical>(function: &Function<B>) -> Self {
         let mut graph = Self {
             nodes: function
                 .classes
@@ -915,7 +915,7 @@ impl<M: Prices> ValueGraph<M> {
         graph
     }
 
-    fn record<B: IsaBackend>(&mut self, instruction: &Pushed<B::Inst<Selected>>) {
+    fn record<B: Physical>(&mut self, instruction: &Pushed<B::Inst<Selected>>) {
         let start = self.reads.len();
         for operand in &instruction.operands {
             if let Operand::Reg {
@@ -999,7 +999,7 @@ impl<M: Prices> Choices<'_, M> {
 
 /// The scan's state: which registers are free, which values are in one, and
 /// the instructions placed so far.
-struct Scan<'f, 'm, B: IsaBackend, M: Prices> {
+struct Scan<'f, 'm, B: Physical, M: Prices> {
     pool: &'m Pool<B>,
     frame: &'f mut Frame,
     frame_bytes: &'m FrameBytes,
@@ -1053,7 +1053,7 @@ struct Scan<'f, 'm, B: IsaBackend, M: Prices> {
     position: usize,
 }
 
-impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
+impl<'m, B: Physical, M: Prices> Scan<'_, 'm, B, M> {
     /// One selected instruction: its reads in registers, the loops it enters
     /// carrying theirs, its branch arguments passed, itself, and the registers
     /// it is done with returned.
@@ -2363,7 +2363,7 @@ impl<'m, B: IsaBackend, M: Prices> Scan<'_, 'm, B, M> {
 /// How the scan binds an instruction as it places it: each operand becomes a
 /// token borrowed from the lease its value holds, the information the scan has
 /// in hand at that point.
-struct Binder<'a, 'm, B: IsaBackend> {
+struct Binder<'a, 'm, B: Physical> {
     held: &'a Held<'m, B>,
     /// Values bound through another value's lease: a read whose register a
     /// write of the same instruction took, and a latch move's copy, which
@@ -2375,7 +2375,7 @@ struct Binder<'a, 'm, B: IsaBackend> {
     framed: bool,
 }
 
-impl<'a, 'm, B: IsaBackend> Binder<'a, 'm, B> {
+impl<'a, 'm, B: Physical> Binder<'a, 'm, B> {
     /// The lease value `id` is bound through.
     fn lent(&self, id: u64) -> &'a Lent<'m, B> {
         let through = || {
@@ -2391,7 +2391,7 @@ impl<'a, 'm, B: IsaBackend> Binder<'a, 'm, B> {
     }
 }
 
-impl<'m, B: IsaBackend> Rebind<Bound<'m, B>> for Binder<'_, 'm, B> {
+impl<'m, B: Physical> Rebind<Bound<'m, B>> for Binder<'_, 'm, B> {
     fn read<C: Class>(&mut self, v: Value<C>) -> In<'m, B, C> {
         C::File::lease(self.lent(v.id)).read()
     }

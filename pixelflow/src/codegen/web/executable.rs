@@ -1,12 +1,10 @@
 //! A JIT entry owns immutable module bytes in the shared heap. Each agent
 //! links an instance against that heap before execution.
-#[path = "../emit/call.rs"]
-mod call;
 
+use super::emit::CallContext;
 use crate::codegen::CompileError;
 use crate::ir::{ExprArena, ExprId, LatticeShape};
 use crate::search::egraph::decision::SearchModel;
-pub use call::CallContext;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A shared, shape-specialized SIMD program.

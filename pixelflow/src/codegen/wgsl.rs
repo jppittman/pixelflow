@@ -1,5 +1,5 @@
 //! One shader dialect for pixel centers and integer lattice coordinates.
-use crate::codegen::shader::{Dialect, Sort, WideSpec, emit};
+use crate::codegen::shader::{Bindings, Sort, Syntax, WideSpec, emit};
 use crate::ir::kind::{OpKind, OpSet};
 use crate::ir::{ExprArena, ExprId, LatticeShape};
 
@@ -156,7 +156,7 @@ impl WgslOptions {
         let oy = mapped.push_uniform(oy_id);
         let mapped_root = mapped.substitute_vars_with(root, &[(0, ox), (1, oy)]);
 
-        let dialect = Wgsl::with_store(
+        let dialect = WgslBindings::with_store(
             TableBindings {
                 tables,
                 planes: &[],
@@ -204,7 +204,9 @@ impl WgslTarget for FragmentStore {
     }
 }
 
-pub(super) struct Wgsl<'a, S> {
+pub(super) struct Wgsl;
+
+pub(super) struct WgslBindings<'a, S> {
     tables: &'a [(u32, u32)],
     planes: &'a [usize],
     buffers: &'a [crate::ir::arena::BufferDecl],
@@ -212,7 +214,7 @@ pub(super) struct Wgsl<'a, S> {
     store: S,
 }
 
-impl<'a, S> Wgsl<'a, S> {
+impl<'a, S> WgslBindings<'a, S> {
     pub(super) fn with_store(bindings: TableBindings<'a>, arena: &'a ExprArena, store: S) -> Self {
         Self {
             tables: bindings.tables,
@@ -285,11 +287,12 @@ pub(crate) fn search_model() -> &'static crate::search::egraph::decision::Search
     &MODEL
 }
 
-impl<S: WgslTarget> Dialect for Wgsl<'_, S> {
+impl Syntax for Wgsl {
     const NATIVE: OpSet = OpSet::EMPTY
         .with(OpKind::Popcount)
         .with(OpKind::IDot)
         .with(OpKind::UDot);
+
     const LET: &str = "let ";
     const VAR: &str = "var ";
     const LOOP: &str = "loop {";
@@ -313,9 +316,7 @@ impl<S: WgslTarget> Dialect for Wgsl<'_, S> {
             }
         }
     }
-    fn search_model() -> &'static crate::search::egraph::decision::SearchModel {
-        search_model()
-    }
+
     fn trunc(value: String) -> String {
         format!("u32(i32({value}))")
     }
@@ -330,7 +331,7 @@ impl<S: WgslTarget> Dialect for Wgsl<'_, S> {
         };
         format!("var v{line}:{ty};")
     }
-    fn select(no: String, yes: String, cond: String) -> String {
+    fn select(cond: String, [no, yes]: [String; 2]) -> String {
         format!("select({no},{yes},{cond})")
     }
     fn log10(x: String) -> String {
@@ -338,6 +339,13 @@ impl<S: WgslTarget> Dialect for Wgsl<'_, S> {
             "(log2({x}) * {})",
             crate::codegen::shader::literal(core::f32::consts::LOG10_2)
         )
+    }
+}
+
+impl<S: WgslTarget> Bindings for WgslBindings<'_, S> {
+    type Syntax = Wgsl;
+    fn search_model() -> &'static crate::search::egraph::decision::SearchModel {
+        search_model()
     }
     fn uniform(&self, slot: usize) -> String {
         self.args.read_slot(slot)

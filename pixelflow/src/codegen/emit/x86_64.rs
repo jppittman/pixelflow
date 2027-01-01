@@ -17,8 +17,8 @@ use super::regalloc::resource::{FrameSlot, In, InOut, Out};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
     Bound, Cell, Class, ClassId, Edges, EncodedInst, Entry, Flags, FrameSize, Integer, IsaBackend,
-    Label, LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Store, Target,
-    Test, Value, ValueName, Vector, frame_bytes, slot_disp,
+    Label, LaneOp, Operand, Physical, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Store,
+    Target, Test, Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::codegen::error::CompileError;
 use crate::codegen::program::{
@@ -281,7 +281,7 @@ impl Gp<Selected> {
     }
 }
 
-impl<'m, B: IsaBackend> Gp<Bound<'m, B>> {
+impl<'m, B: Physical> Gp<Bound<'m, B>> {
     fn encode(&self) -> EncodedInst {
         let mut inst = EncodedInst::new();
         match self {
@@ -478,7 +478,7 @@ pub(super) trait X86: Sized + 'static {
     /// [`IsaBackend::param_lane`].
     fn param_lane(param: ValueName) -> Self::Held;
     /// [`IsaBackend::store`].
-    fn store(b: &mut Builder<Self>, store: Store<Self>);
+    fn store(b: &mut Builder<Self>, store: Store<Self::Held>);
     /// [`IsaBackend::branch`].
     fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges);
     /// [`IsaBackend::copy`] of a class neither the general nor the vector file
@@ -500,6 +500,179 @@ pub(super) trait X86: Sized + 'static {
 /// tier supplies the hooks.
 impl<B: X86> IsaBackend for B {
     type Inst<S: Stage> = Op<S, B>;
+
+    type Constant = u32;
+
+    type Anchors = ();
+
+    type Lane = B::Held;
+
+    /// `vpshufb` against a table held in a register: a lookup, whose row
+    /// `vbroadcasti128` loads, and the or-of-ANDs bit matrix product
+    /// ([`union_table`]). The XOR one is GFNI's and a bit count VPOPCNTDQ's
+    /// ([`feature_ops`](super::feature_ops)); without them each is word
+    /// arithmetic, and so always is a saturating add, which x86 has for bytes
+    /// and halfwords only.
+    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::BitMatOr);
+
+    const POOL_REACH: u64 = i32::MAX as u64 / 4;
+
+    fn load_batch(b: &mut Builder<Self>, base: Value<Pointer>, index: Value<Integer>) -> B::Held {
+        B::param_lane(load_indexed(b, base, index).name())
+    }
+
+    fn lane(b: &mut Builder<Self>, op: LaneOp<B::Held>) -> Result<B::Held, CompileError> {
+        B::lane(b, op)
+    }
+
+    fn materialize(_b: &mut Builder<Self>, lane: B::Held) -> Result<ValueName, CompileError> {
+        Ok(B::lane_name(lane))
+    }
+
+    fn param_lane(param: ValueName) -> B::Held {
+        B::param_lane(param)
+    }
+
+    fn call(
+        b: &mut Builder<Self>,
+        super::Callee { ctx, symbol }: super::Callee,
+        [x, y]: [Self::Lane; 2],
+    ) -> Result<Self::Lane, CompileError> {
+        let x = B::as_vector(b, x);
+        let y = B::as_vector(b, y);
+        let flags = b.def();
+        let dst = emit(b, |dst| Inst::Call {
+            live: None,
+            dst,
+            ctx,
+            x,
+            y,
+            flags,
+            symbol,
+        });
+        Ok(B::param_lane(dst.name()))
+    }
+
+    fn argument(b: &mut Builder<Self>, base: Value<Pointer>, axis: u8) -> Self::Lane {
+        let dst = emit(b, |dst| Inst::Argument { dst, base, axis });
+        B::param_lane(dst.name())
+    }
+
+    /// `mov p, [ctx + 8·slot]`.
+    fn context(
+        b: &mut Builder<Self>,
+        ctx: Value<Pointer>,
+        slot: u64,
+    ) -> Result<Value<Pointer>, CompileError> {
+        let disp = displacement(slot, PTR_BYTES as u64)?;
+        Ok(define(b, |dst| Gp::MovLoad {
+            dst,
+            src: Mem { base: ctx, disp },
+        }))
+    }
+
+    fn index(b: &mut Builder<Self>, imm: u32) -> Value<Integer> {
+        define(b, |dst| Gp::MovImm32 { dst, imm })
+    }
+
+    fn coordinate(b: &mut Builder<Self>, src: Value<Integer>) -> Self::Lane {
+        let zero = emit(b, |dst| Inst::Zero { dst });
+        let scalar = emit(b, |dst| Inst::IndexScalar {
+            dst,
+            merge: zero,
+            src,
+        });
+        let vector: Value<Vector> = emit(b, |dst| Inst::SplatScalar { dst, src: scalar });
+        B::param_lane(vector.name())
+    }
+
+    fn advance(b: &mut Builder<Self>, index: Value<Integer>, stride: u32) -> Value<Integer> {
+        let dst = b.tie(index);
+        let result = dst.write();
+        let flags = b.def();
+        let stride = i8::try_from(stride).expect("lattice stride fits imm8") as u8;
+        b.push(Op::General(Gp::Advance { dst, stride, flags }));
+        result
+    }
+
+    fn repeat(b: &mut Builder<Self>, remaining: core::ops::Range<Value<Integer>>, edges: Edges) {
+        let core::ops::Range { start: index, end } = remaining;
+        let flags = b.def();
+        let condition = flags.value();
+        b.push(Op::General(Gp::CompareIndex { index, end, flags }));
+        branch(b, Cond::B, condition, edges);
+    }
+
+    fn address(b: &mut Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer> {
+        element_address(b, entry, cell)
+    }
+
+    fn store(
+        b: &mut Builder<Self>,
+        super::Store {
+            mut base,
+            value: values,
+            lanes,
+        }: super::Store<&[Self::Lane]>,
+    ) -> Result<Value<Pointer>, CompileError> {
+        let bytes = i8::try_from(lanes * 4).expect("a vector fits a signed imm8") as u8;
+        for &value in values {
+            B::store(b, Store { base, value, lanes });
+            let dst = b.tie(base);
+            let next = dst.write();
+            let flags = b.def();
+            b.push(Op::General(Gp::Bump { dst, bytes, flags }));
+            base = next;
+        }
+        Ok(base)
+    }
+
+    fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) -> Result<(), CompileError> {
+        B::branch(b, test, edges);
+        Ok(())
+    }
+
+    /// `jmp` to `to`, or nothing when `to` is the next block.
+    fn jump(b: &mut Builder<Self>, to: Target, next: Label) {
+        b.push(Op::General(if to.label == next {
+            Gp::Fallthrough { to }
+        } else {
+            Gp::Jmp { to }
+        }));
+    }
+
+    /// `sub rsp, frame`: the function's entry.
+    fn enter(b: &mut Builder<Self>) {
+        let flags = b.def();
+        b.push(Op::General(Gp::Enter {
+            size: FrameSize,
+            flags,
+        }));
+    }
+
+    /// `add rsp, frame; vzeroupper; ret`: the function's one exit.
+    fn ret(b: &mut Builder<Self>) {
+        let flags = b.def();
+        b.push(Op::General(Gp::Ret {
+            size: FrameSize,
+            flags,
+        }));
+    }
+
+    fn rematerializable(inst: &Op<Selected, B>) -> bool {
+        match inst {
+            Op::Vector(Inst::LoadConst { .. } | Inst::Zero { .. } | Inst::Ones { .. }) => true,
+            Op::Vector(Inst::Extra(extra)) => B::rematerializable_extra(extra),
+            _ => false,
+        }
+    }
+
+    fn walk<T: Stage>(inst: &Op<Selected, B>, f: &mut impl Rebind<T>) -> Op<T, B> {
+        inst.walk(f)
+    }
+}
+
+impl<B: X86> Physical for B {
     fn opcode_token(inst: &Op<Selected, B>) -> u64 {
         match inst {
             Op::General(gp) => match gp {
@@ -554,16 +727,6 @@ impl<B: X86> IsaBackend for B {
             },
         }
     }
-    type Constant = u32;
-    type Anchors = ();
-    type Lane = B::Held;
-    /// `vpshufb` against a table held in a register: a lookup, whose row
-    /// `vbroadcasti128` loads, and the or-of-ANDs bit matrix product
-    /// ([`union_table`]). The XOR one is GFNI's and a bit count VPOPCNTDQ's
-    /// ([`feature_ops`](super::feature_ops)); without them each is word
-    /// arithmetic, and so always is a saturating add, which x86 has for bytes
-    /// and halfwords only.
-    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Lookup).with(OpKind::BitMatOr);
 
     // SysV has no callee-saved vector registers and the collapse ABI passes
     // no vector, so every vector register is the allocator's. The arguments
@@ -582,48 +745,6 @@ impl<B: X86> IsaBackend for B {
         },
         B::VECTOR_BYTES,
     );
-    const POOL_REACH: u64 = i32::MAX as u64 / 4;
-
-    fn load_batch(b: &mut Builder<Self>, base: Value<Pointer>, index: Value<Integer>) -> B::Held {
-        B::param_lane(load_indexed(b, base, index).name())
-    }
-
-    fn lane(b: &mut Builder<Self>, op: LaneOp<B::Held>) -> Result<B::Held, CompileError> {
-        B::lane(b, op)
-    }
-
-    fn materialize(_b: &mut Builder<Self>, lane: B::Held) -> Result<ValueName, CompileError> {
-        Ok(B::lane_name(lane))
-    }
-
-    fn param_lane(param: ValueName) -> B::Held {
-        B::param_lane(param)
-    }
-
-    fn call(
-        b: &mut Builder<Self>,
-        super::Callee { ctx, symbol }: super::Callee,
-        [x, y]: [Self::Lane; 2],
-    ) -> Result<Self::Lane, CompileError> {
-        let x = B::as_vector(b, x);
-        let y = B::as_vector(b, y);
-        let flags = b.def();
-        let dst = emit(b, |dst| Inst::Call {
-            live: None,
-            dst,
-            ctx,
-            x,
-            y,
-            flags,
-            symbol,
-        });
-        Ok(B::param_lane(dst.name()))
-    }
-
-    fn argument(b: &mut Builder<Self>, base: Value<Pointer>, axis: u8) -> Self::Lane {
-        let dst = emit(b, |dst| Inst::Argument { dst, base, axis });
-        B::param_lane(dst.name())
-    }
 
     fn call_live<'a, 'm>(
         inst: &'a mut Op<Bound<'m, Self>, Self>,
@@ -665,104 +786,6 @@ impl<B: X86> IsaBackend for B {
         }
     }
 
-    /// `mov p, [ctx + 8·slot]`.
-    fn context(
-        b: &mut Builder<Self>,
-        ctx: Value<Pointer>,
-        slot: u64,
-    ) -> Result<Value<Pointer>, CompileError> {
-        let disp = displacement(slot, PTR_BYTES as u64)?;
-        Ok(define(b, |dst| Gp::MovLoad {
-            dst,
-            src: Mem { base: ctx, disp },
-        }))
-    }
-
-    fn index(b: &mut Builder<Self>, imm: u32) -> Value<Integer> {
-        define(b, |dst| Gp::MovImm32 { dst, imm })
-    }
-
-    fn coordinate(b: &mut Builder<Self>, src: Value<Integer>) -> Self::Lane {
-        let zero = emit(b, |dst| Inst::Zero { dst });
-        let scalar = emit(b, |dst| Inst::IndexScalar {
-            dst,
-            merge: zero,
-            src,
-        });
-        let vector: Value<Vector> = emit(b, |dst| Inst::SplatScalar { dst, src: scalar });
-        B::param_lane(vector.name())
-    }
-
-    fn advance(b: &mut Builder<Self>, index: Value<Integer>, stride: u32) -> Value<Integer> {
-        let dst = b.tie(index);
-        let result = dst.write();
-        let flags = b.def();
-        let stride = i8::try_from(stride).expect("lattice stride fits imm8") as u8;
-        b.push(Op::General(Gp::Advance { dst, stride, flags }));
-        result
-    }
-
-    fn repeat(b: &mut Builder<Self>, index: Value<Integer>, end: Value<Integer>, edges: Edges) {
-        let flags = b.def();
-        let condition = flags.value();
-        b.push(Op::General(Gp::CompareIndex { index, end, flags }));
-        branch(b, Cond::B, condition, edges);
-    }
-
-    fn address(b: &mut Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer> {
-        element_address(b, entry, cell)
-    }
-
-    fn store(
-        b: &mut Builder<Self>,
-        mut base: Value<Pointer>,
-        values: &[Self::Lane],
-        lanes: u32,
-    ) -> Result<Value<Pointer>, CompileError> {
-        let bytes = i8::try_from(lanes * 4).expect("a vector fits a signed imm8") as u8;
-        for &value in values {
-            B::store(b, Store { base, value, lanes });
-            let dst = b.tie(base);
-            let next = dst.write();
-            let flags = b.def();
-            b.push(Op::General(Gp::Bump { dst, bytes, flags }));
-            base = next;
-        }
-        Ok(base)
-    }
-
-    fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges) -> Result<(), CompileError> {
-        B::branch(b, test, edges);
-        Ok(())
-    }
-
-    /// `jmp` to `to`, or nothing when `to` is the next block.
-    fn jump(b: &mut Builder<Self>, to: Target, next: Label) {
-        b.push(Op::General(if to.label == next {
-            Gp::Fallthrough { to }
-        } else {
-            Gp::Jmp { to }
-        }));
-    }
-
-    /// `sub rsp, frame`: the function's entry.
-    fn enter(b: &mut Builder<Self>) {
-        let flags = b.def();
-        b.push(Op::General(Gp::Enter {
-            size: FrameSize,
-            flags,
-        }));
-    }
-
-    /// `add rsp, frame; vzeroupper; ret`: the function's one exit.
-    fn ret(b: &mut Builder<Self>) {
-        let flags = b.def();
-        b.push(Op::General(Gp::Ret {
-            size: FrameSize,
-            flags,
-        }));
-    }
-
     fn copy(b: &mut Spiller<'_, Self>, src: ValueName) -> ValueName {
         match src.class {
             ClassId::Vector => b.define::<Vector>(|dst| {
@@ -797,14 +820,6 @@ impl<B: X86> IsaBackend for B {
             }),
             ClassId::Pointer | ClassId::Integer => reload_general(b, class, slot),
             ClassId::Opmask | ClassId::Flags => B::reload_other(b, class, slot),
-        }
-    }
-
-    fn rematerializable(inst: &Op<Selected, B>) -> bool {
-        match inst {
-            Op::Vector(Inst::LoadConst { .. } | Inst::Zero { .. } | Inst::Ones { .. }) => true,
-            Op::Vector(Inst::Extra(extra)) => B::rematerializable_extra(extra),
-            _ => false,
         }
     }
 
@@ -900,10 +915,6 @@ impl<B: X86> IsaBackend for B {
             }
             _ => None,
         }
-    }
-
-    fn walk<T: Stage>(inst: &Op<Selected, B>, f: &mut impl Rebind<T>) -> Op<T, B> {
-        inst.walk(f)
     }
 
     fn encode(inst: &Op<Bound<'_, B>, B>, out: &mut Encoding<'_>) {
@@ -1490,19 +1501,19 @@ pub(super) trait RegField: Copy {
     fn field(self) -> u8;
 }
 
-impl<B: IsaBackend, C: Class> RegField for &In<'_, B, C> {
+impl<B: Physical, C: Class> RegField for &In<'_, B, C> {
     fn field(self) -> u8 {
         self.number()
     }
 }
 
-impl<B: IsaBackend, C: Class> RegField for &Out<'_, B, C> {
+impl<B: Physical, C: Class> RegField for &Out<'_, B, C> {
     fn field(self) -> u8 {
         self.number()
     }
 }
 
-impl<B: IsaBackend, C: Class> RegField for &InOut<'_, B, C> {
+impl<B: Physical, C: Class> RegField for &InOut<'_, B, C> {
     fn field(self) -> u8 {
         self.number()
     }
@@ -1525,11 +1536,11 @@ pub(super) trait ReadField: RegField {}
 /// [`InOut`] operand.
 pub(super) trait WriteField: RegField {}
 
-impl<B: IsaBackend, C: Class> ReadField for &In<'_, B, C> {}
-impl<B: IsaBackend, C: Class> ReadField for &InOut<'_, B, C> {}
+impl<B: Physical, C: Class> ReadField for &In<'_, B, C> {}
+impl<B: Physical, C: Class> ReadField for &InOut<'_, B, C> {}
 
-impl<B: IsaBackend, C: Class> WriteField for &Out<'_, B, C> {}
-impl<B: IsaBackend, C: Class> WriteField for &InOut<'_, B, C> {}
+impl<B: Physical, C: Class> WriteField for &Out<'_, B, C> {}
+impl<B: Physical, C: Class> WriteField for &InOut<'_, B, C> {}
 
 /// One bit of a register number, as 0 or 1.
 fn bit(register: impl RegField, at: u8) -> u8 {
