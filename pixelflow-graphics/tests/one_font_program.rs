@@ -26,9 +26,9 @@ fn scaled_outline(font: &Font<'_>, ch: char, size: f32) -> Outline {
 }
 
 /// Glyphs with very different segment/piece counts (`'-'`, `'I'`, `'A'`, `'B'`,
-/// `'g'`, `'@'`, `'⌨'`) produce the exact same canonical kernel key and
-/// compile into identical `Manifold` schedule/uniform signatures — zero
-/// recompiles across the whole font.
+/// `'g'`, `'@'`, `'⌨'`) produce the exact same canonical kernel key AND resolve
+/// to the exact same JIT-compiled `CompiledKernel` pointer — zero recompiles
+/// across the whole font.
 #[test]
 fn glyphs_with_different_piece_counts_share_one_compiled_program() {
     let font = font();
@@ -36,7 +36,7 @@ fn glyphs_with_different_piece_counts_share_one_compiled_program() {
     let sample = ['-', 'I', 'A', 'B', 'g', '@', '⌨'];
     let mut counts = Vec::new();
     let mut keys = Vec::new();
-    let mut schemas = Vec::new();
+    let mut code_ptrs = Vec::new();
 
     let half = Kernel::constant(0.5);
     for ch in sample {
@@ -51,17 +51,11 @@ fn glyphs_with_different_piece_counts_share_one_compiled_program() {
 
         let centered = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
         let manifold = Manifold::compile_regions(&centered, [TILE, TILE], [[TILE, TILE]]);
-        let schedule_count = manifold.schedule_params().count();
-        assert_eq!(
-            schedule_count, 1,
-            "compiled glyph manifold must declare 1 schedule param"
-        );
-        schemas.push((
-            ch,
-            manifold.extent(),
-            manifold.uniforms().len(),
-            schedule_count,
-        ));
+        let code = manifold
+            .resident_entries()
+            .next()
+            .expect("compiled glyph manifold must have a resident code entry");
+        code_ptrs.push((ch, std::ptr::from_ref(code)));
     }
 
     let min_pieces = counts.iter().map(|&(_, n)| n).min().unwrap();
@@ -80,12 +74,11 @@ fn glyphs_with_different_piece_counts_share_one_compiled_program() {
         );
     }
 
-    let (first_ch, first_ext, first_uniforms, first_sched) = schemas[0];
-    for &(ch, ext, uniforms, sched) in &schemas[1..] {
+    let (first_ch, first_ptr) = code_ptrs[0];
+    for &(ch, ptr) in &code_ptrs[1..] {
         assert_eq!(
-            (ext, uniforms, sched),
-            (first_ext, first_uniforms, first_sched),
-            "glyph '{ch}' produced a different Manifold schema than '{first_ch}'"
+            ptr, first_ptr,
+            "glyph '{ch}' compiled a separate CompiledKernel instead of reusing '{first_ch}'"
         );
     }
 }

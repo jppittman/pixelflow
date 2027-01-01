@@ -85,8 +85,8 @@ pub use pixelflow::contraction::{self, Algebra, inner_product};
 pub use pixelflow::lattice;
 pub use pixelflow::raster;
 pub use pixelflow::{
-    BindingStage, BitMatrix, Cost, Real, Refinement, Word, Int, Kernel, Monoid, ScheduleBound, ScheduleParam,
-    ScheduleRange, Uniform,
+    BindingStage, BitMatrix, Cost, Int, Kernel, Monoid, Real, Refinement, ScheduleBound,
+    ScheduleParam, ScheduleRange, Uniform, Word,
 };
 
 // Lattice types: the compiled object, what binding it produces, the domain,

@@ -89,7 +89,7 @@
 use super::monotone::MonotoneQuad;
 use super::outline::{Outline, Point, Segment};
 use pixelflow_core::{
-    DiscreteManifold, DiscreteParam, IndexRange, Kernel, Lattice, Manifold, Monoid, ScheduleParam,
+    DiscreteManifold, DiscreteParam, Kernel, Lattice, Manifold, Monoid, PlaneRegion, ScheduleParam,
     ScheduleRange, Uniform,
 };
 use std::sync::Arc;
@@ -546,12 +546,11 @@ impl GlyphProgram {
             }
             let compiled =
                 Manifold::compile(&kernel, [self.extent[0] as u32, self.extent[1] as u32]);
-            let [width, height] = self.extent;
-            Lattice::from_buffer(
-                IndexRange::new(0, 0, width, height),
-                &mut out[..width * height],
-            )
-            .collapse(&compiled);
+            compiled.collapse_rows(
+                PlaneRegion::new(self.extent[0], self.extent[1]),
+                out,
+                self.extent[0],
+            );
             return;
         }
         let rows = pack_piece_rows(&glyph_pieces, PIECE_TABLE_CAPACITY);
@@ -581,12 +580,11 @@ impl GlyphProgram {
         let bound = scheduled
             .with_uniforms(&block)
             .with_inputs(&[self.pieces.snapshot(Arc::new(bindings.rows))]);
-        let [width, height] = self.extent;
-        Lattice::from_buffer(
-            IndexRange::new(0, 0, width, height),
-            &mut out[..width * height],
-        )
-        .collapse(&bound);
+        bound.collapse_rows(
+            PlaneRegion::new(self.extent[0], self.extent[1]),
+            out,
+            self.extent[0],
+        );
     }
 }
 

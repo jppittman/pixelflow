@@ -171,7 +171,7 @@ rust_layer_facade(
     ] + select({
         "@platforms//os:wasi": [],
         "//conditions:default": ["dag-policy"],
-    }),
+    }) + _DEVICE_FEATURES,
     edition = "2024",
     extra_reexports = [
         "#[doc(hidden)] pub use pixelflow_codegen::__static_tiers;",
@@ -384,7 +384,7 @@ rust_test(
     ] + select({
         "@platforms//os:wasi": [],
         "//conditions:default": ["dag-policy"],
-    }),
+    }) + _DEVICE_FEATURES,
     crate_name = "pixelflow",
     crate_root = "src/lib.rs",
     data = [

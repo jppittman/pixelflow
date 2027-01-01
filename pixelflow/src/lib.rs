@@ -50,8 +50,8 @@ pub(crate) use fastmath::FastMathGuard;
 pub use ir::arena::{BindingStage, UniformDecl};
 pub use ir::contraction::{self, Algebra, inner_product};
 pub use ir::{
-    BitMatrix, Cost, Real, Refinement, Word, Int, Kernel, Monoid, ScheduleBound, ScheduleParam, ScheduleRange,
-    Uniform,
+    BitMatrix, Cost, Int, Kernel, Monoid, Real, Refinement, ScheduleBound, ScheduleParam,
+    ScheduleRange, Uniform, Word,
 };
 
 pub use lattice::BilinearSampler;
