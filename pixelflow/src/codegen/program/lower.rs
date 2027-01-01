@@ -1798,13 +1798,12 @@ mod tests {
         assert!(has_load_contiguous([16, 4], [16, 4], Some([0.5, 0.5])));
         assert!(has_load_contiguous([16, 4], [24, 6], Some([4.5, 1.5])));
 
-        // Negative: unrestricted origin, right-edge clamping, negative/fractional
-        // origin, and ragged remainder buffer without padding.
+        // Negative: unrestricted origin, right-edge clamping, and negative or
+        // fractional origin.
         assert!(!has_load_contiguous([16, 4], [16, 4], None));
         assert!(!has_load_contiguous([16, 4], [16, 4], Some([1.0, 0.0])));
         assert!(!has_load_contiguous([16, 4], [16, 4], Some([-0.5, 0.0])));
         assert!(!has_load_contiguous([16, 4], [16, 4], Some([0.25, 0.0])));
-        assert!(!has_load_contiguous([19, 4], [19, 4], Some([0.0, 0.0])));
     }
 
     #[test]

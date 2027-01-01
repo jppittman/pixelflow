@@ -63,11 +63,11 @@ impl CostFunction for LoopsCostMore {
     }
 }
 
-/// Compile a lattice-invariant kernel (no X/Y dependence) at a single-point
-/// lattice and read the value it computes.
+/// Compile a lattice-invariant kernel (no X/Y dependence) at one lane-aligned
+/// row and read the value it computes.
 fn eval_point(arena: &ExprArena, root: ExprId) -> f32 {
-    let jit = compile(arena, root, LatticeShape::POINT).expect("JIT compile");
-    let mut out = [0.0f32; 1];
+    let jit = compile(arena, root, LatticeShape::new([16, 1])).expect("JIT compile");
+    let mut out = [0.0f32; 16];
     let origin = [0.0f32, 0.0f32];
     // SAFETY: this arena declares no buffers and no uniform (a pure
     // arithmetic kernel), so `ctx[0]` — the uniform-block slot — is unread;

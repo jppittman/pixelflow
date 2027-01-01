@@ -130,7 +130,6 @@ fn token(op: &ScheduledOp) -> u64 {
         Context(_) => 0x50a,
         Lanes => 0x50b,
         Write { .. } => 0x50c,
-        Seq(..) => 0x50d,
         Reduce {
             looping: Looping::Sweep { .. },
             ..

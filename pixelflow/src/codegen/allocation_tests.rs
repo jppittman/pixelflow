@@ -107,7 +107,7 @@ fn the_allocator_counts_an_unknown_fold_as_extraction_does() {
         k.mul(&Kernel::x())
     });
     let estimates = |model: &SearchModel| -> BTreeSet<u64> {
-        let shape = LatticeShape::new([1, 1]);
+        let shape = LatticeShape::new([crate::codegen::PLATFORM_LANES.get(), 1]);
         let compiled = compile_term_with_schedule(sum.term(), shape, model).expect("compile");
         let estimated = |t: &Trips| match t {
             Trips::Estimated(trips) => Some(*trips),

@@ -79,10 +79,9 @@ impl Unions {
         let mut earliest = Vec::with_capacity(schedule.len());
         for (pos, def) in schedule.iter().enumerate() {
             let at = match def.op {
-                ScheduledOp::If(..)
-                | ScheduledOp::Reduce { .. }
-                | ScheduledOp::Write { .. }
-                | ScheduledOp::Seq(..) => pos + 1,
+                ScheduledOp::If(..) | ScheduledOp::Reduce { .. } | ScheduledOp::Write { .. } => {
+                    pos + 1
+                }
                 _ => inputs(pos)
                     .map(|i| {
                         if owner(i) == owner(pos) {
@@ -274,7 +273,6 @@ impl ArmBlock {
                 | ScheduledOp::TableRow(..)
                 | ScheduledOp::Reduce { .. }
                 | ScheduledOp::Write { .. }
-                | ScheduledOp::Seq(..)
                 | ScheduledOp::Uniform(..)
                 | ScheduledOp::Table(..)
                 | ScheduledOp::Context(..)

@@ -12,7 +12,7 @@ use crate::ir::{LatticeShape, OpKind};
 /// wrap to 3.
 const PAST_U16: usize = 3 + (u16::MAX as usize + 1);
 const ARGUMENTS: usize = PAST_U16 + 1;
-const WIDTH: usize = 11;
+const WIDTH: usize = 16;
 const ROWS: usize = 2;
 const ORIGIN: [f32; 2] = [0.0, 0.0];
 

@@ -11,9 +11,8 @@ fn main() {
     eprintln!("Arena: {} nodes", arena.len());
 
     // Compile-cost profiling only, so the shape is not the point:
-    // `LatticeShape::POINT`, the smallest lattice, keeps the loop-nest
-    // codegen work (and this profile) minimal.
-    let shape = LatticeShape::POINT;
+    // one lane-aligned row keeps the loop-nest codegen work minimal.
+    let shape = LatticeShape::new([16, 1]);
 
     // Warmup
     for _ in 0..100 {

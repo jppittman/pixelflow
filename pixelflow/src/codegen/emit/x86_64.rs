@@ -17,8 +17,8 @@ use super::regalloc::resource::{FrameSlot, In, InOut, Out};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
     Bound, Cell, Class, ClassId, Edges, EncodedInst, Entry, Flags, FrameSize, Integer, IsaBackend,
-    Label, LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Store, Target,
-    Test, Value, ValueName, Vector, frame_bytes, slot_disp,
+    Label, LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Target, Test,
+    Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::codegen::error::CompileError;
 use crate::codegen::program::{
@@ -477,8 +477,6 @@ pub(super) trait X86: Sized + 'static {
     fn as_vector(b: &mut Builder<Self>, lane: Self::Held) -> Value<Vector>;
     /// [`IsaBackend::param_lane`].
     fn param_lane(param: ValueName) -> Self::Held;
-    /// [`IsaBackend::store`].
-    fn store(b: &mut Builder<Self>, store: Store<Self>);
     /// [`IsaBackend::branch`].
     fn branch(b: &mut Builder<Self>, test: Test<Self>, edges: Edges);
     /// [`IsaBackend::copy`] of a class neither the general nor the vector file
@@ -713,11 +711,14 @@ impl<B: X86> IsaBackend for B {
         b: &mut Builder<Self>,
         mut base: Value<Pointer>,
         values: &[Self::Lane],
-        lanes: u32,
     ) -> Result<Value<Pointer>, CompileError> {
-        let bytes = i8::try_from(lanes * 4).expect("a vector fits a signed imm8") as u8;
+        let bytes = i8::try_from(B::VECTOR_BYTES).expect("a vector fits a signed imm8") as u8;
         for &value in values {
-            B::store(b, Store { base, value, lanes });
+            let src = B::as_vector(b, value);
+            b.push(Op::Vector(Inst::StoreBatch {
+                dst: Mem { base, disp: NoDisp },
+                src,
+            }));
             let dst = b.tie(base);
             let next = dst.write();
             let flags = b.def();

@@ -7,8 +7,10 @@ use crate::codegen::jit_cache::FrameImages;
 use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
 use crate::ir::{Kernel, LatticeShape, Lit, Monoid, OpKind, Uniform};
 
+const POINT: LatticeShape = LatticeShape::new([16, 1]);
+
 fn eval_point(jit: &CompiledKernel, block: &[f32]) -> f32 {
-    let mut out = [0.0f32; 1];
+    let mut out = [0.0f32; 16];
     let ctx: [*const f32; 1] = [block.as_ptr()];
     unsafe {
         jit.call(ctx.as_ptr(), out.as_mut_ptr());
@@ -81,7 +83,7 @@ fn neg_mul_add_rounds_once_unspilled_and_spilled() {
     let root = a.push_ternary(OpKind::NegMulAdd, x, y, z);
 
     let result = FrameImages::new(None)
-        .profile_extracted(a.term(root), LatticeShape::POINT)
+        .profile_extracted(a.term(root), POINT)
         .expect("compile unspilled NegMulAdd");
     assert_bits(
         "unspilled NegMulAdd",
@@ -121,7 +123,7 @@ fn neg_mul_add_rounds_once_unspilled_and_spilled() {
     let root = a.push_ternary(OpKind::NegMulAdd, ma, mb, addend);
 
     let result = FrameImages::new(None)
-        .profile_extracted(a.term(root), LatticeShape::POINT)
+        .profile_extracted(a.term(root), POINT)
         .expect("compile spilled NegMulAdd");
     assert_bits(
         "spilled NegMulAdd",
@@ -136,8 +138,7 @@ fn neg_fma_fusion_compiles_sub_mul_to_single_rounding_jit() {
     let uy = Uniform::new(0.0);
     let u = Uniform::new(0.0);
     let k = u.kernel().sub(&ux.kernel().mul(&uy.kernel()));
-    let compiled =
-        crate::codegen::jit_cache::compile(&k, LatticeShape::POINT).expect("compile c - x * y");
+    let compiled = crate::codegen::jit_cache::compile(&k, POINT).expect("compile c - x * y");
     let mut block = [0.0f32; 3];
     for (slot, d) in compiled.uniforms.iter().enumerate() {
         if d.id == ux.identity() {
@@ -174,10 +175,10 @@ fn mixed_polarity_demand_union_executes_bitornot_bit_exact() {
     let root = a.push_binary(OpKind::Add, first, second);
 
     let result = FrameImages::new(None)
-        .profile_extracted(a.term(root), LatticeShape::new([19, 1]))
+        .profile_extracted(a.term(root), LatticeShape::new([16, 1]))
         .expect("compile BitOrNot demand union");
-    let out = eval_grid(&result.code, [19, 1], &[&table], &[]);
-    for col in 0..19 {
+    let out = eval_grid(&result.code, [16, 1], &[&table], &[]);
+    for col in 0..16 {
         let xf = col as f32;
         let want = if xf < 4.0 || xf >= 10.0 {
             table[col]
@@ -248,7 +249,7 @@ fn gather_boundary_clamping_and_fractional_origin_remain_sound() {
     let root = a.push_gather(buf, sx, sy);
 
     let result = FrameImages::new(None)
-        .profile_extracted(a.term(root), LatticeShape::new([10, 3]))
+        .profile_extracted(a.term(root), LatticeShape::new([16, 3]))
         .expect("compile 2D gather");
 
     for origin in [
@@ -257,9 +258,9 @@ fn gather_boundary_clamping_and_fractional_origin_remain_sound() {
         [5.0, 1.0],
         [0.0, 0.0],
     ] {
-        let out = eval_grid(&result.code, [10, 3], &[&table], &origin);
+        let out = eval_grid(&result.code, [16, 3], &[&table], &origin);
         for row in 0..3 {
-            for col in 0..10 {
+            for col in 0..16 {
                 let xf = origin[0] + col as f32;
                 let yf = origin[1] + row as f32;
                 let xi = xf.floor().clamp(0.0, (tw - 1) as f32) as usize;
@@ -267,7 +268,7 @@ fn gather_boundary_clamping_and_fractional_origin_remain_sound() {
                 let want = table[yi * tw + xi];
                 assert_bits(
                     &format!("origin={origin:?} ({col},{row})"),
-                    out[row * 10 + col],
+                    out[row * 16 + col],
                     want,
                 );
             }
@@ -353,12 +354,10 @@ fn compile_grid_emits_and_executes_load_contiguous_from_kernel() {
 }
 
 #[test]
-fn grid_read_keeps_shared_fractional_samples_and_partial_stores() {
+fn grid_read_keeps_shared_fractional_samples() {
     use crate::codegen::jit_cache::grid::{Grid, GridInputs, compile_grid};
 
-    // All tiers have a partial last batch. The padded table can supply its
-    // entire vector. The tight one must respect the upper clamp.
-    const WIDTH: usize = 17;
+    const WIDTH: usize = 16;
     const HEIGHT: usize = 2;
     const GUARD: f32 = -1.;
     for len in [WIDTH, 32] {

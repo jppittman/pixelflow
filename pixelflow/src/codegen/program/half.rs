@@ -568,7 +568,7 @@ pub(crate) fn layouts(
     let lanes = narrow.get() / BATCHES;
     for (j, fold) in scoped.folds.iter().enumerate() {
         let Some(col) = fold.schedule.iter().find_map(|d| match d.op {
-            ScheduledOp::Write { col, lanes: n, .. } if n == lanes => Some(col),
+            ScheduledOp::Write { col, .. } => Some(col),
             _ => None,
         }) else {
             continue;

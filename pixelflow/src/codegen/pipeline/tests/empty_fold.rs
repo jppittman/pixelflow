@@ -23,9 +23,8 @@ use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
 
 const ROWS: u32 = 2;
 const ORIGIN: [f32; 2] = [0.0, 0.0];
-/// More than one batch on every tier (4, 8 and 16 lanes would leave
-/// remainders of 1, 5 and 5), so the column fold has a main range.
-const WIDE: usize = 37;
+/// Lane-aligned width on every tier (4, 8 and 16 lanes).
+const WIDE: usize = 32;
 const PIECES: u64 = 5;
 
 /// `Σ_{i<5} (x/2 + y/4 + i/8)`: a surviving fold whose body varies with the
@@ -48,48 +47,6 @@ fn kernel() -> (ExprArena, ExprId) {
     (a, root)
 }
 
-/// `Σ_{i<5} (x/2 + y/4 + i/8)` in closed form. Every term is a multiple of
-/// `1/8` and every partial sum is small, so `f32` sums them exactly in any
-/// order.
-fn exact(x: f32, y: f32) -> f32 {
-    let i_sum: f32 = (0..PIECES).map(|i| i as f32 / 8.0).sum();
-    PIECES as f32 * (x / 2.0 + y / 4.0) + i_sum
-}
-
-/// The samples of a `width`-wide, two-row lattice.
-fn run(width: usize) -> Vec<f32> {
-    let (arena, root) = kernel();
-    let shape = LatticeShape::new([width as u32, ROWS]);
-    let compiled = compile(&arena, root, shape).expect("the kernel compiles");
-    let mut out = vec![f32::NAN; ROWS as usize * width];
-    let uniforms: [f32; 0] = [];
-    let ctx = [uniforms.as_ptr()];
-    // SAFETY: the kernel declares no buffer and no uniform, so the uniform
-    // block is unread; the origin block is `ORIGIN`, and `out` holds
-    // `ROWS * width` samples at pitch `width`.
-    unsafe {
-        compiled.code.call(ctx.as_ptr(), out.as_mut_ptr());
-    }
-    out
-}
-
-#[test]
-fn a_lattice_with_no_full_batch_computes_its_samples() {
-    let (narrow, wide) = (run(1), run(WIDE));
-    for (width, samples) in [(1, &narrow), (WIDE, &wide)] {
-        for row in 0..ROWS as usize {
-            for col in 0..width {
-                let (x, y) = (ORIGIN[0] + col as f32, ORIGIN[1] + row as f32);
-                assert_eq!(
-                    samples[row * width + col],
-                    exact(x, y),
-                    "width {width}, row {row}, col {col}"
-                );
-            }
-        }
-    }
-}
-
 /// `(x + Σ_{i<0} body) · (y + Π_{i<0} body)`: two folds over nothing, whose
 /// bodies are never compiled, and which read as `0` and `1`.
 #[test]
@@ -107,7 +64,7 @@ fn a_fold_the_kernel_writes_over_nothing_is_its_identity() {
     let right = a.push_binary(OpKind::Add, y, product);
     let root = a.push_binary(OpKind::Mul, left, right);
 
-    let width = 3;
+    let width = 16;
     let compiled =
         compile(&a, root, LatticeShape::new([width as u32, ROWS])).expect("the kernel compiles");
     let mut out = vec![f32::NAN; ROWS as usize * width];

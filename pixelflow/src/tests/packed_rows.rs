@@ -63,13 +63,13 @@ fn all_schedules_overwrite_and_match_rectangular_reference() {
 #[test]
 fn portable_kernel_matches_row_storage() {
     let left = decl([3, 2]);
-    let right = decl([64, 3]);
+    let right = decl([64, 16]);
     let shape = PackedRows::new(left, right).unwrap();
     let a = [1u32, 0, 0, 1 << 31, 0x80000001, 1];
-    let b: Vec<u32> = (0u32..192)
+    let b: Vec<u32> = (0u32..64 * 16)
         .map(|x| x.wrapping_mul(0x9876543) ^ 0x7fc12345)
         .collect();
-    let mut expected = [0; 9];
+    let mut expected = [0; 48];
     Program::compile(shape)
         .execute([&a, &b], &mut expected)
         .unwrap();
@@ -88,9 +88,9 @@ fn portable_kernel_matches_row_storage() {
         .collect();
     let origin = [0f32; 2];
     ctx.extend([origin.as_ptr(), origin.as_ptr()]);
-    let mut out = [0u32; 9];
+    let mut out = [0u32; 48];
     // SAFETY: Both tables have their declared sizes, the two origins are
-    // live and the output holds three complete rows with pitch three.
+    // live and the output holds three complete rows of 16 words.
     unsafe {
         linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr().cast());
     }
