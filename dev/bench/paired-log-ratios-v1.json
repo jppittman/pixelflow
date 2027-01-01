@@ -1,0 +1,92 @@
+{
+  "[\"core-term\", \"ansi_parser\", \"ansi_parser/ascii_text/65536\"]": [
+    {
+      "head": "637a104a0f24f76c12b76a10a856380854472793",
+      "base": "febb52e9ec0598f8efc190e72e5dd4d978bf1ba3",
+      "n": 2,
+      "mean": -0.0013723375604295862,
+      "sd": 0.0008109342963808759
+    }
+  ],
+  "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_vec_size_10\"]": [
+    {
+      "head": "637a104a0f24f76c12b76a10a856380854472793",
+      "base": "febb52e9ec0598f8efc190e72e5dd4d978bf1ba3",
+      "n": 2,
+      "mean": 0.0,
+      "sd": 0.0
+    }
+  ],
+  "[\"core-term\", \"build_scene\", \"terminal_app_build_scene/200x60_1_dirty_row\"]": [
+    {
+      "head": "637a104a0f24f76c12b76a10a856380854472793",
+      "base": "febb52e9ec0598f8efc190e72e5dd4d978bf1ba3",
+      "n": 1,
+      "mean": 0.018799624774666197,
+      "sd": null
+    }
+  ],
+  "[\"core-term\", \"ansi_parser\", \"ansi_parser/ascii_text/16384\"]": [
+    {
+      "head": "637a104a0f24f76c12b76a10a856380854472793",
+      "base": "febb52e9ec0598f8efc190e72e5dd4d978bf1ba3",
+      "n": 2,
+      "mean": 0.0003059234941019869,
+      "sd": 0.0009328493344825634
+    }
+  ],
+  "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_vec_size_1000\"]": [
+    {
+      "head": "637a104a0f24f76c12b76a10a856380854472793",
+      "base": "febb52e9ec0598f8efc190e72e5dd4d978bf1ba3",
+      "n": 2,
+      "mean": 0.005035023520600719,
+      "sd": 0.0016497462246407612
+    }
+  ],
+  "[\"core-term\", \"ansi_parser\", \"ansi_parser/ascii_text/4096\"]": [
+    {
+      "head": "637a104a0f24f76c12b76a10a856380854472793",
+      "base": "febb52e9ec0598f8efc190e72e5dd4d978bf1ba3",
+      "n": 2,
+      "mean": 0.0020551628207670833,
+      "sd": 0.0019434063679106548
+    }
+  ],
+  "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_vec_size_100\"]": [
+    {
+      "head": "637a104a0f24f76c12b76a10a856380854472793",
+      "base": "febb52e9ec0598f8efc190e72e5dd4d978bf1ba3",
+      "n": 2,
+      "mean": 0.015123538067489482,
+      "sd": 0.010633385059118304
+    }
+  ],
+  "[\"core-term\", \"ansi_parser\", \"ansi_parser/ascii_text/1024\"]": [
+    {
+      "head": "637a104a0f24f76c12b76a10a856380854472793",
+      "base": "febb52e9ec0598f8efc190e72e5dd4d978bf1ba3",
+      "n": 2,
+      "mean": 0.003283005885445337,
+      "sd": 0.004642871448547487
+    }
+  ],
+  "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_binsearch_size_1000\"]": [
+    {
+      "head": "637a104a0f24f76c12b76a10a856380854472793",
+      "base": "febb52e9ec0598f8efc190e72e5dd4d978bf1ba3",
+      "n": 2,
+      "mean": 0.028170876966696224,
+      "sd": 0.0
+    }
+  ],
+  "[\"core-term\", \"ansi_parser\", \"vtebench_scenarios/scrolling\"]": [
+    {
+      "head": "637a104a0f24f76c12b76a10a856380854472793",
+      "base": "febb52e9ec0598f8efc190e72e5dd4d978bf1ba3",
+      "n": 2,
+      "mean": -0.011042350032307515,
+      "sd": 0.004075532920047429
+    }
+  ]
+}
