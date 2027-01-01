@@ -106,7 +106,7 @@ fn evaluate(
     // lattice's own positions; the uniform block is never read (none is
     // declared); the origin is two floats; `out` holds `rows * WIDTH` with
     // pitch `WIDTH`.
-    unsafe { jit.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+    unsafe { jit.call(ctx.as_ptr(), out.as_mut_ptr()) };
     out.truncate(inputs.len());
     out.into_iter().map(f32::to_bits).collect()
 }

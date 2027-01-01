@@ -68,7 +68,7 @@ fn run(width: usize) -> Vec<f32> {
     // block is unread; the origin block is `ORIGIN`, and `out` holds
     // `ROWS * width` samples at pitch `width`.
     unsafe {
-        compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), width);
+        compiled.code.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     out
 }
@@ -115,7 +115,7 @@ fn a_fold_the_kernel_writes_over_nothing_is_its_identity() {
     let ctx = [uniforms.as_ptr()];
     // SAFETY: as in `run`.
     unsafe {
-        compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), width);
+        compiled.code.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     for row in 0..ROWS as usize {
         for col in 0..width {
@@ -181,7 +181,7 @@ fn the_derivative_of_a_read_addressed_by_a_fold_over_nothing_is_zero() {
     // slot) and no uniform; the origin block is `ORIGIN`, and `out` holds
     // `ROWS * WIDE` samples at pitch `WIDE`.
     unsafe {
-        compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDE);
+        compiled.code.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     for (sample, got) in out.iter().enumerate() {
         assert_eq!(*got, 0.0, "sample {sample}");

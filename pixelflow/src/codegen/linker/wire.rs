@@ -1566,7 +1566,7 @@ mod tests {
                 uniforms: uniforms.as_ptr(),
             };
             // SAFETY: decoded_k has 0 tables, 1 uniform, and out holds 32*8 floats with pitch 32.
-            unsafe { compiled.kernel.call_tables(ctx, out.as_mut_ptr(), 32) };
+            unsafe { compiled.kernel.call_tables(ctx, out.as_mut_ptr()) };
             out[7 * 32 + 2]
         };
 

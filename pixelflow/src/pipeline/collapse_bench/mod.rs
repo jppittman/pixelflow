@@ -482,7 +482,7 @@ fn time_kernel(
 ) -> Timing {
     let mut calls = 1usize;
     loop {
-        let elapsed = run_calls(code, buffer, pitch, WARMUP_CALLS.max(calls), ctx);
+        let elapsed = run_calls(code, buffer, WARMUP_CALLS.max(calls), ctx);
         if elapsed >= MIN_SAMPLE_NS || calls >= MAX_CALLS_PER_SAMPLE {
             break;
         }
@@ -493,7 +493,7 @@ fn time_kernel(
     }
 
     let mut per_call: Vec<f64> = (0..SAMPLES)
-        .map(|_| run_calls(code, buffer, pitch, calls, ctx) as f64 / calls as f64)
+        .map(|_| run_calls(code, buffer, calls, ctx) as f64 / calls as f64)
         .collect();
     per_call.sort_by(f64::total_cmp);
     Timing {
@@ -507,20 +507,15 @@ fn time_kernel(
 fn run_calls(
     code: &CompiledKernel,
     buffer: &mut [f32],
-    pitch: usize,
     calls: usize,
     ctx: *const *const f32,
 ) -> u64 {
     let start = crate::pipeline::jit_bench::nanos_now();
     for _ in 0..calls {
-        // SAFETY: the kernel was compiled for the `[pitch, buffer.len() /
-        // pitch]` shape, `buffer` is exactly that many floats (packed, no
-        // gap — `pitch` doubles as the stride), and `ctx` points at a live
-        // table (built by `context_slots`) with one base pointer per buffer
-        // slot the kernel declared, then the uniform block, then the origin
-        // block, in the order the kernel was compiled expecting.
+        // SAFETY: `buffer` holds the compiled extent densely and `ctx` points
+        // at a live context matching the compiled signature.
         unsafe {
-            code.call(ctx, buffer.as_mut_ptr(), pitch);
+            code.call(ctx, buffer.as_mut_ptr());
         }
         std::hint::black_box(&buffer);
     }

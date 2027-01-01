@@ -79,7 +79,7 @@ fn mod_imm_constants_execute_bit_exact_and_skip_constant_pool_on_neon() {
 
         let mut out = [0.0f32; WIDTH];
         let ctx = [core::ptr::null::<f32>(), ORIGIN.as_ptr()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
         for (lane, &got) in out.iter().enumerate() {
             let want = (lane as f32).to_bits() ^ bits;
@@ -130,7 +130,6 @@ fn multi_batch_stores_preserve_layout_and_emit_stp_on_neon() {
     const ORIGIN: [f32; 2] = [0.0, 0.0];
     const SENTINEL: u32 = 0xDEAD_BEEF;
     const ROWS: usize = 3;
-    const PAD: usize = 5;
 
     // `stp qt1, qt2, [xn], #imm` (post-index): bits 31..22 == 0xAC80_0000 >> 22.
     const STP_POST_MASK: u32 = 0xFFC0_0000;
@@ -141,28 +140,20 @@ fn multi_batch_stores_preserve_layout_and_emit_stp_on_neon() {
         let compiled = compile(&a, root, LatticeShape::new([width as u32, ROWS as u32]))
             .unwrap_or_else(|e| panic!("compile width={width}: {e:?}"));
 
-        let pitch = width + PAD;
-        let mut out = vec![f32::from_bits(SENTINEL); pitch * ROWS];
+        let mut out = vec![f32::from_bits(SENTINEL); width * ROWS];
         let ctx = [core::ptr::null::<f32>()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), pitch) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
         for row in 0..ROWS {
             for col in 0..width {
                 let xv = ORIGIN[0] + col as f32;
                 let yv = ORIGIN[1] + row as f32;
                 let want = xv * 3.0 + yv * 7.0;
-                let got = out[row * pitch + col];
+                let got = out[row * width + col];
                 assert_eq!(
                     got.to_bits(),
                     want.to_bits(),
                     "width={width} row={row} col={col}: got {got}, want {want}"
-                );
-            }
-            for pad in width..pitch {
-                assert_eq!(
-                    out[row * pitch + pad].to_bits(),
-                    SENTINEL,
-                    "width={width} row={row} pad={pad} was overwritten"
                 );
             }
         }
@@ -219,7 +210,7 @@ fn uniform_offset_zero_and_page_aligned_use_ld1r_and_match_oracle() {
             .collect();
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [block.as_ptr()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
         let expected_u = block[target_slot];
         for row in 0..ROWS {
@@ -289,7 +280,7 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
             .expect("compile broadcast");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [table.as_ptr(), core::ptr::null(), ORIGIN.as_ptr()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
         for row in 0..ROWS {
             let idx_val = row * 5 + 1;
@@ -341,7 +332,7 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
             .expect("compile fold broadcast");
         let mut out = vec![f32::NAN; WIDTH];
         let ctx = [table.as_ptr(), core::ptr::null(), ORIGIN.as_ptr()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
         let expected_sum: f32 = table[0..8].iter().copied().fold(0.0f32, |acc, v| acc + v);
         for (col, &got) in out.iter().enumerate() {
@@ -381,7 +372,7 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
             .expect("compile gather");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [table.as_ptr(), core::ptr::null(), ORIGIN.as_ptr()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
         for row in 0..ROWS {
             for col in 0..WIDTH {

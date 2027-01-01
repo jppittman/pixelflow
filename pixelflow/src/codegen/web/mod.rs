@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires Node.js with Wasm SIMD"]
-    fn directory_preserves_pitch_origin_and_tail() {
+    fn directory_preserves_origin_and_tail() {
         use crate::ir::arena::{BufferDecl, BufferIdentity};
         let mut arena = ExprArena::new();
         let table = arena.declare_buffer(BufferDecl {
@@ -471,9 +471,9 @@ mod tests {
             new Uint32Array(memory.buffer,8,1)[0] = 64;
             const data = new Float32Array(memory.buffer,64,64);
             for (let i=0; i<data.length; i++) data[i]=i;
-            const out = new Float32Array(memory.buffer,512,20).fill(-1);
-            collapse(0,10,8,0,512);
-            assert.deepEqual([...out],[19,20,21,22,23,24,25,-1,-1,-1,35,36,37,38,39,40,41,-1,-1,-1]);
+            const out = new Float32Array(memory.buffer,512,14).fill(-1);
+            collapse(0,0,8,0,512);
+            assert.deepEqual([...out],[19,20,21,22,23,24,25,35,36,37,38,39,40,41]);
         "#;
         run_simd(&bytes, script);
     }

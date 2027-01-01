@@ -66,7 +66,7 @@ fn rectangular_gf2_and_boolean_products() {
         // SAFETY: complete input strips, no uniforms, two origin values, and
         // exactly M/8 rows of N/4 output words with matching pitch.
         unsafe {
-            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), N / 4);
+            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
         }
         for i in 0..M {
             for j in 0..N {
@@ -101,7 +101,7 @@ fn check_point<A: Algebra>(product: &Contraction<A>, expected: u32) {
     let mut out = [0f32];
     // SAFETY: no parameters, two origin values, exactly one output.
     unsafe {
-        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     assert_eq!(out[0].to_bits(), expected);
 }
@@ -200,7 +200,7 @@ fn procedural_matmul_composes_without_a_buffer() {
     let mut out = [0f32; 6];
     // SAFETY: no parameters, two origin values, two rows of three words.
     unsafe {
-        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), 3);
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     for i in 0..2 {
         for j in 0..3 {
@@ -238,7 +238,7 @@ fn byte_dot_product_contractions_match_exact_arithmetic() {
         let mut out = [0f32; 1];
         // SAFETY: no parameters, two origin values, 1x1 point output.
         unsafe {
-            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
+            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
         }
         out[0].to_bits() as i32
     }
@@ -338,7 +338,7 @@ fn packed_bytes_matmul_handles_arbitrary_odd_shapes_for_all_three_algebras() {
         let mut out = vec![0f32; M * N];
         // SAFETY: complete input buffers, no uniforms, two origin values, M rows of N words.
         unsafe {
-            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), N);
+            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
         }
         out.into_iter().map(|v| v.to_bits() as i32).collect()
     }
@@ -390,7 +390,6 @@ fn real_matmul_lowers_to_2d_outer_product_tile_and_matches_oracle() {
     const M: usize = 16;
     const K: usize = 64;
     const N: usize = 64;
-    const PITCH: usize = N + 3;
 
     let a_decl = BufferDecl {
         id: BufferIdentity::mint(),
@@ -464,23 +463,19 @@ fn real_matmul_lowers_to_2d_outer_product_tile_and_matches_oracle() {
         .collect();
     let origin = [0f32; 2];
     ctx.extend([origin.as_ptr(), origin.as_ptr()]);
-    let mut out = vec![-999.0f32; M * PITCH];
-    // SAFETY: input buffers, origin, and pitched output outlive the call.
+    let mut out = vec![-999.0f32; M * N];
+    // SAFETY: input buffers, origin, and dense output outlive the call.
     unsafe {
-        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), PITCH);
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     for i in 0..M {
-        for j in 0..PITCH {
-            if j >= N {
-                assert_eq!(out[i * PITCH + j], -999.0, "padding clobbered at ({i},{j})");
-                continue;
-            }
+        for j in 0..N {
             let expected: f32 = (0..K).map(|k| left[i * K + k] * right[k * N + j]).sum();
             assert_eq!(
-                out[i * PITCH + j].to_bits(),
+                out[i * N + j].to_bits(),
                 expected.to_bits(),
                 "matmul mismatch at ({i},{j}): got {} expected {expected}",
-                out[i * PITCH + j]
+                out[i * N + j]
             );
         }
     }
@@ -510,7 +505,7 @@ fn non_associative_fold_over_horner_and_porter_duff_match_oracle() {
     let mut out = vec![0.0f32; W * H];
     // SAFETY: origin and out live for the duration of the call.
     unsafe {
-        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), W);
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     for row in 0..H {
         for col in 0..W {
@@ -546,7 +541,7 @@ fn non_associative_fold_over_horner_and_porter_duff_match_oracle() {
     let mut out = vec![0.0f32; W * H];
     // SAFETY: origin and out live for the duration of the call.
     unsafe {
-        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), W);
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     for row in 0..H {
         for col in 0..W {
@@ -574,7 +569,6 @@ fn word_domain_contractions_match_exact_semiring_arithmetic() {
     const M: usize = 16;
     const K: usize = 32;
     const N: usize = 32;
-    const PITCH: usize = N + 3;
 
     let a_decl = BufferDecl {
         id: BufferIdentity::mint(),
@@ -624,22 +618,12 @@ fn word_domain_contractions_match_exact_semiring_arithmetic() {
         let origin = [0f32; 2];
         ctx.extend([origin.as_ptr(), origin.as_ptr()]);
         let sentinel = f32::from_bits(0xDEAD_BEEF);
-        let mut out = vec![sentinel; M * PITCH];
-        // SAFETY: buffers, origin, and pitched output outlive the call.
+        let mut out = vec![sentinel; M * N];
+        // SAFETY: buffers, origin, and dense output outlive the call.
         unsafe {
-            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), PITCH);
+            linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
         }
-        let mut res = Vec::with_capacity(M * N);
-        for i in 0..M {
-            for j in 0..PITCH {
-                if j >= N {
-                    assert_eq!(out[i * PITCH + j].to_bits(), 0xDEAD_BEEF);
-                } else {
-                    res.push(out[i * PITCH + j].to_bits());
-                }
-            }
-        }
-        res
+        out.into_iter().map(f32::to_bits).collect()
     };
 
     let min_plus = Contraction::<MinPlus>::matmul(
@@ -744,7 +728,7 @@ fn multi_fold_and_guarded_layers_match_reference() {
     let mut out = vec![0.0f32; W * H];
     // SAFETY: coeffs, origin, and out live for the duration of the call.
     unsafe {
-        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), W);
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
     }
 
     for row in 0..H {
