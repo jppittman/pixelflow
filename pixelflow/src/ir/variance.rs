@@ -851,18 +851,27 @@ pub(crate) fn variance_from(arena: &ExprArena, root: ExprId) -> Variance {
 /// binder the emitted code loops over: `program::lattice::collapse` wraps the
 /// kernel in one fold per axis, and codegen emits each as a loop.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct LatticeShape([u32; crate::ir::arena::COORD_AXES]);
+pub struct LatticeShape([u32; crate::ir::arena::COORD_AXES], Option<u64>);
 
 impl LatticeShape {
     /// No lattice: one batch of caller-supplied points per call. Nothing is a
     /// binder.
-    pub const POINT: Self = Self([1; crate::ir::arena::COORD_AXES]);
+    pub const POINT: Self = Self([1; crate::ir::arena::COORD_AXES], None);
 
     /// A lattice with these samples per axis.
     #[inline]
     #[must_use]
     pub const fn new(extent: [u32; crate::ir::arena::COORD_AXES]) -> Self {
-        Self(extent)
+        Self(extent, None)
+    }
+
+    /// The domain bounds scheduling. The caller binds the active prefix.
+    pub(crate) fn span(capacity: u32, width_slot: usize) -> Self {
+        Self([capacity, 1], Some(width_slot as u64))
+    }
+
+    pub(crate) fn width_slot(self) -> Option<u64> {
+        self.1
     }
 
     /// Samples per axis, `[x, y]`.

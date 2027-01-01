@@ -2,7 +2,7 @@ load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//bazel/rust_layer:defs.bzl", "rust_layer", "rust_layer_facade", "rust_layer_facade_test")
 load("//bazel/rust_layer:transition.bzl", "platform_build")
-load(":device.bzl", "role")
+load(":device.bzl", "kernel_proc_macro", "role")
 
 role(name = "role", build_setting_default = "target")
 
@@ -11,7 +11,7 @@ config_setting(
     name = "macos_device",
     constraint_values = ["@platforms//os:macos"],
     flag_values = {":role": "target"},
-    visibility = ["//pixelflow-core:__pkg__"],
+    visibility = ["//pixelflow-core:__pkg__", "//pixelflow-runtime:__pkg__", "//pixelflow-graphics:__pkg__"],
 )
 
 _DEVICE_FEATURES = select({
@@ -456,4 +456,21 @@ rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [":pixelflow_pipeline"],
+)
+
+kernel_proc_macro(
+    name = "linked_fixture",
+    srcs = ["tests/support/linked_fixture.rs"],
+    edition = "2024",
+    visibility = ["//visibility:private"],
+    deps = [":pixelflow"],
+)
+
+rust_test(
+    name = "linked_resize",
+    srcs = ["tests/linked_resize.rs"],
+    edition = "2024",
+    crate_features = _DEVICE_FEATURES,
+    proc_macro_deps = [":linked_fixture"],
+    deps = [":pixelflow"],
 )

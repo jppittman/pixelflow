@@ -1,19 +1,10 @@
-//! # A manifold is a kernel compiled at a lattice's shape
+//! # A manifold is a kernel bound to a lattice schedule
 //!
 //! Compilation links immutable discrete values once. Clones share code
 //! and the table directory. Each collapse has its own origin and uniforms.
-//!
-//! ## Rank
-//!
-//! A manifold is compiled at a [`Lattice`](crate::Lattice)'s `[x, y]` extent,
-//! which is exactly what a [`LatticeShape`] is:
-//! the extents are the folds' trip counts, and the code is specialized to
-//! them. A band of some other shape — a stripe of a frame, a cell grid's
-//! claim on a wider band — is another shape and so other code: the manifold
-//! keeps a table of the shapes it has been collapsed at and compiles a new
-//! one on first use, through the same shape-keyed cache. A scalar the kernel
-//! needs but the lattice does not vary is an argument ([`UniformBlock`]),
-//! not a third axis of extent 1.
+//! A resizable program covers the requested rectangle with resident spans.
+//! Their loop shapes are private to the scheduler. A new window size never
+//! becomes a new kernel or an additional frame argument.
 //!
 //! This is the shape every frame path in the tree already had — the cell
 //! grid's four channel programs and its packed sibling were two copies of it
@@ -69,6 +60,21 @@ use crate::ir::{Bindings, Kernel};
 pub struct DiscreteParam {
     id: BufferIdentity,
     extent: [u32; 2],
+}
+
+impl<T> Kernel<T> {
+    /// Open discrete arguments of this entry in linked slot order.
+    pub fn discrete_inputs(&self) -> Vec<DiscreteParam> {
+        let field = self.expression();
+        field
+            .link_signature()
+            .expanded
+            .buffers
+            .iter()
+            .filter(|decl| field.buffer_data().all(|(id, _)| id != decl.id))
+            .map(|decl| DiscreteParam::for_declaration(*decl))
+            .collect()
+    }
 }
 
 impl DiscreteParam {
@@ -164,6 +170,27 @@ impl DiscreteArgument {
     #[must_use]
     pub(crate) fn binding(&self) -> (BufferDecl, &[f32]) {
         (self.param.declaration(), &self.samples)
+    }
+
+    pub(crate) fn ordered<'a>(
+        decls: impl ExactSizeIterator<Item = BufferDecl>,
+        inputs: &'a [Self],
+    ) -> Result<Vec<&'a Self>, alloc::boxed::Box<dyn core::error::Error>> {
+        if inputs.len() != decls.len() {
+            return Err("expected one snapshot per open buffer".into());
+        }
+        decls
+            .map(|decl| {
+                inputs
+                    .iter()
+                    .find(|arg| arg.param.matches(&decl))
+                    .ok_or_else(|| alloc::format!("missing input {:?}", decl.id).into())
+            })
+            .collect()
+    }
+
+    pub(crate) fn shares_storage(&self, other: &Self) -> bool {
+        self.param == other.param && Arc::ptr_eq(&self.samples, &other.samples)
     }
 
     pub(super) fn into_table(self) -> super::DiscreteManifold {
@@ -327,24 +354,15 @@ mod cpu {
             kernel: &Kernel,
             extent: [u32; 2],
         ) -> Result<Manifold, alloc::boxed::Box<dyn core::error::Error>> {
-            // Raster pulls full bands and one possible tail. Make their
-            // shapes resident before the first bound snapshot is drawn.
-            let [width, height] = extent;
-            let rows = Manifold::DEFAULT_BAND_ROWS;
-            let bands = [rows.min(height), height % rows]
-                .into_iter()
-                .filter(|&h| h != 0 && h != height)
-                .map(|h| [width, h]);
-            Ok(Manifold::compile_regions(kernel, extent, bands))
+            Ok(Manifold::spans(kernel, extent))
         }
 
-        fn words(
-            field: &mut Manifold,
-        ) -> Result<Vec<u32>, alloc::boxed::Box<dyn core::error::Error>> {
+        type Words = Vec<u32>;
+        fn words(field: Manifold) -> Result<Vec<u32>, alloc::boxed::Box<dyn core::error::Error>> {
             let [width, height] = field.extent.map(|v| v as usize);
             let mut out = alloc::vec![0; width.checked_mul(height).ok_or("pixel count overflow")?];
             let range = crate::IndexRange::new(0, 0, width, height);
-            crate::Lattice::from_buffer(range, &mut out).collapse(field);
+            crate::Lattice::from_buffer(range, &mut out).collapse(&field);
             Ok(out)
         }
 
@@ -406,25 +424,8 @@ impl Manifold {
                 .make_resident();
             return program;
         }
-        // Always attempt AC spatial factorization (cost-gated inside
-        // `CutStages::try_compile` so trivial kernels produce `None` and
-        // degenerate cleanly to the single residual with zero overhead).
-        match crate::codegen::internal::factored::CutStages::try_compile(kernel, extent) {
-            Ok(Some(cuts)) => {
-                let sig = &kernel.link_signature().expanded;
-                let link = jit_cache::Linked {
-                    kernel: (),
-                    buffers: sig.buffers.clone(),
-                    uniforms: sig.uniforms.clone(),
-                };
-                return SourceProgram(kernel.clone()).bind(
-                    extent,
-                    link,
-                    CompiledForm::Factored(Box::new(cuts)),
-                );
-            }
-            Ok(None) => {}
-            Err(error) => panic!("Manifold: CPU output `{output}` failed to compile: {error:?}"),
+        if let Some(factored) = Self::factored(kernel, extent, output) {
+            return factored;
         }
         // The cache keys on structure — buffers and uniforms by dense slot,
         // not identity — so two compositions of one shape share code, and
@@ -461,6 +462,161 @@ impl Manifold {
             table.linearized.push((lin, dense_linked.kernel));
         }
         program
+    }
+
+    fn factored(kernel: &Kernel, extent: [u32; 2], output: &str) -> Option<Self> {
+        // Always attempt AC spatial factorization (cost-gated inside
+        // `CutStages::try_compile` so trivial kernels produce `None` and
+        // degenerate cleanly to the single residual with zero overhead).
+        match crate::codegen::internal::factored::CutStages::try_compile(kernel, extent) {
+            Ok(Some(cuts)) => {
+                let sig = &kernel.link_signature().expanded;
+                let link = jit_cache::Linked {
+                    kernel: (),
+                    buffers: sig.buffers.clone(),
+                    uniforms: sig.uniforms.clone(),
+                };
+                return Some(SourceProgram(kernel.clone()).bind(
+                    extent,
+                    link,
+                    CompiledForm::Factored(Box::new(cuts)),
+                ));
+            }
+            Ok(None) => None,
+            Err(error) => panic!("Manifold: CPU output `{output}` failed to compile: {error:?}"),
+        }
+    }
+
+    pub(crate) fn span_shapes() -> impl Iterator<Item = [u32; 2]> {
+        let width = Self::SPAN_WORDS as u32;
+        core::iter::once([width, 1])
+    }
+
+    pub(crate) fn span_field(kernel: &Kernel, origin: [crate::ScheduleParam; 2]) -> Kernel {
+        kernel.at(
+            Kernel::x().add(&origin[0].kernel()),
+            Kernel::y().add(&origin[1].kernel()),
+        )
+    }
+
+    pub(crate) fn spans(kernel: &Kernel, extent: [u32; 2]) -> Self {
+        assert!(!extent.contains(&0), "empty lattice");
+        let origin = [crate::ScheduleParam::new(0), crate::ScheduleParam::new(0)];
+        let registry = crate::codegen::linker::LinkRegistry::global();
+        let mut program = if let Some(entries) = registry.spans(kernel) {
+            let public = &kernel.link_signature().expanded;
+            let mut uniforms = public.uniforms.clone();
+            uniforms.extend(origin.map(|param| param.decl()));
+            let link = jit_cache::Linked {
+                kernel: (),
+                uniforms,
+                buffers: public.buffers.clone(),
+            };
+            let mut program = Self::from_entries(kernel, extent, link, entries);
+            Arc::get_mut(&mut program.state.codes)
+                .expect("new linked program")
+                .make_resident();
+            program
+        } else {
+            if let Some(program) = Self::factored(kernel, extent, "lattice") {
+                return program;
+            }
+            let field = Self::span_field(kernel, origin);
+            let linked = jit_cache::compile_span(&field).expect("span compilation failed");
+            let shape = LatticeShape::span(Self::SPAN_WORDS as u32, linked.uniforms.len());
+            let mut program = Self::from_link(&field, shape, linked);
+            Arc::get_mut(&mut program.state.codes)
+                .expect("new span")
+                .make_resident();
+            program
+        };
+        let block = UniformBlock::for_kernel(kernel);
+        let codes = Arc::get_mut(&mut program.state.codes).expect("new resident spans");
+        let axes = origin.map(|arg| codes.link.decls.iter().position(|d| d.id == arg.identity()));
+        let arguments = codes
+            .link
+            .decls
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !axes.contains(&Some(*i)))
+            .map(|(i, d)| {
+                (
+                    i,
+                    block
+                        .link
+                        .offset(d.id)
+                        .expect("span argument missing from kernel"),
+                )
+            })
+            .collect();
+        let mut decls = codes.link.decls.clone();
+        decls.push(crate::ScheduleParam::new(1).decl());
+        codes.link = Arc::new(Link::new(decls, &codes.link.decls));
+        codes.spans = Some(SpanLayout {
+            template: Bindings::new(&codes.link.decls),
+            origin: axes,
+            arguments,
+        });
+        program.uniforms = block;
+        program.extent = extent;
+        program
+    }
+
+    /// Bind the dimensions of the next draw without touching code or captures.
+    pub fn set_extent(
+        &mut self,
+        extent: [u32; 2],
+    ) -> Result<(), alloc::boxed::Box<dyn core::error::Error>> {
+        if self.state.codes.spans.is_none() && self.state.codes.cuts.is_none() {
+            return Err("fixed region has no resizable schedule".into());
+        }
+        if extent.contains(&0)
+            || extent
+                .iter()
+                .any(|&n| u64::from(n - 1) > crate::ir::Fold::EXACT_BOUND)
+        {
+            return Err("invalid lattice extent".into());
+        }
+        self.extent = extent;
+        Ok(())
+    }
+
+    pub(crate) fn has_spans(&self) -> bool {
+        self.state.codes.spans.is_some()
+    }
+
+    /// Bind one resident span. The caller supplies the absolute position
+    /// within the destination, including any worker's starting offset.
+    pub(crate) fn span_at(&self, x: usize, y: usize, count: usize) -> Self {
+        let codes = &self.state.codes;
+        let layout = codes.spans.as_ref().expect("span schedule");
+        let public = self.uniforms.values().expect("incomplete frame arguments");
+        let mut values = layout.template.clone();
+        assert!((1..=Self::SPAN_WORDS).contains(&count));
+        values
+            .set(codes.link.decls.len() - 1, count as f32)
+            .expect("invalid active span");
+        for &(dst, src) in &layout.arguments {
+            values
+                .set(dst, public[src])
+                .expect("invalid linked argument");
+        }
+        for (slot, base) in layout.origin.into_iter().zip([x, y]) {
+            if let Some(i) = slot {
+                assert!(
+                    base as u64 <= crate::ir::Fold::EXACT_BOUND,
+                    "inexact lattice coordinate"
+                );
+                values.set(i, base as f32).expect("invalid span origin");
+            }
+        }
+        Self {
+            uniforms: UniformBlock {
+                values,
+                link: Arc::clone(&codes.link),
+            },
+            ..self.clone()
+        }
     }
 
     /// Compile a lattice and keep the listed subregion shapes resident.
@@ -607,6 +763,7 @@ impl SourceProgram {
                     captured,
                     parameters,
                     link: Arc::clone(&link),
+                    spans: None,
                     row_x: None,
                     resident: Vec::new(),
                     compiled: RwLock::new(ShapeCache {
@@ -643,30 +800,11 @@ impl<B: crate::LatticeBackend, T> Manifold<B, T> {
 
     /// The kernel's schedule-stage parameters (loop bounds fixed per plan).
     pub fn schedule_params(&self) -> impl Iterator<Item = &UniformDecl> {
-        self.codes
+        self.uniforms
             .link
             .decls
             .iter()
             .filter(|decl| decl.id.stage() == crate::ir::arena::BindingStage::Schedule)
-    }
-
-    /// Bind schedule-stage parameters (such as loop trip counts) and return
-    /// a manifold ready to accept frame uniforms / discrete inputs and collapse,
-    /// without recompiling the program.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any parameter is unknown to this manifold or any count exceeds
-    /// the exact fold bound (`2²⁴`).
-    #[must_use]
-    pub fn with_schedule_params(&self, bindings: &[(crate::ir::ScheduleParam, u32)]) -> Self {
-        let mut block = self.block();
-        for &(param, count) in bindings {
-            block
-                .set_schedule(param, count)
-                .unwrap_or_else(|err| panic!("Manifold::with_schedule_params: {err}"));
-        }
-        self.with_uniforms(&block)
     }
 
     /// Prepare a reusable block initialized from this manifold. Allocate
@@ -719,6 +857,25 @@ impl<B: crate::LatticeBackend, T> Manifold<B, T> {
 }
 
 impl Manifold {
+    /// Bind schedule-stage parameters (such as loop trip counts) and return
+    /// a manifold ready to accept frame uniforms / discrete inputs and collapse,
+    /// without recompiling the program.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any parameter is unknown to this manifold or any count exceeds
+    /// the exact fold bound (`2²⁴`).
+    #[must_use]
+    pub fn with_schedule_params(&self, bindings: &[(crate::ir::ScheduleParam, u32)]) -> Self {
+        let mut block = self.block();
+        for &(param, count) in bindings {
+            block
+                .set_schedule(param, count)
+                .unwrap_or_else(|err| panic!("Manifold::with_schedule_params: {err}"));
+        }
+        self.with_uniforms(&block)
+    }
+
     #[cfg(test)]
     pub(crate) fn cut_counts(&self) -> Option<(usize, usize, usize)> {
         self.state.codes.cuts.as_ref().map(|c| c.cut_counts())
@@ -831,10 +988,19 @@ struct Codes {
     /// and checked to be when a new shape is compiled.
     slots: Arc<[BufferDecl]>,
     link: Arc<Link>,
+    spans: Option<SpanLayout>,
     row_x: Option<crate::ir::Uniform>,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     compiled: RwLock<ShapeCache>,
     cuts: Option<crate::codegen::internal::factored::CutStages>,
+}
+
+/// The private code signature extends the public arguments with the
+/// scheduler's coordinate offsets. Either may disappear under projection.
+struct SpanLayout {
+    template: Bindings,
+    origin: [Option<usize>; 2],
+    arguments: Vec<(usize, usize)>,
 }
 
 struct SourceProgram(Kernel);
@@ -889,6 +1055,7 @@ impl Codes {
         if let Some((_, code)) = self.resident.iter().find(|(s, _)| *s == shape) {
             return f(code);
         }
+        assert!(self.spans.is_none(), "scheduler requested an unlinked span");
         let policy = {
             let table = self.compiled.read().expect("Manifold: code table poisoned");
             if let Some((_, code)) = table.entries.iter().find(|(s, _)| *s == shape) {
@@ -920,6 +1087,7 @@ impl Codes {
         lin: crate::codegen::internal::Linearize,
         f: impl FnOnce(&Arc<CompiledKernel>) -> R,
     ) -> R {
+        assert!(self.spans.is_none(), "scheduler requested an unlinked span");
         let policy = {
             let table = self.compiled.read().expect("Manifold: code table poisoned");
             if let Some((_, code)) = table.linearized.iter().find(|(k, _)| *k == lin) {
@@ -956,6 +1124,9 @@ impl Manifold {
     /// Use a prepared row prefix when it can cover a short device pull.
     /// A resident singleton guarantees every remainder can be covered.
     pub(crate) fn row_prefix(&self, width: usize) -> usize {
+        if self.has_spans() {
+            return width.min(Self::SPAN_WORDS);
+        }
         let mut best = 0;
         let mut singleton = false;
         for (shape, _) in &self.state.codes.resident {
@@ -1037,6 +1208,31 @@ impl Manifold {
     /// `out` must be writable for `rows * width` 4-byte elements — which
     /// [`Manifold::check`] asserted for the slice it came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32) {
+        // SAFETY: same region and output as supplied by the caller.
+        unsafe { self.collapse_at(region, [0, 0], out) }
+    }
+
+    pub(crate) fn write_region<T: crate::lattice::backend::Sample>(
+        &self,
+        range: crate::IndexRange,
+        out: &mut [T],
+    ) {
+        let region = PlaneRegion::new(range.width(), range.rows());
+        self.check("write_region", region, out.len());
+        assert_eq!(size_of::<T>(), size_of::<f32>());
+        assert_eq!(align_of::<T>(), align_of::<f32>());
+        // SAFETY: Sample is internal and only implemented for f32 and u32.
+        // The checked destination has one word per lattice point.
+        unsafe { self.collapse_at(region, [range.x0(), range.y0()], out.as_mut_ptr().cast()) }
+    }
+
+    unsafe fn collapse_at(&self, region: PlaneRegion, origin: [usize; 2], out: *mut f32) {
+        if self.has_spans() && !Arc::ptr_eq(&self.uniforms.link, &self.state.codes.link) {
+            // SAFETY: the caller validated this dense output region.
+            let dst = unsafe { core::slice::from_raw_parts_mut(out, region.width * region.rows) };
+            crate::Lattice::from_buffer(crate::IndexRange::new(origin[0],origin[1],region.width,region.rows),dst).collapse(self);
+            return;
+        }
         if let Some(bound) = self.projected_on(region) {
             // SAFETY: the prepared residual fills this same checked region.
             unsafe { bound.collapse(region, out) };
@@ -1057,7 +1253,8 @@ impl Manifold {
             // at `stride`.
             unsafe {
                 cuts.collapse(
-                    [region.width, region.rows],
+                    region,
+                    origin,
                     crate::codegen::internal::factored::CallerBindings {
                         uniform_decls: &self.state.codes.link.decls,
                         uniform_values: uniforms,
@@ -1074,10 +1271,20 @@ impl Manifold {
             tables,
             uniforms: uniforms.as_ptr(),
         };
+        if self.has_spans() {
+            let [(_, code)] = self.state.codes.resident.as_slice() else {
+                panic!("expected one scheduled body")
+            };
+            assert_eq!(region.rows, 1);
+            assert_eq!(uniforms.last(), Some(&(region.width as f32)));
+            // SAFETY: the bound width equals the checked destination length.
+            unsafe { code.call_tables(context, out) };
+            return;
+        }
         // Dense 2D collapse with no resident pre-compiled entry can be
         // contravariantly linearized onto a 1D `[W * H, 1]` sweep with at most
         // 1 tail store instead of `H` per-row tail stores.
-        if !self.state.codes.resident.iter().any(|(s, _)| *s == shape)
+        if !self.has_spans() && !self.state.codes.resident.iter().any(|(s, _)| *s == shape)
             && let crate::codegen::internal::DensePlan::Linearize(lin) =
                 crate::codegen::internal::dense_plan(
                     shape.extent(),
@@ -1109,7 +1316,12 @@ impl Manifold {
         let (Ok(w), Ok(h)) = (u32::try_from(region.width), u32::try_from(region.rows)) else {
             return None;
         };
-        if w == 0 || h == 0 || self.projected_on(region).is_some() {
+        if self.has_spans()
+            || self.state.codes.cuts.is_some()
+            || w == 0
+            || h == 0
+            || self.projected_on(region).is_some()
+        {
             return None;
         }
         let shape = LatticeShape::new([w, h]);

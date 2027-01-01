@@ -475,9 +475,20 @@ impl DiscreteManifold {
 
 mod native_exports;
 
+#[cfg(any(target_arch = "wasm32", all(feature = "metal", target_os = "macos")))]
+mod device;
+#[cfg(not(any(target_arch = "wasm32", all(feature = "metal", target_os = "macos"))))]
+#[path = "no_device.rs"]
+mod device;
+
 /// Platform-specific exports for the crate root.
 #[doc(hidden)]
 pub mod exports {
+    pub use super::device::*;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub use crate::codegen::metal::Surface as PlatformSurface;
+    #[cfg(target_arch = "wasm32")]
+    pub use crate::codegen::webgpu::Surface as PlatformSurface;
 
     pub use super::native_exports::*;
     pub use super::uniform::{

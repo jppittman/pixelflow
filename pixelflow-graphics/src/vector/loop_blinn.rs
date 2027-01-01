@@ -89,7 +89,7 @@
 use super::monotone::MonotoneQuad;
 use super::outline::{Outline, Point, Segment};
 use pixelflow_core::{
-    DiscreteManifold, DiscreteParam, Kernel, Lattice, Manifold, Monoid, PlaneRegion, ScheduleParam,
+    DiscreteManifold, DiscreteParam, IndexRange, Kernel, Lattice, Manifold, Monoid, ScheduleParam,
     ScheduleRange, Uniform,
 };
 use std::sync::Arc;
@@ -493,7 +493,7 @@ impl GlyphProgram {
             let half = constant(PIXEL_HALF);
             kernel = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
         }
-        let manifold = Manifold::compile(&kernel, extent);
+        let manifold = Lattice::new(extent).compile(&kernel);
         Self {
             manifold,
             pieces,
@@ -544,13 +544,8 @@ impl GlyphProgram {
                 let half = constant(PIXEL_HALF);
                 kernel = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
             }
-            let compiled =
-                Manifold::compile(&kernel, [self.extent[0] as u32, self.extent[1] as u32]);
-            compiled.collapse_rows(
-                PlaneRegion::new(self.extent[0], self.extent[1]),
-                out,
-                self.extent[0],
-            );
+            let compiled = Lattice::new(self.extent.map(|n| n as u32)).compile(&kernel);
+            self.collapse_into(&compiled, out);
             return;
         }
         let rows = pack_piece_rows(&glyph_pieces, PIECE_TABLE_CAPACITY);
@@ -580,11 +575,13 @@ impl GlyphProgram {
         let bound = scheduled
             .with_uniforms(&block)
             .with_inputs(&[self.pieces.snapshot(Arc::new(bindings.rows))]);
-        bound.collapse_rows(
-            PlaneRegion::new(self.extent[0], self.extent[1]),
-            out,
-            self.extent[0],
-        );
+        self.collapse_into(&bound, out);
+    }
+
+    fn collapse_into(&self, bound: &Manifold, out: &mut [f32]) {
+        let [width, rows] = self.extent;
+        let len = width.checked_mul(rows).expect("glyph extent overflow");
+        Lattice::from_buffer(IndexRange::new(0, 0, width, rows), &mut out[..len]).collapse(bound);
     }
 }
 

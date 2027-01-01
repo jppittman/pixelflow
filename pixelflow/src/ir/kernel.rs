@@ -362,6 +362,33 @@ impl<T> Clone for Kernel<T> {
 }
 
 impl<T> Kernel<T> {
+    /// Restore constant planes emitted with a static kernel, in ABI order.
+    #[doc(hidden)]
+    pub fn with_static_planes(self, planes: &[(usize, &[u8])]) -> Self {
+        if planes.is_empty() {
+            return self;
+        }
+        let field = self.expression();
+        let mut bindings = BTreeMap::new();
+        for &(slot, bytes) in planes {
+            let decl = field.link_signature().expanded.buffers[slot];
+            assert_eq!(
+                bytes.len() as u64,
+                4 * u64::from(decl.width) * u64::from(decl.height),
+                "invalid linked plane"
+            );
+            let data: Arc<[f32]> = bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().expect("sample width")))
+                .collect();
+            assert!(
+                bindings.insert(decl.id, data).is_none(),
+                "duplicate linked plane"
+            );
+        }
+        field.with_bindings(&bindings).typed()
+    }
+
     fn typed<U>(self) -> Kernel<U> {
         Kernel {
             inner: self.inner,
@@ -806,6 +833,20 @@ impl<T> Kernel<T> {
     #[must_use]
     pub fn link_signature(&self) -> &LinkSignature {
         self.inner.signature.get_or_init(|| {
+            if let ExprData::Ref(reference) = self.root().get()
+                && reference.import().is_some()
+            {
+                // The imported definition has no local body. Its declaration
+                // order already is the canonical order of the linked entry.
+                let mut expanded = self.term().canonical();
+                expanded.uniforms = self.uniforms().to_vec();
+                expanded.buffers = self.buffers().to_vec();
+                return alloc::boxed::Box::new(LinkSignature {
+                    expanded,
+                    has_reductions: false,
+                    composition: None,
+                });
+            }
             let linked = self.root().names_a_kernel().then(|| self.linked());
             let field = linked.as_ref().unwrap_or(self);
             alloc::boxed::Box::new(LinkSignature {
@@ -1930,6 +1971,24 @@ impl Kernel {
         );
         let referent = crate::ir::store::KernelStore::intern(self);
         self.reference(referent)
+    }
+
+    pub(crate) fn imported<T>(
+        referent: crate::ir::KernelRef,
+        uniforms: impl IntoIterator<Item = UniformDecl>,
+        buffers: impl IntoIterator<Item = BufferDecl>,
+    ) -> Kernel<T> {
+        assert!(referent.import().is_some(), "expected an imported symbol");
+        let mut env = Environment::new();
+        for u in uniforms {
+            env.slot_for_uniform(u);
+        }
+        for b in buffers {
+            env.slot_for_buffer(b);
+        }
+        let mut builder = Builder::new();
+        let r = builder.push_ref(referent);
+        Self::wrap(builder.finish(&[r]), env, BTreeMap::new()).typed()
     }
 
     fn reference(&self, referent: crate::ir::KernelRef) -> Self {

@@ -83,7 +83,6 @@ pub use kernel_fn::KernelFn;
 
 pub use pixelflow::contraction::{self, Algebra, inner_product};
 pub use pixelflow::lattice;
-pub use pixelflow::raster;
 pub use pixelflow::{
     BindingStage, BitMatrix, Cost, Int, Kernel, Monoid, Real, Refinement, ScheduleBound,
     ScheduleParam, ScheduleRange, Uniform, Word,

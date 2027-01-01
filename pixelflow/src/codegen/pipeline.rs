@@ -269,7 +269,7 @@ fn row_target(target: Target, shape: LatticeShape) -> crate::search::runtime::Ro
     let lanes = emit::lanes(target.isa());
     crate::search::runtime::RowTarget {
         lanes,
-        product: shape.extent()[0].is_multiple_of(2 * lanes.get()),
+        product: shape.width_slot().is_none() && shape.extent()[0].is_multiple_of(2 * lanes.get()),
     }
 }
 
@@ -285,7 +285,7 @@ impl Prepared<'_> {
             );
         }
         let machine =
-            emit::Link::Entry(&definitions).machine(target, self.schedule, self.model.as_ref())?;
+            emit::Link::Entry(definitions).machine(target, self.schedule, self.model.as_ref())?;
         Ok((machine, self.tables))
     }
 }

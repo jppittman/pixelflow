@@ -268,7 +268,11 @@ impl Linked<'_> {
              "
         );
         let mut entry = format!(
-            "kernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {{\n"
+            "kernel void collapse({output}, device const uint* schedule [[buffer(1)]], {tables}uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {{\n"
+        );
+        entry.push_str("const uint2 extent = uint2(schedule[0], schedule[1]);\n");
+        entry.push_str(
+            "device const float* u = reinterpret_cast<device const float*>(schedule + 2);\n",
         );
         entry.push_str(&self.aliases);
         entry.push_str(&format!(
@@ -331,7 +335,6 @@ impl Linked<'_> {
             },
             MslBindings {
                 arena: &mapped,
-                extent: [w, h],
                 tile: [tile_w, tile_h],
                 is_2d_tile,
                 destination: &self.target.destination,
@@ -360,7 +363,6 @@ struct Msl;
 
 struct MslBindings<'a> {
     arena: &'a ExprArena,
-    extent: [u32; 2],
     tile: [u32; 2],
     is_2d_tile: bool,
     destination: &'a Destination,
@@ -444,7 +446,6 @@ impl Bindings for MslBindings<'_> {
         format!("table{slot}[{offset}]")
     }
     fn store(&self, [col, row]: [&str; 2], value: &str) -> String {
-        let [w, h] = self.extent;
         let [tw, th] = self.tile;
         let (px, py) = if self.is_2d_tile {
             (
@@ -458,14 +459,9 @@ impl Bindings for MslBindings<'_> {
             )
         };
         let write = match self.destination {
-            Destination::Plane => {
-                let store = format!("out[py * {w}u + px] = {value};");
-                if w.is_multiple_of(tw) && h.is_multiple_of(th) {
-                    store
-                } else {
-                    format!("if (px < {w}u && py < {h}u) {{ {store} }}")
-                }
-            }
+            Destination::Plane => format!(
+                "if (px < extent.x && py < extent.y) {{ out[py * extent.x + px] = {value}; }}"
+            ),
             // A drawable supplies its own bounds, including after an aligned
             // viewport is replaced by one with a partial edge group.
             Destination::Texture => format!(
@@ -494,7 +490,6 @@ fn emit_msl(arena: &ExprArena, root: ExprId, sort: Sort) -> String {
     let mapped_root = mapped.substitute_vars_with(root, &[(0, ox), (1, oy)]);
     let dialect = MslBindings {
         arena: &mapped,
-        extent: [1, 1],
         tile: [1, 1],
         is_2d_tile: false,
         destination: &PLANE,
@@ -512,6 +507,20 @@ fn emit_msl(arena: &ExprArena, root: ExprId, sort: Sort) -> String {
     )
     .unwrap()
     .body
+}
+
+#[test]
+fn plane_edges_and_pitch_come_from_the_dispatch() {
+    let target = Metal::words();
+    let kernel = Kernel::x().add(&Kernel::y()).trunc_to_int().expression();
+    let linked = Linked::new(&kernel, &target, None).unwrap();
+    let emit = |extent| linked.compile(&kernel, LatticeShape::new(extent)).unwrap();
+    let (aligned, grid) = emit([32, 16]);
+    let (partial, resized) = emit([37, 11]);
+    assert_eq!(grid.dispatch_geometry(), resized.dispatch_geometry());
+    assert_eq!(aligned, partial);
+    assert!(aligned.contains("px < extent.x && py < extent.y"));
+    assert!(aligned.contains("out[py * extent.x + px]"));
 }
 
 #[test]
@@ -743,7 +752,6 @@ fn metal_wide_isa_runs_128_lanes_with_2d_tile_contramap_and_sweep_loops() {
         },
         MslBindings {
             arena: &a,
-            extent: [37, 11],
             tile: [TILE_2D_W, TILE_2D_H],
             is_2d_tile: true,
             destination: &PLANE,
@@ -780,7 +788,6 @@ fn metal_wide_isa_runs_128_lanes_with_2d_tile_contramap_and_sweep_loops() {
         },
         MslBindings {
             arena: &b,
-            extent: [37, 24],
             tile: [METAL_LANES, 4],
             is_2d_tile: false,
             destination: &PLANE,

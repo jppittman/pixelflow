@@ -1051,7 +1051,7 @@ impl Selection for Simd<'_> {
         &mut self,
         head: BackEdge,
         step: Index,
-        limit: Index,
+        limit: crate::codegen::selection::SweepEnd<Index, Lane>,
         cursor: Option<Address>,
     ) -> Result<(), CompileError> {
         let c = &mut self.code;
@@ -1065,9 +1065,20 @@ impl Selection for Simd<'_> {
             _ => panic!("wrong sweep arguments"),
         };
         c.push(LocalGet(step.0));
-        c.push(LocalTee(index.0));
-        c.push(LocalGet(limit.0));
-        c.push(I32LtU);
+        use crate::codegen::selection::SweepEnd;
+        c.push(LocalSet(index.0));
+        match limit {
+            SweepEnd::Fixed(end) => {
+                c.push(LocalGet(index.0));
+                c.push(LocalGet(end.0));
+                c.push(I32LtU);
+            }
+            SweepEnd::Reached(done) => {
+                c.push(LocalGet(done.local()));
+                c.push(V128AnyTrue);
+                c.push(I32Eqz);
+            }
+        }
         c.push(BrIf(0));
         c.push(End);
         Ok(())
@@ -1103,7 +1114,12 @@ impl Selection for Simd<'_> {
             panic!("expected an integer reduction")
         };
         self.code.update_accumulators(&accs, sums);
-        self.repeat(BackEdge::Sweep(index), remaining.start, remaining.end, None)
+        self.repeat(
+            BackEdge::Sweep(index),
+            remaining.start,
+            crate::codegen::selection::SweepEnd::Fixed(remaining.end),
+            None,
+        )
     }
 
     fn begin_fold(
@@ -1211,7 +1227,11 @@ pub(super) fn pixels(
     let ready = rows.prepare(
         Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
         term.into(),
-        LatticeShape::new(shape),
+        if matches!(abi, Abi::Directory) {
+            lattice
+        } else {
+            LatticeShape::new(shape)
+        },
     )?;
     assert_eq!(
         ready.schedule.lanes(),

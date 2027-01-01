@@ -86,29 +86,32 @@ impl WorkerSpawner for WebWorkers {
 
 #[link(wasm_import_module = "display")]
 unsafe extern "C" {
-    safe fn ready();
-    safe fn present(pixels: *const PlatformPixel, gpu: bool);
+    safe fn ready(sizing: Sizing);
+    safe fn present(
+        pixels: *const PlatformPixel,
+        source: Picture,
+        width: usize,
+        height: usize,
+        logical_width: u32,
+        logical_height: u32,
+    );
 }
 thread_local! {
     static WAKER:Arc<WebWaker>=Arc::new(WebWaker::new(0));
     static TIMELINE:std::cell::Cell<Option<Instant>>=const {std::cell::Cell::new(None)};
     static EVENTS:RefCell<DriverOut>=RefCell::default();
-    static EXTENT:RefCell<Option<[u32; 2]>>=const {RefCell::new(None)};
+    static SCALE:std::cell::Cell<f64>=const {std::cell::Cell::new(1.)};
 }
 
 pub(crate) fn waker() -> Arc<WebWaker> {
     WAKER.with(Arc::clone)
 }
 
-/// Link the program before the platform grants its first frame.
-pub(crate) fn link(extent: [u32; 2]) {
-    assert!(
-        extent[0]
-            .checked_mul(extent[1])
-            .and_then(|pixels| pixels.checked_mul(4))
-            .is_some_and(|n| n > 0)
-    );
-    EXTENT.with_borrow_mut(|p| assert!(p.replace(extent).is_none(), "duplicate browser program"));
+/// The page follows its mount only for a resizable window.
+#[repr(u32)]
+enum Sizing {
+    Fixed = 0,
+    FollowMount = 1,
 }
 
 mod events;
@@ -144,8 +147,18 @@ pub fn dispatch(
     WAKER.with(|w| w.dispatch(inbox, driver))
 }
 
+/// The browser presentation import selects the source of the completed picture.
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum Picture {
+    Pixels = 0,
+    Surface = 1,
+}
+
 /// Both pictures of the canvas travel together with the unique window loan.
 pub struct PlatformMemory {
+    surface: pixelflow::PlatformSurface,
+    picture: Picture,
     pixels: Vec<PlatformPixel>,
 }
 impl std::fmt::Debug for PlatformMemory {
@@ -163,6 +176,7 @@ impl Deref for PlatformMemory {
 }
 impl DerefMut for PlatformMemory {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.picture = Picture::Pixels;
         &mut self.pixels
     }
 }
@@ -170,9 +184,25 @@ impl DerefMut for PlatformMemory {
 impl PlatformMemory {
     fn new([width, height]: [u32; 2]) -> Self {
         Self {
-            pixels: vec![PlatformPixel::default(); (width * height) as usize],
+            surface: pixelflow::PlatformSurface::new(),
+            picture: Picture::Pixels,
+            pixels: vec![
+                PlatformPixel::default();
+                (width as usize)
+                    .checked_mul(height as usize)
+                    .expect("browser frame size overflow")
+            ],
         }
     }
+}
+
+impl pixelflow_graphics::render::scene::RenderTarget<PlatformPixel> for PlatformMemory {
+    const SUBMIT: Option<fn(Self, &pixelflow::DeviceFrame) -> Self> = Some(|mut memory, draw| {
+        draw.render(&mut memory.surface)
+            .expect("render into the canvas");
+        memory.picture = Picture::Surface;
+        memory
+    });
 }
 
 impl crate::testing::TestMemory for PlatformMemory {
@@ -186,9 +216,7 @@ pub struct WebOps;
 impl PlatformOps for WebOps {
     const FRAMES: usize = 1;
     fn allocate(&mut self, s: &Surface) -> PlatformFrame {
-        let extent = EXTENT.with_borrow_mut(|p| p.take().expect("browser program not linked"));
-        assert_eq!(extent, s.physical.as_array());
-        let memory = PlatformMemory::new(extent);
+        let memory = PlatformMemory::new(s.physical.as_array());
         PlatformFrame::from_memory(
             memory,
             s.physical.width(),
@@ -199,7 +227,14 @@ impl PlatformOps for WebOps {
     fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
         let DisplayData::Present { window } = msg;
         let m = &window.frame.data;
-        present(m.pixels.as_ptr(), false);
+        present(
+            m.pixels.as_ptr(),
+            m.picture,
+            window.frame.width,
+            window.frame.height,
+            window.logical.width(),
+            window.logical.height(),
+        );
         out.blitted(window);
         Ok(())
     }
@@ -215,8 +250,13 @@ impl PlatformOps for WebOps {
                 });
                 Ok(())
             }
+            DisplayControl::SetSize { id, size } => {
+                out.event(DisplayEvent::Resized {
+                    surface: Surface::from_logical(id, size, SCALE.get()),
+                });
+                Ok(())
+            }
             DisplayControl::SetTitle { .. }
-            | DisplayControl::SetSize { .. }
             | DisplayControl::SetCursor { .. }
             | DisplayControl::ShowWindow { .. }
             | DisplayControl::HideWindow { .. }
@@ -229,7 +269,11 @@ impl PlatformOps for WebOps {
     fn handle_management(&mut self, msg: DisplayMgmt, out: &mut DriverOut) -> HandlerResult {
         match msg {
             DisplayMgmt::Create { settings } => {
-                ready();
+                ready(if settings.resizable {
+                    Sizing::FollowMount
+                } else {
+                    Sizing::Fixed
+                });
                 out.event(DisplayEvent::WindowCreated {
                     surface: Surface::from_logical(WindowId::PRIMARY, settings.size, 1.),
                 });

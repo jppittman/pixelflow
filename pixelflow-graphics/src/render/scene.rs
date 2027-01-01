@@ -8,14 +8,23 @@
 
 use crate::colors::Rgba;
 use crate::render::Pixel;
-use crate::render::cell_grid::{
-    CellGridPackedFrame, CellGridPackedManifold, CellGridShape, TileDemand,
-};
+use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold, CellGridShape};
 use crate::render::color::PlatformPixel;
 use crate::render::frame::Frame;
 use crate::render::packed::{PackedFrame, PackedManifold};
 use core::ops::{Deref, DerefMut, Range};
 use pixelflow_core::{IndexRange, Lattice};
+
+use pixelflow_core::{DeviceFrame, DeviceManifold, Manifold, UniformBlock};
+
+/// A frame loan may carry a device surface in addition to its CPU mapping.
+pub trait RenderTarget<P: Pixel>: DerefMut<Target = [P]> + Sized {
+    /// Submit into the owned surface, returning the same loan after completion.
+    const SUBMIT: Option<fn(Self, &DeviceFrame) -> Self> = None;
+}
+
+impl<P: Pixel> RenderTarget<P> for Vec<P> {}
+impl<P: Pixel> RenderTarget<P> for Box<[P]> {}
 
 /// A division of a plane's words into whole-row bands that share no word.
 #[derive(Clone, Copy, Debug)]
@@ -48,31 +57,39 @@ impl Bands {
     }
 }
 
-/// A frame's compiled program and input bindings for pixel format `P`.
-pub struct Scene<P: Pixel = PlatformPixel> {
-    frame: PackedFrame<P>,
-    tiles: Option<TileDemand>,
+/// A compiled frame with an immutable snapshot for pixel format `P`.
+pub enum Scene<P: Pixel = PlatformPixel> {
+    Packed(PackedFrame<P>),
+    Device(DeviceFrame),
+    CellGrid(CellGridPackedFrame<P>),
 }
-
 impl<P: Pixel> Clone for Scene<P> {
     fn clone(&self) -> Self {
-        Self {
-            frame: self.frame.clone(),
-            tiles: self.tiles.clone(),
+        match self {
+            Self::Packed(p) => Self::Packed(p.clone()),
+            Self::Device(d) => Self::Device(d.clone()),
+            Self::CellGrid(c) => Self::CellGrid(c.clone()),
         }
     }
 }
-
-impl<P: Pixel> From<PackedFrame<P>> for Scene<P> {
-    fn from(frame: PackedFrame<P>) -> Self {
-        Self { frame, tiles: None }
+impl From<Manifold> for Scene {
+    fn from(frame: Manifold) -> Self {
+        Self::Packed(PackedFrame::from_bound(frame))
     }
 }
-
+impl From<DeviceManifold> for Scene {
+    fn from(frame: DeviceManifold) -> Self {
+        Self::Device(frame.into())
+    }
+}
+impl<P: Pixel> From<PackedFrame<P>> for Scene<P> {
+    fn from(frame: PackedFrame<P>) -> Self {
+        Self::Packed(frame)
+    }
+}
 impl<P: Pixel> From<CellGridPackedFrame<P>> for Scene<P> {
-    fn from(cell: CellGridPackedFrame<P>) -> Self {
-        let (frame, tiles) = cell.into_parts();
-        Self { frame, tiles }
+    fn from(frame: CellGridPackedFrame<P>) -> Self {
+        Self::CellGrid(frame)
     }
 }
 
@@ -166,7 +183,47 @@ impl<P: Pixel> Scene<P> {
     /// The frame extent `[width, height]` this scene was compiled for.
     #[must_use]
     pub fn extent(&self) -> [u32; 2] {
-        self.frame.manifold().extent()
+        match self {
+            Self::Packed(p) => p.manifold().extent(),
+            Self::CellGrid(g) => g.manifold().extent(),
+            Self::Device(d) => d.extent(),
+        }
+    }
+
+    pub fn block(&self) -> UniformBlock {
+        match self {
+            Self::Packed(packed) => packed.frame.block(),
+            Self::Device(device) => device.block(),
+            Self::CellGrid(_) => panic!("a cell grid has separate grid and border bindings"),
+        }
+    }
+
+    /// Share a compiled field with a new immutable set of discrete inputs.
+    #[must_use]
+    pub fn with_inputs(&self, inputs: &[pixelflow_core::DiscreteArgument]) -> Self {
+        match self {
+            Self::Packed(packed) => {
+                let mut bound = packed.clone();
+                bound.frame.set_inputs(inputs);
+                Self::Packed(bound)
+            }
+            Self::Device(device) => Self::Device(device.with_inputs(inputs)),
+            Self::CellGrid(_) => panic!("a cell grid has separate grid and border bindings"),
+        }
+    }
+
+    /// Share a compiled field with a new immutable snapshot of its arguments.
+    #[must_use]
+    pub fn with_uniforms(&self, uniforms: &UniformBlock) -> Self {
+        match self {
+            Self::Packed(packed) => {
+                let mut bound = packed.clone();
+                bound.frame.set_uniforms(uniforms);
+                Self::Packed(bound)
+            }
+            Self::Device(device) => Self::Device(device.with_uniforms(uniforms)),
+            Self::CellGrid(_) => panic!("a cell grid has separate grid and border bindings"),
+        }
     }
 
     /// Render this scene into `frame` on the calling thread. Finished pixels land
@@ -183,49 +240,25 @@ impl<P: Pixel> Scene<P> {
 
     /// The bands of a frame of `P` that this scene is drawn in.
     pub(crate) fn bands(&self, extent: [usize; 2]) -> Bands {
-        let rows = if self.frame.row_x().is_some() {
-            1
-        } else if self.frame.band_y().is_some() {
-            pixelflow_core::Manifold::DEFAULT_BAND_ROWS as usize
-        } else {
-            extent[1]
-        };
-        Bands::of_rows(extent, rows)
+        assert!(
+            !matches!(self, Self::Device(_)),
+            "a device frame requires a device surface"
+        );
+        Bands::of_rows(extent, Manifold::DEFAULT_BAND_ROWS as usize)
     }
-
-    /// Draw one of [`bands`](Self::bands): the words from `start` on.
     pub(crate) fn draw(&self, extent: [usize; 2], start: usize, out: &mut [u32]) {
         let width = extent[0];
         let y0 = start / width;
         let rows = out.len() / width;
-        if let Some(tiles) = &self.tiles {
-            tiles.fill(y0, rows);
-        }
-        if let Some(row_x) = self.frame.row_x() {
-            let band_y = self.frame.band_y();
-            let max_pow2 = 1usize << self.frame.manifold().extent()[0].ilog2().saturating_sub(1);
-            let mut pos = start;
-            let mut rem = out;
-            while !rem.is_empty() {
-                let x = pos % width;
-                let y = pos / width;
-                let max_len = rem.len().min(width - x);
-                let count = (1usize << max_len.ilog2()).min(max_pow2);
-                let (region, rest) = rem.split_at_mut(count);
-                let mut block = self.frame.manifold().block();
-                block.set(row_x, x as f32).ok();
-                if let Some(by) = band_y {
-                    block.set(by, y as f32).ok();
-                }
-                let bound = self.frame.manifold().with_uniforms(&block);
-                Lattice::from_buffer(IndexRange::new(0, 0, count, 1), region).collapse(&bound);
-                pos += count;
-                rem = rest;
+        let program = match self {
+            Self::Packed(p) => p.manifold(),
+            Self::CellGrid(g) => {
+                g.prepare_rows(y0, rows);
+                g.manifold()
             }
-        } else {
-            Lattice::from_buffer(IndexRange::new(0, 0, width, rows), out)
-                .collapse(&self.frame.manifold_at(y0));
-        }
+            Self::Device(_) => panic!("a device frame requires a device surface"),
+        };
+        Lattice::from_buffer(IndexRange::new(0, y0, width, rows), out).collapse(program);
     }
 }
 

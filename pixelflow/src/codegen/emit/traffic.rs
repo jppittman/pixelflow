@@ -347,7 +347,7 @@ mod tests {
             frame_bytes: &FrameBytes::pending(),
             prices: Isa::Avx2.guaranteed().search_model(),
         }
-        .then(Assemble(PhantomData, Link::Entry(&Default::default())))
+        .then(Assemble(PhantomData, Link::Entry(Default::default())))
         .run(function)
         .expect("allocate and assemble");
         let t = machine.traffic;
@@ -382,7 +382,7 @@ mod tests {
             )
             .run(kernel.term())
             .expect("schedule");
-            compile_on::<B, _>(schedule, prices, Link::Entry(&Default::default()))
+            compile_on::<B, _>(schedule, prices, Link::Entry(Default::default()))
                 .expect("compile")
                 .traffic
         };

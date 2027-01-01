@@ -153,7 +153,7 @@ impl Shader {
                 *planes,
                 message.as_mut_ptr(),
                 message.len(),
-                0,
+                self.frame_words,
             )
         };
         if handle == 0 {
@@ -168,7 +168,11 @@ pub(crate) type Program<T = f32> = crate::Manifold<crate::WebGpu, T>;
 mod resident {
     use super::*;
     pub struct State<T> {
+        pub(super) surface: Option<Box<Program<Surface>>>,
+        pub(super) slots: Vec<BufferDecl>,
+        pub(super) inputs: Vec<crate::DiscreteArgument>,
         pub(super) handle: u32,
+        pub(super) tile: [u32; 2],
         pub(super) workgroups: [u32; 2],
         pub(super) out: Vec<T>,
     }
@@ -177,11 +181,21 @@ mod resident {
         type State<T> = State<T>;
 
         fn prepare_word(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
-            Program::words(kernel, LatticeShape::new(extent))
+            let mut program = Program::words(kernel, LatticeShape::new(extent))?;
+            program.state.surface = Some(Box::new(Program::rgba(kernel, extent)?));
+            Ok(program)
         }
 
-        fn words(field: &mut Program<u32>) -> Result<Vec<u32>, Error> {
-            Ok(field.collapse()?.to_vec())
+        fn bake_words(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Self::Words, Error> {
+            // A completed plane never needs a presentation pipeline.
+            Self::words(Program::words(kernel, LatticeShape::new(extent))?)
+        }
+
+        type Words = Vec<u32>;
+
+        fn words(mut field: Program<u32>) -> Result<Vec<u32>, Error> {
+            field.collapse()?;
+            Ok(std::mem::take(&mut field.state.out))
         }
 
         fn rebound<T>(_: &mut State<T>) {}
@@ -213,7 +227,45 @@ impl Program {
     }
 }
 
+impl<T> Program<T> {
+    /// Snapshot both compute and presentation inputs in the linked order.
+    pub fn set_inputs(&mut self, inputs: &[crate::DiscreteArgument]) -> Result<(), Error> {
+        let ordered = crate::DiscreteArgument::ordered(self.state.slots.iter().copied(), inputs)?;
+        self.state.inputs = ordered.into_iter().cloned().collect();
+        if let Some(surface) = &mut self.state.surface {
+            assert_eq!(
+                self.state.slots, surface.state.slots,
+                "surface input order changed"
+            );
+            surface.state.inputs.clone_from(&self.state.inputs);
+        }
+        Ok(())
+    }
+
+    /// Reschedule the resident pipelines without recompiling either entry.
+    pub fn set_extent(&mut self, extent: [u32; 2]) -> Result<(), Error> {
+        self.state.workgroups = crate::codegen::wgsl_compute::bind_grid(extent, self.state.tile)?;
+        self.extent = extent;
+        if let Some(surface) = &mut self.state.surface {
+            surface.extent = extent;
+        }
+        Ok(())
+    }
+}
+
 impl Program<u32> {
+    /// Dispatch directly into the platform window using this frame's bindings.
+    pub fn render(&mut self, target: &mut Surface) -> Result<(), Error> {
+        let surface = self
+            .state
+            .surface
+            .as_mut()
+            .ok_or("word kernel has no presentation entry")?;
+        surface.uniforms.clone_from(&self.uniforms);
+        surface.render(target)?;
+        Ok(())
+    }
+
     /// Compile a word kernel at lattice indices.
     fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Target::Compute(ComputeKind::WordIndices))
@@ -231,7 +283,19 @@ impl Program<Surface> {
         let [w, h] = self.extent;
         let mut message = [0u8; DIAGNOSTIC_BYTES];
         let args = self.uniforms.values()?;
-        // SAFETY: args and message are borrowed for the synchronous call.
+        if self.state.inputs.len() != self.state.slots.len() {
+            return Err("unbound WebGPU surface input".into());
+        }
+        let mut offset = 0u32;
+        let mut updates = Vec::with_capacity(self.state.inputs.len());
+        for input in &self.state.inputs {
+            let (_, samples) = input.binding();
+            let n = u32::try_from(samples.len())?;
+            updates.push([offset, samples.as_ptr() as u32, n]);
+            offset = offset.checked_add(n).ok_or("surface buffer overflow")?;
+        }
+        // SAFETY: the update directory, input snapshots, args and message
+        // remain borrowed throughout the synchronous submission.
         let ok = unsafe {
             pf_wg_render_v2(
                 self.state.handle,
@@ -243,8 +307,8 @@ impl Program<Surface> {
                 0,
                 message.as_mut_ptr(),
                 message.len(),
-                std::ptr::null(),
-                0,
+                updates.as_ptr(),
+                updates.len(),
             )
         };
         if !ok {
@@ -265,12 +329,20 @@ impl<T: Copy + Default> Program<T> {
         if self.state.out.len() != count {
             self.state.out = vec![T::default(); count];
         }
+        if self.state.inputs.len() != self.state.slots.len() {
+            return Err("unbound WebGPU compute input".into());
+        }
         let dispatch = Dispatch {
             handle: self.state.handle,
             extent: self.extent,
             workgroups: self.state.workgroups,
             args: self.uniforms.values()?,
-            inputs: Vec::new(),
+            inputs: self
+                .state
+                .inputs
+                .iter()
+                .map(|v| Input::Samples(v.binding().1))
+                .collect(),
         };
         execute(&[dispatch], &mut self.state.out)?;
         Ok(&self.state.out)
@@ -375,15 +447,26 @@ fn execute<T>(steps: &[Dispatch<'_>], out: &mut [T]) -> Result<(), Error> {
     // Each command has seven words, then two words per read. An empty
     // length denotes an earlier output. Captures stay bound at compilation.
     let mut commands = Vec::new();
-    for step in steps {
+    // Keep the schedule suffix private to the compute ABI. All packets
+    // remain live until the synchronous submission finishes.
+    let packets: Vec<_> = steps
+        .iter()
+        .map(|step| {
+            let mut packet = Vec::with_capacity(step.args.len() + 2);
+            packet.extend_from_slice(step.args);
+            packet.extend(step.extent.map(|n| n as f32));
+            packet
+        })
+        .collect();
+    for (step, packet) in steps.iter().zip(&packets) {
         let [cols, rows] = step.workgroups;
         commands.extend([
             step.handle,
             cols,
             rows,
             step.extent[0] * step.extent[1] * 4,
-            step.args.as_ptr() as u32,
-            u32::try_from(step.args.len())?,
+            packet.as_ptr() as u32,
+            u32::try_from(packet.len())?,
             u32::try_from(step.inputs.len())?,
         ]);
         for &input in &step.inputs {
@@ -438,12 +521,20 @@ impl<T> Program<T> {
             Target::Compute(ComputeKind::WordIndices) => Some(DeviceTarget::Words),
             Target::Surface => Some(DeviceTarget::Surface),
         };
-        let image = output.and_then(|t| LinkRegistry::global().device(kernel, shape, t));
-        let shader = compilation.prepare(kernel, open, image)?;
+        let image = output.and_then(|t| LinkRegistry::global().device(kernel, t));
+        let mut slots = Vec::new();
+        let shader = compilation.prepare(kernel, Some(&mut slots), image)?;
+        if let Some(out) = open {
+            out.extend_from_slice(&slots);
+        }
         let handle = shader.install()?;
         Ok(Self {
             state: resident::State {
+                surface: None,
                 handle,
+                slots,
+                inputs: Vec::new(),
+                tile: shader.tile,
                 workgroups: shader.workgroups,
                 out: Vec::new(),
             },

@@ -442,9 +442,12 @@ impl Pass for BindArguments<'_> {
 
 /// Instruction selection accepts only the result of the entire pass chain.
 /// No mutable access to the finished schedule escapes this module.
-pub(crate) struct Ready(ScopedSchedule<Flow>, u32, u32);
+pub(crate) struct Ready(ScopedSchedule<Flow>, u32, u32, Option<u64>);
 
 impl Ready {
+    pub(crate) fn width_slot(&self) -> Option<u64> {
+        self.3
+    }
     pub(crate) fn lanes(&self) -> u32 {
         self.1
     }
@@ -526,7 +529,12 @@ impl<'a> Pass for Schedule<'a> {
             .then(crate::codegen::program::JoinGuards(model))
             .then(crate::codegen::program::PriceCounters(model))
             .run(term)?;
-        Ok(Ready(scoped, lanes, self.shape.extent()[0]))
+        Ok(Ready(
+            scoped,
+            lanes,
+            self.shape.extent()[0],
+            self.shape.width_slot(),
+        ))
     }
 }
 

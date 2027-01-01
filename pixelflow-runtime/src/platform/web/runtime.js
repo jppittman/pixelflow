@@ -1,4 +1,4 @@
-import {installInput,replaceCanvas} from "./input.js";
+import {followMount,installInput,replaceCanvas} from "./input.js";
 import {PlatformInitPort,runShared} from "./shared.js";
 
 export function loadBundle(request = fetch, onInstallProgress) {
@@ -578,16 +578,18 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
         fail,
     });
 
-    function ensureSimdRenderer() {
+    function ensureSimdRenderer(width, height) {
         if (!simdCanvas) {
             simdCanvas = document.createElement("canvas");
             if (browserInput) {
                 simdCanvas.style.touchAction = "none";
                 simdCanvas.tabIndex = -1;
             }
+            simdCtx = simdCanvas.getContext("2d", {alpha: false});
+        }
+        if (!simdImage || simdCanvas.width !== width || simdCanvas.height !== height) {
             simdCanvas.width = width;
             simdCanvas.height = height;
-            simdCtx = simdCanvas.getContext("2d", {alpha: false});
             simdImage = simdCtx.createImageData(width, height);
         }
         return simdCanvas;
@@ -595,10 +597,13 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
 
     const display = {
         ready: online.resolve,
-        present(address, gpu) {
+        present(address, gpu, width, height, logicalWidth, logicalHeight) {
             const mode = gpu ? "gpu" : "simd";
-            const canvas = gpu ? webgpuHost.canvas() : ensureSimdRenderer();
+            const canvas = gpu ? webgpuHost.canvas() : ensureSimdRenderer(width, height);
             if (!canvas) throw Error("WebGPU surface unavailable");
+            if (canvas.width !== width || canvas.height !== height) throw Error("Unexpected canvas extent");
+            canvas.logicalWidth = logicalWidth;
+            canvas.logicalHeight = logicalHeight;
             if (!canvas.isConnected || activeMode !== mode) {
                 replaceCanvas(mount, canvas);
                 activeMode = mode;
@@ -613,7 +618,7 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
                 pending.resolve(true);
                 pending = null;
             }
-            onPresent(mode);
+            onPresent(mode, width, height);
         },
     };
     // The device links all resident entries before the worklet starts pulling.
@@ -671,7 +676,8 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
         fail(error);
     });
     const startup=setTimeout(()=>fail(Error("Browser driver did not start")),15000);
-    try { await wait(online.promise); }
+    let sizing;
+    try { sizing = await wait(online.promise); }
     finally { clearTimeout(startup); }
 
     async function draw(interval=1000/60) {
@@ -788,12 +794,14 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
             scheduled = true;
             requestAnimationFrame(tick);
         }
+        const resize = sizing === 1 ? followMount(mount, signal, layout.extent, app.window_resized) : null;
         function tick(time) {
             scheduled = false;
             if (document.hidden || signal.aborted) return;
             const interval = previous === undefined ? 1000 / 60 : Math.max(1, time - previous);
             previous = time;
             try {
+                resize?.();
                 app.refresh(interval);
             } catch (error) {
                 fail(error);
@@ -801,7 +809,7 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
             }
             schedule();
         }
-        onPresent = mode => {
+        onPresent = (mode, width, height) => {
             if (browserInput && !listening) {
                 installInput({mount, app, signal, fail, activate, invalidate: schedule});
                 listening = true;

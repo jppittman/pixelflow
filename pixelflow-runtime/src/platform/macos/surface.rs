@@ -126,6 +126,8 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 /// One retained `IOSurfaceRef`, released when dropped. Owned by exactly one of the two states.
 #[derive(Debug)]
 struct Owned {
+    #[cfg(feature = "metal")]
+    texture: Option<pixelflow::PlatformSurface>,
     raw: NonNull<c_void>,
 }
 
@@ -162,6 +164,21 @@ pub struct IoSurfaceMemory {
 // it is locked for this value's whole life (it is unlocked only by `unlock`, which consumes it).
 // The Metal path consumes the locked value before GPU access and relocks after completion.
 unsafe impl Send for IoSurfaceMemory {}
+
+impl pixelflow_graphics::render::scene::RenderTarget<PlatformPixel> for IoSurfaceMemory {
+    #[cfg(feature = "metal")]
+    const SUBMIT: Option<fn(Self, &pixelflow::DeviceFrame) -> Self> = Some(|memory, draw| {
+        let mut target = memory.unlock();
+        let raw = target.surface.raw;
+        let view = target.surface.texture.get_or_insert_with(|| {
+            // SAFETY: the loan owns the unlocked IOSurface exclusively until the
+            // device completes. Its texture stays with it through presentation.
+            unsafe { pixelflow::PlatformSurface::new(raw) }.expect("create the IOSurface texture")
+        });
+        draw.render(view).expect("render into the IOSurface");
+        target.lock()
+    });
+}
 
 impl IoSurfaceMemory {
     /// A new `width × height` surface in `PlatformPixel`'s format, locked, tagged with
@@ -390,7 +407,11 @@ fn create(width: u32, height: u32) -> Owned {
         let surface = NonNull::new(surface)
             .unwrap_or_else(|| panic!("IOSurfaceCreate refused a {width}x{height} surface"));
         LIVE.fetch_add(1, Ordering::SeqCst);
-        Owned { raw: surface }
+        Owned {
+            raw: surface,
+            #[cfg(feature = "metal")]
+            texture: None,
+        }
     }
 }
 
@@ -413,6 +434,57 @@ mod tests {
     fn surface_frame(width: u32, height: u32) -> PlatformFrame {
         let (memory, pitch) = IoSurfaceMemory::new(width, height, ColorSpace::Srgb);
         PlatformFrame::from_memory(memory, width, height, pitch)
+    }
+
+    #[cfg(feature = "metal")]
+    #[test]
+    fn one_window_loan_switches_lattice_and_preserves_snapshots() {
+        use actor_scheduler::{Message, RunQueue};
+        use pixelflow_core::{Lattice, PlatformGpu, Uniform};
+        use pixelflow_graphics::render::renderer::{RenderRequest, start};
+        use std::{sync::mpsc, time::Duration};
+
+        let (reply, done) = mpsc::channel();
+        let (renderer, _seat) = start(RunQueue::shared(), 2, reply);
+        let offset = Uniform::new(0.);
+        let field = Kernel::x()
+            .add(&Kernel::y())
+            .add(&offset.kernel())
+            .trunc_to_int();
+        let size = [37, 11];
+        let host = Scene::from(Lattice::new(size).compile(&field).unwrap());
+        let grid: Lattice<PlatformGpu> = size.into();
+        let device = Scene::from(grid.compile(&field).unwrap());
+        for domain in [size, [64, 16], [13, 7], size] {
+            let mut frame = surface_frame(domain[0], domain[1]);
+            let loan = frame.data.as_io_surface();
+            for (scene, value) in [(&device, 12.), (&host, 24.), (&device, 36.)] {
+                let mut block = scene.block();
+                block.set(offset, value).unwrap();
+                let scene = scene.with_uniforms(&block);
+                block.set(offset, 100.).unwrap();
+                renderer
+                    .send(Message::Data(RenderRequest {
+                        scene,
+                        frame,
+                        meta: (),
+                    }))
+                    .expect("live renderer");
+                frame = done
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("presented frame")
+                    .frame;
+                assert_eq!(frame.data.as_io_surface(), loan);
+                for y in 0..frame.height {
+                    for x in 0..frame.width {
+                        assert_eq!(
+                            frame.data[y * frame.pitch() + x].0,
+                            (x + y) as u32 + value as u32
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Every pixel a different colour: red ramps along x, green along y.

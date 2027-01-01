@@ -2,7 +2,8 @@
 use super::EVENTS;
 use crate::{
     api::public::AudioDevice,
-    display::messages::{DisplayEvent, WindowId},
+    display::messages::{DisplayEvent, Surface, WindowId},
+    geometry::LogicalSize,
     input::{KeySymbol, Modifiers},
     platform::web_pointer,
 };
@@ -63,6 +64,14 @@ extern "C" fn audio_devices_listed() {
 
 fn send(event: DisplayEvent) {
     EVENTS.with_borrow_mut(|out| out.event(event));
+}
+
+/// The page reports CSS layout and device scale together before its next refresh.
+#[unsafe(no_mangle)]
+extern "C" fn window_resized(width: u32, height: u32, scale: f64) {
+    let surface = Surface::from_logical(WindowId::PRIMARY, LogicalSize::new(width, height), scale);
+    super::SCALE.set(scale);
+    send(DisplayEvent::Resized { surface });
 }
 
 pub(super) fn send_key(symbol: KeySymbol, mods: u8) {

@@ -140,6 +140,25 @@ mod tests {
     }
 
     #[test]
+    fn word_placement_retains_shared_metal_storage() {
+        let grid = Lattice::index2(37, 3).on(Metal);
+        let source = K::x().add(&K::y().mul(&K::constant(37.))).trunc_to_int();
+        let mut field = grid.compile(&source).unwrap();
+        let output = field.collapse().unwrap().as_ptr();
+        let device = <Metal as crate::lattice::backend::Storage>::words(field).unwrap();
+        let ptr = device.buffer().as_ptr();
+        assert_eq!(ptr.cast::<u32>(), output);
+        let baked = grid.bake(&source).unwrap();
+        assert_eq!(baked.buffer(), device.buffer());
+        let host = device.on(Cpu).unwrap();
+        assert_eq!(host.buffer().as_ptr(), ptr);
+        for (index, sample) in host.buffer().iter().enumerate() {
+            assert_eq!(sample.to_bits(), index as u32);
+        }
+        assert_eq!(host.on(Metal).unwrap().buffer().as_ptr(), ptr);
+    }
+
+    #[test]
     fn evaluated_placement_round_trip() {
         let grid = Lattice::index2(37, 3);
         let source = K::x().add(&K::y().mul(&K::constant(37.)));

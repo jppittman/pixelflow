@@ -299,6 +299,19 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
     }
 }
 
+/// The active prefix follows the ordinary slots in the private span ABI.
+pub(crate) fn compile_span(field: &Kernel) -> Result<Linked, CompileError> {
+    let slot = field.link_signature().expanded.uniforms.len();
+    let shape = LatticeShape::span(crate::Manifold::SPAN_WORDS as u32, slot);
+    let linked = compile(field, shape)?;
+    assert_eq!(
+        linked.uniforms.len(),
+        slot,
+        "span ABI changed during compilation"
+    );
+    Ok(linked)
+}
+
 /// Compile a [`Kernel`] to an executable [`CompiledKernel`]
 /// for a lattice of the given `shape`, sharing previously compiled code for
 /// canonically identical kernels at the same extents.
@@ -680,6 +693,10 @@ impl CacheKey {
         bytes.extend_from_slice(&self.expanded);
         for extent in self.shape.extent() {
             bytes.extend_from_slice(&extent.to_le_bytes());
+        }
+        if let Some(slot) = self.shape.width_slot() {
+            bytes.push(2);
+            bytes.extend_from_slice(&slot.to_le_bytes());
         }
         match &self.as_written {
             Some(written) => {

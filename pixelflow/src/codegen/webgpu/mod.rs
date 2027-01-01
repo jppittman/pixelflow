@@ -52,11 +52,16 @@ impl Backend for WebGpuCompiler<'_> {
         root: ExprId,
         shape: LatticeShape,
     ) -> Result<Self::Program, Error> {
-        let args_flag = if ArgsStorage::for_count(arena.uniforms().len()).is_storage() {
-            KIND_ARGS_STORAGE
-        } else {
-            0
+        let schedule_slots = match self.target {
+            Target::Surface => 0,
+            Target::Compute(_) => 2,
         };
+        let args_flag =
+            if ArgsStorage::for_count(arena.uniforms().len() + schedule_slots).is_storage() {
+                KIND_ARGS_STORAGE
+            } else {
+                0
+            };
         let (kind, source) = match self.target {
             Target::Surface => (
                 KIND_SURFACE | args_flag,
@@ -93,6 +98,8 @@ pub(super) struct Shader {
     pub(super) source: String,
     pub(super) tables: Vec<Arc<[f32]>>,
     pub(super) planes: usize,
+    pub(super) frame_words: u32,
+    pub(super) tile: [u32; 2],
     pub(super) workgroups: [u32; 2],
 }
 
@@ -108,7 +115,7 @@ impl Compilation {
         self,
         kernel: &Kernel,
         mut open: Option<&mut Vec<BufferDecl>>,
-        image: Option<(u32, &str)>,
+        image: Option<(u32, &str, [u32; 2])>,
     ) -> Result<Shader, Error> {
         let Self {
             shape,
@@ -148,7 +155,8 @@ impl Compilation {
             captures.push(Arc::clone(data));
         }
         let options = WgslOptions { caps };
-        let (runs, workgroups) = match target {
+        let captured_words = offset;
+        let (runs, tile, workgroups) = match target {
             Target::Surface => {
                 // Keep the fragment layout independent of how many inputs the
                 // scene reads. Each open plane follows the captured prefix.
@@ -160,7 +168,7 @@ impl Compilation {
                         .filter(|&n| n <= u32::MAX / 4)
                         .ok_or("WebGPU surface table overflow")?;
                 }
-                (VerticalRuns::Single, [0, 0])
+                (VerticalRuns::Single, [0, 0], [0, 0])
             }
             Target::Compute(_) => {
                 let runs = if extent[1].is_multiple_of(RUN_ROWS) {
@@ -168,8 +176,12 @@ impl Compilation {
                 } else {
                     VerticalRuns::Single
                 };
-                let dispatch = crate::codegen::wgsl_compute::plan_grid(extent, runs)?;
-                (runs, dispatch.workgroups())
+                use crate::codegen::wgsl_compute::{bind_grid, plan_grid};
+                let tile = match image {
+                    Some((_, _, tile)) => tile,
+                    None => plan_grid(extent, runs)?.tile(),
+                };
+                (runs, tile, bind_grid(extent, tile)?)
             }
         };
         let compiler = WebGpuCompiler {
@@ -180,7 +192,7 @@ impl Compilation {
             runs,
         };
         let (kind, source) = match image {
-            Some((kind, source)) => (kind, source.to_owned()),
+            Some((kind, source, _)) => (kind, source.to_owned()),
             None => compiler.compile(kernel, shape)?,
         };
         Ok(Shader {
@@ -188,6 +200,8 @@ impl Compilation {
             source,
             tables: captures,
             planes: planes.len(),
+            frame_words: offset - captured_words,
+            tile,
             workgroups,
         })
     }
@@ -195,7 +209,7 @@ impl Compilation {
 
 /// Cross-compile with the portable WebGPU capabilities.
 pub(super) fn surface(kernel: &Kernel, shape: LatticeShape) -> Result<String, Error> {
-    portable(kernel, shape, Target::Surface).map(|(_, source)| source)
+    portable(kernel, shape, Target::Surface).map(|(_, source, _)| source)
 }
 
 /// Emit a portable module using the baseline capabilities.
@@ -203,17 +217,14 @@ pub(super) fn portable(
     kernel: &Kernel,
     shape: LatticeShape,
     target: Target,
-) -> Result<(u32, String), Error> {
+) -> Result<(u32, String, [u32; 2]), Error> {
     let mut slots = Vec::new();
-    let open = match target {
-        Target::Surface => None,
-        Target::Compute(_) => Some(&mut slots),
-    };
+    let open = Some(&mut slots);
     let shader = Compilation {
         shape,
         target,
         caps: WgslCaps::default(),
     }
     .prepare(kernel, open, None)?;
-    Ok((shader.kind, shader.source))
+    Ok((shader.kind, shader.source, shader.tile))
 }

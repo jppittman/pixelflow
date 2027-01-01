@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {installInput,replaceCanvas} from "./input.js";
+import {followMount,installInput,replaceCanvas} from "./input.js";
 
 class Canvas {
     width=960;
@@ -32,7 +32,7 @@ function fixture(usesTab=false) {
         if (mount.contains(event.target)) listeners.get(type)?.(event);
         globalListeners.get(type)?.(event);
     }
-    return {fire,calls};
+    return {fire,calls,canvas};
 }
 
 test("mouse coordinates use the canvas extent at the internal browser ABI",()=>{
@@ -145,4 +145,35 @@ test("renderer swaps preserve focus on external controls and the mount",()=>{
     root.activeElement=mount;
     replaceCanvas(mount,simd);
     assert.equal(root.activeElement,mount);
+});
+
+test("a frame uses its logical size for pointer events after a density change",()=>{
+    const {fire,calls,canvas}=fixture();
+    canvas.logicalWidth=480;
+    canvas.logicalHeight=270;
+    fire("pointermove");
+    assert.deepEqual(calls,[["mouse_move",161,256,0]]);
+});
+
+test("layout and density changes coalesce at refresh and stop with the window",()=>{
+    const mount={}, changes=[], controller=new AbortController();
+    let layout, disconnected=false;
+    globalThis.window={devicePixelRatio:1};
+    globalThis.ResizeObserver=class {
+        constructor(next) { layout=(width,height)=>next([{contentRect:{width,height}}]); }
+        observe(target) { assert.equal(target,mount); }
+        disconnect() { disconnected=true; }
+    };
+    const refresh=followMount(mount,controller.signal,[960,540],(...args)=>changes.push(args));
+    layout(960,540);
+    refresh();
+    layout(900,500);
+    layout(800.1,450.4);
+    refresh();
+    refresh();
+    window.devicePixelRatio=2;
+    refresh();
+    assert.deepEqual(changes,[[800,450,1],[800,450,2]]);
+    controller.abort();
+    assert.ok(disconnected);
 });

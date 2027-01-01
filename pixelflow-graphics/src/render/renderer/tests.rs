@@ -6,6 +6,7 @@ use crate::render::Pixel;
 use crate::render::color::Rgba8;
 use crate::render::frame::Frame;
 use crate::render::packed::PackedFrame;
+use crate::render::scene::RenderTarget;
 use crate::render::scene::{Scene, compile_packed_for, constant_scene_for};
 use actor_scheduler::mealy::{PortTarget, Step};
 use actor_scheduler::spsc::spsc_channel;
@@ -65,7 +66,7 @@ pub(crate) struct Studio<P: Pixel, M = Vec<P>> {
     _seat: Seat,
 }
 
-impl<P: Pixel, M: DerefMut<Target = [P]> + Send + 'static> Studio<P, M> {
+impl<P: Pixel, M: RenderTarget<P> + Send + 'static> Studio<P, M> {
     pub(crate) fn new(threads: usize) -> Self {
         let (reply, frames) = mpsc::channel();
         let (renderer, _seat) = start(RunQueue::shared(), threads, reply);
@@ -93,7 +94,7 @@ impl<P: Pixel, M: DerefMut<Target = [P]> + Send + 'static> Studio<P, M> {
 pub(crate) fn drawn_by<P, M>(threads: usize, scene: &Scene<P>, frame: Frame<P, M>) -> Frame<P, M>
 where
     P: Pixel,
-    M: DerefMut<Target = [P]> + Send + 'static,
+    M: RenderTarget<P> + Send + 'static,
 {
     Studio::new(threads).draw(scene.clone(), frame)
 }
@@ -244,6 +245,7 @@ impl Deref for Inline {
         &self.0
     }
 }
+impl RenderTarget<Rgba8> for Inline {}
 impl DerefMut for Inline {
     fn deref_mut(&mut self) -> &mut [Rgba8] {
         &mut self.0
@@ -503,6 +505,7 @@ impl Deref for Witness {
         &self.pixels
     }
 }
+impl RenderTarget<Rgba8> for Witness {}
 impl DerefMut for Witness {
     fn deref_mut(&mut self) -> &mut [Rgba8] {
         &mut self.pixels

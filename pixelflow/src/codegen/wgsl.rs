@@ -15,7 +15,8 @@ const FRAGMENT_BODY: &str = r#"@group(0) @binding(1) var<storage,read> tables: a
     let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3));
     return vec4f(p[index],0,1);
 }
-@fragment fn pixels(@builtin(position) xy:vec4f)->@location(0) vec4f {
+@fragment fn pixels(@builtin(position) position:vec4f)->@location(0) vec4f {
+    let xy = floor(position.xy);
 "#;
 
 /// Addressing mode for the linked scalar argument buffer in WGSL.

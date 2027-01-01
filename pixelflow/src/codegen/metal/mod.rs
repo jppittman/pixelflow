@@ -246,22 +246,7 @@ impl<T> Staged<T> {
                 .iter()
                 .find(|(d, _)| *d == decl)
                 .ok_or_else(|| format!("missing Metal plane {:?}", decl.id))?;
-            let storage = plane.storage.as_ref().ok_or("empty Metal input")?;
-            if storage.extent != [decl.width, decl.height] {
-                return Err(format!("wrong Metal plane extent for {:?}", decl.id).into());
-            }
-            // SAFETY: both handles are live, the index belongs to this
-            // program, and the array retains the immutable buffer on success.
-            let bound = unsafe {
-                pf_bind_plane(
-                    self.program.state.pipeline.0.as_ptr(),
-                    slot,
-                    storage.handle.as_ptr(),
-                )
-            };
-            if bound != plane.buffer().as_ptr() {
-                return Err(format!("failed to bind Metal plane {:?}", decl.id).into());
-            }
+            self.program.bind_plane(slot, decl, plane)?;
         }
         Ok(())
     }
@@ -272,6 +257,9 @@ pub(crate) type Program<T = f32> = crate::Manifold<crate::Metal, T>;
 mod resident {
     use super::*;
     pub struct State<T> {
+        pub(super) surface: Option<Box<Program<Surface>>>,
+        pub(super) slots: Vec<(usize, BufferDecl)>,
+        pub(super) bound: Vec<crate::DiscreteArgument>,
         pub(super) pipeline: Pipeline,
         pub(super) output: std::marker::PhantomData<T>,
     }
@@ -280,11 +268,22 @@ mod resident {
         type State<T> = State<T>;
 
         fn prepare_word(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
-            Program::words(kernel, LatticeShape::new(extent))
+            let mut program = Program::words(kernel, LatticeShape::new(extent))?;
+            program.state.surface = Some(Box::new(Program::bgra(kernel, extent)?));
+            Ok(program)
         }
 
-        fn words(field: &mut Program<u32>) -> Result<Vec<u32>, Error> {
-            Ok(field.collapse()?.to_vec())
+        fn bake_words(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Self::Words, Error> {
+            // A completed plane never needs a presentation pipeline.
+            Self::words(Program::words(kernel, LatticeShape::new(extent))?)
+        }
+
+        type Words = crate::lattice::Evaluated;
+
+        fn words(mut field: Program<u32>) -> Result<Self::Words, Error> {
+            let extent = field.extent;
+            let plane = field.take_plane()?;
+            Ok(crate::lattice::Evaluated::new(plane, extent))
         }
 
         fn rebound<T>(_: &mut State<T>) {}
@@ -297,28 +296,73 @@ impl Program {
         self.take_plane()
     }
 
-    fn take_plane(&mut self) -> Result<Plane, Error> {
-        let samples = NonNull::from(self.collapse()?);
-        // SAFETY: dispatch completed synchronously and initialized the
-        // full buffer. Detachment prevents writes after this transfer.
-        let handle = NonNull::new(unsafe { pf_take_plane(self.state.pipeline.0.as_ptr()) })
-            .ok_or("completed Metal program has no output")?;
-        Ok(Plane {
-            storage: Some(Storage {
-                handle,
-                samples,
-                extent: self.extent,
-            }),
-        })
-    }
-
     /// Compile a real-valued kernel. Unsupported operations and inputs are errors.
     pub(crate) fn indices(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Metal::indices())
     }
 }
 
+impl<T> Program<T> {
+    /// Bind a complete snapshot to both resident destinations. A new host
+    /// allocation is placed once and retained by both Metal pipelines.
+    pub fn set_inputs(&mut self, inputs: &[crate::DiscreteArgument]) -> Result<(), Error> {
+        let ordered =
+            crate::DiscreteArgument::ordered(self.state.slots.iter().map(|s| s.1), inputs)?;
+        for (i, input) in ordered.into_iter().enumerate() {
+            if self
+                .state
+                .bound
+                .get(i)
+                .is_some_and(|old| old.shares_storage(input))
+            {
+                continue;
+            }
+            let (slot, decl) = self.state.slots[i];
+            let (_, samples) = input.binding();
+            let plane = Plane::from_cpu([decl.width, decl.height], |out| {
+                out.copy_from_slice(samples)
+            })?;
+            self.bind_plane(slot, decl, &plane)?;
+            if let Some(surface) = &mut self.state.surface {
+                let (surface_slot, expected) = surface.state.slots[i];
+                assert_eq!(decl, expected, "surface input order changed");
+                surface.bind_plane(surface_slot, decl, &plane)?;
+            }
+            if i == self.state.bound.len() {
+                self.state.bound.push(input.clone());
+            } else {
+                self.state.bound[i] = input.clone();
+            }
+        }
+        Ok(())
+    }
+
+    /// Reschedule the resident pipelines without recompiling either entry.
+    pub fn set_extent(&mut self, extent: [u32; 2]) -> Result<(), Error> {
+        if extent.contains(&0) || extent[0].checked_mul(extent[1]).is_none() {
+            return Err("invalid Metal dispatch extent".into());
+        }
+        self.extent = extent;
+        if let Some(surface) = &mut self.state.surface {
+            surface.extent = extent;
+        }
+        Ok(())
+    }
+}
+
 impl Program<u32> {
+    /// Dispatch directly into the platform window using this frame's bindings.
+    pub fn render(&mut self, target: &mut Surface) -> Result<(), Error> {
+        let surface = self
+            .state
+            .surface
+            .as_mut()
+            .ok_or("word kernel has no presentation entry")?;
+        surface.uniforms.clone_from(&self.uniforms);
+        surface.render(target)?;
+        Ok(())
+    }
+
     /// Compile a packed GF(2) product with one indexed invocation per output word.
     pub(crate) fn packed(
         product: crate::ir::contraction::PackedRows,
@@ -361,10 +405,10 @@ impl<'m> Prices<'m> {
 }
 
 impl Program<Surface> {
-    /// Compile a BGRA word kernel for direct presentation at pixel centers.
+    /// Compile a BGRA word kernel for direct presentation.
     pub(crate) fn bgra(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
         Self::build(
-            &crate::lattice::backend::sample_centers(kernel),
+            kernel,
             LatticeShape::new(extent),
             Metal {
                 sort: Sort::Word,
@@ -385,6 +429,25 @@ impl Program<Surface> {
 }
 
 impl<T> Program<T> {
+    fn bind_plane(&mut self, slot: usize, decl: BufferDecl, plane: &Plane) -> Result<(), Error> {
+        let storage = plane.storage.as_ref().ok_or("empty Metal input")?;
+        if storage.extent != [decl.width, decl.height] {
+            return Err(format!("wrong Metal plane extent for {:?}", decl.id).into());
+        }
+        // SAFETY: both handles are live, the index belongs to this
+        // program, and the array retains the immutable buffer on success.
+        let bound = unsafe {
+            pf_bind_plane(
+                self.state.pipeline.0.as_ptr(),
+                slot,
+                storage.handle.as_ptr(),
+            )
+        };
+        if bound != plane.buffer().as_ptr() {
+            return Err(format!("failed to bind Metal plane {:?}", decl.id).into());
+        }
+        Ok(())
+    }
     fn build(kernel: &Kernel, shape: LatticeShape, metal: Metal) -> Result<Self, Error> {
         Self::link(
             kernel,
@@ -407,7 +470,11 @@ impl<T> Program<T> {
         if w == 0 || h == 0 || w.checked_mul(h).is_none() {
             return Err("invalid Metal grid for 32-bit output indices".into());
         }
-        let linked = Linked::new(kernel, &metal, slots)?;
+        let mut parameters = Vec::new();
+        let linked = Linked::new(kernel, &metal, Some(&mut parameters))?;
+        if let Some(out) = slots {
+            out.extend_from_slice(&parameters);
+        }
         use crate::codegen::linker::{DeviceTarget, LinkRegistry};
         let target = match (&metal.sampling, &metal.sort, &metal.destination) {
             (Sampling::Indices, Sort::Real, Destination::Plane) => Some(DeviceTarget::Samples),
@@ -415,7 +482,7 @@ impl<T> Program<T> {
             (Sampling::Indices, Sort::Word, Destination::Texture) => Some(DeviceTarget::Surface),
             _ => None,
         };
-        let image = target.and_then(|t| LinkRegistry::global().device(kernel, shape, t));
+        let image = target.and_then(|t| LinkRegistry::global().device(kernel, t));
         let pipeline = if let Some((source, tile, lanes)) = image {
             Pipeline::install((source.to_owned(), (tile, lanes)))?
         } else {
@@ -452,6 +519,9 @@ impl<T> Program<T> {
         }
         Ok(Self {
             state: resident::State {
+                surface: None,
+                slots: parameters,
+                bound: Vec::new(),
                 output: std::marker::PhantomData,
                 pipeline,
             },
@@ -501,6 +571,25 @@ impl<T> Program<T> {
 }
 
 impl<T: Copy> Program<T> {
+    fn take_plane(&mut self) -> Result<Plane, Error> {
+        let output = self.collapse()?;
+        // The device stores both scalar sorts in aligned 32-bit lanes.
+        // Retain those bytes exactly, including all NaN payloads.
+        let samples =
+            NonNull::slice_from_raw_parts(NonNull::from(output).cast::<f32>(), output.len());
+        // SAFETY: dispatch completed synchronously and initialized the
+        // full buffer. Detachment prevents writes after this transfer.
+        let handle = NonNull::new(unsafe { pf_take_plane(self.state.pipeline.0.as_ptr()) })
+            .ok_or("completed Metal program has no output")?;
+        Ok(Plane {
+            storage: Some(Storage {
+                handle,
+                samples,
+                extent: self.extent,
+            }),
+        })
+    }
+
     /// Borrow the shared row-major output until the next mutation of this program.
     /// Use slice::to_vec only when an independent snapshot is needed.
     pub fn collapse(&mut self) -> Result<&[T], Error> {

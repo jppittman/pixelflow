@@ -78,6 +78,39 @@ impl Contract {
 }
 
 impl LinkedUnit {
+    /// Instantiate an independently bindable word entry without decoding
+    /// source IR. The symbol is shared, argument identities are per instance.
+    pub fn word_kernel(&self) -> Result<Kernel<crate::Word>, LinkerError> {
+        self.import(super::RangeSort::Int)
+    }
+
+    /// Instantiate a scalar entry with the same private ABI as a packed entry.
+    pub fn real_kernel(&self) -> Result<Kernel, LinkerError> {
+        self.import(super::RangeSort::Real)
+    }
+
+    fn import<T>(&self, expected: super::RangeSort) -> Result<Kernel<T>, LinkerError> {
+        use crate::ir::arena::{BufferDecl, BufferIdentity, UniformDecl, UniformIdentity};
+        let signature = &self.contract.signature;
+        if signature.range != expected {
+            return Err(LinkerError::InvalidNativeImpl(
+                "linked kernel result type mismatch",
+            ));
+        }
+        Ok(Kernel::imported(
+            self.contract.import(),
+            signature.uniforms.iter().map(|s| UniformDecl {
+                id: UniformIdentity::mint_admitting_at_stage(s.admits, s.stage),
+                default: s.default,
+            }),
+            signature.buffers.iter().map(|s| BufferDecl {
+                id: BufferIdentity::mint(),
+                width: s.width,
+                height: s.height,
+            }),
+        ))
+    }
+
     /// Select the best matching [`NativeImpl`] on this unit for `target`.
     ///
     /// Prefers an exact `target.extent` match; falls back to
@@ -226,6 +259,8 @@ pub struct StaticUnitDesc {
     pub metadata: &'static [u8],
     /// Build-time linked native tiers for the current target (`__static_tiers!`).
     pub tiers: crate::codegen::aot::LinkedTiers,
+    /// Private row entries. Their ABI appends two schedule coordinates.
+    pub spans: &'static [(u32, crate::codegen::aot::LinkedTiers)],
 }
 
 /// Header fields and `.pixelflow` metadata bytes for validating a build-time
@@ -246,7 +281,8 @@ struct RegistryState {
     compiled: HashMap<CacheKey, (Option<PortableKey>, Arc<CompiledKernel>)>,
     // A body-free image cannot reconstruct a process-local CacheKey until
     // the caller supplies its actual arguments and the complete term.
-    devices: HashMap<(PortableKey, LatticeShape), crate::codegen::aot::LinkedTiers>,
+    spans: HashMap<PortableKey, Vec<(LatticeShape, Arc<CompiledKernel>)>>,
+    devices: HashMap<PortableKey, crate::codegen::aot::LinkedTiers>,
     images: HashMap<(u64, LatticeShape), HashMap<PortableKey, Arc<CompiledKernel>>>,
 }
 
@@ -278,7 +314,24 @@ impl RegistryState {
         };
         let owner = PortableKey::from_bits(reference.import()?);
         let signature = &self.by_portable.get(&owner)?.contract.signature;
-        (signature.buffers.is_empty() && signature.uniforms.is_empty()).then_some(owner)
+        let slots = &kernel.link_signature().expanded;
+        assert!(
+            signature.buffers.iter().copied().eq(slots
+                .buffers
+                .iter()
+                .copied()
+                .map(super::BufferSchema::from_decl)),
+            "import buffer signature mismatch"
+        );
+        assert!(
+            signature.uniforms.iter().cloned().eq(slots
+                .uniforms
+                .iter()
+                .copied()
+                .map(super::UniformSchema::from_decl)),
+            "import uniform signature mismatch"
+        );
+        Some(owner)
     }
 }
 
@@ -417,10 +470,32 @@ impl LinkRegistry {
         Some(Arc::clone(code))
     }
 
+    pub(crate) fn spans(
+        &self,
+        kernel: &Kernel,
+    ) -> Option<Vec<(LatticeShape, Arc<CompiledKernel>)>> {
+        let state = self.state.read().expect("LinkRegistry: lock poisoned");
+        if let Some(owner) = state.imported_entry(kernel) {
+            return Some(
+                state
+                    .spans
+                    .get(&owner)
+                    .expect("linked kernel lacks resident spans")
+                    .clone(),
+            );
+        }
+        if state.spans.is_empty() {
+            return None;
+        }
+        state
+            .spans
+            .get(&Contract::for_image(kernel).portable_key)
+            .cloned()
+    }
+
     pub(crate) fn device(
         &self,
         kernel: &Kernel,
-        shape: LatticeShape,
         target: DeviceTarget,
     ) -> Option<crate::codegen::aot::DeviceCode> {
         let state = self.state.read().expect("LinkRegistry: lock poisoned");
@@ -430,7 +505,7 @@ impl LinkRegistry {
         let owner = state
             .imported_entry(kernel)
             .unwrap_or_else(|| Contract::for_image(kernel).portable_key);
-        let tiers = *state.devices.get(&(owner, shape))?;
+        let tiers = *state.devices.get(&owner)?;
         let slots = kernel
             .link_signature()
             .expanded
@@ -686,13 +761,45 @@ impl LinkRegistry {
         }
 
         let mut devices = Vec::new();
+        let mut spans = Vec::new();
         let mut images = Vec::new();
         let mut compiled_plan = Vec::new();
         let mut commit_batch = Vec::with_capacity(staged.len());
         for (unit, desc) in staged.into_iter().zip(units) {
             let owner = unit.contract.portable_key;
+            if !desc.spans.is_empty() {
+                if !desc
+                    .spans
+                    .iter()
+                    .map(|(width, _)| [*width, 1])
+                    .eq(crate::Manifold::span_shapes())
+                {
+                    return Err(LinkerError::InvalidNativeImpl("incomplete span schedule"));
+                }
+                let mut entries = Vec::with_capacity(desc.spans.len());
+                for &(width, tier) in desc.spans {
+                    let size = [width, 1];
+                    let code = if let Some(module) = tier.module()? {
+                        module
+                    } else {
+                        let impls = tier.implementations(ExtentSpec::Fixed(size))?;
+                        let native = crate::codegen::host_policy::select_host_collapse(&impls)
+                            .ok_or(LinkerError::InvalidNativeImpl("missing host span"))?;
+                        // SAFETY: the static descriptor supplies permanent code with
+                        // the entry's table layout and the three private schedule slots.
+                        unsafe {
+                            crate::codegen::host_policy::compiled_kernel_from_impl(
+                                native,
+                                unit.contract.signature.buffers.len(),
+                            )?
+                        }
+                    };
+                    entries.push((LatticeShape::new(size), Arc::new(code)));
+                }
+                spans.push((owner, entries));
+            }
             if desc.tiers.device.is_some() {
-                devices.push(((owner, LatticeShape::new(desc.extent)), desc.tiers));
+                devices.push((owner, desc.tiers));
             }
             if let Some(code) = desc.tiers.module()? {
                 images.push((
@@ -727,11 +834,11 @@ impl LinkRegistry {
 
         let committed = self.commit_units(commit_batch)?;
 
-        self.state
-            .write()
-            .expect("LinkRegistry: lock poisoned")
-            .devices
-            .extend(devices);
+        {
+            let mut state = self.state.write().expect("LinkRegistry: lock poisoned");
+            state.devices.extend(devices);
+            state.spans.extend(spans);
+        }
         for (owner, shape, digest, code) in images {
             self.install_image(owner, (digest, shape), code);
         }
@@ -762,7 +869,8 @@ impl LinkRegistry {
         let removed = guard.by_portable.remove(&key)?;
         guard.by_kernel_key.retain(|_, &mut pk| pk != key);
         guard.compiled.retain(|_, (owner, _)| *owner != Some(key));
-        guard.devices.retain(|(owner, _), _| *owner != key);
+        guard.devices.remove(&key);
+        guard.spans.remove(&key);
         guard.images.retain(|_, owners| {
             owners.remove(&key);
             !owners.is_empty()
@@ -1094,6 +1202,36 @@ mod tests {
             .register_unit(contract, None, alloc::vec![second_impl])
             .expect("idempotent impl merge");
         assert_eq!(merged.impls, alloc::vec![first_impl, second_impl]);
+    }
+
+    #[test]
+    fn opaque_word_entry_preserves_frame_schedule_and_buffer_slots() {
+        let registry = LinkRegistry::new();
+        let param = crate::DiscreteParam::new([11, 3]);
+        let frame = crate::Uniform::new(5.);
+        let count = crate::ScheduleParam::new(3);
+        let kernel = param
+            .nearest()
+            .add(&frame.kernel())
+            .add(&count.kernel())
+            .trunc_to_int();
+        let contract = Contract::for_image(&kernel.expression());
+        let key = contract.portable_key;
+        let unit = registry.register_opaque(contract, Vec::new()).unwrap();
+        let first = unit.word_kernel().unwrap().expression();
+        let second = unit.word_kernel().unwrap().expression();
+        assert_ne!(first.uniforms()[0].id, second.uniforms()[0].id);
+        assert_ne!(first.buffers()[0].id, second.buffers()[0].id);
+        assert_eq!(first.uniforms().len(), 2);
+        assert!(
+            first
+                .uniforms()
+                .iter()
+                .any(|u| u.id.stage() == crate::ir::arena::BindingStage::Schedule)
+        );
+        let state = registry.state.read().unwrap();
+        assert_eq!(state.imported_entry(&first), Some(key));
+        assert_eq!(state.imported_entry(&second), Some(key));
     }
 
     #[test]
@@ -1435,6 +1573,7 @@ mod tests {
             uniforms: 0,
             metadata,
             tiers: crate::codegen::aot::LinkedTiers::empty(),
+            spans: &[],
         };
 
         // SAFETY: `tiers` is empty and `metadata` is a valid `'static` `.pixelflow` payload.
@@ -1492,6 +1631,7 @@ mod tests {
             uniforms: 0,
             metadata: factored_meta,
             tiers: crate::codegen::aot::LinkedTiers::empty(),
+            spans: &[],
         };
         // SAFETY: `tiers` is empty; testing missing FLAG_HAS_FACTORIZATION.
         assert!(matches!(

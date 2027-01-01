@@ -6,15 +6,9 @@
 //!
 //! - **`CONST` cuts** compile once at `LatticeShape::new([1, 1])` and run once
 //!   per collapse into scalar wire [`UniformIdentity`] slots.
-//! - **`X` cuts** compile on demand per strip width `[W, 1]` and run `W` times
-//!   per collapse into `W`-element wire strips.
-//! - **`Y` cuts** compile on demand per strip height `[1, H]` and run `H` times
-//!   per collapse into `H`-element wire strips.
-//! - **`XY` residual** compiles on demand per `[W, H]` and reads the
-//!   precomputed wire uniforms and strips via `Uniform` / `Gather` indexed by
-//!   `Var(axis) - Uniform(strip_origin_axis)`, so one compiled residual serves
-//!   arbitrary `PlaneRegion` origins with zero
-//!   recompilation.
+//! - X and Y cuts and the residual share the scheduled span ABI. A tile
+//!   binds the global sample origin and each strip's local origin. Strip
+//!   capacity is fixed, active lengths come from the caller.
 //!
 //! [`CutStages`] is `Send + Sync` and `&self`-callable across parallel worker
 //! threads; per-thread scratch storage is reused with zero steady-state heap
@@ -22,11 +16,11 @@
 
 extern crate std;
 
+#[cfg(test)]
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use std::sync::RwLock;
 
 use crate::codegen::emit::CallContext;
 use crate::codegen::error::CompileError;
@@ -62,39 +56,50 @@ pub struct OutputPlane {
 
 struct StageRunner<'a> {
     stages: &'a CutStages,
-    width: usize,
-    rows: usize,
+    tile: [usize; 2],
     bindings: CallerBindings<'a>,
     scratch: &'a mut StageScratch,
 }
 
 impl StageRunner<'_> {
-    unsafe fn run(&mut self, stage: &jit_cache::Linked, out: OutputPlane) {
+    unsafe fn run(
+        &mut self,
+        stage: &jit_cache::Linked,
+        out: OutputPlane,
+        span: Option<([usize; 2], usize)>,
+    ) {
         self.scratch.uniform_values.clear();
         for decl in &stage.uniforms {
-            let val =
-                if decl.id == self.stages.strip_origin_x || decl.id == self.stages.strip_origin_y {
-                    0.0
-                } else if let Some(&(_, v)) = self
-                    .scratch
-                    .const_values
-                    .iter()
-                    .find(|&&(id, _)| id == decl.id)
-                {
-                    v
-                } else if let Some(slot) = self
-                    .bindings
-                    .uniform_decls
-                    .iter()
-                    .position(|u| u.id == decl.id)
-                {
-                    self.bindings.uniform_values[slot]
-                } else {
-                    decl.default.unwrap_or(0.0)
-                };
+            let val = if decl.id == self.stages.strip_origin_x {
+                self.tile[0] as f32
+            } else if decl.id == self.stages.strip_origin_y {
+                self.tile[1] as f32
+            } else if let Some(axis) = self.stages.origin.iter().position(|&id| id == decl.id) {
+                span.expect("missing stage origin").0[axis] as f32
+            } else if let Some(&(_, v)) = self
+                .scratch
+                .const_values
+                .iter()
+                .find(|&&(id, _)| id == decl.id)
+            {
+                v
+            } else if let Some(slot) = self
+                .bindings
+                .uniform_decls
+                .iter()
+                .position(|u| u.id == decl.id)
+            {
+                self.bindings.uniform_values[slot]
+            } else {
+                decl.default.expect("missing cut argument")
+            };
             self.scratch.uniform_values.push(val);
         }
 
+        if let Some((_, count)) = span {
+            assert!((1..=CAPACITY).contains(&count));
+            self.scratch.uniform_values.push(count as f32);
+        }
         self.scratch.table_ptrs.clear();
         for decl in &stage.buffers {
             let ptr = if let Some(i) = self
@@ -103,16 +108,16 @@ impl StageRunner<'_> {
                 .iter()
                 .position(|(id, _)| *id == decl.id)
             {
-                // SAFETY: `x_strips` was sized to at least `x_cut_kernels.len() * width`.
-                unsafe { self.scratch.x_strips.as_ptr().add(i * self.width) }
+                // SAFETY: `x_strips` was sized to at least `x_cut_kernels.len() * CAPACITY`.
+                unsafe { self.scratch.x_strips.as_ptr().add(i * CAPACITY) }
             } else if let Some(i) = self
                 .stages
                 .y_cut_kernels
                 .iter()
                 .position(|(id, _)| *id == decl.id)
             {
-                // SAFETY: `y_strips` was sized to at least `y_cut_kernels.len() * rows`.
-                unsafe { self.scratch.y_strips.as_ptr().add(i * self.rows) }
+                // SAFETY: `y_strips` was sized to at least `y_cut_kernels.len() * CAPACITY`.
+                unsafe { self.scratch.y_strips.as_ptr().add(i * CAPACITY) }
             } else if let Some(slot) = self
                 .bindings
                 .buffer_decls
@@ -171,6 +176,8 @@ std::thread_local! {
     static STAGE_SCRATCH: RefCell<StageScratch> = const { RefCell::new(StageScratch::new()) };
 }
 
+const CAPACITY: usize = crate::Manifold::SPAN_WORDS;
+
 /// Hoisted AC-factorization cut stages owned directly by [`Manifold`](crate::Manifold).
 ///
 /// Always `Send + Sync` and `&self`-callable for any `PlaneRegion`
@@ -179,12 +186,10 @@ pub struct CutStages {
     strip_origin_x: UniformIdentity,
     strip_origin_y: UniformIdentity,
     const_cuts: Vec<(UniformIdentity, jit_cache::Linked)>,
-    x_cut_kernels: Vec<(BufferIdentity, Kernel)>,
-    x_cuts_by_width: RwLock<Vec<(u32, Arc<Vec<jit_cache::Linked>>)>>,
-    y_cut_kernels: Vec<(BufferIdentity, Kernel)>,
-    y_cuts_by_height: RwLock<Vec<(u32, Arc<Vec<jit_cache::Linked>>)>>,
-    residual_kernel: Kernel,
-    residual_by_shape: RwLock<Vec<(LatticeShape, Arc<jit_cache::Linked>)>>,
+    origin: [UniformIdentity; 2],
+    x_cut_kernels: Vec<(BufferIdentity, jit_cache::Linked)>,
+    y_cut_kernels: Vec<(BufferIdentity, jit_cache::Linked)>,
+    residual: jit_cache::Linked,
 }
 
 impl CutStages {
@@ -205,9 +210,9 @@ impl CutStages {
             return Ok(None);
         }
 
-        let shape = LatticeShape::new(extent);
-        let strip_origin_x = UniformIdentity::mint();
-        let strip_origin_y = UniformIdentity::mint();
+        let shape = LatticeShape::new([CAPACITY as u32; 2]);
+        let strip_origin_x = crate::ScheduleParam::new(0).identity();
+        let strip_origin_y = crate::ScheduleParam::new(0).identity();
         let mut split = Splitter {
             shape,
             strip_origin_x,
@@ -235,40 +240,32 @@ impl CutStages {
             const_cuts.push((uid, jit_cache::compile(&cut_kernel, const_shape)?));
         }
 
-        let x_shape = LatticeShape::new([width, 1]);
-        let mut x_compiled = Vec::with_capacity(split.x_cuts.len());
-        for (_, cut_kernel) in &split.x_cuts {
-            x_compiled.push(jit_cache::compile(cut_kernel, x_shape)?);
-        }
-        let x_cuts_by_width = if split.x_cuts.is_empty() {
-            RwLock::new(Vec::new())
-        } else {
-            RwLock::new(vec![(width, Arc::new(x_compiled))])
+        let origin = [crate::ScheduleParam::new(0), crate::ScheduleParam::new(0)];
+        let compile = |field: &Kernel| {
+            let shifted = crate::Manifold::span_field(field, origin);
+            jit_cache::compile_span(&shifted)
         };
-
-        let y_shape = LatticeShape::new([1, height]);
-        let mut y_compiled = Vec::with_capacity(split.y_cuts.len());
-        for (_, cut_kernel) in &split.y_cuts {
-            y_compiled.push(jit_cache::compile(cut_kernel, y_shape)?);
-        }
-        let y_cuts_by_height = if split.y_cuts.is_empty() {
-            RwLock::new(Vec::new())
-        } else {
-            RwLock::new(vec![(height, Arc::new(y_compiled))])
-        };
-
-        let residual_linked = jit_cache::compile(&residual_kernel, shape)?;
-
+        let x_cut_kernels = split
+            .x_cuts
+            .into_iter()
+            .map(|(id, k)| Ok((id, compile(&k)?)))
+            .collect::<Result<_, CompileError>>()?;
+        let y_cut_kernels = split
+            .y_cuts
+            .into_iter()
+            .map(|(id, k)| {
+                let column = k.at(Kernel::constant(0.), Kernel::x());
+                Ok((id, compile(&column)?))
+            })
+            .collect::<Result<_, CompileError>>()?;
         Ok(Some(Self {
             strip_origin_x,
             strip_origin_y,
             const_cuts,
-            x_cut_kernels: split.x_cuts,
-            x_cuts_by_width,
-            y_cut_kernels: split.y_cuts,
-            y_cuts_by_height,
-            residual_kernel,
-            residual_by_shape: RwLock::new(vec![(shape, Arc::new(residual_linked))]),
+            origin: origin.map(|p| p.identity()),
+            x_cut_kernels,
+            y_cut_kernels,
+            residual: compile(&residual_kernel)?,
         }))
     }
 
@@ -278,107 +275,6 @@ impl CutStages {
             self.x_cut_kernels.len(),
             self.y_cut_kernels.len(),
         )
-    }
-
-    fn x_stages_for(&self, width: u32) -> Option<Arc<Vec<jit_cache::Linked>>> {
-        if self.x_cut_kernels.is_empty() {
-            return None;
-        }
-        {
-            let table = self
-                .x_cuts_by_width
-                .read()
-                .expect("CutStages: X cut cache poisoned");
-            if let Some((_, stages)) = table.iter().find(|(w, _)| *w == width) {
-                return Some(Arc::clone(stages));
-            }
-        }
-        let shape = LatticeShape::new([width, 1]);
-        let compiled: Vec<jit_cache::Linked> = self
-            .x_cut_kernels
-            .iter()
-            .map(|(_, k)| {
-                jit_cache::compile(k, shape)
-                    .expect("Manifold: X cut stage failed to compile at band width")
-            })
-            .collect();
-        let stages = Arc::new(compiled);
-        let mut table = self
-            .x_cuts_by_width
-            .write()
-            .expect("CutStages: X cut cache poisoned");
-        if let Some((_, existing)) = table.iter().find(|(w, _)| *w == width) {
-            return Some(Arc::clone(existing));
-        }
-        table.push((width, Arc::clone(&stages)));
-        Some(stages)
-    }
-
-    fn y_stages_for(&self, height: u32) -> Option<Arc<Vec<jit_cache::Linked>>> {
-        if self.y_cut_kernels.is_empty() {
-            return None;
-        }
-        {
-            let table = self
-                .y_cuts_by_height
-                .read()
-                .expect("CutStages: Y cut cache poisoned");
-            if let Some((_, stages)) = table.iter().find(|(h, _)| *h == height) {
-                return Some(Arc::clone(stages));
-            }
-        }
-        let shape = LatticeShape::new([1, height]);
-        let compiled: Vec<jit_cache::Linked> = self
-            .y_cut_kernels
-            .iter()
-            .map(|(_, k)| {
-                jit_cache::compile(k, shape)
-                    .expect("Manifold: Y cut stage failed to compile at band height")
-            })
-            .collect();
-        let stages = Arc::new(compiled);
-        let mut table = self
-            .y_cuts_by_height
-            .write()
-            .expect("CutStages: Y cut cache poisoned");
-        if let Some((_, existing)) = table.iter().find(|(h, _)| *h == height) {
-            return Some(Arc::clone(existing));
-        }
-        table.push((height, Arc::clone(&stages)));
-        Some(stages)
-    }
-
-    fn residual_for(&self, shape: LatticeShape) -> Arc<jit_cache::Linked> {
-        {
-            let table = self
-                .residual_by_shape
-                .read()
-                .expect("CutStages: residual cache poisoned");
-            if let Some((_, linked)) = table.iter().find(|(s, _)| *s == shape) {
-                return Arc::clone(linked);
-            }
-        }
-        let x_ids: Vec<BufferIdentity> = self.x_cut_kernels.iter().map(|(id, _)| *id).collect();
-        let y_ids: Vec<BufferIdentity> = self.y_cut_kernels.iter().map(|(id, _)| *id).collect();
-        let retargeted = StripExtents {
-            x_ids: &x_ids,
-            y_ids: &y_ids,
-            shape,
-        }
-        .retarget(&self.residual_kernel);
-        let compiled = Arc::new(
-            jit_cache::compile(&retargeted, shape)
-                .expect("Manifold: factored residual failed to compile at band shape"),
-        );
-        let mut table = self
-            .residual_by_shape
-            .write()
-            .expect("CutStages: residual cache poisoned");
-        if let Some((_, existing)) = table.iter().find(|(s, _)| *s == shape) {
-            return Arc::clone(existing);
-        }
-        table.push((shape, Arc::clone(&compiled)));
-        compiled
     }
 
     /// Execute all cut stages in topological order (`CONST` -> `X` -> `Y` ->
@@ -394,22 +290,25 @@ impl CutStages {
     /// - `bindings.uniform_values.len()` must equal `bindings.uniform_decls.len()`.
     pub unsafe fn collapse(
         &self,
-        extent: [usize; 2],
+        region: PlaneRegion,
+        origin: [usize; 2],
         bindings: CallerBindings<'_>,
         out: OutputPlane,
     ) {
-        let [width, rows] = extent;
-        let shape = LatticeShape::new([width as u32, rows as u32]);
-        let x_stages = self.x_stages_for(width as u32);
-        let y_stages = self.y_stages_for(rows as u32);
-        let residual = self.residual_for(shape);
-
+        let width = region.width;
+        let rows = region.rows;
+        let [x0, y0] = origin;
+        for (base, n) in origin.into_iter().zip([width, rows]) {
+            assert!(
+                base.checked_add(n)
+                    .is_some_and(|end| end as u64 <= crate::ir::Fold::EXACT_BOUND + 1)
+            );
+        }
         STAGE_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             let mut runner = StageRunner {
                 stages: self,
-                width,
-                rows,
+                tile: [0, 0],
                 bindings,
                 scratch: &mut scratch,
             };
@@ -425,47 +324,54 @@ impl CutStages {
                         OutputPlane {
                             ptr: scalar.as_mut_ptr(),
                         },
+                        None,
                     );
                 }
                 runner.scratch.const_values.push((*uid, scalar[0]));
             }
 
-            // Stage 2: X cuts at [width, 1].
-            if let Some(stages) = &x_stages {
-                let total = stages.len() * width;
-                if runner.scratch.x_strips.len() < total {
-                    runner.scratch.x_strips.resize(total, 0.0);
-                }
-                for (i, stage) in stages.iter().enumerate() {
-                    let strip_ptr = unsafe { runner.scratch.x_strips.as_mut_ptr().add(i * width) };
-                    // SAFETY: `strip_ptr` points to `width` disjoint floats;
-                    // X cuts never read X strips so there is no aliasing.
+            // Strip storage matches the bounds declared to Gather, including
+            // lanes outside the active prefix in a partial vector.
+            runner
+                .scratch
+                .x_strips
+                .resize(self.x_cut_kernels.len() * CAPACITY, 0.);
+            runner
+                .scratch
+                .y_strips
+                .resize(self.y_cut_kernels.len() * CAPACITY, 0.);
+            for top in (0..rows).step_by(CAPACITY) {
+                let h = (rows - top).min(CAPACITY);
+                runner.tile = [x0, y0 + top];
+                for (i, (_, stage)) in self.y_cut_kernels.iter().enumerate() {
+                    // SAFETY: the column is transposed, with h <= CAPACITY.
                     unsafe {
-                        runner.run(stage, OutputPlane { ptr: strip_ptr });
+                        let ptr = runner.scratch.y_strips.as_mut_ptr().add(i * CAPACITY);
+                        runner.run(stage, OutputPlane { ptr }, Some(([y0 + top, 0], h)));
                     }
                 }
-            }
-
-            // Stage 3: Y cuts at [1, rows].
-            if let Some(stages) = &y_stages {
-                let total = stages.len() * rows;
-                if runner.scratch.y_strips.len() < total {
-                    runner.scratch.y_strips.resize(total, 0.0);
-                }
-                for (i, stage) in stages.iter().enumerate() {
-                    let strip_ptr = unsafe { runner.scratch.y_strips.as_mut_ptr().add(i * rows) };
-                    // SAFETY: `strip_ptr` points to `rows` disjoint floats;
-                    // Y cuts never read Y strips so there is no aliasing.
-                    unsafe {
-                        runner.run(stage, OutputPlane { ptr: strip_ptr });
+                for left in (0..width).step_by(CAPACITY) {
+                    let w = (width - left).min(CAPACITY);
+                    runner.tile[0] = x0 + left;
+                    for (i, (_, stage)) in self.x_cut_kernels.iter().enumerate() {
+                        // SAFETY: each cut owns one full strip.
+                        unsafe {
+                            let ptr = runner.scratch.x_strips.as_mut_ptr().add(i * CAPACITY);
+                            runner.run(stage, OutputPlane { ptr }, Some(([x0 + left, 0], w)));
+                        }
+                    }
+                    for y in top..top + h {
+                        // SAFETY: this tile covers [left,left+w) of row y.
+                        unsafe {
+                            let ptr = out.ptr.add(y * width + left);
+                            runner.run(
+                                &self.residual,
+                                OutputPlane { ptr },
+                                Some(([x0 + left, y0 + y], w)),
+                            );
+                        }
                     }
                 }
-            }
-
-            // Stage 4: XY residual at [width, rows].
-            // SAFETY: `out` capacity and `bindings.table_bases` are guaranteed by caller.
-            unsafe {
-                runner.run(&residual, out);
             }
         });
     }
@@ -803,87 +709,6 @@ fn axis_index_uniform(arena: &mut ExprArena, axis: u8, origin_slot: UniformId) -
     let v = arena.push_var(axis);
     let off = arena.push_uniform(origin_slot);
     arena.push_binary(OpKind::Sub, v, off)
-}
-
-/// Target strip extents for retargeting `Gather` buffer declarations.
-struct StripExtents<'a> {
-    x_ids: &'a [BufferIdentity],
-    y_ids: &'a [BufferIdentity],
-    shape: LatticeShape,
-}
-
-impl StripExtents<'_> {
-    /// Update strip `BufferDecl` extents in `kernel` (and any nested `Ref`/`Apply`
-    /// callees) so `Gather` clamps to `[0, w - 1]` / `[0, h - 1]` for `self.shape`.
-    fn retarget(&self, kernel: &Kernel) -> Kernel {
-        let [w, h] = self.shape.extent();
-        let term = kernel.term();
-        let root = term.node();
-        let dag = root.dag();
-
-        let needs_local_update = term.env().buffers.iter().any(|decl| {
-            (self.x_ids.contains(&decl.id) && (decl.width != w || decl.height != 1))
-                || (self.y_ids.contains(&decl.id) && (decl.width != 1 || decl.height != h))
-        });
-        if !needs_local_update && !root.names_a_kernel() {
-            return kernel.clone();
-        }
-
-        let mut arena = ExprArena::new();
-        let mut buf_map: Vec<BufferId> = Vec::with_capacity(term.env().buffers.len());
-        for decl in term.env().buffers.iter() {
-            let updated = if self.x_ids.contains(&decl.id) {
-                BufferDecl {
-                    id: decl.id,
-                    width: w,
-                    height: 1,
-                }
-            } else if self.y_ids.contains(&decl.id) {
-                BufferDecl {
-                    id: decl.id,
-                    width: 1,
-                    height: h,
-                }
-            } else {
-                *decl
-            };
-            buf_map.push(arena.declare_buffer(updated));
-        }
-        let mut uni_map: Vec<UniformId> = Vec::with_capacity(term.env().uniforms.len());
-        for decl in term.env().uniforms.iter() {
-            uni_map.push(arena.declare_uniform(*decl));
-        }
-
-        let mut mapped: Vec<Option<ExprId>> = vec![None; dag.len()];
-        for n in dag.iter() {
-            let id = match n.get() {
-                ExprData::Ref(k) if k.body().is_some() => {
-                    let child = self.retarget(k.kernel());
-                    arena.push_ref(KernelStore::intern(&child))
-                }
-                ExprData::Apply(k) if k.body().is_some() => {
-                    let kids = n.kids();
-                    let child = self.retarget(k.kernel());
-                    let wx = mapped[crate::ir::internal::node_index(kids[0]) as usize]
-                        .expect("wx mapped");
-                    let wy = mapped[crate::ir::internal::node_index(kids[1]) as usize]
-                        .expect("wy mapped");
-                    arena.push_apply(KernelStore::intern(&child), wx, wy)
-                }
-                _ => NodeRemap {
-                    nodes: &mapped,
-                    buffers: &buf_map,
-                    uniforms: &uni_map,
-                }
-                .copy_node(&mut arena, n),
-            };
-            mapped[crate::ir::internal::node_index(n) as usize] = Some(id);
-        }
-
-        let new_root = mapped[crate::ir::internal::node_index(root) as usize].expect("root mapped");
-        let (compacted, compacted_root) = arena.compact(new_root);
-        Kernel::from_parts(compacted, compacted_root)
-    }
 }
 
 /// Remapping tables for copying nodes from a source DAG into a target arena.

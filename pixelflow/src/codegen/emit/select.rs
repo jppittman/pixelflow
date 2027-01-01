@@ -39,7 +39,7 @@ impl Loop {
 }
 
 impl<'m, B: IsaBackend, M: Prices> Selector<'m, B, M> {
-    pub(super) fn new(prices: &'m M, width:u32) -> Self {
+    pub(super) fn new(prices: &'m M, width: u32) -> Self {
         let (mut b, entry) = Builder::new();
         B::enter(&mut b);
         Self {
@@ -232,7 +232,7 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Selector<'_, 
         &mut self,
         head: Loop,
         step: Self::Index,
-        end: Self::Index,
+        end: crate::codegen::selection::SweepEnd<Self::Index, Self::Lane>,
         cursor: Option<Self::Pointer>,
     ) -> Result<(), CompileError> {
         let mut args = alloc::vec![step.name()];
@@ -242,7 +242,18 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Selector<'_, 
         if let Some(next) = self.induction.take() {
             args.push(B::materialize(&mut self.b, next)?);
         }
-        B::repeat(&mut self.b, step..end, head.edges(args));
+        use crate::codegen::selection::SweepEnd;
+        match end {
+            SweepEnd::Fixed(limit) => B::repeat(&mut self.b, step..limit, head.edges(args)),
+            SweepEnd::Reached(cond) => B::branch(
+                &mut self.b,
+                Test {
+                    cond,
+                    dead: IfArm::True,
+                },
+                head.edges(args),
+            )?,
+        }
         self.end_loop(head);
         Ok(())
     }

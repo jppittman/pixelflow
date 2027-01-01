@@ -15,7 +15,26 @@ function point(canvas,e) {
     const {left,top,width,height} = canvas.getBoundingClientRect();
     if (!(width>0 && height>0)) throw Error("Cannot locate input on an empty canvas");
     const pixel = (offset,size,extent) => Math.max(0,Math.min(extent-1,Math.floor(offset*extent/size)));
-    return [pixel(e.clientX-left,width,canvas.width), pixel(e.clientY-top,height,canvas.height)];
+    return [pixel(e.clientX-left,width,canvas.logicalWidth ?? canvas.width),
+            pixel(e.clientY-top,height,canvas.logicalHeight ?? canvas.height)];
+}
+
+// Coalesce layout changes at refresh. Track density separately, since moving
+// a window between displays need not change its CSS box.
+export function followMount(mount, signal, [width, height], notify) {
+    let box, scale = 1;
+    const observer = new ResizeObserver(([entry]) => { box = entry.contentRect; });
+    observer.observe(mount);
+    signal.addEventListener("abort", () => observer.disconnect(), {once:true});
+    return () => {
+        if (!box) return;
+        const w = Math.round(box.width), h = Math.round(box.height);
+        if (width === w && height === h && scale === window.devicePixelRatio) return;
+        width = w;
+        height = h;
+        scale = window.devicePixelRatio;
+        notify(w, h, scale);
+    };
 }
 
 // Check at swap time: focus may change while a GPU renderer initializes.

@@ -136,7 +136,8 @@ bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t tile_w,
         size_t elements = (size_t)width * height;
         size_t padded = ((elements + lanes - 1) / lanes) * lanes;
         size_t size = padded * sizeof(float);
-        if (size > device.maxBufferLength || bytes > device.maxBufferLength) {
+        const uint32_t extent[] = {width, height};
+        if (size > device.maxBufferLength || bytes > device.maxBufferLength - sizeof(extent)) {
             failure(message, capacity, @"Metal buffer exceeds device limit", nil);
             return false;
         }
@@ -147,17 +148,18 @@ bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t tile_w,
                      texture.device == device ? "yes" : "no");
             return false;
         }
-        if (!texture && !program.output)
+        if (!texture && program.output.length != size)
             program.output = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
         if (!program.inputs)
-            program.inputs = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            program.inputs = [device newBufferWithLength:bytes + sizeof(extent) options:MTLResourceStorageModeShared];
         id<MTLBuffer> inputs = program.inputs;
-        if (!inputs.contents || inputs.length != bytes ||
+        if (!inputs.contents || inputs.length != bytes + sizeof(extent) ||
             (!texture && (!program.output.contents || program.output.length != size))) {
             failure(message, capacity, @"Metal shared storage", nil);
             return false;
         }
-        memcpy(inputs.contents, args, bytes);
+        memcpy(inputs.contents, extent, sizeof(extent));
+        memcpy((uint8_t *)inputs.contents + sizeof(extent), args, bytes);
         id<MTLCommandBuffer> command = [program.queue commandBuffer];
         id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
         if (!encoder) {

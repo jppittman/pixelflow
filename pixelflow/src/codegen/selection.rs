@@ -367,7 +367,7 @@ pub(crate) trait Selection: Sized {
         &mut self,
         head: Self::Loop,
         step: Self::Index,
-        end: Self::Index,
+        end: SweepEnd<Self::Index, Self::Lane>,
         cursor: Option<Self::Pointer>,
     ) -> Result<(), CompileError>;
     fn begin_counted(
@@ -425,6 +425,7 @@ impl<B: Selection> Pass for Select<B> {
             "a plane can carry only one induction stream"
         );
         let mut selector = Selector {
+            width_slot: scoped.width_slot(),
             stream,
             current: None,
             scoped: &scoped,
@@ -459,6 +460,10 @@ impl<B: Selection> Pass for Select<B> {
             }
         }
         selector.scope(Scope::Body, &[])?;
+        assert!(
+            selector.width_slot.is_none(),
+            "scheduled prefix was not lowered"
+        );
         Ok(selector.b.finish(selector.scheduled))
     }
 }
@@ -467,7 +472,13 @@ type BoundValue<B> = Binding<<B as Selection>::Lane, <B as Selection>::Index>;
 
 /// The loop nest as it is entered: one binding frame per open scope, and the
 /// binders and loops the code being selected is inside.
+pub(crate) enum SweepEnd<I, L> {
+    Fixed(I),
+    Reached(L),
+}
+
 struct Selector<'s, B: Selection> {
+    width_slot: Option<u64>,
     stream: Option<&'s crate::codegen::program::half::Induction>,
     current: Option<B::Lane>,
     splats: BTreeMap<u16, B::Lane>,
@@ -1330,6 +1341,50 @@ impl<B: Selection> Selector<'_, B> {
                         }
                         _ => None,
                     });
+                if let Some((row, _, lanes)) = store.filter(|(_, col, _)| *col == binder)
+                    && let Some(element) = self.width_slot.take()
+                {
+                    assert!(self.stream.is_none() && self.row_tile.is_none());
+                    assert_eq!((start, stride), (0, lanes));
+                    let base = self.b.context(0)?;
+                    let width = self.lane(LaneOp::Uniform { base, element })?;
+                    let (head, index) = self
+                        .b
+                        .begin_sweep(scope(Count::Exact(u64::from(end / stride))), seed)?;
+                    let values = self.columns(
+                        j,
+                        body,
+                        ColumnGroup {
+                            binder,
+                            index,
+                            stride,
+                            factor: 1,
+                        },
+                    )?;
+                    let cursor = self.b.output(self.binder(row).index(), index);
+                    let x = self.b.coordinate(index);
+                    let left = self.binary(BinaryOp::Sub, width, x)?;
+                    // Only the last batch can be partial. All lanes agree on
+                    // the remaining length, so exactly one store executes.
+                    let mut tails = Vec::new();
+                    for n in (2..=lanes).rev() {
+                        let k = self.constant(Lit::Real(n as f32))?;
+                        let mask = self.lane(LaneOp::Compare(CompareOp::Ge, left, k))?;
+                        let full = self.b.open_arm(Scope::Fold(j), mask, IfArm::True)?;
+                        self.b.store(cursor, &values, n)?;
+                        self.b.close_arm(full);
+                        tails.push(self.b.open_arm(Scope::Fold(j), mask, IfArm::False)?);
+                    }
+                    self.b.store(cursor, &values, 1)?;
+                    for tail in tails.into_iter().rev() {
+                        self.b.close_arm(tail);
+                    }
+                    let step = self.b.advance(index, stride);
+                    let x = self.b.coordinate(step);
+                    let done = self.lane(LaneOp::Compare(CompareOp::Ge, x, width))?;
+                    self.b.repeat(head, step, SweepEnd::Reached(done), None)?;
+                    return Ok(None);
+                }
                 let outer = self.current;
                 if let Some(s) = self.stream {
                     self.b
@@ -1519,7 +1574,7 @@ impl<B: Selection> Selector<'_, B> {
                     self.b.carry_lane(next);
                     self.current = outer;
                 }
-                self.b.repeat(head, step, limit, args)?;
+                self.b.repeat(head, step, SweepEnd::Fixed(limit), args)?;
                 None
             }
             Looping::Fold(fold, init) => {

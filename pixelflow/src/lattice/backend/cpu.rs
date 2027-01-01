@@ -30,7 +30,7 @@ impl LatticeBackend for Cpu {
     type Real = Manifold;
 
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Manifold {
-        Manifold::compile(kernel, extent)
+        Manifold::spans(kernel, extent)
     }
 }
 
@@ -100,61 +100,34 @@ impl Collapse for Manifold {
 }
 
 /// A destination word determines the sample convention and store ABI.
-pub(crate) trait Sample: Send + Sized {
-    fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]);
-}
-
-impl Sample for f32 {
-    fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]) {
-        // SAFETY: restore the caller's mode afterwards. Both destinations run
-        // under the same denormal mode, so one manifold renders to the same
-        // values whichever word it lands in.
-        let _guard = unsafe { crate::FastMathGuard::new() };
-        program.collapse_rows(region, out);
-    }
-}
-
-impl Sample for u32 {
-    fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]) {
-        // SAFETY: restore the caller's mode afterwards.
-        let _guard = unsafe { crate::FastMathGuard::new() };
-        program.collapse_int_rows(region, out);
-    }
-}
+pub(crate) trait Sample: Send + Sized {}
+impl Sample for f32 {}
+impl Sample for u32 {}
 
 impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
     type Table = ();
-
     fn collapse_on(&self, grid: Lattice<Borrowed<'_, T>>) {
-        let [width, rows] = grid.extent.map(|e| e as usize);
-        let Borrowed { origin_x, words } = grid.backend;
-        assert_eq!(
-            width.checked_mul(rows),
-            Some(words.len()),
-            "invalid dense buffer length"
-        );
+        let Borrowed { range, words } = grid.backend;
         if words.is_empty() {
             return;
         }
-        if rows > 1 {
-            T::write(self, crate::PlaneRegion::new(width, rows), words);
+        // SAFETY: the guard restores the calling thread's previous mode.
+        let _guard = unsafe { crate::FastMathGuard::new() };
+        if !self.has_spans() {
+            self.write_region(range, words);
             return;
         }
-        let mut x = origin_x;
-        let mut rest = words;
-        while !rest.is_empty() {
-            let count = self.row_prefix(rest.len());
-            let (chunk, tail) = rest.split_at_mut(count);
-            let region = crate::PlaneRegion::new(count, 1);
-            if let Some(ox) = self.row_x() {
-                let mut block = self.block();
-                block.set(ox, x as f32).ok();
-                T::write(&self.with_uniforms(&block), region, chunk);
-            } else {
-                T::write(self, region, chunk);
+        for (row, mut rest) in words.chunks_exact_mut(range.width()).enumerate() {
+            let y = range.y0() + row;
+            let mut x = range.x0();
+            while !rest.is_empty() {
+                let count = self.row_prefix(rest.len());
+                let (chunk, tail) = rest.split_at_mut(count);
+                self.span_at(x, y, count)
+                    .write_region(IndexRange::new(x, y, count, 1), chunk);
+                x += count;
+                rest = tail;
             }
-            x = x.checked_add(count).expect("row X overflow");
-            rest = tail;
         }
     }
 }
@@ -178,10 +151,7 @@ impl Lattice {
         Lattice {
             extent: [range.width(), range.rows()]
                 .map(|n| u32::try_from(n).expect("range exceeds lattice extent")),
-            backend: Borrowed {
-                origin_x: range.x0(),
-                words,
-            },
+            backend: Borrowed { range, words },
         }
     }
 

@@ -84,7 +84,7 @@ mod device {
             &self.plane
         }
 
-        pub(super) fn new(plane: Plane, extent: [u32; 2]) -> Self {
+        pub(crate) fn new(plane: Plane, extent: [u32; 2]) -> Self {
             Self {
                 plane: Arc::new(plane),
                 extent,
@@ -153,7 +153,14 @@ pub trait Storage: Sized {
     fn prepare_word(&self, kernel: &Kernel, extent: [u32; 2]) -> WordResult<crate::Manifold<Self>>
     where
         Self: LatticeBackend;
-    fn words(field: &mut crate::Manifold<Self>) -> WordResult<alloc::vec::Vec<u32>>
+    fn bake_words(&self, kernel: &Kernel, extent: [u32; 2]) -> WordResult<Self::Words>
+    where
+        Self: LatticeBackend,
+    {
+        Self::words(self.prepare_word(kernel, extent)?)
+    }
+    type Words;
+    fn words(field: crate::Manifold<Self>) -> WordResult<Self::Words>
     where
         Self: LatticeBackend;
     type State<T>;
@@ -216,7 +223,7 @@ impl<B: LatticeBackend, R: crate::Refinement> LatticeKernel<B> for Kernel<R> {
 
 /// Exclusive CPU storage for a dense rectangular restriction of the index domain.
 pub struct Borrowed<'a, T = f32> {
-    origin_x: usize,
+    range: crate::IndexRange,
     words: &'a mut [T],
 }
 
@@ -263,7 +270,7 @@ type WordResult<T> = Result<T, Box<dyn core::error::Error>>;
 
 impl<B: LatticeBackend> LatticeKernel<B> for crate::Kernel<crate::Word> {
     type Program = WordResult<crate::Manifold<B>>;
-    type Table = WordResult<alloc::vec::Vec<u32>>;
+    type Table = WordResult<B::Words>;
 
     fn prepare(&self, grid: &Lattice<B>) -> Self::Program {
         if grid.extent.contains(&0) {
@@ -273,7 +280,10 @@ impl<B: LatticeBackend> LatticeKernel<B> for crate::Kernel<crate::Word> {
     }
 
     fn tabulate(&self, grid: &Lattice<B>) -> Self::Table {
-        B::words(&mut self.prepare(grid)?)
+        if grid.extent.contains(&0) {
+            return Err("empty word lattice".into());
+        }
+        grid.backend.bake_words(&self.expression(), grid.extent)
     }
 }
 
@@ -283,6 +293,7 @@ pub(crate) fn sample_centers(field: &Kernel) -> Kernel {
 }
 
 mod cpu;
+pub(crate) use cpu::Sample;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod cpu_native;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]

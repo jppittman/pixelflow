@@ -16,7 +16,7 @@ impl core::fmt::Debug for LinkedTiers {
     }
 }
 
-pub(crate) type DeviceCode = (u32, &'static str);
+pub(crate) type DeviceCode = (u32, &'static str, [u32; 2]);
 
 impl LinkedTiers {
     #[doc(hidden)]

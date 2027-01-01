@@ -290,4 +290,49 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
         saw_direct && saw_strip,
         "must exercise both Direct and Strip schedules"
     );
+
+    // Exercise the public packed lattice, including partial SIMD tails,
+    // nonzero band origins and a width beyond one resident span.
+    let bias = Uniform::new(3.);
+    let field = Kernel::x()
+        .add(&Kernel::y().mul(&Kernel::constant(13.)))
+        .add(&bias.kernel())
+        .trunc_to_int();
+    let mut program = Lattice::new([32, 16]).compile(&field).unwrap();
+    assert_eq!(program.uniforms().len(), 1);
+    let linked = compiler_requests();
+    for [w, h] in [[37, 11], [1, 1], [1031, 5], [64, 9], [32, 16]] {
+        program.set_extent([w, h]).unwrap();
+        let mut out = vec![0u32; (w * h) as usize];
+        let range = IndexRange::new(5, 7, w as usize, h as usize);
+        Lattice::from_buffer(range, &mut out).collapse(&program);
+        for (i, pixel) in out.into_iter().enumerate() {
+            let i = i as u32;
+            assert_eq!(pixel, 5 + i % w + 13 * (7 + i / w) + 3);
+        }
+        assert_eq!(
+            compiler_requests(),
+            linked,
+            "packed resize {w}x{h} compiled"
+        );
+    }
+
+    let scalar = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(13.)));
+    let mut real = Lattice::new([32, 16]).compile(&scalar);
+    let linked = compiler_requests();
+    for [w, h] in [[1, 1], [1041, 2], [7, 1031]] {
+        real.set_extent([w, h]).unwrap();
+        let mut out = vec![0f32; (w * h) as usize];
+        Lattice::from_buffer(IndexRange::new(5, 7, w as usize, h as usize), &mut out)
+            .collapse(&real);
+        for (i, &pixel) in out.iter().enumerate() {
+            let i = i as u32;
+            assert_eq!(pixel, (5 + i % w + 13 * (7 + i / w)) as f32);
+        }
+        assert_eq!(
+            compiler_requests(),
+            linked,
+            "scalar resize {w}x{h} compiled"
+        );
+    }
 }

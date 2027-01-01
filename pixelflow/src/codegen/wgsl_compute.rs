@@ -9,37 +9,26 @@ use crate::codegen::wgsl::{
 
 #[derive(Clone, Copy)]
 enum ComputeStore {
-    Grid2D {
-        extent: [u32; 2],
-        rows_per_thread: u32,
-    },
-    Chunked1D {
-        stride: u32,
-        total: u32,
-    },
+    Grid2D { rows_per_thread: u32 },
+    Chunked1D,
 }
 
 impl WgslTarget for ComputeStore {
     fn emit_store(&self, [_col, row]: [&str; 2], value: &str) -> String {
         match *self {
-            Self::Grid2D {
-                extent: [w, h],
-                rows_per_thread,
-            } => {
+            Self::Grid2D { rows_per_thread } => {
                 let py = if rows_per_thread == 1 {
                     "tg.y * 8u + (lane >> 3u)".to_owned()
                 } else {
                     format!("(tg.y * 8u + (lane >> 3u)) * {rows_per_thread}u + ({row})")
                 };
                 format!(
-                    "{{ let px = tg.x * 8u + (lane & 7u); let py = {py}; if (px < {w}u && py < {h}u) {{ out[py * {w}u + px] = {value}; }} }}"
+                    "{{ let px = tg.x * 8u + (lane & 7u); let py = {py}; if (px < extent.x && py < extent.y) {{ out[py * extent.x + px] = {value}; }} }}"
                 )
             }
-            Self::Chunked1D { stride, total } => {
-                format!(
-                    "{{ let idx = tg.x * 64u + tg.y * {stride}u + lane; if (idx < {total}u) {{ out[idx] = {value}; }} }}"
-                )
-            }
+            Self::Chunked1D => format!(
+                "if (linear_index < extent.x * extent.y) {{ out[linear_index] = {value}; }}"
+            ),
         }
     }
 }
@@ -136,6 +125,15 @@ pub(super) enum DispatchGrid {
 }
 
 impl DispatchGrid {
+    pub(super) const fn tile(self) -> [u32; 2] {
+        match self {
+            Self::Grid2D {
+                rows_per_thread, ..
+            } => [WORKGROUP_2D_X, WORKGROUP_2D_Y * rows_per_thread],
+            Self::Chunked1D { .. } => [LANES, 1],
+        }
+    }
+
     /// `[cols, rows]` workgroup counts for `dispatchWorkgroups`.
     #[must_use]
     pub(super) const fn workgroups(self) -> [u32; 2] {
@@ -146,10 +144,31 @@ impl DispatchGrid {
 }
 
 /// Plan the dispatch geometry shared by [`ComputeSpec::emit`] and host submission.
-pub(super) fn plan_grid(
-    [w, h]: [u32; 2],
-    runs: VerticalRuns,
-) -> Result<DispatchGrid, Box<dyn std::error::Error>> {
+/// Bind a new domain to a compiled workgroup. The logical tile layout
+/// belongs to the image. Only the number of groups varies with the domain.
+pub(super) fn bind_grid(
+    extent: [u32; 2],
+    tile: [u32; 2],
+) -> Result<[u32; 2], Box<dyn std::error::Error>> {
+    let [w, h] = extent;
+    let total = checked_area(extent)?;
+    let groups = match tile {
+        [LANES, 1] => total.div_ceil(LANES),
+        [WORKGROUP_2D_X, y] if y == WORKGROUP_2D_Y || y == WORKGROUP_2D_Y * RUN_ROWS => {
+            let cols = w.div_ceil(WORKGROUP_2D_X);
+            let rows = h.div_ceil(y);
+            if cols <= MAX_WORKGROUPS_PER_DIM && rows <= MAX_WORKGROUPS_PER_DIM {
+                return Ok([cols, rows]);
+            }
+            cols * rows
+        }
+        _ => return Err("invalid linked WebGPU tile".into()),
+    };
+    let rows = groups.div_ceil(MAX_WORKGROUPS_PER_DIM);
+    Ok([groups.div_ceil(rows), rows])
+}
+
+fn checked_area([w, h]: [u32; 2]) -> Result<u32, Box<dyn std::error::Error>> {
     let total = w
         .checked_mul(h)
         .filter(|&n| n > 0 && n <= u32::MAX / 4)
@@ -158,6 +177,14 @@ pub(super) fn plan_grid(
         return Err("WebGPU lattice coordinates must be exact in f32".into());
     }
 
+    Ok(total)
+}
+
+pub(super) fn plan_grid(
+    [w, h]: [u32; 2],
+    runs: VerticalRuns,
+) -> Result<DispatchGrid, Box<dyn std::error::Error>> {
+    let total = checked_area([w, h])?;
     if w > 1 && h > 1 {
         let rows_per_thread = match runs {
             VerticalRuns::Single => 1,
@@ -206,7 +233,6 @@ impl ComputeSpec<'_> {
         arena: &ExprArena,
         root: ExprId,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        let [w, h] = self.extent;
         let dispatch = plan_grid(self.extent, self.runs)?;
         let mut declarations = String::new();
         for p in 0..self.bindings.planes.len() {
@@ -224,15 +250,14 @@ impl ComputeSpec<'_> {
         let store = match dispatch {
             DispatchGrid::Grid2D {
                 rows_per_thread, ..
-            } => ComputeStore::Grid2D {
-                extent: [w, h],
-                rows_per_thread,
-            },
-            DispatchGrid::Chunked1D { stride, total, .. } => {
-                ComputeStore::Chunked1D { stride, total }
-            }
+            } => ComputeStore::Grid2D { rows_per_thread },
+            DispatchGrid::Chunked1D { .. } => ComputeStore::Chunked1D,
         };
-        let dialect = WgslBindings::with_store(self.bindings, arena, store);
+        let mut dialect = WgslBindings::with_store(self.bindings, arena, store);
+        let n = arena.uniforms().len();
+        dialect.args = super::wgsl::ArgsStorage::for_count(n + 2);
+        let width = dialect.args.read_slot(n);
+        let height = dialect.args.read_slot(n + 1);
         let storage_bindings =
             self.bindings.planes.len() + if dialect.args.is_storage() { 3 } else { 2 };
         self.options
@@ -288,23 +313,14 @@ impl ComputeSpec<'_> {
                     pre,
                 )
             }
-            DispatchGrid::Chunked1D { stride, .. } => {
-                let idx = mapped.push_binary(OpKind::Add, tgx, var_lane);
-                let (x_coord, y_coord) = if h == 1 {
-                    (idx, mapped.push_lit(Lit::Real(0.0)))
-                } else if w == 1 {
-                    (mapped.push_lit(Lit::Real(0.0)), idx)
-                } else {
-                    let wf = mapped.push_lit(Lit::Real(w as f32));
-                    let div = mapped.push_binary(OpKind::Div, idx, wf);
-                    let row = mapped.push_unary(OpKind::Floor, div);
-                    let row_w = mapped.push_binary(OpKind::Mul, row, wf);
-                    let col = mapped.push_binary(OpKind::Sub, idx, row_w);
-                    (col, row)
-                };
-                let pre =
-                    format!("let xy = vec2f(f32(tg.x * {LANES}u + tg.y * {stride}u), 0.0);\n");
-                (x_coord, y_coord, LatticeShape::new([LANES, 1]), pre)
+            DispatchGrid::Chunked1D { .. } => {
+                // Divide in integers before converting coordinates to f32. A
+                // flattened index need not itself be exactly representable.
+                let pre = format!(
+                    "let linear_index = (group.x + group.y * counts.x) * {LANES}u + lane;\n\
+                     let xy = vec2f(f32(linear_index % extent.x), f32(linear_index / extent.x));\n"
+                );
+                (tgx, tgy, LatticeShape::new([LANES, 1]), pre)
             }
         };
         let mapped_root = mapped.substitute_vars_with(root, &[(0, px), (1, py)]);
@@ -327,10 +343,24 @@ impl ComputeSpec<'_> {
              @group(0) @binding(2) var<storage,read> tables: array<u32>;\n\
              {declarations}"
         );
+        let tiles = match store {
+            ComputeStore::Grid2D { .. } => {
+                // Repack only when the logical tile grid exceeds WebGPU's
+                // per-axis limit. Normal frames keep direct 2D addressing.
+                "let columns = (extent.x + 7u) / 8u;
+                 var tg = group.xy;
+                 if (counts.x != columns) {
+                     let i = group.x + group.y * counts.x;
+                     tg = vec2u(i % columns, i / columns);
+                 }\n"
+            }
+            ComputeStore::Chunked1D => "",
+        };
         Ok(format!(
             "{header}{definitions}@compute @workgroup_size({LANES}) \
-             fn collapse(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_index) lane: u32) {{\n\
-             {preamble}{body}\n\
+             fn collapse(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) counts: vec3u, @builtin(local_invocation_index) lane: u32) {{\n\
+             let extent = vec2u(u32({width}), u32({height}));\n\
+             {tiles}{preamble}{body}\n\
              }}"
         ))
     }
@@ -396,8 +426,11 @@ mod tests {
             "{wgsl}"
         );
         assert!(wgsl.contains("f32(lane)"), "{wgsl}");
-        assert!(wgsl.contains("if (px < 8u && py < 4u)"), "{wgsl}");
-        assert!(wgsl.contains("out[py * 8u + px] ="), "{wgsl}");
+        assert!(
+            wgsl.contains("if (px < extent.x && py < extent.y)"),
+            "{wgsl}"
+        );
+        assert!(wgsl.contains("out[py * extent.x + px] ="), "{wgsl}");
         assert!(wgsl.contains("args[0u][0u]"), "{wgsl}");
         assert!(!wgsl.contains("idx %"), "{wgsl}");
         assert!(!wgsl.contains("idx /"), "{wgsl}");
@@ -483,7 +516,8 @@ mod tests {
         )
         .unwrap();
         assert!(source.contains("@compute @workgroup_size(64) fn collapse"));
-        assert!(source.contains("f32(lane)"));
+        assert!(source.contains("f32(linear_index % extent.x)"));
+        assert!(source.contains("f32(linear_index / extent.x)"));
         assert!(source.contains("out: array<u32>"));
         assert!(!source.contains("idx %"));
         assert!(!source.contains("idx /"));
@@ -519,9 +553,12 @@ mod tests {
             wgsl.contains("var<storage,read_write> out: array<u32>;"),
             "{wgsl}"
         );
-        assert!(wgsl.contains("if (px < 5u && py < 3u)"), "{wgsl}");
+        assert!(
+            wgsl.contains("if (px < extent.x && py < extent.y)"),
+            "{wgsl}"
+        );
         assert!(wgsl.contains("0x1.000000p-1f"), "{wgsl}");
-        assert!(wgsl.contains("out[py * 5u + px] ="), "{wgsl}");
+        assert!(wgsl.contains("out[py * extent.x + px] ="), "{wgsl}");
         assert!(wgsl.contains("tables[0u + min(u32("), "{wgsl}");
         assert!(
             wgsl.contains("var<storage,read> tables: array<u32>;"),
@@ -557,8 +594,9 @@ mod tests {
         assert!(source.contains("@binding(3) var<storage,read> plane0: array<u32>;"));
         assert!(source.contains("plane0[min(u32("));
         assert!(source.contains("tables[0u + min(u32("));
-        assert!(source.contains("tg.x * 64u + tg.y * 2097216u"));
-        assert!(source.contains("f32(lane)"));
+        assert!(source.contains("(group.x + group.y * counts.x) * 64u + lane"));
+        assert!(source.contains("f32(linear_index % extent.x)"));
+        assert!(source.contains("f32(linear_index / extent.x)"));
     }
 
     #[test]
@@ -592,6 +630,17 @@ mod tests {
         ] {
             assert!(grid(extent).is_err());
         }
+    }
+
+    #[test]
+    fn bind_uses_the_compiled_tile_even_at_partial_edges() {
+        let tile = plan_grid([960, 540], VerticalRuns::Multi).unwrap().tile();
+        assert_eq!(tile, [8, 32]);
+        assert_eq!(bind_grid([961, 541], tile).unwrap(), [121, 17]);
+        assert_eq!(bind_grid([1, 33], tile).unwrap(), [1, 2]);
+        assert_eq!(bind_grid([524281, 2], tile).unwrap(), [32768, 2]);
+        assert_eq!(bind_grid([37, 11], [64, 1]).unwrap(), [7, 1]);
+        assert!(bind_grid([0, 1], tile).is_err());
     }
 
     #[test]
@@ -652,10 +701,11 @@ mod tests {
         .unwrap();
         assert!(wgsl_1d.contains("@workgroup_size(64)"), "{wgsl_1d}");
         assert!(
-            wgsl_1d.contains(&format!("tg.x * 64u + tg.y * {stride}u")),
+            wgsl_1d.contains("(group.x + group.y * counts.x) * 64u"),
             "{wgsl_1d}"
         );
-        assert!(wgsl_1d.contains("floor("), "{wgsl_1d}");
+        assert_eq!(stride, workgroups[0] * LANES);
+        assert!(wgsl_1d.contains("linear_index / extent.x"), "{wgsl_1d}");
 
         // Tall 2D extent past single-row Y limit fits 2D under 4-row vertical runs.
         let tall = [2, MAX_WORKGROUPS_PER_DIM * WORKGROUP_2D_Y + RUN_ROWS];
@@ -702,10 +752,13 @@ mod tests {
         .emit(&a, root)
         .unwrap();
         assert!(wgsl.contains("@workgroup_size(64)"), "{wgsl}");
-        assert!(wgsl.contains("if (px < 960u && py < 540u)"), "{wgsl}");
+        assert!(
+            wgsl.contains("if (px < extent.x && py < extent.y)"),
+            "{wgsl}"
+        );
         assert!(wgsl.contains("loop {"), "{wgsl}");
         assert!(wgsl.contains(">= 4u) { break; }"), "{wgsl}");
-        assert!(wgsl.contains("out[py * 960u + px] ="), "{wgsl}");
+        assert!(wgsl.contains("out[py * extent.x + px] ="), "{wgsl}");
 
         // Non-multiple-of-4 height falls back cleanly to single-row 2D without a run loop.
         assert_eq!(
@@ -730,7 +783,7 @@ mod tests {
         .unwrap();
         assert!(!single_fallback.contains("loop {"), "{single_fallback}");
         assert!(
-            single_fallback.contains("if (px < 8u && py < 5u)"),
+            single_fallback.contains("if (px < extent.x && py < extent.y)"),
             "{single_fallback}"
         );
     }

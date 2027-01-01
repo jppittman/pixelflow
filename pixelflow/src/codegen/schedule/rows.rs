@@ -128,7 +128,8 @@ impl<'m> Rows<'m> {
         let Some(native) = self.projections else {
             return Ok(Vec::new());
         };
-        if candidate.product.is_some()
+        if shape.width_slot().is_some()
+            || candidate.product.is_some()
             || root.names_a_kernel()
             || !root
                 .descendants()
@@ -207,53 +208,5 @@ impl<'m> Rows<'m> {
             tables: term.env().buffers.len(),
             definitions,
         })
-    }
-}
-
-struct DefinitionCollector<'a, 'm> {
-    rows: Rows<'m>,
-    buffers: &'a [crate::ir::arena::BufferDecl],
-    uniforms: &'a [crate::ir::arena::UniformDecl],
-    lanes: u32,
-    native: Native,
-    seen: alloc::collections::BTreeSet<u64>,
-    visiting: alloc::collections::BTreeSet<u64>,
-    definitions: Vec<(u64, Ready, std::borrow::Cow<'m, SearchModel>)>,
-}
-
-impl DefinitionCollector<'_, '_> {
-    fn collect(&mut self, caller: Term<'_>) -> Result<(), CompileError> {
-        for node in caller.node().descendants() {
-            let (ExprData::Ref(name) | ExprData::Apply(name)) = node.get() else {
-                continue;
-            };
-            let key = name.key().bits();
-            if self.seen.contains(&key) {
-                continue;
-            }
-            assert!(
-                self.visiting.insert(key),
-                "cyclic kernel reference {key:#x} in nested native calls"
-            );
-            let mut arena = ExprArena::new();
-            let root = arena.splice_term(name.kernel().term());
-            let (body, root) = arena.relink(root, self.buffers, self.uniforms);
-            if body.at(root).names_a_kernel() {
-                self.collect(body.term(root))?;
-            }
-            let local = self.rows.model.focused("definition", body.term(root));
-            let callee = schedule_for_batches(
-                LatticeShape::new([self.lanes, 1]),
-                self.lanes,
-                self.native,
-                local.as_ref(),
-            )
-            .definition()
-            .run(body.term(root))?;
-            self.visiting.remove(&key);
-            self.seen.insert(key);
-            self.definitions.push((key, callee, local));
-        }
-        Ok(())
     }
 }

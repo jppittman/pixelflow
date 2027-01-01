@@ -1,4 +1,5 @@
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 exports_files([
     "src/platform/web/package.sh",
@@ -13,6 +14,20 @@ filegroup(
     ),
     visibility = ["//visibility:public"],
 )
+
+_WEB_TESTS = glob(["src/platform/web/*.test.mjs"])
+
+sh_test(
+    name = "web_runtime_test",
+    srcs = ["src/platform/web/test.sh"],
+    args = ["$(rootpath //:runtime_node)"] + ["$(rootpath %s)" % src for src in _WEB_TESTS],
+    data = [":web_runtime", "//:runtime_node"] + _WEB_TESTS,
+)
+
+_DEVICE_FEATURES = select({
+    "//pixelflow:macos_device": ["metal"],
+    "//conditions:default": [],
+})
 
 _DISPLAY_RUSTC_FLAGS = [
     "--check-cfg=cfg(test)",
@@ -35,7 +50,7 @@ rust_library(
     crate_features = [  # keep
         "audio",
         "default",
-    ],
+    ] + _DEVICE_FEATURES,
     edition = "2024",
     rustc_flags = _DISPLAY_RUSTC_FLAGS,  # keep
     visibility = ["//visibility:public"],
@@ -315,6 +330,7 @@ rust_test(
     name = "pixelflow_runtime_test",
     compile_data = ["Cargo.toml"],
     crate = ":pixelflow_runtime",
+    crate_features = _DEVICE_FEATURES,
     edition = "2024",
     rustc_flags = _DISPLAY_RUSTC_FLAGS,  # keep
     deps = [

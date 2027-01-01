@@ -65,7 +65,11 @@ pub(crate) fn check(source: impl Fn(&ExprArena, ExprId) -> String) {
             );
         }
         if root == nested {
-            let branches: Vec<_> = code.match_indices("if (").map(|(i, _)| i).collect();
+            let branches: Vec<_> = code
+                .match_indices("if (")
+                .filter(|(i, _)| code[..*i].ends_with('\n') || *i == 0)
+                .map(|(i, _)| i)
+                .collect();
             assert_eq!(branches.len(), 2, "{code}");
             assert!(
                 (branches[0]..branches[1]).contains(&code.find("sqrt(").unwrap()),

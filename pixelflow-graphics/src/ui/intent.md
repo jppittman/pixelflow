@@ -13,6 +13,10 @@ to the next state and an optional action.
   scope. A clip governs acquisition. A captured slider can continue outside.
 - [Layout](layout.rs) places centred cells. [Paint](paint.rs) supplies feedback
   and meters. [Labels](caption.rs) validate glyphs and bake padded [text](../fonts/intent.md).
+- [Regions](regions.rs) places a bounded stack from a presentation table.
+  The last covering cell supplies both material and pointer reply. Inactive
+  slots pass through and blocked cells never activate a choice. Replacing
+  the snapshot keeps both compiled projections and the keyboard order.
 - [Catalog](catalog.rs) selects a page of actual offers and maps controls to
   values. Browsing changes a cursor. Selection and persistence belong to the app.
 

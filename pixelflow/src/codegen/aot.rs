@@ -111,8 +111,10 @@ impl LinkedTiers {
 #[derive(Debug)]
 pub struct Artifact {
     contract: linker::Contract,
+    spans: Vec<(u32, HostImage)>,
+    captures: Vec<(usize, std::sync::Arc<[f32]>)>,
     metal: (String, ([u32; 2], u32)),
-    web_gpu: (u32, String),
+    web_gpu: (u32, String, [u32; 2]),
     surface: Option<SurfaceCode>,
     open: Vec<usize>,
     /// The lattice extent the code's loops run over, `[x, y]`.
@@ -131,10 +133,44 @@ pub struct Artifact {
 #[derive(Debug)]
 struct SurfaceCode {
     metal: (String, ([u32; 2], u32)),
-    web_gpu: (u32, String),
+    web_gpu: (u32, String, [u32; 2]),
 }
 
 impl Artifact {
+    /// Embed the linked entry and its immutable arguments once per expansion.
+    pub fn static_kernel(&self) -> TokenStream {
+        let (ty, import) = if self.surface.is_some() {
+            (
+                quote!(::pixelflow::Kernel<::pixelflow::Word>),
+                quote!(word_kernel),
+            )
+        } else {
+            (quote!(::pixelflow::Kernel), quote!(real_kernel))
+        };
+        let planes = self.captures.iter().map(|(slot, data)| {
+            let bytes = Literal::byte_string(
+                &data
+                    .iter()
+                    .flat_map(|n| n.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            quote!((#slot,#bytes))
+        });
+        let descriptor = self.static_unit(quote!(::pixelflow::__private));
+        quote! {{
+            static ENTRY: ::std::sync::OnceLock<#ty> = ::std::sync::OnceLock::new();
+            ENTRY.get_or_init(|| {
+                static DESCRIPTOR: ::pixelflow::__private::StaticUnitDesc = #descriptor;
+                // SAFETY: the descriptor and all target entries were generated
+                // from one typed artifact and live for the life of this binary.
+                unsafe { ::pixelflow::__private::linker::register_static_units(
+                    ::core::slice::from_ref(&DESCRIPTOR)
+                ) }.expect("install linked kernel").pop().expect("missing kernel entry")
+                 .#import().expect("linked kernel signature").with_static_planes(&[#(#planes),*])
+            }).clone()
+        }}
+    }
+
     /// The ABI available even when no source is retained.
     pub fn contract(&self) -> &linker::Contract {
         &self.contract
@@ -176,18 +212,41 @@ impl Artifact {
         let [w, h] = self.extent;
 
         let (metal, ([x, y], lanes)) = &self.metal;
-        let (kind, wgsl) = &self.web_gpu;
+        let (kind, wgsl, [tw, th]) = &self.web_gpu;
         let (texture, fragment) = match &self.surface {
             Some(surface) => {
                 let (text, ([w, h], width)) = &surface.metal;
-                let (tag, shader) = &surface.web_gpu;
+                let (tag, shader, [fw, fh]) = &surface.web_gpu;
                 (
                     quote!(Some((#text, [#w,#h], #width))),
-                    quote!(Some((#tag, #shader))),
+                    quote!(Some((#tag, #shader, [#fw, #fh]))),
                 )
             }
             None => (quote!(None), quote!(None)),
         };
+        let spans = self.spans.iter().map(|(width, image)| {
+            let bytes = |tag| {
+                Literal::byte_string(
+                    &image
+                        .tiers
+                        .iter()
+                        .find(|(isa, _)| *isa == tag)
+                        .expect("missing span tier")
+                        .1,
+                )
+            };
+            let avx2 = bytes(IsaTag::Avx2);
+            let avx512 = bytes(IsaTag::Avx512);
+            let neon = bytes(IsaTag::Neon);
+            let wasm = Literal::byte_string(&image.wasm);
+            quote! {
+                (#width, #path::static_tiers!(
+                    avx2: #avx2, avx512: #avx512, neon: #neon, wasm: #wasm,
+                    metal: ((#metal, [#x, #y], #lanes), None),
+                    wgsl: ((#kind, #wgsl, [#tw, #th]), None), open: &[]
+                ))
+            }
+        });
         let open = &self.open;
         quote! {
             #path::StaticUnitDesc {
@@ -198,9 +257,10 @@ impl Artifact {
                 tables: #tables,
                 uniforms: #uniforms,
                 metadata: #metadata,
+                spans: &[#(#spans),*],
                 tiers: #path::static_tiers!(
                     avx2: #avx2, avx512: #avx512, neon: #neon, wasm: #wasm,
-                    metal: ((#metal, [#x, #y], #lanes), #texture), wgsl: ((#kind, #wgsl), #fragment), open: &[#(#open),*]
+                    metal: ((#metal, [#x, #y], #lanes), #texture), wgsl: ((#kind, #wgsl, [#tw, #th]), #fragment), open: &[#(#open),*]
                 ),
             }
         }
@@ -300,31 +360,31 @@ where
     }
 }
 
-impl Targets {
+#[derive(Debug)]
+struct HostImage {
+    tiers: Vec<(IsaTag, Vec<u8>)>,
+    wasm: Vec<u8>,
+}
+
+impl HostImage {
     fn emit(
         kernel: &Kernel,
-        extent: [u32; 2],
-        sort: Sort,
-    ) -> Result<Artifact, Box<dyn std::error::Error>> {
-        use crate::codegen::wgsl_compute::ComputeKind;
-        use crate::codegen::wgsl_program::Target;
-        let shape = LatticeShape::new(extent);
+        shape: LatticeShape,
+        slots: &crate::ir::key::Canonical,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut search = crate::search::runtime::RowSearch::for_kernel(kernel, shape);
         let tiers = Isa::ALL
             .into_iter()
             .map(|isa| {
-                let (machine, tables) = crate::codegen::pipeline::rows_machine(
-                    isa.guaranteed(),
-                    &mut search,
-                    &kernel.link_signature().expanded,
-                )
-                .map_err(|error| AotError {
-                    isa: IsaTag::from(isa),
-                    error,
-                })?;
+                let (machine, tables) =
+                    crate::codegen::pipeline::rows_machine(isa.guaranteed(), &mut search, slots)
+                        .map_err(|error| AotError {
+                            isa: IsaTag::from(isa),
+                            error,
+                        })?;
                 assert_eq!(
                     tables,
-                    kernel.link_signature().expanded.buffers.len(),
+                    slots.buffers.len(),
                     "the row entry reads the tables its link declares"
                 );
                 Ok((IsaTag::from(isa), machine.code))
@@ -337,14 +397,49 @@ impl Targets {
             model,
         );
         let selected = rows.extract(kernel, shape)?;
-        let linked = crate::codegen::backend::linked(&selected, &kernel.link_signature().expanded);
+        let linked = crate::codegen::backend::linked(&selected, slots);
         let wasm = profile.executable_with_schedule(linked.0.term(linked.1), shape, model)?;
+        Ok(Self { tiers, wasm })
+    }
+}
+
+impl Targets {
+    fn emit(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        sort: Sort,
+    ) -> Result<Artifact, Box<dyn std::error::Error>> {
+        use crate::codegen::wgsl_compute::ComputeKind;
+        use crate::codegen::wgsl_program::Target;
+        let shape = LatticeShape::new(extent);
+        let slots = &kernel.link_signature().expanded;
+        let HostImage { tiers, wasm } = HostImage::emit(kernel, shape, slots)?;
+        let mut spans = Vec::new();
+        {
+            let origin = [crate::ScheduleParam::new(0), crate::ScheduleParam::new(0)];
+            let field = crate::Manifold::span_field(kernel, origin);
+            let mut span_slots = slots.clone();
+            span_slots.uniforms.extend(origin.map(|p| p.decl()));
+            for size in crate::Manifold::span_shapes() {
+                spans.push((
+                    size[0],
+                    HostImage::emit(
+                        &field,
+                        LatticeShape::span(size[0], span_slots.uniforms.len()),
+                        &span_slots,
+                    )?,
+                ));
+            }
+        }
         let metal = |field: &Kernel, target: msl::Metal| -> Result<_, Box<dyn std::error::Error>> {
             let linked = msl::Linked::new(field, &target, Some(&mut Vec::new()))?;
             let (source, grid) = linked.compile(field, shape)?;
             Ok((source, grid.dispatch_geometry()))
         };
         let (plane, compute, surface) = match sort {
+            Sort::Mask => {
+                return Err("a predicate must select an output value before tabulation".into());
+            }
             Sort::Real => (
                 metal(kernel, msl::Metal::indices())?,
                 ComputeKind::RealIndices,
@@ -382,7 +477,20 @@ impl Targets {
                     .then_some(i)
             })
             .collect();
+        let captures = slots
+            .buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, decl)| {
+                kernel
+                    .buffer_data()
+                    .find(|(id, _)| *id == decl.id)
+                    .map(|(_, data)| (i, data.clone()))
+            })
+            .collect();
         Ok(Artifact {
+            captures,
+            spans,
             contract: linker::Contract::for_image(kernel),
             metal: plane,
             surface,

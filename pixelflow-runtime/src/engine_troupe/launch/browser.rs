@@ -10,7 +10,6 @@ pub(crate) fn configure(config: &mut EngineConfig) {
     config.performance.render_threads = config.performance.render_threads.clamp(1, 8.min(height));
     // RAF already paces the single outstanding browser request.
     config.performance.target_fps = 1000;
-    web::link([config.window.width, config.window.height]);
     // WASI cannot say how many cores there are, so the shared queue starts with one worker.
     // Only the principal can start threads, so the rest have to be started here.
     let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);

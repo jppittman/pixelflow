@@ -74,20 +74,9 @@ pub(crate) fn pack_scalar(rgba: [f32; 4], shifts: [u32; 4]) -> u32 {
         .fold(0, |acc, lane| acc | lane)
 }
 
-#[derive(Clone, Copy)]
-struct BandOrigins {
-    row_x: Option<pixelflow_core::Uniform>,
-    band_y: pixelflow_core::Uniform,
-}
-
-/// A colour output compiled at a frame's lattice shape: a compiled manifold
-/// with four channels, whose root is a packed `u32` pixel for pixel format `P`,
-/// so the collapse loop stores finished pixels directly.
-///
 /// Compile once per field, pixel format and extent. Capture inputs per frame.
 pub struct PackedManifold<P: Pixel = PlatformPixel> {
     pub(super) program: Manifold,
-    origins: Option<std::sync::Arc<BandOrigins>>,
     _pixel: PhantomData<fn() -> P>,
 }
 
@@ -113,20 +102,12 @@ impl<P: Pixel> PackedManifold<P> {
     #[must_use]
     pub fn compile_field(field: &Kernel<Word>, extent: [u32; 2]) -> Self {
         let _ = packed_shifts_of::<P>("PackedManifold::compile_field");
-        let band_y = pixelflow_core::Uniform::new(0.0);
         let half = Kernel::constant(0.5);
-        let shifted = field.at(
-            Kernel::x().add(&half),
-            Kernel::y().add(&band_y.kernel()).add(&half),
-        );
+        let shifted = field.at(Kernel::x().add(&half), Kernel::y().add(&half));
         Self {
             program: pixelflow_core::Lattice::new(extent)
                 .compile(&shifted)
                 .expect("compile packed field"),
-            origins: Some(std::sync::Arc::new(BandOrigins {
-                row_x: None,
-                band_y,
-            })),
             _pixel: PhantomData,
         }
     }
@@ -157,22 +138,7 @@ impl<P: Pixel> PackedManifold<P> {
             max_span > 0,
             "PackedManifold::compile_field_resizable: empty max_span"
         );
-        let row_x = pixelflow_core::Uniform::new(0.0);
-        let band_y = pixelflow_core::Uniform::new(0.0);
-        let half = Kernel::constant(0.5);
-        let shifted = field.at(
-            Kernel::x().add(&row_x.kernel()).add(&half),
-            Kernel::y().add(&band_y.kernel()).add(&half),
-        );
-        let spans = (0..max_span.ilog2()).map(|shift| [1 << shift, 1]);
-        Self {
-            program: Manifold::compile_regions(&shifted, [max_span, 1], spans),
-            origins: Some(std::sync::Arc::new(BandOrigins {
-                row_x: Some(row_x),
-                band_y,
-            })),
-            _pixel: PhantomData,
-        }
+        Self::compile_field(field, [max_span, 1])
     }
 
     /// This program reading `param` from `table` in every frame.
@@ -183,7 +149,6 @@ impl<P: Pixel> PackedManifold<P> {
     ) -> Self {
         Self {
             program: self.program.clone().with_tiles(param, table),
-            origins: self.origins.clone(),
             _pixel: PhantomData,
         }
     }
@@ -204,22 +169,13 @@ impl<P: Pixel> PackedManifold<P> {
     /// Apply discrete snapshots to a program with fixed geometry.
     #[must_use]
     pub fn frame_for(&self, inputs: &[pixelflow_core::DiscreteArgument]) -> PackedFrame<P> {
-        let origins = self.origins.as_deref();
-        let band_y = origins.map(|o| o.band_y.identity());
-        let row_x = origins.and_then(|o| o.row_x.map(pixelflow_core::Uniform::identity));
-        let user_uniforms = self
-            .program
-            .uniforms()
-            .iter()
-            .filter(|d| Some(d.id) != band_y && Some(d.id) != row_x)
-            .count();
+        let user_uniforms = self.program.uniforms().len();
         assert!(
             user_uniforms == 0,
             "this program has {user_uniforms} argument(s); supply a uniform block",
         );
         PackedFrame {
             frame: self.program.with_inputs(inputs),
-            origins: self.origins.clone(),
             _pixel: PhantomData,
         }
     }
@@ -239,7 +195,6 @@ impl<P: Pixel> PackedManifold<P> {
     ) -> PackedFrame<P> {
         PackedFrame {
             frame: self.program.with_inputs(inputs).with_uniforms(block),
-            origins: self.origins.clone(),
             _pixel: PhantomData,
         }
     }
@@ -249,7 +204,6 @@ impl<P: Pixel> PackedManifold<P> {
 /// and the values of the arguments it was bound with. Cheap to clone.
 pub struct PackedFrame<P: Pixel = PlatformPixel> {
     pub(crate) frame: Manifold,
-    origins: Option<std::sync::Arc<BandOrigins>>,
     _pixel: PhantomData<fn() -> P>,
 }
 
@@ -257,18 +211,15 @@ impl<P: Pixel> Clone for PackedFrame<P> {
     fn clone(&self) -> Self {
         Self {
             frame: self.frame.clone(),
-            origins: self.origins.clone(),
             _pixel: PhantomData,
         }
     }
 }
 
 impl<P: Pixel> PackedFrame<P> {
-    #[cfg(test)]
     pub(super) fn from_bound(frame: Manifold) -> Self {
         Self {
             frame,
-            origins: None,
             _pixel: PhantomData,
         }
     }
@@ -276,29 +227,6 @@ impl<P: Pixel> PackedFrame<P> {
     #[must_use]
     pub fn manifold(&self) -> &Manifold {
         &self.frame
-    }
-
-    /// The row-offset uniform for multi-band rendering, if any.
-    pub(crate) fn band_y(&self) -> Option<pixelflow_core::Uniform> {
-        self.origins.as_deref().map(|o| o.band_y)
-    }
-
-    /// The column-offset uniform for resizable row-span rendering, if any.
-    pub(crate) fn row_x(&self) -> Option<pixelflow_core::Uniform> {
-        self.origins.as_deref().and_then(|o| o.row_x)
-    }
-
-    /// The bound pixel program shifted to start at row `y0`.
-    #[must_use]
-    pub fn manifold_at(&self, y0: usize) -> Manifold {
-        if let Some(band_y) = self.band_y() {
-            let mut block = self.frame.block();
-            block.set(band_y, y0 as f32).ok();
-            self.frame.with_uniforms(&block)
-        } else {
-            assert_eq!(y0, 0, "PackedFrame without band_y requires y0 == 0");
-            self.frame.clone()
-        }
     }
 }
 
