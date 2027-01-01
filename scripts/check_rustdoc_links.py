@@ -84,7 +84,16 @@ def classify(lines):
         code = (message.get("code") or {}).get("code")
         if code != PRIVATE_LINK:
             if message["spans"] or code:
-                other.append(message["rendered"] or message["message"])
+                text = message["rendered"] or message["message"]
+                if "-->" not in text and message["spans"]:
+                    locs = ", ".join(
+                        f"{s['file_name']}:{s.get('line_start', '?')}"
+                        for s in message["spans"]
+                        if s.get("file_name")
+                    )
+                    if locs:
+                        text = f"[{locs}] {text}"
+                other.append(text)
             continue
         named = PRIVATE_LINK_MESSAGE.fullmatch(message["message"])
         primary = [span for span in message["spans"] if span["is_primary"]]
