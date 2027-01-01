@@ -6,7 +6,7 @@
 //! JIT-compiled `CompiledKernel` code object — zero recompiles per glyph), and
 //! produce coverage identical to the exact winding/area reference.
 
-use pixelflow_core::{BindingStage, Kernel, Lattice, Manifold, Monoid, ScheduleParam, Uniform};
+use pixelflow_core::{BindingStage, Kernel, Lattice, Monoid, ScheduleParam, Uniform};
 use pixelflow_graphics::fonts::{
     Contour, Font, GlyphAtlas, GlyphProgram, Outline, Segment, loop_blinn,
 };
@@ -36,9 +36,8 @@ fn glyphs_with_different_piece_counts_share_one_compiled_program() {
     let sample = ['-', 'I', 'A', 'B', 'g', '@', '⌨'];
     let mut counts = Vec::new();
     let mut keys = Vec::new();
-    let mut code_ptrs = Vec::new();
+    let mut programs = Vec::new();
 
-    let half = Kernel::constant(0.5);
     for ch in sample {
         let outline = scaled_outline(&font, ch, TILE as f32);
         let pieces = loop_blinn::piece_count(&outline);
@@ -49,13 +48,8 @@ fn glyphs_with_different_piece_counts_share_one_compiled_program() {
         let sig = kernel.link_signature();
         keys.push((ch, sig.expanded.key.clone(), sig.composition.clone()));
 
-        let centered = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
-        let manifold = Manifold::compile_regions(&centered, [TILE, TILE], [[TILE, TILE]]);
-        let code = manifold
-            .resident_entries()
-            .next()
-            .expect("compiled glyph manifold must have a resident code entry");
-        code_ptrs.push((ch, std::ptr::from_ref(code)));
+        let program = Lattice::new([TILE, TILE]).compile(&pixelflow_core::Pixels(&kernel));
+        programs.push((ch, program));
     }
 
     let min_pieces = counts.iter().map(|&(_, n)| n).min().unwrap();
@@ -74,10 +68,10 @@ fn glyphs_with_different_piece_counts_share_one_compiled_program() {
         );
     }
 
-    let (first_ch, first_ptr) = code_ptrs[0];
-    for &(ch, ptr) in &code_ptrs[1..] {
-        assert_eq!(
-            ptr, first_ptr,
+    let (first_ch, first) = &programs[0];
+    for (ch, program) in &programs[1..] {
+        assert!(
+            first.shares_resident_code(program),
             "glyph '{ch}' compiled a separate CompiledKernel instead of reusing '{first_ch}'"
         );
     }
@@ -142,7 +136,7 @@ fn one_glyph_program_bakes_every_glyph_matching_reference() {
         let centered = loop_blinn::glyph(&outline)
             .kernel()
             .at(Kernel::x().add(&half), Kernel::y().add(&half));
-        let compiled = Manifold::compile(&centered, [TILE, TILE]);
+        let compiled = Lattice::new([TILE, TILE]).compile(&centered);
         let from_glyph = Lattice::frame(TILE as usize, TILE as usize)
             .collapse(&compiled)
             .into_buffer();
@@ -245,7 +239,7 @@ fn loop_bound_is_a_schedule_param_distinct_from_frame_uniforms() {
 
     // Frame writers (`UniformBlock::set`) refuse schedule-stage slots even at
     // an untyped boundary (`linked_uniforms`).
-    let compiled = Manifold::compile(&by_schedule, [4, 4]);
+    let compiled = Lattice::new([4, 4]).compile(&by_schedule);
     let mut block = compiled.block();
     let leaked_handle = by_schedule
         .linked_uniforms()

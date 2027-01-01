@@ -1497,6 +1497,7 @@ mod tests {
             .into_boxed_slice(),
         );
         let missing_fact_flag = StaticUnitDesc {
+            device_extent: [16, 16],
             extent: [16, 16],
             portable_key: factored_contract.portable_key.bits(),
             cache_digest: 0,

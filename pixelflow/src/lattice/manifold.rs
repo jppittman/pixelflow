@@ -887,6 +887,21 @@ impl Codes {
 }
 
 impl Manifold {
+    /// Whether both programs have the same nonempty sequence of resident
+    /// shapes backed by the very same executable allocations.
+    #[must_use]
+    pub fn shares_resident_code(&self, other: &Self) -> bool {
+        let a = &self.codes.resident;
+        let b = &other.codes.resident;
+        !a.is_empty()
+            && a.len() == b.len()
+            && a.iter()
+                .zip(b.iter())
+                .all(|((shape, code), (other_shape, other_code))| {
+                    shape == other_shape && Arc::ptr_eq(code, other_code)
+                })
+    }
+
     /// Code for the shapes prepared up front. A second agent can link these
     /// entries before it takes ownership of a real-time device.
     pub(crate) fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {

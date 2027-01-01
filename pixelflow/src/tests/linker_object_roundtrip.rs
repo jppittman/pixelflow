@@ -255,19 +255,8 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     }
 }
 
-#[test]
-fn linker_rebinds_a_schedule_over_a_compiled_child() {
-    let count = crate::ScheduleParam::new(3);
-    let child = Kernel::x().add(&crate::Uniform::new(7.).kernel()).by_ref();
-    let kernel = Kernel::over_schedule(crate::Monoid::SUM, count, |i| child.add(i));
-    let extent = [16, 2];
+fn install_opaque(artifact: &aot::Artifact) -> &'static LinkRegistry {
     let target = host_target();
-    let artifact = crate::Lattice::new(extent)
-        .on(aot::Targets)
-        .compile(&kernel)
-        .unwrap();
-    assert_eq!(artifact.contract().signature.uniforms.len(), 2);
-    assert!(artifact.wasm.starts_with(b"\0asm"));
     let unit = ObjectUnit::opaque(
         artifact.contract().clone(),
         artifact.digest,
@@ -283,6 +272,51 @@ fn linker_rebinds_a_schedule_over_a_compiled_child() {
     let registry = LinkRegistry::global();
     // SAFETY: this test built the image from the local compiler above.
     unsafe { load_shared_object(&lib, registry) }.unwrap();
+    registry
+}
+
+#[test]
+fn linker_reuses_the_installed_pixel_chunk_across_band_counts_and_tails() {
+    let field = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(23.)));
+    let artifact = crate::Lattice::new([19, 73])
+        .on(aot::Targets)
+        .compile(&crate::Pixels(&field))
+        .unwrap();
+    let registry = install_opaque(&artifact);
+    let plan = crate::lattice::manifold::PixelPlan::new(&field);
+    let installed = registry
+        .lookup_compiled_kernel(&plan.field, LatticeShape::new(artifact.extent))
+        .expect("the packed field must resolve without IR");
+    for height in [73usize, 32, 41] {
+        let program = crate::Lattice::frame(19, height).compile(&crate::Pixels(&field));
+        let mut entries = program.resident_entries();
+        assert!(core::ptr::eq(entries.next().unwrap(), installed.as_ref()));
+        assert!(entries.next().is_none());
+        let mut out = vec![f32::NAN; 19 * height];
+        crate::Lattice::from_buffer(crate::IndexRange::new(0, 0, 19, height), &mut out)
+            .collapse(&program);
+        for (i, v) in out.into_iter().enumerate() {
+            assert_eq!(v, (i % 19) as f32 + 0.5 + ((i / 19) as f32 + 0.5) * 23.);
+        }
+    }
+    registry
+        .unregister(artifact.contract().portable_key)
+        .unwrap();
+}
+
+#[test]
+fn linker_rebinds_a_schedule_over_a_compiled_child() {
+    let count = crate::ScheduleParam::new(3);
+    let child = Kernel::x().add(&crate::Uniform::new(7.).kernel()).by_ref();
+    let kernel = Kernel::over_schedule(crate::Monoid::SUM, count, |i| child.add(i));
+    let extent = [16, 2];
+    let artifact = crate::Lattice::new(extent)
+        .on(aot::Targets)
+        .compile(&kernel)
+        .unwrap();
+    assert_eq!(artifact.contract().signature.uniforms.len(), 2);
+    assert!(artifact.wasm.starts_with(b"\0asm"));
+    let registry = install_opaque(&artifact);
     let program = crate::Lattice::new(extent).compile(&kernel);
     registry
         .unregister(artifact.contract().portable_key)
