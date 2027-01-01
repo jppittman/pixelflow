@@ -1,6 +1,7 @@
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
 exports_files([
+    "src/platform/web/package.sh",
     "src/platform/web/wasi.js",
 ])
 
