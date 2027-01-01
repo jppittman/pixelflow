@@ -18,8 +18,9 @@
 //! reconstruction of it.
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use pixelflow_core::{CellGridMetrics, CellGridProgram, CellGridShape, IndexRange, Lattice};
+use pixelflow_core::{IndexRange, Lattice};
 use pixelflow_graphics::render::Pixel;
+use pixelflow_graphics::render::cell_grid::{CellGridMetrics, CellGridProgram, CellGridShape};
 use pixelflow_graphics::render::color::Rgba8;
 use pixelflow_graphics::render::scene::compile_cell_grid_for;
 use std::sync::Arc;

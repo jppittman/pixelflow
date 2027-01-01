@@ -29,7 +29,7 @@ whose argument snapshot can be rendered into a particular frame.
   snapshots the scalar and table arguments of a CPU kernel.
 - `compile_packed_for<P>` prepares general CPU rows and an optional tile,
   consulting the [tile cache](../../../pixelflow/src/codegen/jit_cache.rs).
-- [CellGridView](cell_grid.rs)
+- [CellGridView](cell_grid/intent.md)
   specializes geometry and binds changing [atlas](../fonts/intent.md) and cell
   snapshots. `CellGridPackedManifold` also supports uniform metrics.
 - [The renderer](renderer/intent.md) delegates to `RenderTarget::render_scene`.
