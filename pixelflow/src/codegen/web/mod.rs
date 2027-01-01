@@ -876,6 +876,7 @@ mod tests {
             of: "hero",
             name: "pose",
             admits: crate::ir::arena::Admits::Finite,
+            stage: crate::ir::arena::BindingStage::Frame,
         };
         let pose = Uniform::open(&POSE);
         let k = Kernel::x().add(&pose.kernel()).trunc_to_int().into_kernel();

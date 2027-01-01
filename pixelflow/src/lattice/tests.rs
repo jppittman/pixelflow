@@ -795,6 +795,7 @@ static LIFT: crate::ir::arena::Parameter = crate::ir::arena::Parameter {
     of: "hero",
     name: "lift",
     admits: crate::ir::arena::Admits::Finite,
+    stage: crate::ir::arena::BindingStage::Frame,
 };
 
 #[test]

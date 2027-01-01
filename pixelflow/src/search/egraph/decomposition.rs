@@ -582,16 +582,19 @@ mod tests {
         of: "luma",
         name: "r",
         admits: Admits::Count([0, 255]),
+        stage: crate::ir::arena::BindingStage::Frame,
     };
     static G_PARAM: Parameter = Parameter {
         of: "luma",
         name: "g",
         admits: Admits::Count([0, 255]),
+        stage: crate::ir::arena::BindingStage::Frame,
     };
     static B_PARAM: Parameter = Parameter {
         of: "luma",
         name: "b",
         admits: Admits::Count([0, 255]),
+        stage: crate::ir::arena::BindingStage::Frame,
     };
 
     #[test]

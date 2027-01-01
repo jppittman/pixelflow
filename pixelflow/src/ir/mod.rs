@@ -108,7 +108,10 @@ pub mod optimize;
 pub use optimize::{Identity, Optimize, Rewritten, Then};
 
 pub mod kernel;
-pub use kernel::{BitMatrix, Bits, Cost, Int, Kernel, Uniform};
+pub use arena::BindingStage;
+pub use kernel::{
+    BitMatrix, Bits, Cost, Int, Kernel, ScheduleBound, ScheduleParam, ScheduleRange, Uniform,
+};
 
 pub use kind::OpKind;
 pub use kind::known_method_names;

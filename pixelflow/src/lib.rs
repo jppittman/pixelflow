@@ -49,9 +49,12 @@ pub mod search;
 mod tests;
 
 pub use fastmath::FastMathGuard;
-pub use ir::arena::UniformDecl;
+pub use ir::arena::{BindingStage, UniformDecl};
 pub use ir::contraction::{self, Algebra, inner_product};
-pub use ir::{BitMatrix, Bits, Cost, Int, Kernel, Monoid, Uniform};
+pub use ir::{
+    BitMatrix, Bits, Cost, Int, Kernel, Monoid, ScheduleBound, ScheduleParam, ScheduleRange,
+    Uniform,
+};
 
 pub use lattice::BilinearSampler;
 pub use lattice::exports::*;

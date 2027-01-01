@@ -329,25 +329,48 @@ pub struct UniformIdentity {
     parameter: Option<&'static Parameter>,
 }
 
-/// Intern an unnamed portable [`Parameter`] carrying `admits` so
+/// Intern an unnamed portable [`Parameter`] carrying `admits` and `stage` so
 /// [`UniformIdentity`] stays 16 bytes (keeping [`UniformDecl`] at 24 bytes and
-/// `ENode` at 32 bytes) without losing portable domain assumptions.
-fn intern_portable_admits(admits: Admits) -> &'static Parameter {
+/// `ENode` at 32 bytes) without losing portable domain or binding-stage
+/// assumptions.
+fn intern_portable(admits: Admits, stage: BindingStage) -> &'static Parameter {
     use alloc::collections::BTreeMap;
     use std::sync::{Mutex, OnceLock};
-    type AdmitsMap = BTreeMap<(u8, u32, u32), &'static Parameter>;
-    static INTERNED: OnceLock<Mutex<AdmitsMap>> = OnceLock::new();
+    type InternKey = (BindingStage, (u8, u32, u32));
+    type InternMap = BTreeMap<InternKey, &'static Parameter>;
+    static INTERNED: OnceLock<Mutex<InternMap>> = OnceLock::new();
     let map = INTERNED.get_or_init(|| Mutex::new(BTreeMap::new()));
     let mut guard = map
         .lock()
         .expect("the admits intern table's lock is poisoned: an insert panicked");
-    guard.entry(admits.canonical_bits()).or_insert_with(|| {
-        alloc::boxed::Box::leak(alloc::boxed::Box::new(Parameter {
-            of: "",
-            name: "",
-            admits,
-        }))
-    })
+    guard
+        .entry((stage, admits.canonical_bits()))
+        .or_insert_with(|| {
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(Parameter {
+                of: "",
+                name: "",
+                admits,
+                stage,
+            }))
+        })
+}
+
+/// When a value is supplied and held fixed
+/// (`docs/language/2026-12-23-schedule-parameters.md`).
+///
+/// The stage order is `Static ≤ Schedule ≤ Frame ≤ Evaluation`. An earlier
+/// value may be read later; a later value (such as a per-frame [`Uniform`])
+/// may never silently satisfy an earlier stage (such as a loop bound).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BindingStage {
+    /// Fixed at Rust / AOT build time (literals, static trip counts).
+    Static,
+    /// Fixed for one scheduled plan / setup (extents, loop counts).
+    Schedule,
+    /// Supplied per frame / call (gain, tint, animation time, branch selector).
+    Frame,
+    /// Varying across lattice coordinates or fold binders (`X`, `Y`, `i`).
+    Evaluation,
 }
 
 /// A parameter as its author wrote it: `name`, of the kernel `of`.
@@ -362,6 +385,9 @@ pub struct Parameter {
     pub name: &'static str,
     /// The values its type has.
     pub admits: Admits,
+    /// When this parameter is supplied (`Frame` for ordinary uniforms,
+    /// `Schedule` for loop-bound / schedule parameters).
+    pub stage: BindingStage,
 }
 
 /// Which values an argument takes.
@@ -582,6 +608,30 @@ impl UniformIdentity {
         self.parameter.map_or(Admits::Finite, |p| p.admits)
     }
 
+    /// When this parameter is supplied: [`BindingStage::Schedule`] for a
+    /// schedule parameter (loop count), [`BindingStage::Frame`] for an
+    /// ordinary uniform.
+    #[must_use]
+    pub fn stage(self) -> BindingStage {
+        self.parameter.map_or(BindingStage::Frame, |p| p.stage)
+    }
+
+    /// Mint an identity for a [`ScheduleParam`](crate::ir::ScheduleParam),
+    /// fixed at [`BindingStage::Schedule`] with count domain
+    /// `0..=Fold::EXACT_BOUND`.
+    ///
+    /// # Panics
+    ///
+    /// As [`UniformIdentity::mint`].
+    #[must_use]
+    pub fn mint_schedule() -> Self {
+        let admits = Admits::Count([0, crate::ir::fold::Fold::EXACT_BOUND as u32]);
+        Self {
+            parameter: Some(intern_portable(admits, BindingStage::Schedule)),
+            ..Self::mint()
+        }
+    }
+
     /// A fresh instance of `parameter`.
     ///
     /// # Panics
@@ -609,7 +659,7 @@ impl UniformIdentity {
             return Self::mint();
         }
         Self {
-            parameter: Some(intern_portable_admits(admits)),
+            parameter: Some(intern_portable(admits, BindingStage::Frame)),
             ..Self::mint()
         }
     }

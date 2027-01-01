@@ -587,6 +587,34 @@ impl Manifold {
         &self.codes.link.decls
     }
 
+    /// The kernel's schedule-stage parameters (loop bounds fixed per plan).
+    pub fn schedule_params(&self) -> impl Iterator<Item = &UniformDecl> {
+        self.codes
+            .link
+            .decls
+            .iter()
+            .filter(|decl| decl.id.stage() == crate::ir::arena::BindingStage::Schedule)
+    }
+
+    /// Bind schedule-stage parameters (such as loop trip counts) and return
+    /// a manifold ready to accept frame uniforms / discrete inputs and collapse,
+    /// without recompiling the program.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any parameter is unknown to this manifold or any count exceeds
+    /// the exact fold bound (`2²⁴`).
+    #[must_use]
+    pub fn with_schedule_params(&self, bindings: &[(crate::ir::ScheduleParam, u32)]) -> Self {
+        let mut block = self.block();
+        for &(param, count) in bindings {
+            block
+                .set_schedule(param, count)
+                .unwrap_or_else(|err| panic!("Manifold::with_schedule_params: {err}"));
+        }
+        self.with_uniforms(&block)
+    }
+
     /// Prepare a reusable block initialized from this manifold. Allocate
     /// writable values here so the first frame can update them in place.
     #[must_use]

@@ -245,7 +245,7 @@ pub(super) fn parameter_list(of: &Ident, scalars: &[Scalar]) -> Option<TokenStre
     });
     Some(emitted! {{
         static PARAMETERS: [::pixelflow_core::__macro::ir::arena::Parameter; #count] = [
-            #(::pixelflow_core::__macro::ir::arena::Parameter { of: #of, name: #names, admits: #admits }),*
+            #(::pixelflow_core::__macro::ir::arena::Parameter { of: #of, name: #names, admits: #admits, stage: ::pixelflow_core::__macro::ir::arena::BindingStage::Frame }),*
         ];
         &PARAMETERS
     }})

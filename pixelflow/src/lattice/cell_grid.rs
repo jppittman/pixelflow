@@ -418,31 +418,37 @@ impl CellGridSlots {
                 of: "cell_grid",
                 name: "scale",
                 admits: crate::ir::arena::Admits::Finite,
+                stage: crate::ir::arena::BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "cell_w",
                 admits: crate::ir::arena::Admits::Finite,
+                stage: crate::ir::arena::BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "cell_h",
                 admits: crate::ir::arena::Admits::Finite,
+                stage: crate::ir::arena::BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "density",
                 admits: crate::ir::arena::Admits::Finite,
+                stage: crate::ir::arena::BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "tile_w",
                 admits: crate::ir::arena::Admits::Finite,
+                stage: crate::ir::arena::BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "tile_h",
                 admits: crate::ir::arena::Admits::Finite,
+                stage: crate::ir::arena::BindingStage::Frame,
             },
         ];
         let [scale, cell_w, cell_h, density, tile_w, tile_h] =

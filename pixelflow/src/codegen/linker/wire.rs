@@ -1422,16 +1422,19 @@ mod tests {
             of: "f",
             name: "a",
             admits: Admits::Count([0, 5]),
+            stage: crate::ir::arena::BindingStage::Frame,
         };
         static WHOLE_5: Parameter = Parameter {
             of: "f",
             name: "w",
             admits: Admits::Whole(5),
+            stage: crate::ir::arena::BindingStage::Frame,
         };
         static OPEN_HI: Parameter = Parameter {
             of: "f",
             name: "r",
             admits: Admits::Within([1.0, f32::INFINITY]),
+            stage: crate::ir::arena::BindingStage::Frame,
         };
 
         for (id, default) in [
