@@ -52,7 +52,8 @@ rust_library(
         "@crates//:serde_json",
         "@crates//:syn",
         "@crates//:wasm-encoder",
-    ] + select({
+    ],
+    link_deps = select({
         "@platforms//os:macos": [":metal_device"],
         "//conditions:default": [],
     }),
