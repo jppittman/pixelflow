@@ -97,7 +97,7 @@ fn a_fold_reads_a_value_a_skipped_arm_would_have_computed() {
     // block is unread; the origin block is `ORIGIN`, and `out` holds
     // `ROWS * WIDTH` samples at pitch `WIDTH`.
     unsafe {
-        compiled.code.call(ctx.as_ptr(), out.as_mut_ptr());
+        compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH);
     }
 
     for row in 0..ROWS as usize {

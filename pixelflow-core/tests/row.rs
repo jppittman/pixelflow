@@ -1,11 +1,11 @@
 //! A row pulled in blocks, and the coordinate a repeating field reads.
-use pixelflow_core::{IndexRange, Kernel, Lattice, Manifold, Uniform};
+use pixelflow_core::{Kernel, Lattice, Manifold, Uniform};
 
 /// Pull `len` samples of `row` in blocks of `block`.
 fn pulled(row: &Manifold, len: usize, block: usize) -> Vec<f32> {
     let mut out = vec![f32::NAN; len];
     for (i, part) in out.chunks_mut(block).enumerate() {
-        Lattice::from_buffer(IndexRange::new(i * block, 0, part.len(), 1), part).collapse(row);
+        Lattice::collapse_row(row, i * block, part);
     }
     out
 }

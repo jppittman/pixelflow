@@ -29,7 +29,7 @@ fn metal_matches_cpu_at_each_point_after_rebinding() {
             let mut expected = vec![0f32; 37 * 11];
             // SAFETY: neither kernel reads a table, at most one uniform
             // precedes the origin, and output covers the compiled grid.
-            unsafe { cpu.kernel.call(context.as_ptr(), expected.as_mut_ptr()) }
+            unsafe { cpu.kernel.call(context.as_ptr(), expected.as_mut_ptr(), 37) }
             let actual = gpu.collapse().unwrap();
             assert_eq!(*address.get_or_insert(actual.as_ptr()), actual.as_ptr());
             for (i, (a, b)) in actual.iter().zip(expected).enumerate() {

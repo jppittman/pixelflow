@@ -100,10 +100,11 @@ impl Pending {
 }
 
 impl Entry {
-    fn of([ctx, out]: [ValueName; 2]) -> Self {
+    fn of([ctx, out, pitch]: [ValueName; 3]) -> Self {
         Self {
             ctx: ctx.typed(),
             out: out.typed(),
+            pitch: pitch.typed(),
         }
     }
 }
@@ -167,7 +168,8 @@ impl<B: IsaBackend> Builder<B> {
             coordinates: BTreeMap::new(),
             pending: 0,
         };
-        let params = [ClassId::Pointer, ClassId::Pointer].map(|c| builder.mint(c));
+        let params =
+            [ClassId::Pointer, ClassId::Pointer, ClassId::Integer].map(|c| builder.mint(c));
         builder.defined.fill(true);
         builder.open(head, params.to_vec(), Scope::Body);
         (builder, Entry::of(params))
@@ -556,11 +558,11 @@ impl<B: IsaBackend> Builder<B> {
             }
         }
 
-        let &[ctx, out] = self.blocks[0].params.as_slice() else {
-            unreachable!("the entry block is opened with two parameters")
+        let &[ctx, out, pitch] = self.blocks[0].params.as_slice() else {
+            unreachable!("the entry block is opened with three parameters")
         };
         Function {
-            entry: Entry::of([ctx, out]),
+            entry: Entry::of([ctx, out, pitch]),
             blocks: self.blocks,
             loops: self.loops,
             constants: self.constants,

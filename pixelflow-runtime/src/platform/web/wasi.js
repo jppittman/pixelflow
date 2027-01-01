@@ -47,7 +47,7 @@ export function reactorImports(memory, spawn) {
                 relaxedSimd ??= probeRelaxedSimd();
                 return relaxedSimd ? 1 : 0;
             },
-            invoke(id,ptr,len,tables,args,out) {
+            invoke(id,ptr,len,origin,pitch,tables,args,out) {
                 let collapse=programs.get(id);
                 if (!collapse) {
                     const bytes=new Uint8Array(memory.buffer,ptr>>>0,len>>>0).slice();
@@ -55,7 +55,7 @@ export function reactorImports(memory, spawn) {
                     collapse=new WebAssembly.Instance(module,{env:{memory}}).exports.collapse;
                     programs.set(id,collapse);
                 }
-                collapse(0,0,tables,args,out);
+                collapse(origin,pitch,tables,args,out);
             },
         },
         env: {memory},

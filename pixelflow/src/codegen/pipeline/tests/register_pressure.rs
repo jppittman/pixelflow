@@ -41,12 +41,18 @@ const WIDTH: usize = 35;
 /// width (4, 8, 16) sees full batches before, across, and after the edge.
 const EDGE: f32 = ORIGIN[0] + 24.0;
 
+const PITCH: usize = WIDTH + 2;
+
 fn width() -> usize {
     WIDTH
 }
 
 fn edge() -> f32 {
     EDGE
+}
+
+fn pitch() -> usize {
+    PITCH
 }
 
 fn table(t: usize) -> Vec<f32> {
@@ -123,15 +129,15 @@ fn reference(tables: &[Vec<f32>], x: f32, y: f32) -> f64 {
 /// `result` called over `ROWS` rows of `width()` samples, with `tables` as its
 /// buffers.
 fn run(result: &CompileResult, tables: &[Vec<f32>]) -> Vec<f32> {
-    let mut out = vec![f32::NAN; ROWS * width()];
+    let mut out = vec![f32::NAN; ROWS * pitch()];
     let uniforms: [f32; 0] = [];
     let mut ctx: Vec<*const f32> = tables.iter().map(|t| t.as_ptr()).collect();
     ctx.push(uniforms.as_ptr());
     // SAFETY: `ctx` holds one base per buffer the arena declares, in
-    // declaration order, then the (empty) uniform block;
-    // `out` holds `ROWS` dense rows of `width()` samples.
+    // declaration order, then the (empty) uniform block and the origin;
+    // `out` holds `ROWS` rows of `pitch()` samples, which the call fills.
     unsafe {
-        result.code.call(ctx.as_ptr(), out.as_mut_ptr());
+        result.code.call(ctx.as_ptr(), out.as_mut_ptr(), pitch());
     }
     out
 }
@@ -141,7 +147,7 @@ fn assert_values(out: &[f32], reference: impl Fn(f32, f32) -> f64) {
     for row in 0..ROWS {
         for col in 0..width() {
             let (x, y) = (ORIGIN[0] + col as f32, ORIGIN[1] + row as f32);
-            let (got, want) = (f64::from(out[row * width() + col]), reference(x, y));
+            let (got, want) = (f64::from(out[row * pitch() + col]), reference(x, y));
             assert!(
                 (got - want).abs() <= 1e-3 * want.abs().max(1.0),
                 "row {row} col {col} (x={x}, y={y}): got {got}, want {want}"

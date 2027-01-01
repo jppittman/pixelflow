@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires Node.js with Wasm SIMD"]
-    fn directory_preserves_origin_and_tail() {
+    fn directory_preserves_pitch_origin_and_tail() {
         use crate::ir::arena::{BufferDecl, BufferIdentity};
         let mut arena = ExprArena::new();
         let table = arena.declare_buffer(BufferDecl {
@@ -471,9 +471,9 @@ mod tests {
             new Uint32Array(memory.buffer,8,1)[0] = 64;
             const data = new Float32Array(memory.buffer,64,64);
             for (let i=0; i<data.length; i++) data[i]=i;
-            const out = new Float32Array(memory.buffer,512,14).fill(-1);
-            collapse(0,0,8,0,512);
-            assert.deepEqual([...out],[19,20,21,22,23,24,25,35,36,37,38,39,40,41]);
+            const out = new Float32Array(memory.buffer,512,20).fill(-1);
+            collapse(0,10,8,0,512);
+            assert.deepEqual([...out],[19,20,21,22,23,24,25,-1,-1,-1,35,36,37,38,39,40,41,-1,-1,-1]);
         "#;
         run_simd(&bytes, script);
     }
@@ -1116,12 +1116,12 @@ mod tests {
                 const ta = new Float32Array(memory.buffer,64,16);
                 const tb = new Float32Array(memory.buffer,128,16);
                 const tc = new Float32Array(memory.buffer,192,16);
-                const out = new Int32Array(memory.buffer,512,14).fill(-999);
+                const out = new Int32Array(memory.buffer,512,20).fill(-999);
                 const av = [2.0, -3.5, 1.25, 10.0, 0.5, -1.0, 4.0];
                 const bv = [3.0,  2.0, -4.0,  0.5, 6.0, -2.5, 1.5];
                 const cv = [10.0, 1.25, 20.0, -3.0, -2.5, 5.0, -8.0];
                 for (let i=0; i<7; i++) { ta[i] = av[i]; tb[i] = bv[i]; tc[i] = cv[i]; }
-                collapse(0,0,8,0,512);
+                collapse(0,10,8,0,512);
                 for (let row=0; row<2; row++) {
                     for (let i=0; i<7; i++) {
                         const a = Math.fround(ta[i]), b = Math.fround(tb[i]), c = Math.fround(tc[i]);
@@ -1131,7 +1131,10 @@ mod tests {
                         const hi = Math.max(lo, b);
                         const chosen = a < b ? hi : c;
                         const want = Math.trunc(chosen) | 0;
-                        assert.equal(out[row * 7 + i], want, `row=${row} col=${i}`);
+                        assert.equal(out[row * 10 + i], want, `row=${row} col=${i}`);
+                    }
+                    for (let pad=7; pad<10; pad++) {
+                        assert.equal(out[row * 10 + pad], -999, `tail clobbered row=${row} pad=${pad}`);
                     }
                 }
             "#;

@@ -79,6 +79,7 @@ fn eval_point(jit: &PointJit, x: f32, y: f32) -> f32 {
                 uniforms: block.as_ptr(),
             },
             out.as_mut_ptr(),
+            1,
         );
     }
     out[0]

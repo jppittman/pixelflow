@@ -81,7 +81,7 @@ fn run(code: &crate::codegen::emit::CompiledKernel) -> Vec<f32> {
     let mut out = vec![f32::NAN; ROWS * WIDTH];
     let uniforms: [f32; 0] = [];
     let ctx = [uniforms.as_ptr(), ORIGIN.as_ptr()];
-    unsafe { code.call(ctx.as_ptr(), out.as_mut_ptr()) };
+    unsafe { code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
     out
 }
 

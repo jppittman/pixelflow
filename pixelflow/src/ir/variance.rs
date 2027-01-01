@@ -86,7 +86,7 @@ impl Variance {
     /// Indices 2 and 3 were the Z and W axes.
     /// [`ExprArena::push_var`](crate::ir::arena::ExprArena::push_var) still
     /// builds them — `Var` is also a rewrite metavariable — and it is
-    /// `emit::compile` that refuses one, so the bits stay constructible
+    /// [`emit::compile`] that refuses one, so the bits stay constructible
     /// and belong to no scope.
     ///
     /// **Note what that costs, because it is a trap.** Bits 2 and 3 are

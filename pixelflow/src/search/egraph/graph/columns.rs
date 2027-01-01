@@ -326,7 +326,7 @@ pub(crate) struct SaturationColumns {
     pub(super) enclosure_fact: Column<Root, super::super::enclosure::Enclosure>,
     /// Canonical bilinear / affine decomposition handle (4 B/class; see `decomposition.rs`).
     pub(super) decomposition_fact: Column<Root, super::super::decomposition::DecompositionSlot>,
-    /// Side pool storing non-trivial [`Decomposition::Form`](crate::search::egraph::native::decomposition::Decomposition::Form) payloads.
+    /// Side pool storing non-trivial [`Decomposition::Form`] payloads.
     pub(super) decomposition_pool: super::super::decomposition::DecompositionPool,
     /// The mutation counter's value as of the most recent time canonical
     /// class `c`'s own node list gained content — set at creation in `add`

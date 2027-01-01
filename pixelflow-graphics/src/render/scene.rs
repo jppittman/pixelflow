@@ -17,7 +17,7 @@ use crate::render::frame::Frame;
 use crate::render::packed::{PackedFrame, PackedManifold};
 use crate::render::pixel::packed_shifts_of;
 use core::ops::{Deref, DerefMut};
-use pixelflow_core::raster::{Bands, Raster};
+use pixelflow_core::raster::{Bands, PitchedPlane, Raster};
 
 /// A frame's compiled program and input bindings.
 #[derive(Clone)]
@@ -133,7 +133,8 @@ impl core::fmt::Debug for Scene {
 
 impl Scene {
     /// Render this scene into `frame` on the calling thread. Finished pixels land
-    /// straight in the frame's memory, `frame.pitch()` apart row to row.
+    /// straight in the frame's memory, `frame.pitch()` apart row to row. The padding
+    /// after each row is never written.
     pub fn render<P: Pixel, M: DerefMut<Target = [P]>>(&self, frame: &mut Frame<P, M>) {
         let plane = plane_of(frame);
         let bands = self.bands::<P>(plane);
@@ -145,17 +146,17 @@ impl Scene {
     }
 
     /// The bands of a frame of `P` that a CPU scene is drawn in.
-    pub(crate) fn bands<P: Pixel>(&self, extent: [usize; 2]) -> Bands {
+    pub(crate) fn bands<P: Pixel>(&self, plane: PitchedPlane) -> Bands {
         let (shifts, bands) = match self {
             Self::Packed(packed) => (
                 packed.shifts(),
-                if packed.band_y().is_some() {
-                    Bands::of_rows(extent, pixelflow_core::Manifold::DEFAULT_BAND_ROWS as usize)
+                if packed.has_band_y() {
+                    Raster::new(packed.manifold(), plane).bands()
                 } else {
-                    Bands::of_rows(extent, extent[1])
+                    Bands::of_rows(plane, plane.height)
                 },
             ),
-            Self::CellGrid(grid) => (grid.shifts(), Bands::of_rows(extent, grid.band_rows())),
+            Self::CellGrid(grid) => (grid.shifts(), Bands::of_rows(plane, grid.band_rows())),
         };
         // The kernel packed its word for the shifts it was compiled with, and a band moves
         // those bits. Stored as a format of another byte order, every pixel would swap R and B.
@@ -168,28 +169,36 @@ impl Scene {
     }
 
     /// Draw one of [`bands`](Self::bands): the words from `start` on.
-    pub(crate) fn draw(&self, extent: [usize; 2], start: usize, out: &mut [u32]) {
+    pub(crate) fn draw(&self, plane: PitchedPlane, start: usize, out: &mut [u32]) {
         match self {
-            Self::Packed(packed) => Raster::new(packed.manifold(), extent)
-                .with_origin(None, packed.band_y())
-                .pixels(start, out),
+            Self::Packed(packed) => {
+                // SAFETY: restores the thread's mode when the band is done.
+                let _guard = unsafe { pixelflow_core::FastMathGuard::new() };
+                let PitchedPlane { width, pitch, .. } = plane;
+                let y0 = start / pitch;
+                let rows = (out.len() / pitch).max(1);
+                let band = pixelflow_core::IndexRange::new(0, y0, width.min(out.len()), rows);
+                packed.collapse_band(band, out, pitch);
+            }
             Self::CellGrid(grid) => {
-                let width = extent[0];
-                grid.prepare_rows(start / width, out.len() / width);
-                Raster::new(grid.manifold(), extent)
-                    .with_origin(None, grid.band_y())
-                    .pixels(start, out);
+                // SAFETY: restores the thread's mode when the band is done.
+                let _guard = unsafe { pixelflow_core::FastMathGuard::new() };
+                let PitchedPlane { width, pitch, .. } = plane;
+                let rows =
+                    pixelflow_core::IndexRange::new(0, start / pitch, width, out.len() / pitch);
+                grid.collapse_rows(rows, out, pitch);
             }
         }
     }
 }
 
-/// How `frame` lies in its memory: a dense `[pitch, height]` buffer.
-pub(crate) fn plane_of<P: Pixel, M: Deref<Target = [P]>>(frame: &Frame<P, M>) -> [usize; 2] {
-    [
-        frame.pitch(),
-        if frame.width == 0 { 0 } else { frame.height },
-    ]
+/// How `frame` lies in its memory. A frame with no pixels has no rows.
+pub(crate) fn plane_of<P: Pixel, M: Deref<Target = [P]>>(frame: &Frame<P, M>) -> PitchedPlane {
+    PitchedPlane {
+        width: frame.width,
+        height: if frame.width == 0 { 0 } else { frame.height },
+        pitch: frame.pitch(),
+    }
 }
 
 #[cfg(test)]
@@ -446,11 +455,13 @@ mod tests {
     const PADDING: u32 = 0x00C0_FFEE;
 
     /// The law a pitch exists for: `index(collapse(f) into frame) = f`
-    /// whatever the rows' spacing. Checked over both scene shapes with a height
-    /// spanning several stripes and a pitch that is not a whole number of SIMD
-    /// batches.
+    /// whatever the rows' spacing, and the padding between rows is the
+    /// frame's memory but not its table, so nothing writes it. Checked over
+    /// both scene shapes — the cell grid's border is painted by a path of
+    /// its own — with a height spanning several stripes and a pitch that is
+    /// not a whole number of SIMD batches.
     #[test]
-    fn a_pitched_frame_indexes_like_a_dense_one() {
+    fn a_pitched_frame_indexes_like_a_dense_one_and_its_padding_is_never_written() {
         let (w, h) = (9u32, (STRIPE_ROWS * 2 + 3) as u32);
         let ramp = |scale: f32| {
             Kernel::x()
@@ -470,12 +481,16 @@ mod tests {
                 let pitched = render_pitched(&scene, extent, pitch, threads);
                 assert_eq!(pitched.pitch(), pitch as usize);
                 for y in 0..extent.1 as usize {
-                    let row =
-                        &pitched.data[y * pitch as usize..y * pitch as usize + extent.0 as usize];
+                    let row = &pitched.data[y * pitch as usize..(y + 1) * pitch as usize];
+                    let (pixels, padding) = row.split_at(extent.0 as usize);
                     assert_eq!(
-                        row,
+                        pixels,
                         &dense.data[y * extent.0 as usize..(y + 1) * extent.0 as usize],
                         "{name}: row {y} at pitch {pitch} differs from the dense frame"
+                    );
+                    assert!(
+                        padding.iter().all(|p| p.0 == PADDING),
+                        "{name}: row {y}'s padding at pitch {pitch} was written"
                     );
                 }
                 assert_eq!(

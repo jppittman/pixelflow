@@ -69,5 +69,4 @@
 ## Decided in
 
 [KernelRef ABI specification](../../../../docs/compiler/2026-12-26-kernel-ref-abi.md)
-· [AC Factorization in the KernelRef ABI](../../../../docs/compiler/2026-12-31-ac-factorization-abi.md)
 · [Composition is linking](../../../../docs/language/2026-09-09-composition-is-linking.md)

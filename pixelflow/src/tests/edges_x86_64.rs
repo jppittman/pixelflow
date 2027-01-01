@@ -42,7 +42,7 @@ fn eval(compiled: &(CompiledKernel, [crate::ir::Uniform; 2]), x: f32, y: f32) ->
     // in declaration order, and `out` holds the one sample a single-point lattice writes.
     let ctx: [*const f32; 1] = [uniforms.as_ptr()];
     unsafe {
-        code.call(ctx.as_ptr(), out.as_mut_ptr());
+        code.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
     }
     out[0]
 }

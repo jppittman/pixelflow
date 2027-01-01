@@ -11,7 +11,7 @@ fn eval_point(jit: &CompiledKernel, block: &[f32]) -> f32 {
     let mut out = [0.0f32; 1];
     let ctx: [*const f32; 1] = [block.as_ptr()];
     unsafe {
-        jit.call(ctx.as_ptr(), out.as_mut_ptr());
+        jit.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
     }
     out[0]
 }
@@ -27,7 +27,7 @@ fn eval_grid(
     let mut ctx: Vec<*const f32> = buffers.iter().map(|b| b.as_ptr()).collect();
     ctx.push(uniforms.as_ptr());
     unsafe {
-        jit.call(ctx.as_ptr(), out.as_mut_ptr());
+        jit.call(ctx.as_ptr(), out.as_mut_ptr(), w);
     }
     out
 }
@@ -309,6 +309,7 @@ fn compile_grid_emits_and_executes_load_contiguous_from_kernel() {
                     uniforms: core::ptr::null(),
                 },
                 out.as_mut_ptr(),
+                w,
             );
         }
         for i in 0..(w * h) {
@@ -335,6 +336,7 @@ fn compile_grid_emits_and_executes_load_contiguous_from_kernel() {
                     uniforms: core::ptr::null(),
                 },
                 out.as_mut_ptr(),
+                w,
             );
         }
         for row in 0..h {
@@ -359,6 +361,7 @@ fn grid_read_keeps_shared_fractional_samples_and_partial_stores() {
     // All tiers have a partial last batch. The padded table can supply its
     // entire vector. The tight one must respect the upper clamp.
     const WIDTH: usize = 17;
+    const PITCH: usize = WIDTH + 3;
     const HEIGHT: usize = 2;
     const GUARD: f32 = -1.;
     for len in [WIDTH, 32] {
@@ -382,9 +385,9 @@ fn grid_read_keeps_shared_fractional_samples_and_partial_stores() {
             };
             let linked = compile_grid(&kernel, grid, crate::codegen::platform_search_model())
                 .expect("compile a shared grid read");
-            let mut out = [GUARD; HEIGHT * WIDTH];
+            let mut out = [GUARD; HEIGHT * PITCH];
             // SAFETY: the single live table matches the declaration, the
-            // kernel uses no uniforms, and each output row has WIDTH words.
+            // kernel uses no uniforms, and each output row has PITCH words.
             unsafe {
                 linked.kernel.call(
                     GridInputs {
@@ -392,14 +395,16 @@ fn grid_read_keeps_shared_fractional_samples_and_partial_stores() {
                         uniforms: core::ptr::null(),
                     },
                     out.as_mut_ptr(),
+                    PITCH,
                 );
             }
-            for row in out.as_chunks::<WIDTH>().0 {
-                for (i, &value) in row.iter().enumerate() {
+            for row in out.as_chunks::<PITCH>().0 {
+                for (i, &value) in row[..WIDTH].iter().enumerate() {
                     let x = i as f32 + x0;
                     let expected = table[(x as usize).min(len - 1)] + x;
                     assert_bits(&format!("len={len} x0={x0} i={i}"), value, expected);
                 }
+                assert!(row[WIDTH..].iter().all(|&v| v == GUARD));
             }
         }
     }

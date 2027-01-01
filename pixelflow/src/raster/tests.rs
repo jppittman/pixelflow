@@ -30,7 +30,12 @@ fn share(threads: usize, raster: &Raster<'_>, words: &mut [u32]) {
 #[test]
 fn bands_cover_each_row_once_whatever_the_height() {
     for (height, rows) in [(0, 8), (1, 8), (257, 8), (97, 3), (512, 1), (33, 16)] {
-        let bands = Bands::of_rows([7, height], rows);
+        let plane = PitchedPlane {
+            width: 5,
+            height,
+            pitch: 7,
+        };
+        let bands = Bands::of_rows(plane, rows);
         assert_eq!(bands.count(), height.div_ceil(rows));
         let mut hits = vec![0; height];
         for band in 0..bands.count() {
@@ -48,28 +53,33 @@ fn bands_cover_each_row_once_whatever_the_height() {
 }
 
 #[test]
-fn short_last_bands_cover_every_row() {
+fn short_last_bands_leave_the_padding_of_a_pitched_plane_alone() {
     let oy = crate::Uniform::new(0.0);
     let field = crate::Kernel::y()
         .add(&oy.kernel())
         .add(&crate::Kernel::constant(0.5));
     for height in [2, 31, 32, 33] {
-        let program = Manifold::compile(&field, [7, height as u32]);
+        let program = Manifold::compile(&field, [5, height as u32]);
         let mut pixels = vec![u32::MAX; 7 * height];
+        let plane = PitchedPlane {
+            width: 5,
+            height,
+            pitch: 7,
+        };
         share(
             4,
-            &Raster::new(&program, [7, height]).with_origin(None, Some(oy)),
+            &Raster::new(&program, plane).with_origin(None, Some(oy)),
             &mut pixels,
         );
         for (y, line) in pixels.as_chunks::<7>().0.iter().enumerate() {
             let y = (y as f32 + 0.5).to_bits();
-            assert_eq!(*line, [y; 7]);
+            assert_eq!(*line, [y, y, y, y, y, u32::MAX, u32::MAX]);
         }
     }
 }
 
 #[test]
-fn long_single_row_preserves_centres() {
+fn long_single_row_preserves_centres_and_padding() {
     let width = 4 * Manifold::SPAN_WORDS + 7;
     let ox = crate::Uniform::new(0.0);
     let field = crate::Kernel::x()
@@ -77,13 +87,23 @@ fn long_single_row_preserves_centres() {
         .add(&crate::Kernel::constant(0.5))
         .add(&crate::Kernel::y().add(&crate::Kernel::constant(0.5)));
     let program = Manifold::compile(&field, [width as u32, 1]);
-    let raster = Raster::new(&program, [width, 1]).with_origin(Some(ox), None);
+    let pitch = width + 13;
+    let raster = Raster::new(
+        &program,
+        PitchedPlane {
+            width,
+            height: 1,
+            pitch,
+        },
+    )
+    .with_origin(Some(ox), None);
     assert_eq!(raster.bands().count(), 5);
-    let mut pixels = vec![u32::MAX; width];
+    let mut pixels = vec![u32::MAX; pitch];
     share(4, &raster, &mut pixels);
-    for (x, &pixel) in pixels.iter().enumerate() {
+    for (x, &pixel) in pixels[..width].iter().enumerate() {
         assert_eq!(f32::from_bits(pixel), x as f32 + 1.);
     }
+    assert_eq!(pixels[width..], [u32::MAX; 13]);
 }
 #[test]
 fn flat_interval_covers_partial_rows_around_a_complete_band() {
@@ -96,7 +116,7 @@ fn flat_interval_covers_partial_rows_around_a_complete_band() {
     );
     let program = Manifold::compile(&field, [7, 4]);
     let mut words = [f32::NAN; 21];
-    Raster::new(&program, [7, 4])
+    Raster::dense(&program, IndexRange::new(0, 0, 7, 4))
         .with_origin(Some(ox), Some(oy))
         .fill(3, &mut words);
     for (i, word) in words.into_iter().enumerate() {
@@ -119,7 +139,12 @@ fn a_shallow_dense_plane_divides_into_spans() {
                 .mul(&crate::Kernel::constant(0.5)),
         );
     let program = Manifold::compile(&field, [width as u32, 3]);
-    let raster = Raster::new(&program, [width, 3]).with_origin(Some(ox), Some(oy));
+    let plane = PitchedPlane {
+        width,
+        height: 3,
+        pitch: width,
+    };
+    let raster = Raster::new(&program, plane).with_origin(Some(ox), Some(oy));
     assert_eq!(raster.bands().count(), 3 * 16);
     let mut pixels = vec![u32::MAX; 3 * width];
     share(4, &raster, &mut pixels);

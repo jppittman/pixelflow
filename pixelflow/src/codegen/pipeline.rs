@@ -279,16 +279,15 @@ fn row_target(target: Target, shape: LatticeShape) -> crate::search::runtime::Ro
 impl Prepared<'_> {
     fn emit(self, target: Target) -> Result<(emit::Machine, usize), CompileError> {
         let mut definitions = alloc::collections::BTreeMap::new();
-        for (key, schedule, model) in self.definitions {
-            let body =
-                emit::Link::Definition(&definitions).machine(target, schedule, model.as_ref())?;
+        for (key, (schedule, model)) in self.definitions {
+            let body = emit::Link::Definition.machine(target, schedule, model.as_ref())?;
             assert!(
                 definitions.insert(key, body).is_none(),
                 "duplicate machine definition"
             );
         }
         let machine =
-            emit::Link::Entry(&definitions).machine(target, self.schedule, self.model.as_ref())?;
+            emit::Link::Entry(definitions).machine(target, self.schedule, self.model.as_ref())?;
         Ok((machine, self.tables))
     }
 }
@@ -884,6 +883,7 @@ pub(crate) mod tests {
         let origin = [0.0f32, 0.0];
         let ctx = [core::ptr::null()];
         for width in [64, 67] {
+            const PITCH: usize = 73;
             const H: usize = 5;
             let shape = LatticeShape::new([width, H as u32]);
             let lowered = schedule_for(arena.term(root), shape, 4);
@@ -938,17 +938,24 @@ pub(crate) mod tests {
                     assert!(events.is_empty(), "partial batches must stay in rows");
                 }
 
-                let mut actual = vec![-321.0; width as usize * H];
-                // SAFETY: every store fits in this dense buffer.
+                let mut actual = [-321.0; PITCH * H];
+                // SAFETY: the expression reads just the origin, which outlives
+                // the call. Every store, including the last, fits in this array.
                 unsafe {
-                    kernel.code.call(ctx.as_ptr(), actual.as_mut_ptr());
+                    kernel.code.call(ctx.as_ptr(), actual.as_mut_ptr(), PITCH);
                 }
-                for (j, row) in actual.chunks_exact(width as usize).enumerate() {
+                for (j, row) in actual.as_chunks::<PITCH>().0.iter().enumerate() {
                     let y = origin[1] + j as f32;
                     for (i, &value) in row.iter().enumerate() {
                         let x = origin[0] + i as f32;
                         let sum = (0..64).fold(0.0, |sum, k| sum + (x + k as f32));
-                        let expected = if x < y { sum + y } else { sum - y };
+                        let expected = if i >= width as usize {
+                            -321.0
+                        } else if x < y {
+                            sum + y
+                        } else {
+                            sum - y
+                        };
                         assert_eq!(
                             value.to_bits(),
                             expected.to_bits(),
@@ -1053,12 +1060,13 @@ pub(crate) mod tests {
         }
         let origin = [2.0f32, 5.0];
         let ctx = [core::ptr::null(), origin.as_ptr()];
-        let mut expected = [-1.0; 3 * 64];
+        let mut expected = [-1.0; 3 * 67];
         let mut actual = expected;
-        // SAFETY: no buffers or uniforms; dense 64×3 output buffers.
+        // SAFETY: no buffers or uniforms. The origin and pitched rows
+        // outlive both calls, including the last full SIMD store.
         unsafe {
-            reference.code.call(ctx.as_ptr(), expected.as_mut_ptr());
-            linked.kernel.call(ctx.as_ptr(), actual.as_mut_ptr());
+            reference.code.call(ctx.as_ptr(), expected.as_mut_ptr(), 67);
+            linked.kernel.call(ctx.as_ptr(), actual.as_mut_ptr(), 67);
         }
         assert_eq!(actual, expected);
     }

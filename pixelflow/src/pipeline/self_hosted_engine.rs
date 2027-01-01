@@ -441,7 +441,7 @@ impl SelfHostedStructuralEngine {
             self.active_param.snapshot(&self.active_vals),
             self.sel_param.snapshot(&self.sel_vals),
         ]);
-        bound.collapse_int_rows(region, &mut self.next_u32);
+        bound.collapse_int_rows(region, &mut self.next_u32, JIT_WORDS);
     }
 
     /// Execute a single JIT acyclicity peeling step on the currently bound state tables.
@@ -455,7 +455,7 @@ impl SelfHostedStructuralEngine {
             self.acyclic_param.snapshot(&self.acyclic_vals),
             self.sel_param.snapshot(&self.sel_vals),
         ]);
-        bound.collapse_int_rows(region, &mut self.next_u32);
+        bound.collapse_int_rows(region, &mut self.next_u32, JIT_WORDS);
     }
 
     /// Run all three self-hosted 512-lane GF(2) structural passes (reachability
@@ -566,12 +566,16 @@ impl SelfHostedStructuralEngine {
                 self.base_param.snapshot(&self.base_vals),
                 self.valid_param.snapshot(&self.valid_vals),
             ];
-            self.enter_manifold
-                .with_inputs(&inputs)
-                .collapse_int_rows(region, &mut self.enter_u32);
-            self.leave_manifold
-                .with_inputs(&inputs)
-                .collapse_int_rows(region, &mut self.leave_u32);
+            self.enter_manifold.with_inputs(&inputs).collapse_int_rows(
+                region,
+                &mut self.enter_u32,
+                JIT_WORDS,
+            );
+            self.leave_manifold.with_inputs(&inputs).collapse_int_rows(
+                region,
+                &mut self.leave_u32,
+                JIT_WORDS,
+            );
         }
 
         let class_enter = unpack_masks_u32(&self.enter_u32, c_len);
@@ -670,7 +674,7 @@ impl SelfHostedMoveScreener {
             self.h_alt_param.snapshot(Arc::clone(&self.h_alt_buf)),
             self.h_cur_param.snapshot(Arc::clone(&self.h_cur_buf)),
         ]);
-        bound.collapse_rows(region, &mut self.out_buf);
+        bound.collapse_rows(region, &mut self.out_buf, self.max_moves);
         &self.out_buf
     }
 

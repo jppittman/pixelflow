@@ -128,12 +128,6 @@ required-features = ["pipeline"]
 bench = false
 
 [[bin]]
-name = "measure_latency_prior"
-path = "src/bin/measure_latency_prior.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
 name = "phase3_at_budget_eval"
 path = "src/bin/phase3_at_budget_eval.rs"
 required-features = ["pipeline"]

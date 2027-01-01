@@ -35,7 +35,7 @@ fn samples(compiled: &CompileResult) -> Vec<u32> {
     let mut out = vec![0.0f32; WIDTH * HEIGHT];
     // SAFETY: the kernel reads no table and no uniform but the origin, which
     // outlives the call, and stores WIDTH x HEIGHT samples at this pitch.
-    unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
+    unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
     out.into_iter().map(f32::to_bits).collect()
 }
 

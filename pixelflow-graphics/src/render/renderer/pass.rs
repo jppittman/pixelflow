@@ -5,7 +5,7 @@ use crate::render::Pixel;
 use crate::render::frame::Frame;
 use crate::render::scene::{Scene, plane_of};
 use core::ops::DerefMut;
-use pixelflow_core::raster::Bands;
+use pixelflow_core::raster::{Bands, PitchedPlane};
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,7 +29,7 @@ pub(super) struct Pass<P: Pixel, Meta, M> {
 
 struct Job<P: Pixel, Meta, M> {
     scene: Scene,
-    plane: [usize; 2],
+    plane: PitchedPlane,
     bands: Bands,
     started: Instant,
     /// Nobody locks this. Only the owner of the whole pass looks inside, through `get_mut`. The

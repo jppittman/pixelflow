@@ -20,15 +20,13 @@ use super::ops::Vocabulary;
 use super::provenance::ENodeId;
 use super::shift::{self, ShiftDirection};
 
-/// Why a term could not be admitted to optimization.
+/// Why a term could not be inserted.
 ///
-/// Covers both insertion refusals (constructs the [`Vocabulary`] cannot hold)
-/// and terms whose inserted class count already exceeds the saturation run's
-/// class cap ([`Declined::OverCap`]). Callers that can fall back (such as the
-/// macro tier's [`Optimize`](crate::ir::optimize::Optimize) pass) see
-/// [`Rewritten::Declined`](crate::ir::optimize::Rewritten::Declined); the
-/// mandatory runtime optimizer turns it into
-/// [`OptimizationError::Admission`](crate::search::runtime::OptimizationError::Admission).
+/// Declining is the only failure mode: a caller that meets one compiles the
+/// term unoptimized, which is always available because optimization is never
+/// required for correctness. The previous `add_arena` panicked on each of
+/// these instead, so its callers had to pre-screen the term to avoid aborting
+/// the build.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Declined {
     /// An op this [`Vocabulary`] may not hold.
@@ -84,19 +82,6 @@ pub enum Declined {
     /// (`crate::ir::passes::expand_applies`), which the runtime tier does
     /// before it inserts.
     Apply(crate::ir::KernelKey),
-    /// The inserted term already exceeds the saturation run's class cap, so
-    /// no rewrite can fire.
-    ///
-    /// Letting saturation exit immediately on iteration zero would silently
-    /// return the unrewritten term as if optimization had run. Split a large
-    /// runtime program into named [`Kernel::by_ref`](crate::ir::Kernel::by_ref)
-    /// units so each unit saturates within the cap.
-    OverCap {
-        /// E-classes the term inserted to.
-        classes: usize,
-        /// The minted-id cap the saturation run is held to.
-        cap: usize,
-    },
 }
 
 /// Insert the subgraph reachable from `term`'s node into `egraph`, returning

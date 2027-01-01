@@ -10,12 +10,15 @@
 //! reaches its two remaining constructors as inherent methods on
 //! `pixelflow-core`'s own `pub(crate)` lane types, with no trait at all.
 
-// This module is not `no_std`. It was, as the crate `pixelflow-ir`, with a
-// blocking CI build that held it to `core` + `alloc`; merging it into the
-// `pixelflow` crate (#1760) dropped the `std` feature and that build, and
-// `store.rs`, `kernel.rs` and `arena.rs` now name `std` unconditionally.
-// Whether to restore the guarantee is an open decision; see the
-// `no-default-features` job in `.github/workflows/rust.yaml`.
+// `no_std` is built and blocking: `cargo check -p pixelflow-ir
+// --no-default-features` with `-D warnings` runs presubmit (the "pixelflow-ir
+// no_std + pixelflow-search std-feature-off builds" job). It is no longer the
+// aspirational, unexercised gap an earlier revision of this note described —
+// and a comment that said so is precisely what let `store.rs` land three
+// unconditional `use std::` lines.
+//
+// The std feature enables the process-global store a Ref names into
+// and lazy memoization of the link signature for repeated compilation.
 /// Exact dyadic rationals — the constant domain the e-graph folds in, so
 /// that folding cannot contradict the algebraic rewrites. See the module docs.
 pub mod dyadic;

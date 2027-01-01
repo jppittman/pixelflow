@@ -206,6 +206,8 @@ pixelflow/src/ir/passes.rs lower_gather like
 pixelflow/src/ir/passes.rs push_deriv_children arguments
 pixelflow/src/ir/passes.rs try_rebuild_roots arguments
 pixelflow/src/ir/passes.rs walk arguments
+pixelflow/src/lattice/cell_grid.rs collapse_channel_rows arguments
+pixelflow/src/lattice/manifold.rs check arguments
 pixelflow/src/lattice/manifold.rs from_entries arguments
 pixelflow/src/lattice/manifold.rs regions_with arguments
 pixelflow/src/lattice/manifold/cache/resident.rs matches arguments
@@ -224,6 +226,7 @@ pixelflow/src/lattice/quotient/action.rs field arguments
 pixelflow/src/lattice/quotient/action.rs field like
 pixelflow/src/lattice/union.rs new arguments
 pixelflow/src/lattice/union.rs new like
+pixelflow/src/lattice/union.rs paint_complement arguments
 pixelflow/src/pipeline/action_value.rs backprop_single arguments
 pixelflow/src/pipeline/action_value.rs collect_forked_rollouts arguments
 pixelflow/src/pipeline/action_value.rs collect_forked_rollouts_with_policy arguments
@@ -246,6 +249,7 @@ pixelflow/src/pipeline/circuit_eval.rs dfs arguments
 pixelflow/src/pipeline/circuit_eval.rs eval_bwd_node arguments
 pixelflow/src/pipeline/circuit_eval.rs sparse_update arguments
 pixelflow/src/pipeline/collapse_bench/mod.rs run_calls arguments
+pixelflow/src/pipeline/collapse_bench/mod.rs time_kernel arguments
 pixelflow/src/pipeline/collapse_bench/mod.rs write_jsonl arguments
 pixelflow/src/pipeline/collapse_bench/mod.rs write_jsonl like
 pixelflow/src/pipeline/collapse_bench/predict.rs comparisons arguments
@@ -325,6 +329,9 @@ pixelflow/src/pipeline/tropical_refinement.rs run_tropical_global_refinement arg
 pixelflow/src/pipeline/unified_optimizer.rs edit_from_existing_enode arguments
 pixelflow/src/pipeline/unified_optimizer.rs edit_from_predicted arguments
 pixelflow/src/pipeline/unified_optimizer.rs run_unified_circuit_optimizer arguments
+pixelflow/src/raster/mod.rs write arguments
+pixelflow/src/raster/mod.rs write arguments
+pixelflow/src/raster/mod.rs write arguments
 pixelflow/src/search/egraph/and_or/interval.rs assume arguments
 pixelflow/src/search/egraph/anytime.rs run_anytime_curve arguments
 pixelflow/src/search/egraph/decision.rs own arguments

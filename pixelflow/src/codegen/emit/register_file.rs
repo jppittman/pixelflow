@@ -24,12 +24,13 @@ impl Members {
     };
 }
 
-/// Where the ABI puts the collapse's two arguments, by hardware number:
+/// Where the ABI puts the collapse's three arguments, by hardware number:
 /// members of `general` the allocator mints and leases like any other.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct EntryRegisters {
     pub(super) ctx: u8,
     pub(super) out: u8,
+    pub(super) pitch: u8,
 }
 
 /// What a backend's register files *are*: the allocatable members of each, by
@@ -129,12 +130,17 @@ impl RegisterFile {
             "a register file names a member twice"
         );
         assert!(members.flags.len() <= 1, "there is one flags register");
-        let EntryRegisters { ctx, out } = entry;
+        let EntryRegisters { ctx, out, pitch } = entry;
         assert!(
-            contains(members.general, ctx) && contains(members.general, out),
+            contains(members.general, ctx)
+                && contains(members.general, out)
+                && contains(members.general, pitch),
             "an entry argument arrives in a register outside the general file"
         );
-        assert!(ctx != out, "two entry arguments arrive in one register");
+        assert!(
+            ctx != out && ctx != pitch && out != pitch,
+            "two entry arguments arrive in one register"
+        );
         assert!(
             fit_mask(members.vector)
                 && fit_mask(members.general)
@@ -175,9 +181,11 @@ impl RegisterFile {
             callee_saved.flags.is_empty(),
             "flags cannot be callee-saved"
         );
-        let EntryRegisters { ctx, out } = self.entry;
+        let EntryRegisters { ctx, out, pitch } = self.entry;
         assert!(
-            !contains(callee_saved.general, ctx) && !contains(callee_saved.general, out),
+            !contains(callee_saved.general, ctx)
+                && !contains(callee_saved.general, out)
+                && !contains(callee_saved.general, pitch),
             "an entry argument register cannot be callee-saved"
         );
         Self {
@@ -230,7 +238,11 @@ mod tests {
         opmask: &[1, 2],
         flags: &[0],
     };
-    const VALID_ENTRY: EntryRegisters = EntryRegisters { ctx: 0, out: 1 };
+    const VALID_ENTRY: EntryRegisters = EntryRegisters {
+        ctx: 0,
+        out: 1,
+        pitch: 2,
+    };
 
     #[test]
     fn a_file_with_no_contradiction_reports_what_it_was_given() {
@@ -241,6 +253,7 @@ mod tests {
         assert_eq!(file.members(FileId::Flags), VALID_MEMBERS.flags);
         assert_eq!(file.entry().ctx, 0);
         assert_eq!(file.entry().out, 1);
+        assert_eq!(file.entry().pitch, 2);
         assert_eq!(file.vector_bytes(), 32);
     }
 
@@ -297,7 +310,11 @@ mod tests {
     #[test]
     #[should_panic(expected = "two entry arguments arrive in one register")]
     fn two_entry_arguments_sharing_one_register_are_refused() {
-        let entry = EntryRegisters { ctx: 0, out: 0 };
+        let entry = EntryRegisters {
+            ctx: 0,
+            out: 0,
+            pitch: 2,
+        };
         RegisterFile::new(VALID_MEMBERS, entry, 32);
     }
 

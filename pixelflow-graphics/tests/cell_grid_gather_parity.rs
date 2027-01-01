@@ -220,14 +220,14 @@ fn cell_grid_packed_manifold_and_view_parity_rgba8_bgra8_native_and_scaled() {
             vec![0.0f32; w * h],
         ];
         for (ch, plane) in planes.iter_mut().enumerate() {
-            Lattice::from_buffer(region, plane).collapse(&four_frame.channel_at(ch, 0));
+            four_frame.collapse_channel_rows(ch, region, plane, w);
         }
 
         // Packed Rgba8 parity (CellGridPackedManifold).
         let rgba_prog = compile_cell_grid_for::<Rgba8>(shape, border);
         let rgba_frame = rgba_prog.frame(&rgba_prog.params(&metrics), cells.clone(), atlas.clone());
         let mut rgba_out = vec![0u32; w * h];
-        Lattice::from_buffer(region, &mut rgba_out).collapse(rgba_frame.manifold());
+        rgba_frame.collapse_rows(region, &mut rgba_out, w);
         for (i, &pixel) in rgba_out.iter().enumerate() {
             assert_eq!(
                 pixel,
@@ -240,7 +240,7 @@ fn cell_grid_packed_manifold_and_view_parity_rgba8_bgra8_native_and_scaled() {
         let bgra_prog = compile_cell_grid_for::<Bgra8>(shape, border);
         let bgra_frame = bgra_prog.frame(&bgra_prog.params(&metrics), cells.clone(), atlas.clone());
         let mut bgra_out = vec![0u32; w * h];
-        Lattice::from_buffer(region, &mut bgra_out).collapse(bgra_frame.manifold());
+        bgra_frame.collapse_rows(region, &mut bgra_out, w);
         for (i, &pixel) in bgra_out.iter().enumerate() {
             assert_eq!(
                 pixel,
@@ -261,7 +261,7 @@ fn cell_grid_packed_manifold_and_view_parity_rgba8_bgra8_native_and_scaled() {
             },
         );
         let mut view_out = vec![0u32; w * h];
-        Lattice::from_buffer(region, &mut view_out).collapse(view_frame.manifold());
+        view_frame.collapse_rows(region, &mut view_out, w);
         for (i, &pixel) in view_out.iter().enumerate() {
             let expected =
                 pack_channel_planes::<pixelflow_graphics::render::color::PlatformPixel>(&planes, i);

@@ -68,7 +68,11 @@ impl Grid {
     }
 }
 
-struct Pipeline(NonNull<c_void>, Grid);
+struct Pipeline(
+    NonNull<c_void>,
+    Grid,
+    #[cfg(feature = "schedule-experiment")] CString,
+);
 // SAFETY: Metal resources are thread-portable and dispatch is exclusive and synchronous.
 unsafe impl Send for Pipeline {}
 impl Drop for Pipeline {
@@ -861,7 +865,14 @@ impl Linked<'_> {
         let raw =
             unsafe { pf_compile(source.as_ptr(), message.as_mut_ptr().cast(), message.len()) };
         NonNull::new(raw)
-            .map(|raw| Pipeline(raw, grid))
+            .map(|raw| {
+                Pipeline(
+                    raw,
+                    grid,
+                    #[cfg(feature = "schedule-experiment")]
+                    source,
+                )
+            })
             .ok_or_else(|| diagnostic(&message))
     }
 }

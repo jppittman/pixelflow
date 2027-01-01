@@ -21,9 +21,7 @@
 //! nothing about colour. This is where byte lanes and pixel formats begin.
 
 use pixelflow::Kernel;
-#[cfg(test)]
-use pixelflow_core::{IndexRange, Lattice};
-use pixelflow_core::{Manifold, UniformBlock};
+use pixelflow_core::{Manifold, PlaneRegion, UniformBlock};
 
 use crate::colors::Rgba;
 
@@ -140,6 +138,29 @@ impl PackedManifold {
         }
     }
 
+    /// Collapse a horizontal band starting at `band.y0()` into `out`.
+    pub fn collapse_band(&self, band: pixelflow_core::IndexRange, out: &mut [u32], stride: usize) {
+        assert_eq!(
+            band.x0(),
+            0,
+            "PackedManifold::collapse_band expects x0 == 0"
+        );
+        let region = pixelflow_core::PlaneRegion::new(band.width(), band.rows());
+        if let Some(band_y) = self.band_y {
+            let mut block = self.program.block();
+            block.set(band_y, band.y0() as f32).ok();
+            self.program
+                .with_uniforms(&block)
+                .collapse_int_rows(region, out, stride);
+        } else {
+            assert_eq!(
+                band.y0(),
+                0,
+                "PackedManifold without band_y requires y0 == 0"
+            );
+            self.program.collapse_int_rows(region, out, stride);
+        }
+    }
     /// The byte lanes this program's kernel packs into.
     #[must_use]
     pub fn shifts(&self) -> [u32; 4] {
@@ -230,21 +251,42 @@ impl PackedFrame {
         self.shifts
     }
 
-    /// The row-offset uniform for multi-band rendering, if any.
-    pub(crate) fn band_y(&self) -> Option<pixelflow_core::Uniform> {
-        self.band_y
+    /// Collapse the pixel rows `y0 .. y0 + rows` at pixel-center coordinates,
+    /// straight into `out` — a plane of `u32` words whose rows are `stride`
+    /// pixels apart, which for a frame is its own row width.
+    ///
+    /// The kernel's root is int-domain: each lane already holds a packed
+    /// pixel's bit pattern, and the collapse store is a raw vector store, so
+    /// what reaches memory is exactly what the OR-fold built. Exactly
+    /// `region.width` words per row are written: a program that answers for
+    /// part of a frame leaves the border's columns to whatever paints them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the region's width or row count is zero, `stride` is less
+    /// than the width, or `out` cannot hold the band.
+    pub fn collapse_rows(&self, region: PlaneRegion, out: &mut [u32], stride: usize) {
+        self.manifold().collapse_int_rows(region, out, stride);
     }
 
-    /// The bound pixel program shifted to start at row `y0`.
-    #[must_use]
-    pub fn manifold_at(&self, y0: usize) -> Manifold {
+    /// Whether this frame supports multi-band rendering starting at `y0 > 0`.
+    pub(crate) fn has_band_y(&self) -> bool {
+        self.band_y.is_some()
+    }
+
+    /// Collapse a horizontal band starting at `band.y0()` into `out`.
+    pub fn collapse_band(&self, band: pixelflow_core::IndexRange, out: &mut [u32], stride: usize) {
+        assert_eq!(band.x0(), 0, "PackedFrame::collapse_band expects x0 == 0");
+        let region = PlaneRegion::new(band.width(), band.rows());
         if let Some(band_y) = self.band_y {
-            let mut block = self.frame.block();
-            block.set(band_y, y0 as f32).ok();
-            self.frame.with_uniforms(&block)
+            let mut block = self.manifold().block();
+            block.set(band_y, band.y0() as f32).ok();
+            self.manifold()
+                .with_uniforms(&block)
+                .collapse_int_rows(region, out, stride);
         } else {
-            assert_eq!(y0, 0, "PackedFrame without band_y requires y0 == 0");
-            self.frame.clone()
+            assert_eq!(band.y0(), 0, "PackedFrame without band_y requires y0 == 0");
+            self.manifold().collapse_int_rows(region, out, stride);
         }
     }
 }
@@ -286,8 +328,9 @@ mod cpu_comparison {
                 let bound = cpu.frame_with(&args);
                 let start = Instant::now();
                 if count == 1 {
-                    Lattice::from_buffer(IndexRange::new(0, 0, W, H), &mut plane)
-                        .collapse(bound.manifold());
+                    bound
+                        .manifold()
+                        .collapse_int_rows(PlaneRegion::new(W, H), &mut plane, W);
                 } else {
                     frame = studio.draw(Scene::Packed(bound), frame);
                 }
@@ -314,7 +357,8 @@ mod cpu_comparison {
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 mod comparison {
     use super::*;
-    use pixelflow_core::{Lattice, Metal, Uniform};
+    use pixelflow_core::Metal;
+    use pixelflow_core::Uniform;
 
     #[test]
     fn psychedelic_matches_metal() -> Result<(), Box<dyn std::error::Error>> {
@@ -366,8 +410,9 @@ mod comparison {
             gpu.set(time, t)?;
             let bound = cpu.frame_with(&args);
             let start = Instant::now();
-            Lattice::from_buffer(IndexRange::new(0, 0, W, H), &mut plane)
-                .collapse(bound.manifold());
+            bound
+                .manifold()
+                .collapse_int_rows(PlaneRegion::new(W, H), &mut plane, W);
             let serial = start.elapsed();
             let scene = Scene::Packed(bound);
             let start = Instant::now();
@@ -450,8 +495,11 @@ mod comparison {
         for (frame, t) in times.into_iter().enumerate() {
             args.set(time, t)?;
             gpu.set(time, t)?;
-            Lattice::from_buffer(IndexRange::new(0, 0, w as usize, h as usize), &mut plane)
-                .collapse(&cpu.with_uniforms(&args));
+            cpu.with_uniforms(&args).collapse_int_rows(
+                PlaneRegion::new(w as usize, h as usize),
+                &mut plane,
+                w as usize,
+            );
             let metal = gpu.collapse()?;
             assert_eq!(plane.len(), metal.len());
             let mut changed = 0;

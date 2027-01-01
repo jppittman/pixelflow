@@ -19,8 +19,7 @@ pub(crate) struct Prepared<'m> {
     pub schedule: Ready,
     pub model: std::borrow::Cow<'m, crate::search::egraph::decision::SearchModel>,
     pub tables: usize,
-    /// Batch callee definitions in topological order (callees before callers).
-    pub definitions: Vec<(u64, Ready, std::borrow::Cow<'m, SearchModel>)>,
+    pub definitions: alloc::collections::BTreeMap<u64, (Ready, std::borrow::Cow<'m, SearchModel>)>,
 }
 
 pub(crate) struct Choice<'m> {
@@ -176,7 +175,7 @@ impl<'m> Rows<'m> {
             shape.extent()
         );
         let lanes = self.target.lanes.get();
-        let mut definitions = Vec::new();
+        let mut definitions = alloc::collections::BTreeMap::new();
         let linked = term.node().names_a_kernel() && self.target.calls.is_some();
         let model = self
             .model
@@ -184,18 +183,30 @@ impl<'m> Rows<'m> {
         let entry = schedule_for_batches(shape, lanes, native, model.as_ref());
         let schedule = if linked {
             assert!(product.is_none(), "a retained call cannot carry a product");
-            let mut collector = DefinitionCollector {
-                rows: self,
-                buffers: &term.env().buffers,
-                uniforms: &term.env().uniforms,
-                lanes,
-                native,
-                seen: alloc::collections::BTreeSet::new(),
-                visiting: alloc::collections::BTreeSet::new(),
-                definitions,
-            };
-            collector.collect(term)?;
-            definitions = collector.definitions;
+            for node in term.node().descendants() {
+                let ExprData::Ref(name) = node.get() else {
+                    continue;
+                };
+                let mut arena = ExprArena::new();
+                let root = arena.splice_term(name.kernel().term());
+                assert!(!arena.at(root).names_a_kernel(), "a callee must be closed");
+                let (body, root) = arena.relink(root, &term.env().buffers, &term.env().uniforms);
+                let local = self.model.focused("definition", body.term(root));
+                let callee = schedule_for_batches(
+                    LatticeShape::new([lanes, 1]),
+                    lanes,
+                    native,
+                    local.as_ref(),
+                )
+                .definition()
+                .run(body.term(root))?;
+                assert!(
+                    definitions
+                        .insert(name.key().bits(), (callee, local))
+                        .is_none(),
+                    "duplicate batch definition"
+                );
+            }
             assert!(!definitions.is_empty(), "missing batch definitions");
             entry.caller().run(term)?
         } else {
@@ -207,53 +218,5 @@ impl<'m> Rows<'m> {
             tables: term.env().buffers.len(),
             definitions,
         })
-    }
-}
-
-struct DefinitionCollector<'a, 'm> {
-    rows: Rows<'m>,
-    buffers: &'a [crate::ir::arena::BufferDecl],
-    uniforms: &'a [crate::ir::arena::UniformDecl],
-    lanes: u32,
-    native: Native,
-    seen: alloc::collections::BTreeSet<u64>,
-    visiting: alloc::collections::BTreeSet<u64>,
-    definitions: Vec<(u64, Ready, std::borrow::Cow<'m, SearchModel>)>,
-}
-
-impl DefinitionCollector<'_, '_> {
-    fn collect(&mut self, caller: Term<'_>) -> Result<(), CompileError> {
-        for node in caller.node().descendants() {
-            let (ExprData::Ref(name) | ExprData::Apply(name)) = node.get() else {
-                continue;
-            };
-            let key = name.key().bits();
-            if self.seen.contains(&key) {
-                continue;
-            }
-            assert!(
-                self.visiting.insert(key),
-                "cyclic kernel reference {key:#x} in nested native calls"
-            );
-            let mut arena = ExprArena::new();
-            let root = arena.splice_term(name.kernel().term());
-            let (body, root) = arena.relink(root, self.buffers, self.uniforms);
-            if body.at(root).names_a_kernel() {
-                self.collect(body.term(root))?;
-            }
-            let local = self.rows.model.focused("definition", body.term(root));
-            let callee = schedule_for_batches(
-                LatticeShape::new([self.lanes, 1]),
-                self.lanes,
-                self.native,
-                local.as_ref(),
-            )
-            .definition()
-            .run(body.term(root))?;
-            self.visiting.remove(&key);
-            self.seen.insert(key);
-            self.definitions.push((key, callee, local));
-        }
-        Ok(())
     }
 }

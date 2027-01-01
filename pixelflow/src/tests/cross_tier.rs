@@ -413,7 +413,7 @@ fn evaluate(kernel: &Kernel) -> Vec<f32> {
     // lattice at a pitch of `COLUMNS`.
     unsafe {
         let ctx: [*const f32; 1] = [core::ptr::null()];
-        compiled.call(ctx.as_ptr(), out.as_mut_ptr());
+        compiled.call(ctx.as_ptr(), out.as_mut_ptr(), COLUMNS);
     }
     out
 }

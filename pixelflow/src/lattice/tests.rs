@@ -649,13 +649,13 @@ mod uniforms {
             b.snapshot(Arc::new(vec![2.; 4])),
         ]);
         let mut out = vec![0.0f32; 4];
-        bound.collapse_rows(PlaneRegion::new(4, 1), &mut out);
+        bound.collapse_rows(PlaneRegion::new(4, 1), &mut out, 4);
         assert_eq!(out, [12.0; 4], "b + 10·a at the default");
         let mut block = program.block();
         block.set(scale, 100.0).expect("scale is the argument");
         bound
             .with_uniforms(&block)
-            .collapse_rows(PlaneRegion::new(4, 1), &mut out);
+            .collapse_rows(PlaneRegion::new(4, 1), &mut out, 4);
         assert_eq!(out, [102.0; 4], "b + 100·a under the block");
     }
 }
@@ -766,14 +766,14 @@ fn resident_row_respects_nonzero_origins_and_partial_tails() {
     let mut block = line.block();
     block.set(ox, 3.0).unwrap();
     line.with_uniforms(&block)
-        .collapse_rows(PlaneRegion::new(4, 1), &mut out[1..5]);
+        .collapse_rows(PlaneRegion::new(4, 1), &mut out[1..5], 4);
     block.set(ox, 7.0).unwrap();
     line.with_uniforms(&block)
-        .collapse_rows(PlaneRegion::new(2, 1), &mut out[5..7]);
+        .collapse_rows(PlaneRegion::new(2, 1), &mut out[5..7], 2);
     assert_eq!(out, [-1., 6., 8., 10., 12., 14., 16., -1.]);
     block.set(ox, 0.0).unwrap();
     line.with_uniforms(&block)
-        .collapse_rows(PlaneRegion::new(1, 1), &mut out[..1]);
+        .collapse_rows(PlaneRegion::new(1, 1), &mut out[..1], 1);
     assert_eq!(out[0], 0.);
 }
 

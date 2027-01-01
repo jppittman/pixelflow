@@ -18,7 +18,7 @@
 //! reconstruction of it.
 
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-use pixelflow_core::{CellGridMetrics, CellGridProgram, CellGridShape, IndexRange, Lattice};
+use pixelflow_core::{CellGridMetrics, CellGridProgram, CellGridShape, IndexRange};
 use pixelflow_graphics::render::Pixel;
 use pixelflow_graphics::render::color::Rgba8;
 use pixelflow_graphics::render::scene::compile_cell_grid_for;
@@ -65,7 +65,7 @@ fn bench_packed_hot_loop(c: &mut Criterion) {
 
     c.bench_function("packed_kernel_hot_loop", |b| {
         b.iter(|| {
-            Lattice::from_buffer(region, &mut band).collapse(packed.manifold());
+            packed.collapse_rows(region, &mut band, w);
             black_box(&band);
         });
     });
@@ -105,15 +105,11 @@ fn bench_packed_vs_four_plane(c: &mut Criterion) {
                     let (r, rest) = planes.split_at_mut(chunk_rows * w);
                     let (g, rest) = rest.split_at_mut(chunk_rows * w);
                     let (blue, a) = rest.split_at_mut(chunk_rows * w);
-                    let region = IndexRange::new(0, 0, w, n);
-                    Lattice::from_buffer(region, &mut r[..n * w])
-                        .collapse(&four.channel_at(0, done));
-                    Lattice::from_buffer(region, &mut g[..n * w])
-                        .collapse(&four.channel_at(1, done));
-                    Lattice::from_buffer(region, &mut blue[..n * w])
-                        .collapse(&four.channel_at(2, done));
-                    Lattice::from_buffer(region, &mut a[..n * w])
-                        .collapse(&four.channel_at(3, done));
+                    let region = IndexRange::new(0, done, w, n);
+                    four.collapse_channel_rows(0, region, r, w);
+                    four.collapse_channel_rows(1, region, g, w);
+                    four.collapse_channel_rows(2, region, blue, w);
+                    four.collapse_channel_rows(3, region, a, w);
                 }
                 let plane = |c: usize| &planes[c * chunk_rows * w..];
                 for row in 0..n {
@@ -138,7 +134,7 @@ fn bench_packed_vs_four_plane(c: &mut Criterion) {
     group.bench_function("packed_kernel_direct_write", |b| {
         let region = IndexRange::new(0, 0, w, h);
         b.iter(|| {
-            Lattice::from_buffer(region, &mut band).collapse(packed.manifold());
+            packed.collapse_rows(region, &mut band, w);
             black_box(&band);
         });
     });
