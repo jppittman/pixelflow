@@ -175,7 +175,7 @@ The old API lives until U6, so the workspace stays green at every step.
   - **U3, pixelflow-codegen** (`jit_cache.rs`, `pipeline.rs`, `program/*`,
     `emit/mod.rs`, tests); `xtask isa-matrix --smoke`.
   - **U4, pixelflow-compiler and pixelflow-core** (`emit/staged.rs`,
-    `lib.rs` `DwrtFree`, `materialize.rs`, `kernel_fn.rs`, `cell_grid.rs`,
+    `lib.rs` `DwrtFree`, `materialize.rs`, `kernel_fn.rs`, `cell_grid/grid.rs`,
     tests).
   - **U5, leaf crates** (graphics, pipeline, runtime examples, core-term).
 - **U6, contract.** Delete what §2 lists and the differential guards, rename

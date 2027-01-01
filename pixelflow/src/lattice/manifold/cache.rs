@@ -581,11 +581,6 @@ impl Manifold {
         }));
         self
     }
-
-    /// The table bound by [`Self::with_tiles`].
-    pub(crate) fn tiles(&self) -> Option<&TileTable> {
-        self.cache.as_ref()?.table()
-    }
 }
 
 #[cfg(test)]

@@ -30,35 +30,6 @@ fn y_times_10() -> Kernel {
     Kernel::y().mul(&Kernel::constant(10.0)).add(&Kernel::x())
 }
 
-// ---- Frame coord generation ----
-
-#[test]
-fn frame_coord_generation() {
-    let lattice = Lattice::new([4, 3]);
-
-    assert_eq!(lattice.len(), 12);
-    assert!(!lattice.is_empty());
-
-    // First pixel.
-    assert_eq!(lattice.coord(0), (0.0, 0.0));
-    // End of first row.
-    assert_eq!(lattice.coord(3), (3.0, 0.0));
-    // Start of second row.
-    assert_eq!(lattice.coord(4), (0.0, 1.0));
-    // Last pixel.
-    assert_eq!(lattice.coord(11), (3.0, 2.0));
-
-    // Loop axes: X and Y
-    assert_eq!(lattice.loop_mask(), 0b0011);
-}
-
-#[test]
-#[should_panic(expected = "out of bounds")]
-fn frame_coord_oob() {
-    let lattice = Lattice::frame(4, 3);
-    let _c = lattice.coord(12);
-}
-
 // ---- Scanline: a row-range collapse ----
 
 #[test]
@@ -165,7 +136,7 @@ fn index_of_collapse_is_the_kernel_everywhere() {
     let index = collapsed.kernel();
 
     for i in 0..lattice.len() {
-        let (x, y) = lattice.coord(i);
+        let (x, y) = ((i % 13) as f32, (i / 13) as f32);
         // The left-hand side: the buffer read back at the index.
         let indexed = sample_bound(&index, x, y);
         // The right-hand side: the kernel itself, at the same point.
@@ -249,11 +220,9 @@ fn constructor_shapes() {
 
     let i = Lattice::index(132);
     assert_eq!(i.extent, [132, 1]);
-    assert_eq!(i.loop_mask(), 0b0001);
 
     let m = Lattice::index2(64, 32);
     assert_eq!(m.extent, [64, 32]);
-    assert_eq!(m.loop_mask(), 0b0011);
 }
 
 // ---- Empty lattice ----
@@ -351,7 +320,6 @@ fn bake_lays_the_plane_out_row_major() {
     // A lattice is a plane: X innermost, Y outermost, and nothing else.
     let lattice = Lattice::frame(2, 4);
     assert_eq!(lattice.len(), 8);
-    assert_eq!(lattice.loop_mask(), 0b0011);
 
     let discrete = lattice.bake(&y_times_10());
     assert_eq!(discrete.width(), 2);

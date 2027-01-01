@@ -143,11 +143,7 @@ pub struct Cpu;
 mod backend;
 mod record;
 pub use record::{Record, RecordField, RecordKernel, RecordTable};
-#[cfg(not(feature = "pipeline"))]
 pub(crate) mod materialize;
-#[cfg(feature = "pipeline")]
-#[doc(hidden)]
-pub mod materialize;
 pub mod quotient;
 #[cfg(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32"))]
 pub use backend::Evaluated;
@@ -243,45 +239,12 @@ impl<B> Lattice<B> {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
-    /// Bitmask of loop axes (extent > 1): bit 0 = X, 1 = Y.
-    /// Fixed axes are constants from the kernel's point of view.
-    #[must_use]
-    pub fn loop_mask(&self) -> u8 {
-        let mut mask = 0u8;
-        for (i, &e) in self.extent.iter().enumerate() {
-            if e > 1 {
-                mask |= 1 << i;
-            }
-        }
-        mask
-    }
-
-    /// Map a linear index to concrete coordinate values (X fastest).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `index >= self.len()`.
-    #[must_use]
-    pub fn coord(&self, index: usize) -> (f32, f32) {
-        assert!(
-            index < self.len(),
-            "Lattice::coord index {} out of bounds (len = {})",
-            index,
-            self.len(),
-        );
-        let [ex, _] = self.extent.map(|e| e as usize);
-        let x = index % ex;
-        let y = index / ex;
-        (x as f32, y as f32)
-    }
 }
-pub mod cell_grid;
 
-pub mod manifold;
+pub(crate) mod manifold;
 
 mod uniform;
-pub mod union;
+pub(crate) mod union;
 mod words;
 
 #[cfg(test)]

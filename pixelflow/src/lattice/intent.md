@@ -34,8 +34,8 @@
 - No choice of SIMD width or instruction form. [Raster](../raster/intent.md) partitions the output. [Codegen](../../../pixelflow/src/codegen/intent.md) compiles the traversal inside a region.
 
 ## Contract
-- [Domain and table](mod.rs) expose `frame`, `index`, `index2`, `on`, `coord`, `DiscreteManifold::kernel` and `bilinear`. The table shares immutable samples.
-- [CPU demands](backend/cpu.rs) include `scanline`, `from_buffer`, `collapse` and `collapse_row`. `collapse_rows` writes floats and `collapse_int_rows` preserves packed bits at the supplied stride.
+- [Domain and table](mod.rs) expose `frame`, `index`, `index2`, `on`, `DiscreteManifold::kernel` and `bilinear`. The table shares immutable samples.
+- [CPU demands](backend/cpu.rs) include `scanline`, `from_buffer` and `collapse`. `collapse_rows` writes floats and `collapse_int_rows` preserves packed bits densely.
 - [Rows](manifold.rs) are pulled in blocks of any length on the calling thread.
   `export_row` extracts a field once and `compile_row` links it, or extracts it
   itself. Every region shares that extraction, so a sample does not depend on
@@ -49,7 +49,7 @@ Word tests compare table lookups, bit counts, costs, bit matrices and word folds
 Product tests compare a scalar oracle, partial groups, different monoids and changing snapshots. Floating reductions can regroup.
 
 ## Behind
-As of 2026-12-22 nearest and bilinear reads still lift coordinates in core, and [cell geometry](cell_grid.rs) includes a background colour. See
+As of 2026-12-22 nearest and bilinear reads still lift coordinates in core. See
 [language decisions D10 and D13](../../../docs/language/2026-09-25-the-language-is-kernel.md).
 
 ## Decided in

@@ -592,18 +592,6 @@ impl Manifold {
         frame
     }
 
-    /// The changing values this frame was given, each with its row width.
-    pub(super) fn snapshots(&self) -> impl Iterator<Item = (usize, &[f32])> {
-        let owners = match &self.directory {
-            Directory::Inline { owners, .. } => &owners[..],
-            Directory::Shared(tables) => &tables.owners,
-            // A scheduled program is closed, so it was given none.
-            Directory::Open | Directory::Scheduled { .. } => &[],
-        };
-        let slots = self.codes.slots.iter().zip(owners);
-        slots.filter_map(|(slot, owner)| Some((slot.width as usize, owner.as_ref()?.as_slice())))
-    }
-
     /// Replace the changing discrete values, reusing the directory when
     /// uniquely held. A previous frame keeps its snapshot via copy-on-write.
     ///
