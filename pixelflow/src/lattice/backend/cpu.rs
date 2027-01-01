@@ -106,13 +106,11 @@ impl Collapse for Manifold {
 
 /// A destination word determines the sample convention and store ABI.
 pub(crate) trait Sample: Copy + Send + Sized {
-    const ZERO: Self;
     fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]);
     fn write_strip(program: &Manifold, range: IndexRange, out: &mut [Self]);
 }
 
 impl Sample for f32 {
-    const ZERO: Self = 0.0;
     fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]) {
         // SAFETY: restore the caller's mode afterwards. Both destinations run
         // under the same denormal mode, so one manifold renders to the same
@@ -128,7 +126,6 @@ impl Sample for f32 {
 }
 
 impl Sample for u32 {
-    const ZERO: Self = 0;
     fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]) {
         // SAFETY: restore the caller's mode afterwards.
         let _guard = unsafe { crate::FastMathGuard::new() };
@@ -139,21 +136,6 @@ impl Sample for u32 {
         // SAFETY: `u32` and `f32` share size and alignment; caller verified length.
         unsafe { program.collapse_strip(range, out.as_mut_ptr().cast::<f32>()) };
     }
-}
-
-fn bind_offset(
-    program: &Manifold,
-    slot: Option<crate::ir::Uniform>,
-    origin: usize,
-) -> Option<Manifold> {
-    if origin != 0
-        && let Some(u) = slot
-    {
-        let mut block = program.block();
-        block.set(u, origin as f32).ok();
-        return Some(program.with_uniforms(&block));
-    }
-    None
 }
 
 impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
@@ -173,37 +155,10 @@ impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
         if words.is_empty() {
             return;
         }
-        match self.chunk() {
-            Some(manifold::Chunk::Strip(_)) => {
-                T::write_strip(self, IndexRange::new(x, y, width, rows), words);
-            }
-            Some(&manifold::Chunk::Row {
-                width: chunk_w,
-                offset_x,
-            }) if rows == 1 => {
-                let step = chunk_w as usize;
-                let mut x = x;
-                let mut rest = words;
-                let mut scratch = [T::ZERO; manifold::ROW_CHUNK as usize];
-                while !rest.is_empty() {
-                    let bound = bind_offset(self, offset_x, x);
-                    let program = bound.as_ref().unwrap_or(self);
-                    let region = crate::PlaneRegion::new(step, 1);
-                    if rest.len() >= step {
-                        let (chunk, tail) = rest.split_at_mut(step);
-                        T::write(program, region, chunk);
-                        rest = tail;
-                        x = x.checked_add(step).expect("row X overflow");
-                    } else {
-                        T::write(program, region, &mut scratch[..step]);
-                        rest.copy_from_slice(&scratch[..rest.len()]);
-                        break;
-                    }
-                }
-            }
-            _ => {
-                T::write(self, crate::PlaneRegion::new(width, rows), words);
-            }
+        if self.has_strip() {
+            T::write_strip(self, IndexRange::new(x, y, width, rows), words);
+        } else {
+            T::write(self, crate::PlaneRegion::new(width, rows), words);
         }
     }
 }
@@ -296,14 +251,6 @@ impl IndexRange {
             .width()
             .checked_mul(self.rows())
             .expect("dense raster length overflow");
-        if self.x0() == 0
-            && self.y0() == 0
-            && len > 0
-            && let Some(buffer) =
-                program.collapse_padded(crate::PlaneRegion::new(self.width(), self.rows()))
-        {
-            return DiscreteManifold::new(buffer, self.width(), self.rows());
-        }
         let mut buffer = vec![0.0f32; len];
         Lattice::from_buffer(self, &mut buffer).collapse(program);
         DiscreteManifold::new(buffer, self.width(), self.rows())

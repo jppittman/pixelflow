@@ -305,34 +305,9 @@ impl PlaneRegion {
 
 use super::PIXEL_CENTER;
 
-/// Fixed cacheline-aligned sequential chunk width for 1D row streaming
-/// (64 elements = 256 bytes = 4 cache lines, a multiple of every SIMD width).
+/// Fixed cacheline-aligned sequential chunk width (64 elements = 256 bytes =
+/// 4 cache lines, a multiple of every SIMD width).
 pub(crate) const ROW_CHUNK: u32 = ac::STRIP_W;
-
-/// Fixed sequential chunk shape a compiled manifold collapses in.
-///
-/// Full chunks write directly into the caller's slice; any uneven remainder
-/// renders one more chunk into stack scratch storage and copies the live prefix.
-#[derive(Clone)]
-pub(crate) enum Chunk {
-    /// 1D sequential strip `[width, 1]` translated along X by `offset_x`.
-    Row {
-        width: u32,
-        offset_x: Option<crate::ir::Uniform>,
-    },
-    /// AC-factored 2D execution plan built from fixed cacheline-aligned
-    /// `[STRIP_W, 1]` / `[Y_CHUNK, 1]` kernels.
-    Strip(Arc<ac::StripPlan>),
-}
-
-impl Chunk {
-    pub(crate) fn offset_uniform(&self) -> Option<crate::ir::Uniform> {
-        match self {
-            Self::Row { offset_x, .. } => *offset_x,
-            Self::Strip(_) => None,
-        }
-    }
-}
 
 /// **A manifold is a [`Kernel`] compiled at a lattice's shape** — the thing
 /// you can sample over a domain, and the only compiled object a consumer
@@ -368,50 +343,23 @@ impl Manifold {
         Self::compile_output(kernel, extent, "scalar").scheduled(kernel)
     }
 
-    pub(crate) fn compile_output(kernel: &Kernel, extent: [u32; 2], output: &str) -> Self {
+    pub(crate) fn compile_output(kernel: &Kernel, extent: [u32; 2], _output: &str) -> Self {
         assert!(
             extent.iter().all(|&e| e > 0),
             "Manifold::compile: degenerate extent {extent:?}"
         );
-        // The cache keys on structure — buffers and uniforms by dense slot,
-        // not identity — so two compositions of one shape share code, and
-        // what comes back beside it is *this* composition's link: which
-        // identity each slot binds, in the order the code was compiled
-        // against. That order, not the arena's declaration order, is the
-        // one used to lay out the directory.
-        let shape = LatticeShape::new(extent);
-        let linked = crate::codegen::jit_cache::compile(kernel, shape).unwrap_or_else(|error| {
-            panic!("Manifold: CPU output `{output}` failed to compile: {error:?}")
-        });
-        let program = Self::from_link(kernel, shape, linked);
-        // Pre-compile the dense linearized entry for the compiled shape so the
-        // first dense `collapse_rows` at `extent` allocates nothing per frame.
-        if let jit_cache::DensePlan::Linearize(lin) =
-            jit_cache::dense_plan(extent, jit_cache::TailPadding::Exact)
-            && let Ok(dense_linked) =
-                jit_cache::FrameImages::new(None).linearized(kernel, shape, lin)
-        {
-            program.codes.check_link(&dense_linked);
-            let mut table = program
-                .codes
-                .compiled
-                .write()
-                .expect("Manifold: code table poisoned");
-            table.linearized.push((lin, dense_linked.kernel));
-        }
+        let plan = Arc::new(ac::StripPlan::build(kernel, extent));
+        let expanded = &kernel.link_signature().expanded;
+        let linked = jit_cache::Linked {
+            kernel: (),
+            buffers: expanded.buffers.clone(),
+            uniforms: expanded.uniforms.clone(),
+        };
+        let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh manifold");
+        codes.resident = plan.entries();
+        codes.strip = Some(plan);
         program
-    }
-
-    /// Compile a lattice and keep the listed subregion shapes resident.
-    /// Matching collapses bypass the dynamic shape lock, including on first use.
-    /// Other shapes retain the usual on-demand compilation behavior.
-    #[must_use]
-    pub fn compile_regions(
-        kernel: &Kernel,
-        extent: [u32; 2],
-        regions: impl IntoIterator<Item = [u32; 2]>,
-    ) -> Self {
-        Self::regions_with(kernel, extent, regions, jit_cache::compile).scheduled(kernel)
     }
 
     pub(super) fn regions_with(
@@ -446,18 +394,7 @@ impl Manifold {
         assert!(!extent.contains(&0), "empty pixel lattice");
         let half = Kernel::constant(0.5);
         let shifted = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
-        let plan = Arc::new(ac::StripPlan::build(&shifted, extent));
-        let expanded = &shifted.link_signature().expanded;
-        let linked = jit_cache::Linked {
-            kernel: (),
-            buffers: expanded.buffers.clone(),
-            uniforms: expanded.uniforms.clone(),
-        };
-        let mut program = Self::from_entries(&shifted, extent, linked, Vec::new());
-        let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel manifold");
-        codes.resident = plan.entries();
-        codes.chunk = Some(Chunk::Strip(plan));
-        program
+        Self::compile_output(&shifted, extent, "pixels")
     }
 
     /// Default height of a CPU worker claim.
@@ -542,12 +479,11 @@ impl SourceProgram {
                 captured,
                 parameters,
                 link,
-                chunk: None,
+                strip: None,
                 resident: Vec::new(),
                 compiled: RwLock::new(ShapeCache {
                     schedule: None,
                     entries: compiled,
-                    linearized: Vec::new(),
                 }),
             }),
             extent,
@@ -563,27 +499,6 @@ impl Manifold {
     #[must_use]
     pub fn extent(&self) -> [u32; crate::lattice::AXES] {
         self.extent
-    }
-
-    /// Rows per parallel claim chosen by the CPU backend's schedule.
-    #[must_use]
-    pub fn band_rows(&self) -> usize {
-        match &self.codes.chunk {
-            Some(Chunk::Strip(_)) => jit_cache::DEFAULT_BAND_ROWS.min(self.extent[1]) as usize,
-            _ => self.extent[1] as usize,
-        }
-    }
-
-    /// Number of caller-declared uniform arguments (excluding internal row offsets).
-    #[must_use]
-    pub fn user_uniform_count(&self) -> usize {
-        let internal = self.codes.chunk.as_ref().and_then(Chunk::offset_uniform);
-        self.codes
-            .link
-            .decls
-            .iter()
-            .filter(|d| !internal.is_some_and(|u| u.identity() == d.id))
-            .count()
     }
 
     /// The kernel's arguments, in the order the block holds them.
@@ -707,7 +622,7 @@ struct Codes {
     /// and checked to be when a new shape is compiled.
     slots: Arc<[BufferDecl]>,
     link: Arc<Link>,
-    chunk: Option<Chunk>,
+    strip: Option<Arc<ac::StripPlan>>,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     compiled: RwLock<ShapeCache>,
 }
@@ -726,7 +641,6 @@ struct ShapeCache {
     // ownership also distinguishes producer caches across model fits.
     schedule: Option<Arc<SearchModel>>,
     entries: Vec<(LatticeShape, Arc<CompiledKernel>)>,
-    linearized: Vec<(jit_cache::Linearize, Arc<CompiledKernel>)>,
 }
 
 impl Codes {
@@ -784,35 +698,6 @@ impl Codes {
         }
         f(&linked.kernel)
     }
-
-    /// Run `f` on the contravariantly linearized 1D code for a dense `shape`,
-    /// compiling and caching it on first use.
-    fn with_linearized<R>(
-        &self,
-        shape: LatticeShape,
-        lin: jit_cache::Linearize,
-        f: impl FnOnce(&Arc<CompiledKernel>) -> R,
-    ) -> R {
-        let policy = {
-            let table = self.compiled.read().expect("Manifold: code table poisoned");
-            if let Some((_, code)) = table.linearized.iter().find(|(k, _)| *k == lin) {
-                return f(code);
-            }
-            table.schedule.clone()
-        };
-        let linked = jit_cache::FrameImages::new(policy.as_deref())
-            .linearized(self.source.kernel(), shape, lin)
-            .expect("Manifold: linearized dense kernel failed to compile");
-        self.check_link(&linked);
-        let mut table = self
-            .compiled
-            .write()
-            .expect("Manifold: code table poisoned");
-        if !table.linearized.iter().any(|(k, _)| *k == lin) {
-            table.linearized.push((lin, Arc::clone(&linked.kernel)));
-        }
-        f(&linked.kernel)
-    }
 }
 
 impl Manifold {
@@ -822,9 +707,9 @@ impl Manifold {
         self.codes.resident.iter().map(|(_, code)| code.as_ref())
     }
 
-    /// The fixed sequential chunk shape this manifold collapses in, if any.
-    pub(crate) fn chunk(&self) -> Option<&Chunk> {
-        self.codes.chunk.as_ref()
+    /// Whether this manifold executes through a fixed-strip AC plan.
+    pub(crate) fn has_strip(&self) -> bool {
+        self.codes.strip.is_some()
     }
 
     /// Execute an AC-factored strip plan directly into `out` (4-byte words).
@@ -832,7 +717,15 @@ impl Manifold {
     /// # Safety
     /// `out` must be writable for `range.rows() * range.width()` 4-byte words.
     pub(crate) unsafe fn collapse_strip(&self, range: crate::IndexRange, out: *mut f32) {
-        let Some(Chunk::Strip(plan)) = &self.codes.chunk else {
+        if range.x0() == 0
+            && range.y0() == 0
+            && let Some(bound) = self.projected_on(PlaneRegion::new(range.width(), range.rows()))
+        {
+            // SAFETY: caller upheld `out` capacity for this checked region.
+            unsafe { bound.collapse(PlaneRegion::new(range.width(), range.rows()), out) };
+            return;
+        }
+        let Some(plan) = &self.codes.strip else {
             unreachable!("collapse_strip called on non-strip manifold");
         };
         let uniforms = self
@@ -924,16 +817,16 @@ impl Manifold {
     /// `out` must be writable for `rows * width` 4-byte elements — which
     /// [`Manifold::check`] asserted for the slice it came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32) {
-        if matches!(self.codes.chunk, Some(Chunk::Strip(_))) {
+        if let Some(bound) = self.projected_on(region) {
+            // SAFETY: the prepared residual fills this same checked region.
+            unsafe { bound.collapse(region, out) };
+            return;
+        }
+        if self.codes.strip.is_some() {
             // SAFETY: caller verified `out` capacity for `region.rows * region.width`.
             unsafe {
                 self.collapse_strip(crate::IndexRange::new(0, 0, region.width, region.rows), out);
             }
-            return;
-        }
-        if let Some(bound) = self.projected_on(region) {
-            // SAFETY: the prepared residual fills this same checked region.
-            unsafe { bound.collapse(region, out) };
             return;
         }
         let uniforms = self
@@ -952,88 +845,11 @@ impl Manifold {
             tables,
             uniforms: uniforms.as_ptr(),
         };
-        // Dense 2D collapse with no resident pre-compiled entry can be
-        // contravariantly linearized onto a 1D `[W * H, 1]` sweep with at most
-        // 1 tail store instead of `H` per-row tail stores.
-        if !self.codes.resident.iter().any(|(s, _)| *s == shape)
-            && let jit_cache::DensePlan::Linearize(lin) =
-                jit_cache::dense_plan(shape.extent(), jit_cache::TailPadding::Exact)
-        {
-            self.codes.with_linearized(shape, lin, |code| {
-                // SAFETY: `out` is contiguous for `W * H == lin.len` elements.
-                // The directory owners outlive the call and the link matches.
-                unsafe { code.call_tables(context, out) }
-            });
-            return;
-        }
         self.codes.with(shape, |code| {
             // SAFETY: the directory owners outlive the call. Each extent
             // matches the link and the caller checked output capacity.
             unsafe { code.call_tables(context, out) }
         });
-    }
-
-    /// Collapse a dense `region` into a freshly allocated buffer whose backing
-    /// length is rounded up to a multiple of the active SIMD lane width so the
-    /// sweep emits zero tail stores, then truncate back to `width * rows`.
-    ///
-    /// Returns `None` when 2D collapse is preferable (e.g. `width % L == 0` or
-    /// wide rows where Y-LICM dominates), or when the manifold uses a scheduled
-    /// projection, page layout, cover, resident shape, or closed linked source.
-    pub(super) fn collapse_padded(&self, region: PlaneRegion) -> Option<Vec<f32>> {
-        let (Ok(w), Ok(h)) = (u32::try_from(region.width), u32::try_from(region.rows)) else {
-            return None;
-        };
-        if w == 0 || h == 0 || self.codes.chunk.is_some() || self.projected_on(region).is_some() {
-            return None;
-        }
-        let shape = LatticeShape::new([w, h]);
-        if self.codes.resident.iter().any(|(s, _)| *s == shape) {
-            return None;
-        }
-        let plan = jit_cache::dense_plan([w, h], jit_cache::TailPadding::Pad);
-        if matches!(plan, jit_cache::DensePlan::Rows2D) {
-            return None;
-        }
-        let uniforms = self
-            .uniforms
-            .values()
-            .unwrap_or_else(|open| panic!("Manifold: {open}"));
-        let tables = self.directory.bases();
-        if let Some(cache) = &self.cache {
-            cache.prepare(
-                uniforms,
-                crate::IndexRange::new(0, 0, region.width, region.rows),
-            );
-        }
-        let context = CallContext {
-            tables,
-            uniforms: uniforms.as_ptr(),
-        };
-        let logical_len = region.width.checked_mul(region.rows)?;
-        // SAFETY: restore caller's FP mode after the collapse.
-        let _guard = unsafe { crate::FastMathGuard::new() };
-        match plan {
-            jit_cache::DensePlan::Rows2D => None,
-            jit_cache::DensePlan::Pad1D(padded_len) => {
-                let mut buffer = alloc::vec![0.0f32; padded_len as usize];
-                self.codes.with(LatticeShape::new([padded_len, 1]), |code| {
-                    // SAFETY: `buffer` holds `padded_len` writable `f32`s.
-                    unsafe { code.call_tables(context, buffer.as_mut_ptr()) }
-                });
-                buffer.truncate(logical_len);
-                Some(buffer)
-            }
-            jit_cache::DensePlan::Linearize(lin) => {
-                let mut buffer = alloc::vec![0.0f32; lin.len as usize];
-                self.codes.with_linearized(shape, lin, |code| {
-                    // SAFETY: `buffer` holds `lin.len` writable `f32`s.
-                    unsafe { code.call_tables(context, buffer.as_mut_ptr()) }
-                });
-                buffer.truncate(logical_len);
-                Some(buffer)
-            }
-        }
     }
 }
 
@@ -1064,23 +880,27 @@ impl crate::Lattice {
         assert!(width > 0, "empty row lattice");
         let row_x = crate::ir::Uniform::new(0.0);
         let shifted = field.at(Kernel::x().add(&row_x.kernel()), Kernel::y());
-        let chunk_shape = [ROW_CHUNK, 1];
-        let mut program = if let Some(mut bytes) = image {
-            let linked = term::bind(&shifted, &mut bytes);
+        let chunk_shape = LatticeShape::new([ROW_CHUNK, 1]);
+        let linked_code = if let Some(mut bytes) = image {
+            let bound = term::bind(&shifted, &mut bytes);
             assert!(bytes.is_empty(), "trailing bytes in a row image");
-            Manifold::regions_with(&linked, chunk_shape, [], |k, s| {
-                jit_cache::FrameImages::new(None).extracted(k, s)
-            })
+            jit_cache::FrameImages::new(None)
+                .extracted(&bound, chunk_shape)
+                .expect("compile exported row")
         } else {
-            Manifold::regions_with(&shifted, chunk_shape, [], jit_cache::compile)
+            jit_cache::compile(&shifted, chunk_shape).expect("compile row")
         };
-        program.extent = [width, 1];
+        let expanded = &field.link_signature().expanded;
+        let plan = Arc::new(ac::StripPlan::from_row(linked_code, row_x, expanded));
+        let linked = jit_cache::Linked {
+            kernel: (),
+            buffers: expanded.buffers.clone(),
+            uniforms: expanded.uniforms.clone(),
+        };
+        let mut program = Manifold::from_entries(field, [width, 1], linked, Vec::new());
         let codes = Arc::get_mut(&mut program.codes).expect("fresh row program");
-        let offset_x = codes.link.offset(row_x.identity()).is_ok().then_some(row_x);
-        codes.chunk = Some(Chunk::Row {
-            width: ROW_CHUNK,
-            offset_x,
-        });
+        codes.resident = plan.entries();
+        codes.strip = Some(plan);
         program
     }
 }
@@ -1104,7 +924,7 @@ mod tests {
         let table = DiscreteManifold::new((0..64).map(|n| n as f32).collect(), 32, 2);
         let offset = Uniform::new(0.);
         let field = table.kernel().add(&offset.kernel());
-        let program = Manifold::compile_regions(&field, [8, 2], [[1, 1], [19, 1], [7, 2]]);
+        let program = Manifold::compile(&field, [8, 2]);
         let mut block = program.block();
         block.set(offset, 0.5).unwrap();
         let bound = program.with_uniforms(&block);
@@ -1211,10 +1031,9 @@ mod tests {
                 );
             }
         }
-        let shapes = program.codes.compiled.read().unwrap().entries.len();
-        assert_eq!(
-            shapes, 2,
-            "the frame's shape and the stripe's, and nothing else"
+        assert!(
+            program.codes.compiled.read().unwrap().entries.is_empty(),
+            "fixed-strip execution must never compile dynamic band shapes"
         );
     }
 
@@ -1594,7 +1413,7 @@ mod tests {
             crate::Lattice::from_buffer(crate::IndexRange::new(0, 0, w, h), &mut full)
                 .collapse(&pixels);
             let mut banded = vec![f32::NAN; w * h];
-            let step = pixels.band_rows();
+            let step = 8usize;
             for (b, chunk) in banded.chunks_mut(w * step).enumerate() {
                 let y0 = b * step;
                 let rows = chunk.len() / w;
@@ -1633,9 +1452,7 @@ mod tests {
 
         let (w, h) = (137usize, 21usize);
         let program = crate::Lattice::frame(w, h).compile_pixels(&field);
-        let Some(Chunk::Strip(plan)) = program.chunk() else {
-            panic!("expected AC StripPlan");
-        };
+        let plan = program.codes.strip.as_ref().expect("expected AC StripPlan");
         let (nx, ny) = plan.factor_counts();
         assert!(nx >= 2, "expected X-only sin/cos factored, got {nx}");
         assert!(ny >= 2, "expected Y-only sin/cos factored, got {ny}");

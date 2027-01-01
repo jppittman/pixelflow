@@ -160,17 +160,13 @@ impl<P: Pixel> Scene<P> {
     /// straight in the frame's memory, `frame.pitch()` apart row to row.
     pub fn render<M: DerefMut<Target = [P]>>(&self, frame: &mut Frame<P, M>) {
         let plane = plane_of(frame);
-        let bands = self.bands(plane);
-        for band in 0..bands.count() {
-            let words = bands.words(band).expect("a band below the count");
-            let start = words.start;
-            self.draw(plane, start, &mut frame.as_u32_slice_mut()[words]);
-        }
+        self.draw(plane, 0, frame.as_u32_slice_mut());
     }
 
-    /// The bands of a frame of `P` that this scene is drawn in.
+    /// The bands of a frame of `P` that the parallel renderer claims across workers.
     pub(crate) fn bands(&self, extent: [usize; 2]) -> Bands {
-        Bands::of_rows(extent, self.frame.manifold().band_rows())
+        const WORKER_BAND_ROWS: usize = 8;
+        Bands::of_rows(extent, WORKER_BAND_ROWS)
     }
 
     /// Draw one of [`bands`](Self::bands): the words from `start` on.
