@@ -160,7 +160,6 @@ fn dylib_cost_matrix_round_trips_identically_with_operation_matrix_including_fol
     assert_eq!(oracle_contract.operations, expected_matrix);
     assert_eq!(oracle_contract.call_overhead, 27);
     assert_eq!(oracle_contract.variance, Variance::COORDS);
-    assert_eq!(oracle_contract.cofactors, [Variance::X, Variance::Y]);
     assert!(
         registry.protocol(kref.key()).is_some(),
         "loaded host-ISA native unit must expose a call Protocol"
@@ -239,8 +238,7 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
     let opaque_ref = KernelStore::intern(&Kernel::x());
     let opaque_key = opaque_ref.key();
     let oracle_contract = RefContract {
-        variance: loaded[0].unit.contract.dependencies.variance,
-        cofactors: loaded[0].unit.contract.dependencies.cofactors,
+        variance: loaded[0].unit.contract.dependencies,
         operations: cm.to_operation_matrix(),
         call_overhead: cm.call_overhead,
         inlineable: false,

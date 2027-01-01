@@ -888,6 +888,11 @@ impl ExprArena {
     /// over equal `children` return the same id (see the module doc).
     fn intern(&mut self, data: ExprData, children: &[ExprId]) -> ExprId {
         let dag_children: Vec<Id> = children.iter().copied().map(to_dag_id).collect();
+        if let ExprData::Op(op) = data
+            && let Some(id) = super::variance::At::compose(&mut self.builder, op, &dag_children)
+        {
+            return from_dag_id(id);
+        }
         from_dag_id(self.builder.intern(data, &dag_children))
     }
 
@@ -1077,11 +1082,13 @@ impl ExprArena {
     /// `Apply(k, X, Y)` is `Ref(k)` — the identity warp — so it is pushed as
     /// one: a meaning has one node.
     pub fn push_apply(&mut self, referent: KernelRef, cx: ExprId, cy: ExprId) -> ExprId {
-        let reads = |id: ExprId, axis: Axis| *self.at(id) == ExprData::Var(axis.var());
-        if reads(cx, Axis::X) && reads(cy, Axis::Y) {
+        let Some(live) = referent.variance().application([cx, cy], |id, axis| {
+            *self.at(id) == ExprData::Var(axis.var())
+        }) else {
             return self.push_ref(referent);
-        }
-        self.intern(ExprData::Apply(referent), &[cx, cy])
+        };
+        let args = live.map(|arg| arg.unwrap_or_else(|| self.push_const(0.0)));
+        self.intern(ExprData::Apply(referent), &args)
     }
 
     /// Get the declaration for a uniform slot.
