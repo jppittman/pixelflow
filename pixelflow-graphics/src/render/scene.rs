@@ -170,12 +170,7 @@ impl<P: Pixel> Scene<P> {
 
     /// The bands of a frame of `P` that this scene is drawn in.
     pub(crate) fn bands(&self, extent: [usize; 2]) -> Bands {
-        let rows = if self.frame.band_y().is_some() {
-            pixelflow_core::Manifold::DEFAULT_BAND_ROWS as usize
-        } else {
-            extent[1]
-        };
-        Bands::of_rows(extent, rows)
+        Bands::of_rows(extent, self.frame.manifold().band_rows())
     }
 
     /// Draw one of [`bands`](Self::bands): the words from `start` on.
@@ -186,8 +181,8 @@ impl<P: Pixel> Scene<P> {
         if let Some(tiles) = &self.tiles {
             tiles.fill(y0, rows);
         }
-        Lattice::from_buffer(IndexRange::new(0, 0, width, rows), out)
-            .collapse(&self.frame.manifold_at(y0));
+        Lattice::from_buffer(IndexRange::new(0, y0, width, rows), out)
+            .collapse(self.frame.manifold());
     }
 }
 
