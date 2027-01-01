@@ -480,7 +480,7 @@ impl Optimizer {
     }
 
     /// Withhold one named rewrite application (and, under
-    /// `MaskScope::AllMatchingCandidate`,
+    /// [`MaskScope::AllMatchingCandidate`](super::graph::MaskScope::AllMatchingCandidate),
     /// every later application that would re-derive the same thing), so a
     /// harness can measure what that application was worth:
     /// `Δ_a = R(τ\a,B) − R(τ,B)`
@@ -588,7 +588,7 @@ impl Optimizer {
     }
 
     /// The limits this optimizer's budget resolves to for an input of these
-    /// sizes — the *environment* an `anytime` curve holds
+    /// sizes — the *environment* an [`anytime`](super::anytime) curve holds
     /// fixed while it varies only the application dimension.
     #[must_use]
     pub fn limits_for(&self, input: InputSize) -> Limits {
@@ -721,18 +721,9 @@ impl Optimizer {
         &mut self,
         graph: &mut Saturation,
         root: EClassId,
-    ) -> Result<OptimizerStats, super::Declined> {
+    ) -> OptimizerStats {
         self.observe_budget(graph, root);
-        let input = self.inserted_size(graph);
-        let budget = self.run_budget(input);
-        let cap = budget.limits.minted.min(super::graph::HARD_MINTED_LIMIT);
-        if input.classes > cap {
-            return Err(super::Declined::OverCap {
-                classes: input.classes,
-                cap,
-            });
-        }
-        Ok(self.saturate_bounded(graph, budget))
+        self.saturate_term(graph)
     }
 
     /// Extract from a saturated `egraph` under this configuration's cost model

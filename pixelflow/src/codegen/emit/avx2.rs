@@ -817,7 +817,7 @@ mod tests {
         )
         .run(a.term(root))
         .expect("schedule");
-        let compiled = super::super::Link::Entry(&Default::default())
+        let compiled = super::super::Link::Entry(Default::default())
             .machine(target, schedule, target.search_model())
             .expect("avx2 compile");
         assert!(
@@ -842,7 +842,7 @@ mod tests {
         )
         .run(b.term(root))
         .expect("schedule");
-        let compiled = super::super::Link::Entry(&Default::default())
+        let compiled = super::super::Link::Entry(Default::default())
             .machine(target, schedule, target.search_model())
             .expect("avx2 compile");
         assert!(

@@ -14,19 +14,16 @@ use core::fmt;
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
-use crate::ir::kind::OpMap;
 use crate::ir::{Kernel, KernelKey, KernelRef, KernelStore, LatticeShape};
-use crate::search::runtime::tiles::invocation::{
-    LinkOracle, Protocol, RefContract, RefCut, RefFactorization,
-};
+use crate::search::runtime::tiles::invocation::{LinkOracle, Protocol, RefContract};
 
 use crate::codegen::emit::CompiledKernel;
 use crate::codegen::jit_cache::{CacheKey, Plan, TileQuery, plan};
 use crate::codegen::linker::object::{UnitMetadata, decode_metadata};
 use crate::codegen::linker::v1alpha1::{
     ABI_MAGIC, ABI_VERSION, AbiKind, AbiVersion, Contract, ExportBinding, ExtentSpec,
-    ExternalKernelDesc, FLAG_HAS_COST_MATRIX, FLAG_HAS_FACTORIZATION, FLAG_HAS_IR_BODY,
-    Factorization, ImplTarget, LinkerError, NativeImpl, PortableKey,
+    ExternalKernelDesc, FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY, ImplTarget, LinkerError,
+    NativeImpl, PortableKey,
 };
 use crate::codegen::linker::wire::decode_term;
 
@@ -240,7 +237,7 @@ struct RegistryState {
 
 /// Thread-safe dynamic link registry holding [`Contract`]s, optional IR bodies
 /// (bridged to [`KernelStore`] / [`KernelRef`]), [`NativeImpl`]s, and
-/// precompiled `CompiledKernel` realizations indexed by compile-cache key.
+/// precompiled [`CompiledKernel`] realizations indexed by compile-cache key.
 ///
 /// Use [`LinkRegistry::global`] for the process-global linker registry shared
 /// across runtime linking, `dlopen` loading, compile-cache lookup, and e-graph
@@ -446,11 +443,6 @@ impl LinkRegistry {
         if (meta.flags & FLAG_HAS_COST_MATRIX != 0) != contract.cost_matrix.is_some() {
             return Err(LinkerError::InvalidNativeImpl(
                 "unit descriptor FLAG_HAS_COST_MATRIX disagrees with .pixelflow payload",
-            ));
-        }
-        if (meta.flags & FLAG_HAS_FACTORIZATION != 0) != !contract.factorization.is_empty() {
-            return Err(LinkerError::InvalidNativeImpl(
-                "unit descriptor FLAG_HAS_FACTORIZATION disagrees with .pixelflow payload",
             ));
         }
 
@@ -798,26 +790,6 @@ impl DynamicLinker for LinkRegistry {
     }
 }
 
-fn project_factorization(fact: &Factorization) -> RefFactorization {
-    RefFactorization {
-        cuts: fact
-            .cuts
-            .iter()
-            .map(|cut| {
-                let mut ops = OpMap::<u128>::default();
-                for entry in &cut.ops {
-                    ops[entry.op] = ops[entry.op].saturating_add(entry.count);
-                }
-                RefCut {
-                    bound_set: cut.bound_set,
-                    wire_width: cut.wire_fields.len() as u64,
-                    ops,
-                }
-            })
-            .collect(),
-    }
-}
-
 impl LinkOracle for LinkRegistry {
     fn contract(&self, key: KernelKey) -> Option<RefContract> {
         let unit = self.lookup_by_kernel_key(key)?;
@@ -828,7 +800,6 @@ impl LinkOracle for LinkRegistry {
             operations: cm.to_operation_matrix(),
             call_overhead: cm.call_overhead,
             inlineable: unit.body.is_some(),
-            factorization: project_factorization(&unit.contract.factorization),
         })
     }
 
@@ -962,7 +933,6 @@ mod tests {
             },
             dependencies: DependencySummary::from_variance(Variance::X),
             cost_matrix: None,
-            factorization: crate::codegen::linker::v1alpha1::Factorization::empty(),
             assumptions: AlgebraicAssumptions::STANDARD,
         };
         let fixed_target = ImplTarget {
@@ -1114,11 +1084,6 @@ mod tests {
         let flags = FLAG_HAS_IR_BODY
             | if contract.cost_matrix.is_some() {
                 FLAG_HAS_COST_MATRIX
-            } else {
-                0
-            }
-            | if !contract.factorization.is_empty() {
-                FLAG_HAS_FACTORIZATION
             } else {
                 0
             };
@@ -1273,11 +1238,6 @@ mod tests {
                 FLAG_HAS_COST_MATRIX
             } else {
                 0
-            }
-            | if !contract.factorization.is_empty() {
-                FLAG_HAS_FACTORIZATION
-            } else {
-                0
             };
         let valid = StaticUnitDesc {
             extent: [16, 16],
@@ -1317,81 +1277,5 @@ mod tests {
             unsafe { registry.register_static_units(&[bad_flags]) },
             Err(LinkerError::InvalidNativeImpl(_))
         ));
-
-        // Spurious FLAG_HAS_FACTORIZATION on an unfactored kernel must be rejected.
-        let mut bad_fact_flag = valid;
-        bad_fact_flag.flags |= FLAG_HAS_FACTORIZATION;
-        // SAFETY: `tiers` is empty; testing FLAG_HAS_FACTORIZATION mismatch.
-        assert!(matches!(
-            unsafe { registry.register_static_units(&[bad_fact_flag]) },
-            Err(LinkerError::InvalidNativeImpl(_))
-        ));
-
-        // Missing FLAG_HAS_FACTORIZATION on a factored kernel must be rejected.
-        let factored = Kernel::x().sin().add(&Kernel::y().cos());
-        let factored_contract = Contract::from_kernel(&factored);
-        assert!(!factored_contract.factorization.is_empty());
-        let factored_meta: &'static [u8] = alloc::boxed::Box::leak(
-            crate::codegen::linker::encode_metadata(&UnitMetadata {
-                contract: factored_contract.clone(),
-                export: ExportBinding::anonymous(),
-                body: None,
-            })
-            .into_boxed_slice(),
-        );
-        let missing_fact_flag = StaticUnitDesc {
-            extent: [16, 16],
-            portable_key: factored_contract.portable_key.bits(),
-            cache_digest: 0,
-            flags: FLAG_HAS_COST_MATRIX,
-            tables: 0,
-            uniforms: 0,
-            metadata: factored_meta,
-            tiers: crate::codegen::aot::LinkedTiers::empty(),
-        };
-        // SAFETY: `tiers` is empty; testing missing FLAG_HAS_FACTORIZATION.
-        assert!(matches!(
-            unsafe { registry.register_static_units(&[missing_fact_flag]) },
-            Err(LinkerError::InvalidNativeImpl(_))
-        ));
-    }
-
-    #[test]
-    fn link_oracle_projects_abi_factorization_for_factored_work() {
-        let registry = LinkRegistry::new();
-        let child = Kernel::x().sin().cos().add(&Kernel::y());
-        let contract = Contract::from_kernel(&child);
-        assert!(contract.factorization.cut(Variance::X).is_some());
-
-        let kernel_ref = KernelStore::intern(&child);
-        let key = kernel_ref.key();
-        registry
-            .register_unit(contract, Some(child), Vec::new())
-            .expect("register factored child");
-
-        let ref_contract = registry
-            .contract(key)
-            .expect("LinkOracle returns RefContract with projected factorization");
-        let x_cut = ref_contract
-            .factorization
-            .cut(Variance::X)
-            .expect("X cut projected from ABI Contract");
-        assert_eq!(x_cut.wire_width, 1);
-        assert!(x_cut.ops[crate::ir::OpKind::Sin] >= 1);
-        assert!(x_cut.ops[crate::ir::OpKind::Cos] >= 1);
-
-        let shape = LatticeShape::new([64, 64]);
-        let costs = crate::search::egraph::CostModel::latency_prior();
-        let factored = ref_contract.factored_work([Variance::X, Variance::Y], shape, &costs);
-
-        let mut unfactored_contract = ref_contract.clone();
-        unfactored_contract.factorization = RefFactorization::empty();
-        let unfactored =
-            unfactored_contract.factored_work([Variance::X, Variance::Y], shape, &costs);
-
-        assert!(
-            factored < unfactored,
-            "projected X-only cut must price strictly cheaper than unfactored opaque call ({factored} vs {unfactored})"
-        );
     }
 }

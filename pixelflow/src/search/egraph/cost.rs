@@ -700,7 +700,6 @@ mod oracle_cost_tests {
                 operations: ops,
                 call_overhead: 25,
                 inlineable: false,
-                factorization: Default::default(),
             },
         };
 

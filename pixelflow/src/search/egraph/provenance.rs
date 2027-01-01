@@ -21,7 +21,7 @@
 //!   (e.g. via `insert`); `Origin::Rule(ApplicationId)` for nodes created
 //!   as the output of a rewrite.
 //! - `Provenance::applications`: a log of every rewrite firing
-//!   (`ApplicationRecord`), keyed by `ApplicationId`.
+//!   (`ApplicationRecord`), keyed by [`ApplicationId`].
 //! - `Provenance::unions`: an append-only `UnionEvent` journal recording
 //!   every class-level merge, whether rule-driven or congruence-closure
 //!   (rebuild-driven, `rule_idx: None`).
@@ -39,7 +39,7 @@
 //! that bracket is the one place the graph learns who is mutating it.
 //!
 //! `derivation_ancestors` walks these records backward from a set of chosen
-//! e-nodes to the `ApplicationId`s that caused them to exist or to become
+//! e-nodes to the [`ApplicationId`]s that caused them to exist or to become
 //! reachable from the root. It is a **conservative over-approximation**: it
 //! is allowed (and expected) to include applications that turned out not to
 //! matter, but must never omit one that does. See its doc comment for the
