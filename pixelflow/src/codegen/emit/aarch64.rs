@@ -2847,7 +2847,6 @@ impl Physical for Neon {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Entry;
     use super::*;
 
     #[test]

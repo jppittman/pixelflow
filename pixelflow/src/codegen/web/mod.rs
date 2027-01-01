@@ -1191,7 +1191,7 @@ mod tests {
                 const ta = new Float32Array(memory.buffer,64,16);
                 const tb = new Float32Array(memory.buffer,128,16);
                 const tc = new Float32Array(memory.buffer,192,16);
-                const out = new Int32Array(memory.buffer,512,14).fill(-999);
+                const out = new Int32Array(memory.buffer,512,20).fill(-999);
                 const av = [2.0, -3.5, 1.25, 10.0, 0.5, -1.0, 4.0];
                 const bv = [3.0,  2.0, -4.0,  0.5, 6.0, -2.5, 1.5];
                 const cv = [10.0, 1.25, 20.0, -3.0, -2.5, 5.0, -8.0];
