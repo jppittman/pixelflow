@@ -171,7 +171,7 @@ impl Window {
 
     pub(crate) fn visit(
         &self,
-        region: crate::PlaneRegion,
+        range: IndexRange,
         values: &[f32],
         extent: [usize; 2],
         mut request: impl FnMut(IndexRange),
@@ -179,9 +179,9 @@ impl Window {
         // A worker owns its interval scratch for this walk. As with unknown
         // projections, over-budget projections demand the complete plane.
         match self.nodes {
-            1..=128 => self.evaluate::<128>(region, values, extent, request),
-            129..=512 => self.evaluate::<512>(region, values, extent, request),
-            513..=2048 => self.evaluate::<2048>(region, values, extent, request),
+            1..=128 => self.evaluate::<128>(range, values, extent, request),
+            129..=512 => self.evaluate::<512>(range, values, extent, request),
+            513..=2048 => self.evaluate::<2048>(range, values, extent, request),
             _ => request(IndexRange::new(0, 0, extent[0], extent[1])),
         }
     }
@@ -189,7 +189,7 @@ impl Window {
     #[inline(never)]
     fn evaluate<const N: usize>(
         &self,
-        region: crate::PlaneRegion,
+        range: IndexRange,
         values: &[f32],
         extent: [usize; 2],
         request: impl FnMut(IndexRange),
@@ -199,7 +199,7 @@ impl Window {
             values: &mut [None; N][..self.nodes],
             ranges: &mut [None; N][..self.nodes],
         }
-        .visit(region, values, extent, request);
+        .visit(range, values, extent, request);
     }
 }
 
@@ -287,39 +287,26 @@ impl Evaluation<'_> {
 
     fn visit(
         &mut self,
-        region: crate::PlaneRegion,
+        range: IndexRange,
         values: &[f32],
         extent: [usize; 2],
         mut request: impl FnMut(IndexRange),
     ) {
-        let origin = [0.0, 0.0];
         let full = IndexRange::new(0, 0, extent[0], extent[1]);
         if self.plan.reads.is_empty() || self.bind(values).is_none() {
             return request(full);
         }
-        self.split(
-            origin,
-            extent,
-            IndexRange::new(0, 0, region.width, region.rows),
-            &mut request,
-        );
+        self.split(extent, range, &mut request);
     }
 
     // Reject whole distant bands first. Split oblique images before
     // taking their hull so a long diagonal doesn't claim the entire plane.
-    fn split(
-        &mut self,
-        origin: [f32; 2],
-        extent: [usize; 2],
-        r: IndexRange,
-        request: &mut impl FnMut(IndexRange),
-    ) {
+    fn split(&mut self, extent: [usize; 2], r: IndexRange, request: &mut impl FnMut(IndexRange)) {
         let start = [r.x0(), r.y0()];
         let size = [r.width(), r.rows()];
         let axes = core::array::from_fn(|i| {
             let end = start[i] + size[i] - 1;
-            Interval::point(origin[i] + start[i] as f32)
-                .hull(Interval::point(origin[i] + end as f32))
+            Interval::point(start[i] as f32).hull(Interval::point(end as f32))
         });
         let rect = match self.project(axes, extent) {
             Some(Some(r)) => r,
@@ -341,13 +328,11 @@ impl Evaluation<'_> {
         let mut next = start;
         next[i] += left[i];
         self.split(
-            origin,
             extent,
             IndexRange::new(start[0], start[1], left[0], left[1]),
             request,
         );
         self.split(
-            origin,
             extent,
             IndexRange::new(next[0], next[1], right[0], right[1]),
             request,

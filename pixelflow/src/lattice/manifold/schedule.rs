@@ -170,14 +170,14 @@ impl Manifold {
         let residual = if self.codes.resident.is_empty() {
             Self::compile_output(&field, self.extent, "index residual")
         } else {
-            // Compile the selected residual, without recursively planning another one.
-            let shapes = self.codes.resident.iter().map(|(shape, _)| shape.extent());
-            Self::regions_with(
-                &field,
-                self.extent,
-                shapes,
-                crate::codegen::jit_cache::compile,
-            )
+            // Compile the selected residual at the resident shapes only, without
+            // recursively planning another one.
+            let mut shapes = self.codes.resident.iter().map(|(shape, _)| shape.extent());
+            let primary = shapes.next().expect("non-empty resident shapes");
+            let mut residual =
+                Self::regions_with(&field, primary, shapes, crate::codegen::jit_cache::compile);
+            residual.extent = self.extent;
+            residual
         };
         Some(Indexed::new(tables, residual, &params))
     }
