@@ -1,11 +1,49 @@
 //! The compute shader a WebGPU lattice is tabulated by, and the grid it is
 //! dispatched over. Apart from `webgpu`, which needs a browser, so that every
 //! host checks the source it emits.
-use crate::codegen::shader::{Sort, sample};
+use crate::codegen::shader::{Sort, WideSpec, emit};
 use crate::codegen::wgsl::{
-    MIN_STORAGE_BUFFERS_PER_SHADER_STAGE, TableBindings, Wgsl, WgslCaps, WgslOptions,
+    MIN_STORAGE_BUFFERS_PER_SHADER_STAGE, TableBindings, Wgsl, WgslCaps, WgslOptions, WgslTarget,
 };
-use crate::ir::{ExprArena, ExprId};
+
+#[derive(Clone, Copy)]
+enum ComputeStore {
+    Grid2D {
+        extent: [u32; 2],
+        rows_per_thread: u32,
+    },
+    Chunked1D {
+        stride: u32,
+        total: u32,
+    },
+}
+
+impl WgslTarget for ComputeStore {
+    fn emit_store(&self, [_col, row]: [&str; 2], value: &str) -> String {
+        match *self {
+            Self::Grid2D {
+                extent: [w, h],
+                rows_per_thread,
+            } => {
+                let py = if rows_per_thread == 1 {
+                    "tg.y * 8u + (lane >> 3u)".to_owned()
+                } else {
+                    format!("(tg.y * 8u + (lane >> 3u)) * {rows_per_thread}u + ({row})")
+                };
+                format!(
+                    "{{ let px = tg.x * 8u + (lane & 7u); let py = {py}; if (px < {w}u && py < {h}u) {{ out[py * {w}u + px] = {value}; }} }}"
+                )
+            }
+            Self::Chunked1D { stride, total } => {
+                format!(
+                    "{{ let idx = tg.x * 64u + tg.y * {stride}u + lane; if (idx < {total}u) {{ out[idx] = {value}; }} }}"
+                )
+            }
+        }
+    }
+}
+use crate::ir::kind::OpKind;
+use crate::ir::{ExprArena, ExprId, LatticeShape, Lit};
 
 /// Number of vertically adjacent samples evaluated per thread when multi-row runs are active.
 pub(crate) const RUN_ROWS: u32 = 4;
@@ -179,12 +217,23 @@ impl ComputeSpec<'_> {
                 p + 3
             )?;
         }
-        let (sort, ty, offset) = match self.kind {
-            ComputeKind::RealIndices => (Sort::Real, "f32", "0.0"),
-            ComputeKind::WordIndices => (Sort::Word, "u32", "0.0"),
-            ComputeKind::WordPixels => (Sort::Word, "u32", "0.5"),
+        let (sort, ty, center_offset) = match self.kind {
+            ComputeKind::RealIndices => (Sort::Real, "f32", None),
+            ComputeKind::WordIndices => (Sort::Word, "u32", None),
+            ComputeKind::WordPixels => (Sort::Word, "u32", Some(0.5f32)),
         };
-        let dialect = Wgsl::for_arena(self.bindings, arena);
+        let store = match dispatch {
+            DispatchGrid::Grid2D {
+                rows_per_thread, ..
+            } => ComputeStore::Grid2D {
+                extent: [w, h],
+                rows_per_thread,
+            },
+            DispatchGrid::Chunked1D { stride, total, .. } => {
+                ComputeStore::Chunked1D { stride, total }
+            }
+        };
+        let dialect = Wgsl::with_store(self.bindings, arena, store);
         let storage_bindings =
             self.bindings.planes.len() + if dialect.args.is_storage() { 3 } else { 2 };
         self.options
@@ -192,70 +241,104 @@ impl ComputeSpec<'_> {
             .validate_storage_bindings(storage_bindings)?;
         let directives = self.options.caps.directives();
         let args_decl = dialect.args.declaration(1);
-        let shader = sample(arena, root, dialect, sort)?;
+
+        // Contramap `(X, Y)` onto the linear 64-lane vector `Var(0) ∈ 0..64`
+        // (plus `Var(1) ∈ 0..rows` for multi-row sweeps) so `Selection` runs
+        // WebGPU as a regular 64-lane linear ISA with `8×8` tile sampling.
+        let mut mapped = arena.clone();
+        let tg_base = u64::try_from(mapped.uniforms().len()).expect("wgsl uniform overflow");
+        let tgx_id = mapped.declare_uniform(crate::ir::arena::UniformDecl {
+            id: crate::ir::arena::UniformIdentity::mint(),
+            default: None,
+        });
+        let tgy_id = mapped.declare_uniform(crate::ir::arena::UniformDecl {
+            id: crate::ir::arena::UniformIdentity::mint(),
+            default: None,
+        });
+        let tgx = mapped.push_uniform(tgx_id);
+        let tgy = mapped.push_uniform(tgy_id);
+        let var_lane = mapped.push_var(0);
+        let (mut px, mut py, per_tg_shape, preamble) = match dispatch {
+            DispatchGrid::Grid2D {
+                rows_per_thread, ..
+            } => {
+                let xi = mapped.push_unary(OpKind::TruncToInt, var_lane);
+                let mask = mapped.push_lit(Lit::Int((WORKGROUP_2D_X - 1) as i32));
+                let shift = mapped.push_lit(Lit::Real(3.0));
+                let lx_i = mapped.push_binary(OpKind::BitAnd, xi, mask);
+                let ly_i = mapped.push_binary(OpKind::Shr, xi, shift);
+                let lx = mapped.push_unary(OpKind::IntToFloat, lx_i);
+                let ly = mapped.push_unary(OpKind::IntToFloat, ly_i);
+                let x_coord = mapped.push_binary(OpKind::Add, tgx, lx);
+                let y_coord = if rows_per_thread == 1 {
+                    mapped.push_binary(OpKind::Add, tgy, ly)
+                } else {
+                    let y_group = mapped.push_binary(OpKind::Add, tgy, ly);
+                    let scale = mapped.push_lit(Lit::Real(rows_per_thread as f32));
+                    let y_base = mapped.push_binary(OpKind::Mul, y_group, scale);
+                    let var_row = mapped.push_var(1);
+                    mapped.push_binary(OpKind::Add, y_base, var_row)
+                };
+                let pre = format!(
+                    "let xy = vec2f(f32(tg.x * {WORKGROUP_2D_X}u), f32(tg.y * {WORKGROUP_2D_Y}u));\n"
+                );
+                (
+                    x_coord,
+                    y_coord,
+                    LatticeShape::new([LANES, rows_per_thread]),
+                    pre,
+                )
+            }
+            DispatchGrid::Chunked1D { stride, .. } => {
+                let idx = mapped.push_binary(OpKind::Add, tgx, var_lane);
+                let (x_coord, y_coord) = if h == 1 {
+                    (idx, mapped.push_lit(Lit::Real(0.0)))
+                } else if w == 1 {
+                    (mapped.push_lit(Lit::Real(0.0)), idx)
+                } else {
+                    let wf = mapped.push_lit(Lit::Real(w as f32));
+                    let div = mapped.push_binary(OpKind::Div, idx, wf);
+                    let row = mapped.push_unary(OpKind::Floor, div);
+                    let row_w = mapped.push_binary(OpKind::Mul, row, wf);
+                    let col = mapped.push_binary(OpKind::Sub, idx, row_w);
+                    (col, row)
+                };
+                let pre =
+                    format!("let xy = vec2f(f32(tg.x * {LANES}u + tg.y * {stride}u), 0.0);\n");
+                (x_coord, y_coord, LatticeShape::new([LANES, 1]), pre)
+            }
+        };
+        if let Some(half) = center_offset {
+            let h_lit = mapped.push_lit(Lit::Real(half));
+            px = mapped.push_binary(OpKind::Add, px, h_lit);
+            py = mapped.push_binary(OpKind::Add, py, h_lit);
+        }
+        let mapped_root = mapped.substitute_vars_with(root, &[(0, px), (1, py)]);
+
+        let lanes = core::num::NonZeroU32::new(LANES).expect("nonzero lanes");
+        let body = emit(
+            mapped.term(mapped_root),
+            WideSpec {
+                shape: per_tg_shape,
+                lanes,
+                tg_base,
+                want: sort,
+                product: false,
+            },
+            dialect,
+        )?;
         let header = format!(
             "{directives}@group(0) @binding(0) var<storage,read_write> out: array<{ty}>;\n\
              {args_decl}\n\
              @group(0) @binding(2) var<storage,read> tables: array<u32>;\n\
              {declarations}"
         );
-        match dispatch {
-            DispatchGrid::Grid2D {
-                rows_per_thread: 1, ..
-            } => Ok(format!(
-                "{header}@compute @workgroup_size({WORKGROUP_2D_X}, {WORKGROUP_2D_Y}) \
-                 fn collapse(@builtin(global_invocation_id) gid: vec3u) {{\n\
-                 if (gid.x >= {w}u || gid.y >= {h}u) {{ return; }}\n\
-                 let xy = vec2f(f32(gid.x) + {offset}, f32(gid.y) + {offset});\n\
-                 {}\n\
-                 out[gid.y * {w}u + gid.x] = {};\n\
-                 }}",
-                shader.body, shader.value
-            )),
-            DispatchGrid::Grid2D {
-                rows_per_thread,
-                thread_rows,
-                ..
-            } => Ok(format!(
-                // Only `x` is lifted out of the row loop here; `shader.body` stays
-                // inside it, so hoisting any x-only work relies on the GPU driver.
-                "{header}@compute @workgroup_size({WORKGROUP_2D_X}, {WORKGROUP_2D_Y}) \
-                 fn collapse(@builtin(global_invocation_id) gid: vec3u) {{\n\
-                 if (gid.x >= {w}u || gid.y >= {thread_rows}u) {{ return; }}\n\
-                 let base_y = gid.y * {rows_per_thread}u;\n\
-                 let x = f32(gid.x) + {offset};\n\
-                 for (var row: u32 = 0u; row < {rows_per_thread}u; row += 1u) {{\n\
-                 let y = base_y + row;\n\
-                 let xy = vec2f(x, f32(y) + {offset});\n\
-                 {}\n\
-                 out[y * {w}u + gid.x] = {};\n\
-                 }}\n\
-                 }}",
-                shader.body, shader.value
-            )),
-            DispatchGrid::Chunked1D { stride, total, .. } => {
-                let xy = if h == 1 {
-                    format!("let xy = vec2f(f32(idx) + {offset}, {offset});")
-                } else if w == 1 {
-                    format!("let xy = vec2f({offset}, f32(idx) + {offset});")
-                } else {
-                    format!(
-                        "let xy = vec2f(f32(idx % {w}u) + {offset}, f32(idx / {w}u) + {offset});"
-                    )
-                };
-                Ok(format!(
-                    "{header}@compute @workgroup_size({LANES}) \
-                     fn collapse(@builtin(global_invocation_id) gid: vec3u) {{\n\
-                     let idx = gid.x + gid.y * {stride}u;\n\
-                     if (idx >= {total}u) {{ return; }}\n\
-                     {xy}\n\
-                     {}\n\
-                     out[idx] = {};\n\
-                     }}",
-                    shader.body, shader.value
-                ))
-            }
-        }
+        Ok(format!(
+            "{header}@compute @workgroup_size({LANES}) \
+             fn collapse(@builtin(workgroup_id) tg: vec3u, @builtin(local_invocation_index) lane: u32) {{\n\
+             {preamble}{body}\n\
+             }}"
+        ))
     }
 }
 
@@ -315,18 +398,12 @@ mod tests {
             "{wgsl}"
         );
         assert!(
-            wgsl.contains("@compute @workgroup_size(8, 8) fn collapse"),
+            wgsl.contains("@compute @workgroup_size(64) fn collapse"),
             "{wgsl}"
         );
-        assert!(
-            wgsl.contains("if (gid.x >= 8u || gid.y >= 4u) { return; }"),
-            "{wgsl}"
-        );
-        assert!(
-            wgsl.contains("let xy = vec2f(f32(gid.x) + 0.0, f32(gid.y) + 0.0);"),
-            "{wgsl}"
-        );
-        assert!(wgsl.contains("out[gid.y * 8u + gid.x] ="), "{wgsl}");
+        assert!(wgsl.contains("f32(lane)"), "{wgsl}");
+        assert!(wgsl.contains("if (px < 8u && py < 4u)"), "{wgsl}");
+        assert!(wgsl.contains("out[py * 8u + px] ="), "{wgsl}");
         assert!(wgsl.contains("args[0u][0u]"), "{wgsl}");
         assert!(!wgsl.contains("idx %"), "{wgsl}");
         assert!(!wgsl.contains("idx /"), "{wgsl}");
@@ -361,7 +438,7 @@ mod tests {
         )
         .unwrap();
         assert!(wgsl.contains("1065353216u"), "{wgsl}");
-        assert!(!wgsl.contains("bitcast<"), "{wgsl}");
+        assert!(!wgsl.contains("bitcast<f32>"), "{wgsl}");
     }
 
     /// WGSL has `countOneBits` for `Popcount`, while `UAddSat` still lowers to
@@ -412,7 +489,7 @@ mod tests {
         )
         .unwrap();
         assert!(source.contains("@compute @workgroup_size(64) fn collapse"));
-        assert!(source.contains("let xy = vec2f(0.0, f32(idx) + 0.0);"));
+        assert!(source.contains("f32(lane)"));
         assert!(source.contains("out: array<u32>"));
         assert!(!source.contains("idx %"));
         assert!(!source.contains("idx /"));
@@ -445,15 +522,9 @@ mod tests {
             wgsl.contains("var<storage,read_write> out: array<u32>;"),
             "{wgsl}"
         );
-        assert!(
-            wgsl.contains("if (gid.x >= 5u || gid.y >= 3u) { return; }"),
-            "{wgsl}"
-        );
-        assert!(
-            wgsl.contains("let xy = vec2f(f32(gid.x) + 0.5, f32(gid.y) + 0.5);"),
-            "{wgsl}"
-        );
-        assert!(wgsl.contains("out[gid.y * 5u + gid.x] ="), "{wgsl}");
+        assert!(wgsl.contains("if (px < 5u && py < 3u)"), "{wgsl}");
+        assert!(wgsl.contains("0x1.000000p-1f"), "{wgsl}");
+        assert!(wgsl.contains("out[py * 5u + px] ="), "{wgsl}");
         assert!(wgsl.contains("tables[0u + min(u32("), "{wgsl}");
         assert!(
             wgsl.contains("var<storage,read> tables: array<u32>;"),
@@ -489,8 +560,8 @@ mod tests {
         assert!(source.contains("@binding(3) var<storage,read> plane0: array<u32>;"));
         assert!(source.contains("plane0[min(u32("));
         assert!(source.contains("tables[0u + min(u32("));
-        assert!(source.contains("gid.x + gid.y * 2097216u"));
-        assert!(source.contains("let xy = vec2f(f32(idx) + 0.0, 0.0);"));
+        assert!(source.contains("tg.x * 64u + tg.y * 2097216u"));
+        assert!(source.contains("f32(lane)"));
     }
 
     #[test]
@@ -554,10 +625,11 @@ mod tests {
             ComputeKind::RealIndices,
         )
         .unwrap();
-        assert!(wgsl_2d.contains("@workgroup_size(8, 8)"), "{wgsl_2d}");
+        assert!(wgsl_2d.contains("@workgroup_size(64)"), "{wgsl_2d}");
+        assert!(wgsl_2d.contains("lane & 7u"), "{wgsl_2d}");
         assert!(!wgsl_2d.contains("idx %"), "{wgsl_2d}");
 
-        // One element wider than 2D limit: falls back to 1D-chunked dispatch with div/mod.
+        // One element wider than 2D limit: falls back to 1D-chunked dispatch.
         let past_limit = [MAX_WORKGROUPS_PER_DIM * WORKGROUP_2D_X + 1, 2];
         let planned = plan_grid(past_limit, VerticalRuns::Single).unwrap();
         let DispatchGrid::Chunked1D {
@@ -583,17 +655,10 @@ mod tests {
         .unwrap();
         assert!(wgsl_1d.contains("@workgroup_size(64)"), "{wgsl_1d}");
         assert!(
-            wgsl_1d.contains(&format!("gid.x + gid.y * {stride}u")),
+            wgsl_1d.contains(&format!("tg.x * 64u + tg.y * {stride}u")),
             "{wgsl_1d}"
         );
-        assert!(
-            wgsl_1d.contains(&format!("idx % {}u", past_limit[0])),
-            "{wgsl_1d}"
-        );
-        assert!(
-            wgsl_1d.contains(&format!("idx / {}u", past_limit[0])),
-            "{wgsl_1d}"
-        );
+        assert!(wgsl_1d.contains("floor("), "{wgsl_1d}");
 
         // Tall 2D extent past single-row Y limit fits 2D under 4-row vertical runs.
         let tall = [2, MAX_WORKGROUPS_PER_DIM * WORKGROUP_2D_Y + RUN_ROWS];
@@ -639,19 +704,11 @@ mod tests {
         }
         .emit(&a, root)
         .unwrap();
-        assert!(wgsl.contains("@workgroup_size(8, 8)"), "{wgsl}");
-        assert!(
-            wgsl.contains("if (gid.x >= 960u || gid.y >= 135u) { return; }"),
-            "{wgsl}"
-        );
-        assert!(wgsl.contains("let base_y = gid.y * 4u;"), "{wgsl}");
-        assert!(wgsl.contains("let x = f32(gid.x) + 0.5;"), "{wgsl}");
-        assert!(
-            wgsl.contains("for (var row: u32 = 0u; row < 4u; row += 1u) {"),
-            "{wgsl}"
-        );
-        assert!(wgsl.contains("let xy = vec2f(x, f32(y) + 0.5);"), "{wgsl}");
-        assert!(wgsl.contains("out[y * 960u + gid.x] ="), "{wgsl}");
+        assert!(wgsl.contains("@workgroup_size(64)"), "{wgsl}");
+        assert!(wgsl.contains("if (px < 960u && py < 540u)"), "{wgsl}");
+        assert!(wgsl.contains("loop {"), "{wgsl}");
+        assert!(wgsl.contains(">= 4u) { break; }"), "{wgsl}");
+        assert!(wgsl.contains("out[py * 960u + px] ="), "{wgsl}");
 
         // Non-multiple-of-4 height falls back cleanly to single-row 2D without a run loop.
         assert_eq!(
@@ -674,12 +731,9 @@ mod tests {
         }
         .emit(&a, root)
         .unwrap();
+        assert!(!single_fallback.contains("loop {"), "{single_fallback}");
         assert!(
-            !single_fallback.contains("for (var row"),
-            "{single_fallback}"
-        );
-        assert!(
-            single_fallback.contains("if (gid.x >= 8u || gid.y >= 5u) { return; }"),
+            single_fallback.contains("if (px < 8u && py < 5u)"),
             "{single_fallback}"
         );
     }
@@ -920,12 +974,34 @@ mod tests {
         let opens = wgsl.matches('{').count();
         let closes = wgsl.matches('}').count();
         assert_eq!(opens, closes, "unbalanced braces:\n{wgsl}");
-        assert_eq!(
-            wgsl.matches("for (var row: u32 = 0u; row < 4u; row += 1u) {")
-                .count(),
-            1
-        );
-        assert_eq!(wgsl.matches("loop {").count(), 1, "{wgsl}");
-        assert!(wgsl.find("for (var row").unwrap() < wgsl.find("loop {").unwrap());
+        // Both the 4-row vertical sweep and the hoisted 0..8 fold emit `loop {`.
+        assert_eq!(wgsl.matches("loop {").count(), 2, "{wgsl}");
+        assert!(wgsl.contains(">= 4u) { break; }"), "{wgsl}");
+        assert!(wgsl.contains("0x1.000000p3f"), "{wgsl}");
+    }
+
+    #[test]
+    fn wgsl_emits_native_dot4_packed_for_idot_and_udot() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let w1 = a.push_unary(OpKind::TruncToInt, x);
+        let w2 = a.push_unary(OpKind::TruncToInt, y);
+        let zero = a.push_lit(Lit::Int(0));
+        let idot = a.push_ternary(OpKind::IDot, zero, w1, w2);
+        let udot = a.push_ternary(OpKind::UDot, idot, w1, w2);
+        let wgsl = compute(
+            &a,
+            udot,
+            [16, 8],
+            TableBindings {
+                tables: &[],
+                planes: &[],
+            },
+            ComputeKind::WordIndices,
+        )
+        .unwrap();
+        assert!(wgsl.contains("dot4I8Packed("), "{wgsl}");
+        assert!(wgsl.contains("dot4U8Packed("), "{wgsl}");
     }
 }

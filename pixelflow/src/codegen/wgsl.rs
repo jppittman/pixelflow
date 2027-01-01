@@ -1,7 +1,7 @@
 //! One shader dialect for pixel centers and integer lattice coordinates.
-use crate::codegen::shader::{Dialect, Sort, sample};
+use crate::codegen::shader::{Dialect, Sort, WideSpec, emit};
 use crate::ir::kind::{OpKind, OpSet};
-use crate::ir::{ExprArena, ExprId};
+use crate::ir::{ExprArena, ExprId, LatticeShape};
 
 /// Guaranteed WebGPU minimum `maxUniformBufferBindingSize` (64 KiB) in `f32` scalars.
 pub(super) const MAX_UNIFORM_FLOATS: usize = 65_536 / 4;
@@ -142,21 +142,45 @@ impl WgslOptions {
         root: ExprId,
         tables: &[(u32, u32)],
     ) -> Result<String, Box<dyn std::error::Error>> {
-        let dialect = Wgsl::for_arena(
+        let mut mapped = arena.clone();
+        let tg_base = u64::try_from(mapped.uniforms().len()).expect("wgsl uniform overflow");
+        let ox_id = mapped.declare_uniform(crate::ir::arena::UniformDecl {
+            id: crate::ir::arena::UniformIdentity::mint(),
+            default: None,
+        });
+        let oy_id = mapped.declare_uniform(crate::ir::arena::UniformDecl {
+            id: crate::ir::arena::UniformIdentity::mint(),
+            default: None,
+        });
+        let ox = mapped.push_uniform(ox_id);
+        let oy = mapped.push_uniform(oy_id);
+        let mapped_root = mapped.substitute_vars_with(root, &[(0, ox), (1, oy)]);
+
+        let dialect = Wgsl::with_store(
             TableBindings {
                 tables,
                 planes: &[],
             },
             arena,
+            FragmentStore,
         );
         let storage_bindings = if dialect.args.is_storage() { 2 } else { 1 };
         self.caps.validate_storage_bindings(storage_bindings)?;
         let directives = self.caps.directives();
         let args_decl = dialect.args.declaration(0);
-        let shader = sample(arena, root, dialect, Sort::Word)?;
+        let body = emit(
+            mapped.term(mapped_root),
+            WideSpec {
+                shape: LatticeShape::new([1, 1]),
+                lanes: core::num::NonZeroU32::MIN,
+                tg_base,
+                want: Sort::Word,
+                product: false,
+            },
+            dialect,
+        )?;
         Ok(format!(
-            "{directives}{args_decl}\n{FRAGMENT_BODY}{}\nreturn unpack4x8unorm({});\n}}",
-            shader.body, shader.value
+            "{directives}{args_decl}\n{FRAGMENT_BODY}{body}\n}}"
         ))
     }
 }
@@ -168,20 +192,34 @@ pub(super) struct TableBindings<'a> {
     pub(super) planes: &'a [usize],
 }
 
-pub(super) struct Wgsl<'a> {
+pub(super) trait WgslTarget {
+    fn emit_store(&self, coord: [&str; 2], value: &str) -> String;
+}
+
+struct FragmentStore;
+
+impl WgslTarget for FragmentStore {
+    fn emit_store(&self, _coord: [&str; 2], value: &str) -> String {
+        format!("return unpack4x8unorm({value});")
+    }
+}
+
+pub(super) struct Wgsl<'a, S> {
     tables: &'a [(u32, u32)],
     planes: &'a [usize],
     buffers: &'a [crate::ir::arena::BufferDecl],
     pub(super) args: ArgsStorage,
+    store: S,
 }
 
-impl<'a> Wgsl<'a> {
-    pub(super) fn for_arena(bindings: TableBindings<'a>, arena: &'a ExprArena) -> Self {
+impl<'a, S> Wgsl<'a, S> {
+    pub(super) fn with_store(bindings: TableBindings<'a>, arena: &'a ExprArena, store: S) -> Self {
         Self {
             tables: bindings.tables,
             planes: bindings.planes,
             buffers: arena.buffers(),
             args: ArgsStorage::for_count(arena.uniforms().len()),
+            store,
         }
     }
 }
@@ -225,6 +263,8 @@ pub(crate) const COST_VECTOR: crate::ir::PlatformCostVector =
         .with_op(crate::ir::OpKind::RawLookup, 12)
         .with_op(crate::ir::OpKind::Popcount, 2)
         .with_op(crate::ir::OpKind::UAddSat, 3)
+        .with_op(crate::ir::OpKind::IDot, 3)
+        .with_op(crate::ir::OpKind::UDot, 3)
         .with_op(crate::ir::OpKind::BitMatXor, 40)
         .with_op(crate::ir::OpKind::BitMatOr, 40)
         // `abs(a - b)` and `abs(a) > abs(b)`: WGSL has no single builtin.
@@ -245,8 +285,11 @@ pub(crate) fn search_model() -> &'static crate::search::egraph::decision::Search
     &MODEL
 }
 
-impl Dialect for Wgsl<'_> {
-    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Popcount);
+impl<S: WgslTarget> Dialect for Wgsl<'_, S> {
+    const NATIVE: OpSet = OpSet::EMPTY
+        .with(OpKind::Popcount)
+        .with(OpKind::IDot)
+        .with(OpKind::UDot);
     const LET: &str = "let ";
     const VAR: &str = "var ";
     const LOOP: &str = "loop {";
@@ -256,6 +299,20 @@ impl Dialect for Wgsl<'_> {
     const TO_BITS: &str = "bitcast<u32>";
     const TO_REAL: &str = "bitcast<f32>";
     const TO_SIGNED: &str = "bitcast<i32>";
+    const CAST_FLOAT: &str = "f32";
+    fn dot(kind: crate::codegen::program::DotKind, [acc, a, b]: [String; 3]) -> String {
+        match kind {
+            crate::codegen::program::DotKind::Signed => {
+                format!("bitcast<u32>(bitcast<i32>({acc}) + dot4I8Packed({a}, {b}))")
+            }
+            crate::codegen::program::DotKind::Unsigned => {
+                format!("({acc} + dot4U8Packed({a}, {b}))")
+            }
+            crate::codegen::program::DotKind::UnsignedSigned => {
+                crate::codegen::selection::not_native("an unsigned-signed byte dot product")
+            }
+        }
+    }
     fn search_model() -> &'static crate::search::egraph::decision::SearchModel {
         search_model()
     }
@@ -301,6 +358,9 @@ impl Dialect for Wgsl<'_> {
             return format!("plane{p}[{offset}]");
         }
         format!("tables[{start}u + {offset}]")
+    }
+    fn store(&self, coord: [&str; 2], value: &str) -> String {
+        self.store.emit_store(coord, value)
     }
 }
 

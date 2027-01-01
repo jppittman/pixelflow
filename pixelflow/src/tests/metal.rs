@@ -49,6 +49,203 @@ fn refuses_a_mask_as_a_real_output() {
 }
 
 #[test]
+#[ignore = "GPU benchmark comparing wide-lane Metal ISA vs legacy 1-lane shader"]
+fn bench_metal_isa_comparison() {
+    use crate::lattice::DiscreteManifold;
+    const WARM: usize = 10;
+    const ITERS: usize = 50;
+
+    let bench_f32 = |name: &str, kernel: &Kernel, shape: LatticeShape| {
+        let mut gpu = Program::compile(kernel, shape).unwrap();
+        let mut times = Vec::with_capacity(ITERS);
+        for i in 0..WARM + ITERS {
+            let (_, t) = gpu.profile().unwrap();
+            if i >= WARM {
+                times.push(t.execution.as_secs_f64() * 1e6);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "BENCH {name:22} median={:8.2} us  min={:8.2} us  p95={:8.2} us",
+            times[ITERS / 2],
+            times[0],
+            times[ITERS * 95 / 100],
+        );
+    };
+    let bench_u32 = |name: &str, kernel: &Kernel, shape: LatticeShape| {
+        let mut gpu = Program::pixels(kernel, shape).unwrap();
+        let mut times = Vec::with_capacity(ITERS);
+        for i in 0..WARM + ITERS {
+            let (_, t) = gpu.profile().unwrap();
+            if i >= WARM {
+                times.push(t.execution.as_secs_f64() * 1e6);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "BENCH {name:22} median={:8.2} us  min={:8.2} us  p95={:8.2} us",
+            times[ITERS / 2],
+            times[0],
+            times[ITERS * 95 / 100],
+        );
+    };
+
+    let x = Kernel::x();
+    let y = Kernel::y();
+
+    // 1. 1080p procedural trig/SDF
+    let u = x.mul(&Kernel::constant(1.0 / 1920.0));
+    let v = y.mul(&Kernel::constant(1.0 / 1080.0));
+    let proc_k = u
+        .mul(&Kernel::constant(12.0))
+        .sin()
+        .add(&v.mul(&Kernel::constant(12.0)).cos())
+        .add(&u.mul(&u).add(&v.mul(&v)).sqrt());
+    bench_f32("procedural_1080p", &proc_k, LatticeShape::new([1920, 1080]));
+
+    // 2. 1080p 2D gather (table 256x256 sampled with 2D warp)
+    let tex = DiscreteManifold::new(
+        (0..256 * 256).map(|i| (i % 251) as f32 * 0.01).collect(),
+        256,
+        256,
+    );
+    let gx = x.mul(&Kernel::constant(0.125)).add(
+        &y.mul(&Kernel::constant(0.03))
+            .sin()
+            .mul(&Kernel::constant(4.0)),
+    );
+    let gy = y.mul(&Kernel::constant(0.125)).add(
+        &x.mul(&Kernel::constant(0.03))
+            .cos()
+            .mul(&Kernel::constant(4.0)),
+    );
+    let gather_k = tex.kernel().at(&gx, &gy);
+    bench_f32(
+        "gather_2d_1080p",
+        &gather_k,
+        LatticeShape::new([1920, 1080]),
+    );
+
+    // 3. 1080p vertical runs (Y-quantized 8-row band + per-pixel X)
+    let cell = y.mul(&Kernel::constant(0.125)).floor();
+    let heavy_cell = cell.sin().cos().sin().mul(&Kernel::constant(100.0));
+    let runs_k = heavy_cell.add(&x).trunc_to_int().into_kernel();
+    bench_u32(
+        "vertical_runs_1080p",
+        &runs_k,
+        LatticeShape::new([1920, 1080]),
+    );
+
+    // 4. 128x128 & 256x256 matmul contraction (ProductFold 4x2 tiled on Metal!)
+    let a = DiscreteManifold::new(
+        (0..128 * 128).map(|i| (i % 13) as f32 * 0.1).collect(),
+        128,
+        128,
+    );
+    let b = DiscreteManifold::new(
+        (0..128 * 128).map(|i| (i % 17) as f32 * 0.1).collect(),
+        128,
+        128,
+    );
+    let mm_k = Kernel::sum_over(128, |k| a.kernel().at(k, &y).mul(&b.kernel().at(&x, k)));
+    bench_f32("matmul_128", &mm_k, LatticeShape::new([128, 128]));
+
+    let a2 = DiscreteManifold::new(
+        (0..256 * 256).map(|i| (i % 13) as f32 * 0.1).collect(),
+        256,
+        256,
+    );
+    let b2 = DiscreteManifold::new(
+        (0..256 * 256).map(|i| (i % 17) as f32 * 0.1).collect(),
+        256,
+        256,
+    );
+    let mm2_k = Kernel::sum_over(256, |k| a2.kernel().at(k, &y).mul(&b2.kernel().at(&x, k)));
+    bench_f32("matmul_256", &mm2_k, LatticeShape::new([256, 256]));
+}
+
+#[test]
+fn metal_product_fold_matmul_and_native_dot_match_rust() {
+    use crate::ir::contraction::{Contraction, DotSigned, DotUnsigned};
+    use crate::lattice::DiscreteManifold;
+
+    // 1. 128×128 f32 matmul through ProductFold (4×2 tiled on Metal!)
+    let a_data: Vec<f32> = (0..128 * 128).map(|i| ((i % 7) as f32) - 3.0).collect();
+    let b_data: Vec<f32> = (0..128 * 128).map(|i| ((i % 5) as f32) - 2.0).collect();
+    let a = DiscreteManifold::new(a_data.clone(), 128, 128);
+    let b = DiscreteManifold::new(b_data.clone(), 128, 128);
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let mm = Kernel::sum_over(128, |k| a.kernel().at(k, &y).mul(&b.kernel().at(&x, k)));
+    let mut gpu = Program::compile(&mm, LatticeShape::new([128, 128])).unwrap();
+    let got = gpu.collapse().unwrap();
+    for row in [0, 3, 63, 127] {
+        for col in [0, 1, 63, 64, 127] {
+            let want: f32 = (0..128)
+                .map(|k| a_data[row * 128 + k] * b_data[k * 128 + col])
+                .sum();
+            assert_eq!(got[row * 128 + col], want, "matmul_128 ({col}, {row})");
+        }
+    }
+
+    // 2. 64×64 signed & unsigned 4-byte Dot contractions (native pf_idot / pf_udot + ProductFold!)
+    let pack4 = |v: [u8; 4]| u32::from_le_bytes(v);
+    let wa: Vec<u32> = (0..64 * 16)
+        .map(|i| pack4([(i % 5) as u8, ((i + 1) % 3) as u8, 2, 1]))
+        .collect();
+    let wb: Vec<u32> = (0..16 * 64)
+        .map(|i| pack4([((i % 4) as i8 - 2) as u8, 1, 3, 2]))
+        .collect();
+    let da = DiscreteManifold::new(wa.iter().map(|&w| f32::from_bits(w)).collect(), 16, 64);
+    let db = DiscreteManifold::new(wb.iter().map(|&w| f32::from_bits(w)).collect(), 64, 16);
+    let c_signed = Contraction::<DotSigned>::matmul(
+        [64, 16, 64],
+        |row, k| da.kernel().at(k, row).bits(),
+        |k, col| db.kernel().at(col, k).bits(),
+    );
+    let mut gpu_s = Program::pixels(c_signed.canonical(), c_signed.shape()).unwrap();
+    let got_s = gpu_s.collapse().unwrap();
+    for row in [0, 7, 63] {
+        for col in [0, 31, 32, 63] {
+            let mut acc = 0i32;
+            for k in 0..16 {
+                let ab = wa[row * 16 + k].to_le_bytes();
+                let bb = wb[k * 64 + col].to_le_bytes();
+                for lane in 0..4 {
+                    acc = acc.wrapping_add(i32::from(ab[lane] as i8) * i32::from(bb[lane] as i8));
+                }
+            }
+            assert_eq!(
+                got_s[row * 64 + col],
+                acc as u32,
+                "dot_signed ({col}, {row})"
+            );
+        }
+    }
+
+    let c_unsigned = Contraction::<DotUnsigned>::matmul(
+        [64, 16, 64],
+        |row, k| da.kernel().at(k, row).bits(),
+        |k, col| db.kernel().at(col, k).bits(),
+    );
+    let mut gpu_u = Program::pixels(c_unsigned.canonical(), c_unsigned.shape()).unwrap();
+    let got_u = gpu_u.collapse().unwrap();
+    for row in [0, 7, 63] {
+        for col in [0, 31, 32, 63] {
+            let mut acc = 0u32;
+            for k in 0..16 {
+                let ab = wa[row * 16 + k].to_le_bytes();
+                let bb = wb[k * 64 + col].to_le_bytes();
+                for lane in 0..4 {
+                    acc = acc.wrapping_add(u32::from(ab[lane]) * u32::from(bb[lane]));
+                }
+            }
+            assert_eq!(got_u[row * 64 + col], acc, "dot_unsigned ({col}, {row})");
+        }
+    }
+}
+
+#[test]
 fn pixel_runs_preserve_coordinates_and_caller_uniforms() {
     let offset = Uniform::new(3.);
     let x = Kernel::x();

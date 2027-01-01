@@ -2,7 +2,7 @@
 //! The grid covers either single samples or complete vertical runs within tiles.
 use crate::codegen::{
     backend::Backend,
-    shader::{Dialect, Sort, sample},
+    shader::{Dialect, Sort, WideSpec, emit},
 };
 use crate::ir::kind::{OpKind, OpSet};
 
@@ -30,7 +30,9 @@ unsafe extern "C" {
         handle: *mut c_void,
         width: u32,
         height: u32,
-        rows: u32,
+        tile_w: u32,
+        tile_h: u32,
+        lanes: u32,
         args: *const f32,
         bytes: usize,
         target: *mut c_void,
@@ -43,8 +45,32 @@ unsafe extern "C" {
 
 use crate::search::egraph::decision::SearchModel;
 
+/// Virtual SIMD lane width of the Metal ISA backend (4 Apple Silicon
+/// SIMD-groups of 32 threads = 128 thread-per-lane vector).
+pub(crate) const METAL_LANES: u32 = 128;
+/// 2D tile geometry contramapped onto `METAL_LANES` linear lanes (`16 × 8 = 128`).
+const TILE_2D_W: u32 = 16;
+const TILE_2D_H: u32 = 8;
+const TILE_2D_SHIFT: u8 = 4;
+
+#[derive(PartialEq)]
+enum Grid {
+    Frame,
+    Product { lanes: u32, tile: [u32; 2] },
+}
+impl Grid {
+    fn dispatch_geometry(&self, shape: [u32; 2]) -> ([u32; 2], u32) {
+        match self {
+            Self::Frame if shape[1] == 1 => ([METAL_LANES, 1], METAL_LANES),
+            Self::Frame => ([TILE_2D_W, TILE_2D_H], METAL_LANES),
+            Self::Product { lanes, tile } => (*tile, *lanes),
+        }
+    }
+}
+
 struct Pipeline(
     NonNull<c_void>,
+    Grid,
     #[cfg(feature = "schedule-experiment")] CString,
 );
 // SAFETY: Metal resources are thread-portable and dispatch is exclusive and synchronous.
@@ -487,6 +513,7 @@ impl<T> Program<T> {
             [] => &[0.],
             args => args,
         };
+        let ([tile_w, tile_h], lanes) = self.pipeline.1.dispatch_geometry([w, h]);
         // SAFETY: the synchronous call borrows the pipeline and both slices
         // until completion. The checked grid product sizes the output exactly.
         let ok = unsafe {
@@ -494,7 +521,9 @@ impl<T> Program<T> {
                 self.pipeline.0.as_ptr(),
                 w,
                 h,
-                1,
+                tile_w,
+                tile_h,
+                lanes,
                 args.as_ptr(),
                 std::mem::size_of_val(args),
                 target,
@@ -714,36 +743,122 @@ impl Linked<'_> {
         shape: LatticeShape,
     ) -> Result<Pipeline, Error> {
         let ty = self.target.sort.msl();
-        let origin = match self.target.sampling {
-            Sampling::Indices => "0.0f",
-            Sampling::Pixels => "0.5f",
+        let center_offset = match self.target.sampling {
+            Sampling::Indices => None,
+            Sampling::Pixels => Some(0.5f32),
             #[cfg(feature = "schedule-experiment")]
-            Sampling::Reference => "0.5f",
+            Sampling::Reference => Some(0.5f32),
         };
         let [w, h] = shape.extent();
+        // For 2D kernels with folds (e.g. matmul / byte-dot / GF(2) / min-plus
+        // contractions), tile each threadgroup as `[2 * lanes, 4]` so
+        // `ProductFold` automatically register-blocks 4×2 = 8 accumulators per thread.
+        let grid = if w >= 64
+            && h >= 4
+            && arena
+                .at(root)
+                .descendants()
+                .any(|n| matches!(n.get(), crate::ir::ExprData::Fold(_)))
+        {
+            let lanes = if w >= 2 * METAL_LANES {
+                METAL_LANES
+            } else if w >= 128 {
+                64
+            } else {
+                32
+            };
+            Grid::Product {
+                lanes,
+                tile: [2 * lanes, 4],
+            }
+        } else {
+            Grid::Frame
+        };
+        let ([tile_w, tile_h], lanes) = grid.dispatch_geometry([w, h]);
+        let is_2d_tile = matches!(grid, Grid::Frame) && h > 1;
+        let is_product = matches!(grid, Grid::Product { .. });
         let output = match self.target.destination {
             Destination::Plane => format!("device {ty}* out [[buffer(0)]]"),
             Destination::Texture => "texture2d<float, access::write> out [[texture(0)]]".into(),
         };
         let tables = &self.parameters;
         let mut code = format!(
-            "#include <metal_stdlib>\nusing namespace metal;\nkernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 tid [[thread_position_in_grid]]) {{\n"
+            "#include <metal_stdlib>\nusing namespace metal;\n\
+             static inline uint pf_idot(uint acc, uint a, uint b) {{ char4 x = as_type<char4>(a); char4 y = as_type<char4>(b); return as_type<uint>(as_type<int>(acc) + int(x.x)*int(y.x) + int(x.y)*int(y.y) + int(x.z)*int(y.z) + int(x.w)*int(y.w)); }}\n\
+             static inline uint pf_udot(uint acc, uint a, uint b) {{ uchar4 x = as_type<uchar4>(a); uchar4 y = as_type<uchar4>(b); return acc + uint(x.x)*uint(y.x) + uint(x.y)*uint(y.y) + uint(x.z)*uint(y.z) + uint(x.w)*uint(y.w); }}\n\
+             static inline uint pf_uidot(uint acc, uint a, uint b) {{ uchar4 x = as_type<uchar4>(a); char4 y = as_type<char4>(b); return as_type<uint>(as_type<int>(acc) + int(x.x)*int(y.x) + int(x.y)*int(y.y) + int(x.z)*int(y.z) + int(x.w)*int(y.w)); }}\n\
+             kernel void collapse({output}, device const float* u [[buffer(1)]], {tables}uint2 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {{\n"
         );
         code.push_str(&self.aliases);
         code.push_str(&format!(
-            "if(tid.x >= {w}u || tid.y >= {h}u) return;\nconst uint2 p=tid;\n"
+            "const float2 xy = float2(float(tg.x * {tile_w}u), float(tg.y * {tile_h}u));\n"
         ));
-        code.push_str(&format!("const float2 xy=float2(p)+{origin};\n"));
-        let shader = sample(arena, root, Msl { arena, axes: &[] }, self.target.sort)?;
-        code.push_str(&shader.body);
-        code.push('\n');
-        let result = shader.value;
-        match self.target.destination {
-            Destination::Plane => code.push_str(&format!("out[p.y*{w}u+p.x] = {result};\n}}")),
-            Destination::Texture => code.push_str(&format!(
-                "out.write(unpack_unorm4x8_to_float({result}).bgra, p);\n}}"
-            )),
+
+        // Contramap `(X, Y)` onto the linear lane `Var(0) ∈ 0..lanes`
+        // (and row `Var(1) ∈ 0..4` for `ProductFold` tiles) so `Selection` runs
+        // a standard wide-lane linear ISA.
+        let mut mapped = arena.clone();
+        let tg_base = u64::try_from(mapped.uniforms().len()).expect("metal uniform overflow");
+        let tgx_id = mapped.declare_uniform(crate::ir::arena::UniformDecl {
+            id: crate::ir::arena::UniformIdentity::mint(),
+            default: None,
+        });
+        let tgy_id = mapped.declare_uniform(crate::ir::arena::UniformDecl {
+            id: crate::ir::arena::UniformIdentity::mint(),
+            default: None,
+        });
+        let tgx = mapped.push_uniform(tgx_id);
+        let tgy = mapped.push_uniform(tgy_id);
+        let var_lane = mapped.push_var(0);
+        let (local_x, local_y) = if is_2d_tile {
+            let xi = mapped.push_unary(OpKind::TruncToInt, var_lane);
+            let mask = mapped.push_lit(crate::ir::Lit::Int((TILE_2D_W - 1) as i32));
+            let lx_i = mapped.push_binary(OpKind::BitAnd, xi, mask);
+            let shift = mapped.push_lit(crate::ir::Lit::Real(f32::from(TILE_2D_SHIFT)));
+            let ly_i = mapped.push_binary(OpKind::Shr, xi, shift);
+            (
+                mapped.push_unary(OpKind::IntToFloat, lx_i),
+                mapped.push_unary(OpKind::IntToFloat, ly_i),
+            )
+        } else if is_product {
+            (var_lane, mapped.push_var(1))
+        } else {
+            (var_lane, mapped.push_lit(crate::ir::Lit::Real(0.0)))
+        };
+        let mut px = mapped.push_binary(OpKind::Add, tgx, local_x);
+        let mut py = mapped.push_binary(OpKind::Add, tgy, local_y);
+        if let Some(half) = center_offset {
+            let h_lit = mapped.push_lit(crate::ir::Lit::Real(half));
+            px = mapped.push_binary(OpKind::Add, px, h_lit);
+            py = mapped.push_binary(OpKind::Add, py, h_lit);
         }
+        let mapped_root = mapped.substitute_vars_with(root, &[(0, px), (1, py)]);
+
+        let per_tg_shape = match &grid {
+            Grid::Frame => LatticeShape::new([lanes, 1]),
+            Grid::Product { tile, .. } => LatticeShape::new(*tile),
+        };
+        let lanes_nz = core::num::NonZeroU32::new(lanes).expect("nonzero lanes");
+        let body = emit(
+            mapped.term(mapped_root),
+            WideSpec {
+                shape: per_tg_shape,
+                lanes: lanes_nz,
+                tg_base,
+                want: self.target.sort,
+                product: is_product,
+            },
+            Msl {
+                arena: &mapped,
+                extent: [w, h],
+                tile: [tile_w, tile_h],
+                is_2d_tile,
+                destination: &self.target.destination,
+            },
+        )?;
+        code.push_str(&body);
+        code.push_str("\n}");
+
         let source = CString::new(code)?;
         let mut message = [0u8; DIAGNOSTIC_BYTES];
         // SAFETY: source is terminated and message is writable for its stated length.
@@ -753,6 +868,7 @@ impl Linked<'_> {
             .map(|raw| {
                 Pipeline(
                     raw,
+                    grid,
                     #[cfg(feature = "schedule-experiment")]
                     source,
                 )
@@ -773,11 +889,19 @@ impl Sort {
 
 struct Msl<'a> {
     arena: &'a ExprArena,
-    axes: &'a [usize],
+    extent: [u32; 2],
+    tile: [u32; 2],
+    is_2d_tile: bool,
+    destination: &'a Destination,
 }
 
 impl Dialect for Msl<'_> {
-    const NATIVE: OpSet = OpSet::EMPTY.with(OpKind::Popcount).with(OpKind::UAddSat);
+    const NATIVE: OpSet = OpSet::EMPTY
+        .with(OpKind::Popcount)
+        .with(OpKind::UAddSat)
+        .with(OpKind::IDot)
+        .with(OpKind::UDot)
+        .with(OpKind::UIDot);
     const LET: &str = "const auto ";
     const VAR: &str = "auto ";
     const LOOP: &str = "while (true) {";
@@ -787,6 +911,7 @@ impl Dialect for Msl<'_> {
     const TO_BITS: &str = "as_type<uint>";
     const TO_REAL: &str = "as_type<float>";
     const TO_SIGNED: &str = "as_type<int>";
+    const CAST_FLOAT: &str = "float";
     fn search_model() -> &'static crate::search::egraph::decision::SearchModel {
         metal_search_model()
     }
@@ -805,12 +930,16 @@ impl Dialect for Msl<'_> {
     fn saturating_add(a: String, b: String) -> String {
         format!("addsat({a},{b})")
     }
+    fn dot(kind: crate::codegen::program::DotKind, [acc, a, b]: [String; 3]) -> String {
+        let name = match kind {
+            crate::codegen::program::DotKind::Signed => "pf_idot",
+            crate::codegen::program::DotKind::Unsigned => "pf_udot",
+            crate::codegen::program::DotKind::UnsignedSigned => "pf_uidot",
+        };
+        format!("{name}({acc},{a},{b})")
+    }
     fn uniform(&self, slot: usize) -> String {
-        // The tile quotient precedes user slots in a runs program.
-        match self.axes.get(slot) {
-            Some(axis) => format!("float(tile[{axis}])"),
-            None => format!("u[{}]", slot - self.axes.len()),
-        }
+        format!("u[{slot}]")
     }
     fn gather(&self, slot: usize, index: String) -> String {
         let decl = &self.arena.buffers()[slot];
@@ -822,6 +951,34 @@ impl Dialect for Msl<'_> {
         let offset =
             crate::codegen::shader::clamped_2d_index("uint", [decl.width, decl.height], [x, y]);
         format!("table{slot}[{offset}]")
+    }
+    fn store(&self, [col, row]: [&str; 2], value: &str) -> String {
+        let [w, h] = self.extent;
+        let [tw, th] = self.tile;
+        let (px, py) = if self.is_2d_tile {
+            (
+                format!("tg.x * {tw}u + (lane & {}u)", TILE_2D_W - 1),
+                format!("tg.y * {th}u + (lane >> {TILE_2D_SHIFT}u)"),
+            )
+        } else {
+            (
+                format!("tg.x * {tw}u + ({col}) + lane"),
+                format!("tg.y * {th}u + ({row})"),
+            )
+        };
+        let store = match self.destination {
+            Destination::Plane => format!("out[py * {w}u + px] = {value};"),
+            Destination::Texture => {
+                format!("out.write(unpack_unorm4x8_to_float({value}).bgra, uint2(px, py));")
+            }
+        };
+        if w.is_multiple_of(tw) && h.is_multiple_of(th) {
+            format!("{{ const uint px = {px}; const uint py = {py}; {store} }}")
+        } else {
+            format!(
+                "{{ const uint px = {px}; const uint py = {py}; if (px < {w}u && py < {h}u) {{ {store} }} }}"
+            )
+        }
     }
 }
 
@@ -969,13 +1126,46 @@ pub fn compare_pixels(name: &str, kernel: &Kernel, shape: LatticeShape) -> Resul
     Ok(())
 }
 
+#[cfg(test)]
+fn emit_msl(arena: &ExprArena, root: ExprId, sort: Sort) -> String {
+    static PLANE: Destination = Destination::Plane;
+    let mut mapped = arena.clone();
+    let tg_base = u64::try_from(mapped.uniforms().len()).expect("metal uniform overflow");
+    let ox_id = mapped.declare_uniform(crate::ir::arena::UniformDecl {
+        id: crate::ir::arena::UniformIdentity::mint(),
+        default: None,
+    });
+    let oy_id = mapped.declare_uniform(crate::ir::arena::UniformDecl {
+        id: crate::ir::arena::UniformIdentity::mint(),
+        default: None,
+    });
+    let ox = mapped.push_uniform(ox_id);
+    let oy = mapped.push_uniform(oy_id);
+    let mapped_root = mapped.substitute_vars_with(root, &[(0, ox), (1, oy)]);
+    let dialect = Msl {
+        arena: &mapped,
+        extent: [1, 1],
+        tile: [1, 1],
+        is_2d_tile: false,
+        destination: &PLANE,
+    };
+    emit(
+        mapped.term(mapped_root),
+        WideSpec {
+            shape: LatticeShape::new([1, 1]),
+            lanes: core::num::NonZeroU32::MIN,
+            tg_base,
+            want: sort,
+            product: false,
+        },
+        dialect,
+    )
+    .unwrap()
+}
+
 #[test]
 fn metal_guard_placement() {
-    crate::codegen::guard_tests::check(|arena, root| {
-        sample(arena, root, Msl { arena, axes: &[] }, Sort::Real)
-            .unwrap()
-            .body
-    });
+    crate::codegen::guard_tests::check(|arena, root| emit_msl(arena, root, Sort::Real));
 }
 
 /// Metal receives a bit matrix product as word arithmetic, as WGSL does.
@@ -987,11 +1177,7 @@ fn metal_writes_a_bit_matrix_product_in_words() {
         let x = a.push_var(0);
         let word = a.push_unary(OpKind::TruncToInt, x);
         let root = a.push_ternary(op, word, word, word);
-        let dialect = Msl {
-            arena: &a,
-            axes: &[],
-        };
-        let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
+        let body = emit_msl(&a, root, Sort::Word);
         assert_eq!(body.matches(join).count(), 7, "{op:?}: {body}");
     }
 }
@@ -1019,11 +1205,7 @@ fn metal_words_never_pass_through_a_float() {
     let umin = a.push_binary(OpKind::UMin, least, word);
     let sat = a.push_binary(OpKind::UAddSat, umin, word);
     let root = a.push_unary(OpKind::Popcount, sat);
-    let dialect = Msl {
-        arena: &a,
-        axes: &[],
-    };
-    let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
+    let body = emit_msl(&a, root, Sort::Word);
     assert!(body.contains(" ^ "), "{body}");
     assert!(body.contains("as_type<uint>(min(as_type<int>("), "{body}");
     assert!(body.contains("= min(v"), "{body}");
@@ -1041,11 +1223,7 @@ fn metal_emits_native_popcount_and_addsat() {
     let kernel = sum.bits().into_kernel();
     let mut a = ExprArena::new();
     let root = a.splice_term(kernel.term());
-    let dialect = Msl {
-        arena: &a,
-        axes: &[],
-    };
-    let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
+    let body = emit_msl(&a, root, Sort::Word);
     assert!(body.contains("popcount("), "{body}");
     assert!(body.contains("addsat("), "{body}");
 }
@@ -1063,11 +1241,7 @@ fn metal_writes_the_absolute_fusions_as_their_meaning() {
     let distance = a.push_binary(OpKind::AbsDiff, x, y);
     let chosen = a.push_ternary(OpKind::If, mask, distance, zero);
     let root = a.push_unary(OpKind::TruncToInt, chosen);
-    let dialect = Msl {
-        arena: &a,
-        axes: &[],
-    };
-    let body = sample(&a, root, dialect, Sort::Word).unwrap().body;
+    let body = emit_msl(&a, root, Sort::Word);
     assert!(
         body.lines()
             .any(|line| line.contains("abs(") && line.contains(" - ")),
@@ -1089,11 +1263,7 @@ fn metal_emits_native_sfu_transcendentals_instead_of_polynomials() {
         let mut a = ExprArena::new();
         let x = a.push_var(0);
         let root = a.push_unary(OpKind::from(op), x);
-        let dialect = Msl {
-            arena: &a,
-            axes: &[],
-        };
-        let body = sample(&a, root, dialect, Sort::Real).unwrap().body;
+        let body = emit_msl(&a, root, Sort::Real);
         let expected = match op {
             UnaryTranscendental::Sin => "sin(",
             UnaryTranscendental::Cos => "cos(",
@@ -1130,11 +1300,7 @@ fn metal_emits_native_sfu_transcendentals_instead_of_polynomials() {
         let mut a = ExprArena::new();
         let (x, y) = (a.push_var(0), a.push_var(1));
         let root = a.push_binary(OpKind::from(op), y, x);
-        let dialect = Msl {
-            arena: &a,
-            axes: &[],
-        };
-        let body = sample(&a, root, dialect, Sort::Real).unwrap().body;
+        let body = emit_msl(&a, root, Sort::Real);
         assert!(body.contains("atan2("), "{op:?}:\n{body}");
         assert!(!body.contains("fma("), "{op:?}:\n{body}");
     }
@@ -1151,11 +1317,7 @@ fn metal_gather_2d_clamps_axes_directly_without_float_row_multiply() {
         height: 3,
     });
     let root = a.push_gather(table, x, y);
-    let dialect = Msl {
-        arena: &a,
-        axes: &[],
-    };
-    let body = sample(&a, root, dialect, Sort::Real).unwrap().body;
+    let body = emit_msl(&a, root, Sort::Real);
     assert!(
         body.contains("table0[min(uint(clamp(floor("),
         "expected 2D clamped gather:\n{body}"
@@ -1171,5 +1333,93 @@ fn metal_gather_2d_clamps_axes_directly_without_float_row_multiply() {
     assert!(
         !body.contains(" * 0x1.400000p2f"),
         "unexpected float width multiply:\n{body}"
+    );
+}
+
+#[test]
+fn metal_wide_isa_runs_128_lanes_with_2d_tile_contramap_and_sweep_loops() {
+    static PLANE: Destination = Destination::Plane;
+    let lanes = core::num::NonZeroU32::new(METAL_LANES).unwrap();
+
+    // 2D `16×8` tile contramap over a 1D `[128, 1]` linear sweep.
+    let mut a = ExprArena::new();
+    let tgx = a.declare_uniform(crate::ir::arena::UniformDecl {
+        id: crate::ir::arena::UniformIdentity::mint(),
+        default: None,
+    });
+    let tgy = a.declare_uniform(crate::ir::arena::UniformDecl {
+        id: crate::ir::arena::UniformIdentity::mint(),
+        default: None,
+    });
+    let var_lane = a.push_var(0);
+    let xi = a.push_unary(OpKind::TruncToInt, var_lane);
+    let mask = a.push_lit(crate::ir::Lit::Int((TILE_2D_W - 1) as i32));
+    let shift = a.push_lit(crate::ir::Lit::Real(f32::from(TILE_2D_SHIFT)));
+    let lx_i = a.push_binary(OpKind::BitAnd, xi, mask);
+    let ly_i = a.push_binary(OpKind::Shr, xi, shift);
+    let lx = a.push_unary(OpKind::IntToFloat, lx_i);
+    let ly = a.push_unary(OpKind::IntToFloat, ly_i);
+    let tgx_u = a.push_uniform(tgx);
+    let tgy_u = a.push_uniform(tgy);
+    let px = a.push_binary(OpKind::Add, tgx_u, lx);
+    let py = a.push_binary(OpKind::Add, tgy_u, ly);
+    let root = a.push_binary(OpKind::Add, px, py);
+    let body = emit(
+        a.term(root),
+        WideSpec {
+            shape: LatticeShape::new([METAL_LANES, 1]),
+            lanes,
+            tg_base: 0,
+            want: Sort::Real,
+            product: false,
+        },
+        Msl {
+            arena: &a,
+            extent: [37, 11],
+            tile: [TILE_2D_W, TILE_2D_H],
+            is_2d_tile: true,
+            destination: &PLANE,
+        },
+    )
+    .unwrap();
+    assert!(
+        body.contains("float(lane)"),
+        "expected 128-lane vector:\n{body}"
+    );
+    assert!(
+        body.contains("lane & 15u") && body.contains("lane >> 4u"),
+        "expected 16x8 tile store:\n{body}"
+    );
+    assert!(
+        !body.contains("while (true)"),
+        "1-row tile needs no sweep loop:\n{body}"
+    );
+
+    // Multi-row vertical run (`[128, 4]`): Selection drives the row sweep loop.
+    let mut b = ExprArena::new();
+    let bx = b.push_var(0);
+    let by = b.push_var(1);
+    let root_b = b.push_binary(OpKind::Add, bx, by);
+    let body_runs = emit(
+        b.term(root_b),
+        WideSpec {
+            shape: LatticeShape::new([METAL_LANES, 4]),
+            lanes,
+            tg_base: 0,
+            want: Sort::Real,
+            product: false,
+        },
+        Msl {
+            arena: &b,
+            extent: [37, 24],
+            tile: [METAL_LANES, 4],
+            is_2d_tile: false,
+            destination: &PLANE,
+        },
+    )
+    .unwrap();
+    assert!(
+        body_runs.contains("float(lane)") && body_runs.contains("while (true)"),
+        "expected Selection-driven row sweep over 128 lanes:\n{body_runs}"
     );
 }

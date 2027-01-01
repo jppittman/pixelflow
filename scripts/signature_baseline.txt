@@ -177,7 +177,6 @@ pixelflow/src/codegen/selection.rs next_fold arguments
 pixelflow/src/codegen/selection.rs repeat arguments
 pixelflow/src/codegen/shader.rs next_fold arguments
 pixelflow/src/codegen/shader.rs repeat arguments
-pixelflow/src/codegen/shader.rs sample arguments
 pixelflow/src/codegen/shader.rs select like
 pixelflow/src/codegen/web/wasm.rs next_fold arguments
 pixelflow/src/codegen/web/wasm.rs pixels arguments

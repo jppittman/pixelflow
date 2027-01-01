@@ -39,6 +39,9 @@ const COST_VECTOR: crate::ir::PlatformCostVector = crate::ir::PlatformCostVector
     .with_op(crate::ir::OpKind::RawLookup, 12)
     .with_op(crate::ir::OpKind::Popcount, 2)
     .with_op(crate::ir::OpKind::UAddSat, 1)
+    .with_op(crate::ir::OpKind::IDot, 3)
+    .with_op(crate::ir::OpKind::UDot, 3)
+    .with_op(crate::ir::OpKind::UIDot, 3)
     .with_op(crate::ir::OpKind::BitMatXor, 40)
     .with_op(crate::ir::OpKind::BitMatOr, 40)
     // `abs(a - b)` and `abs(a) > abs(b)`: MSL has no single builtin.
