@@ -35,7 +35,7 @@ fn resizable_psychedelic_scene_matches_fixed_compile_across_resizes() {
         block.set(height_u, h as f32).unwrap();
         block.set(time_u, t).unwrap();
         let mut got = Frame::<PlatformPixel>::new(w, h);
-        Scene::Packed(resizable.frame_with(&block)).render(&mut got);
+        Scene::from(resizable.frame_with(&block)).render(&mut got);
 
         let ref_time = Uniform::new(t);
         let ref_color = Rgba::from(psychedelic::channels(w, h, ref_time));
@@ -43,7 +43,7 @@ fn resizable_psychedelic_scene_matches_fixed_compile_across_resizes() {
         let mut ref_block = fixed.block();
         ref_block.set(ref_time, t).unwrap();
         let mut want = Frame::<PlatformPixel>::new(w, h);
-        Scene::Packed(fixed.frame_with(&ref_block)).render(&mut want);
+        Scene::from(fixed.frame_with(&ref_block)).render(&mut want);
 
         for (i, (a, b)) in got.data.iter().zip(want.data.iter()).enumerate() {
             let diff = |x: u8, y: u8| x.abs_diff(y);

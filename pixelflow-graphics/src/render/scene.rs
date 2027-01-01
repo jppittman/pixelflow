@@ -203,13 +203,14 @@ impl<P: Pixel> Scene<P> {
         }
         if let Some(row_x) = self.frame.row_x() {
             let band_y = self.frame.band_y();
+            let max_pow2 = 1usize << self.frame.manifold().extent()[0].ilog2().saturating_sub(1);
             let mut pos = start;
             let mut rem = out;
             while !rem.is_empty() {
                 let x = pos % width;
                 let y = pos / width;
                 let max_len = rem.len().min(width - x);
-                let count = self.frame.manifold().row_prefix(max_len);
+                let count = (1usize << max_len.ilog2()).min(max_pow2);
                 let (region, rest) = rem.split_at_mut(count);
                 let mut block = self.frame.manifold().block();
                 block.set(row_x, x as f32).ok();
