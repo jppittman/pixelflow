@@ -283,10 +283,24 @@ impl StripPlan {
     }
 
     fn unfactored(outer: &Kernel, abi: &Canonical) -> Self {
+        Self::build_unfactored_with(outer, abi, jit_cache::compile)
+    }
+
+    /// Compile `outer` as one unfactored `[STRIP_W, 1]` kernel using `compile`
+    /// (preserving an explicit [`FrameImages`](jit_cache::FrameImages) policy
+    /// and an already-extracted expression's exact rounding).
+    pub(crate) fn build_unfactored_with(
+        outer: &Kernel,
+        abi: &Canonical,
+        mut compile: impl FnMut(
+            &Kernel,
+            LatticeShape,
+        ) -> Result<jit_cache::Linked, crate::codegen::CompileError>,
+    ) -> Self {
         let x0 = Uniform::new(0.0);
         let y0 = Uniform::new(0.0);
         let shifted = outer.at(Kernel::x().add(&x0.kernel()), y0.kernel());
-        let linked = jit_cache::compile(&shifted, LatticeShape::new([STRIP_W, 1]))
+        let linked = compile(&shifted, LatticeShape::new([STRIP_W, 1]))
             .expect("StripPlan: unfactored combiner failed to compile");
         let (comb_x0, comb_y0, comb_uniform_map, comb_y_slots) = map_combiner_uniforms(
             &linked.uniforms,
