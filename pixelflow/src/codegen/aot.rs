@@ -117,6 +117,7 @@ pub struct Artifact {
     open: Vec<usize>,
     /// The lattice extent the code's loops run over, `[x, y]`.
     pub extent: [u32; 2],
+    device_extent: [u32; 2],
     /// The compile cache's key for this kernel and shape
     /// ([`key_digest`](crate::codegen::jit_cache::key_digest)): what
     /// [`crate::codegen::linker::LinkRegistry::install_compiled`] checks.
@@ -174,6 +175,7 @@ impl Artifact {
         );
         let wasm = Literal::byte_string(&self.wasm);
         let [w, h] = self.extent;
+        let [dw, dh] = self.device_extent;
 
         let (metal, ([x, y], lanes)) = &self.metal;
         let (kind, wgsl) = &self.web_gpu;
@@ -192,6 +194,7 @@ impl Artifact {
         quote! {
             #path::StaticUnitDesc {
                 extent: [#w, #h],
+                device_extent: [#dw, #dh],
                 portable_key: #portable_key,
                 cache_digest: #cache_digest,
                 flags: #flags,
@@ -271,7 +274,7 @@ pub struct Targets;
 impl crate::LatticeBackend for Targets {
     type Baked = crate::DiscreteManifold;
     type Real = Result<Artifact, Box<dyn std::error::Error>>;
-    type Pixels = Result<Vec<Artifact>, Box<dyn std::error::Error>>;
+    type Pixels = Self::Real;
 
     fn bake(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Baked {
         crate::Cpu.bake(kernel, extent)
@@ -279,10 +282,7 @@ impl crate::LatticeBackend for Targets {
 
     fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels {
         let plan = crate::lattice::manifold::PixelPlan::new(kernel);
-        core::iter::once(extent)
-            .chain(plan.regions(extent))
-            .map(|shape| Self::emit(&plan.field, shape, Some(kernel)))
-            .collect()
+        Self::emit(&plan.field, extent, Some(kernel))
     }
 
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real {
@@ -298,6 +298,11 @@ impl Targets {
     ) -> <Self as crate::LatticeBackend>::Real {
         use crate::codegen::wgsl_compute::ComputeKind;
         use crate::codegen::wgsl_program::Target;
+        let device_extent = extent;
+        let extent = match pixels {
+            Some(_) => crate::lattice::manifold::PixelPlan::chunk(extent),
+            None => extent,
+        };
         let shape = LatticeShape::new(extent);
         let mut search = crate::search::runtime::RowSearch::for_kernel(kernel, shape);
         let tiers = Isa::ALL
@@ -329,9 +334,10 @@ impl Targets {
         let selected = rows.extract(kernel, shape)?;
         let linked = crate::codegen::backend::linked(&selected, &kernel.link_signature().expanded);
         let wasm = profile.executable_with_schedule(linked.0.term(linked.1), shape, model)?;
+        let device_shape = LatticeShape::new(device_extent);
         let metal = |field: &Kernel, target: msl::Metal| -> Result<_, Box<dyn std::error::Error>> {
             let linked = msl::Linked::new(field, &target, Some(&mut Vec::new()))?;
-            let (source, grid) = linked.compile(field, shape)?;
+            let (source, grid) = linked.compile(field, device_shape)?;
             Ok((source, grid.dispatch_geometry()))
         };
         let (plane, compute, surface) = match pixels {
@@ -345,7 +351,11 @@ impl Targets {
                 ComputeKind::WordPixels,
                 Some(SurfaceCode {
                     metal: metal(field, msl::Metal::pixels(msl::Destination::Texture))?,
-                    web_gpu: crate::codegen::wgsl_program::portable(field, shape, Target::Surface)?,
+                    web_gpu: crate::codegen::wgsl_program::portable(
+                        field,
+                        device_shape,
+                        Target::Surface,
+                    )?,
                 }),
             ),
         };
@@ -368,11 +378,12 @@ impl Targets {
             surface,
             web_gpu: crate::codegen::wgsl_program::portable(
                 pixels.unwrap_or(kernel),
-                shape,
+                device_shape,
                 Target::Compute(compute),
             )?,
             open,
             wasm,
+            device_extent,
             extent,
             digest: crate::codegen::jit_cache::key_digest(kernel, shape),
             tiers,
@@ -390,13 +401,17 @@ mod tests {
     #[test]
     fn packed_lattice_emits_plane_and_surface_programs() {
         let k = Kernel::x().add(&Kernel::y());
-        let images = crate::Lattice::new([19, 73])
+        let a = crate::Lattice::new([19, 73])
             .on(Targets)
             .compile(&crate::Pixels(&k))
             .unwrap();
         let live = crate::Lattice::new([19, 73]).compile(&crate::Pixels(&k));
-        assert_eq!(images.len(), live.resident_entries().count());
-        let a = &images[0];
+        assert_eq!(live.resident_entries().count(), 1);
+        assert_eq!(a.device_extent, [19, 73]);
+        assert_eq!(
+            a.extent,
+            crate::lattice::manifold::PixelPlan::chunk([19, 73])
+        );
         assert!(a.web_gpu.1.contains("@compute"));
         let texture = a
             .surface

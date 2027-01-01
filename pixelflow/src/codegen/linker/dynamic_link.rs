@@ -210,6 +210,8 @@ pub struct CompiledSlot<'a> {
 /// The target supplies its native tiers or SIMD module and its device program.
 #[derive(Clone, Copy, Debug)]
 pub struct StaticUnitDesc {
+    /// Logical dispatch extent, independent of the CPU worker chunk.
+    pub device_extent: [u32; 2],
     /// The tile shape `[width, height]` the code's loops run over.
     pub extent: [u32; 2],
     /// Stable 64-bit `v1alpha4` [`PortableKey`] digest.
@@ -700,7 +702,7 @@ impl LinkRegistry {
         for (unit, desc) in staged.into_iter().zip(units) {
             let owner = unit.contract.portable_key;
             if desc.tiers.device.is_some() {
-                devices.push(((owner, LatticeShape::new(desc.extent)), desc.tiers));
+                devices.push(((owner, LatticeShape::new(desc.device_extent)), desc.tiers));
             }
             if let Some(code) = desc.tiers.module()? {
                 images.push((
@@ -1434,6 +1436,7 @@ mod tests {
                 0
             };
         let valid = StaticUnitDesc {
+            device_extent: [16, 16],
             extent: [16, 16],
             portable_key: contract.portable_key.bits(),
             cache_digest: crate::codegen::jit_cache::key_digest(

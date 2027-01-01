@@ -105,11 +105,14 @@ impl Collapse for Manifold {
 }
 
 /// A destination word determines the sample convention and store ABI.
-pub(crate) trait Sample: Send + Sized {
+pub(crate) trait Sample: Copy + Send + Sized {
+    const ZERO: Self;
     fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]);
+    fn with_scratch(len: usize, f: impl FnOnce(&mut [Self]));
 }
 
 impl Sample for f32 {
+    const ZERO: Self = 0.0;
     fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]) {
         // SAFETY: restore the caller's mode afterwards. Both destinations run
         // under the same denormal mode, so one manifold renders to the same
@@ -117,14 +120,52 @@ impl Sample for f32 {
         let _guard = unsafe { crate::FastMathGuard::new() };
         program.collapse_rows(region, out);
     }
+    fn with_scratch(len: usize, f: impl FnOnce(&mut [Self])) {
+        std::thread_local! {
+            static SCRATCH: core::cell::RefCell<Vec<f32>> = const { core::cell::RefCell::new(Vec::new()) };
+        }
+        SCRATCH.with_borrow_mut(|buf| {
+            if buf.len() < len {
+                buf.resize(len, 0.0);
+            }
+            f(&mut buf[..len]);
+        });
+    }
 }
 
 impl Sample for u32 {
+    const ZERO: Self = 0;
     fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]) {
         // SAFETY: restore the caller's mode afterwards.
         let _guard = unsafe { crate::FastMathGuard::new() };
         program.collapse_int_rows(region, out);
     }
+    fn with_scratch(len: usize, f: impl FnOnce(&mut [Self])) {
+        std::thread_local! {
+            static SCRATCH: core::cell::RefCell<Vec<u32>> = const { core::cell::RefCell::new(Vec::new()) };
+        }
+        SCRATCH.with_borrow_mut(|buf| {
+            if buf.len() < len {
+                buf.resize(len, 0);
+            }
+            f(&mut buf[..len]);
+        });
+    }
+}
+
+fn bind_offset(
+    program: &Manifold,
+    slot: Option<crate::ir::Uniform>,
+    origin: usize,
+) -> Option<Manifold> {
+    if origin != 0
+        && let Some(u) = slot
+    {
+        let mut block = program.block();
+        block.set(u, origin as f32).ok();
+        return Some(program.with_uniforms(&block));
+    }
+    None
 }
 
 impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
@@ -144,36 +185,67 @@ impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
         if words.is_empty() {
             return;
         }
-        let shifted;
-        let program = if y != 0
-            && let Some(oy) = self.band_y()
-        {
-            let mut block = self.block();
-            block.set(oy, y as f32).ok();
-            shifted = self.with_uniforms(&block);
-            &shifted
-        } else {
-            self
-        };
-        if rows > 1 {
-            T::write(program, crate::PlaneRegion::new(width, rows), words);
-            return;
-        }
-        let mut x = x;
-        let mut rest = words;
-        while !rest.is_empty() {
-            let count = program.row_prefix(rest.len());
-            let (chunk, tail) = rest.split_at_mut(count);
-            let region = crate::PlaneRegion::new(count, 1);
-            if let Some(ox) = program.row_x() {
-                let mut block = program.block();
-                block.set(ox, x as f32).ok();
-                T::write(&program.with_uniforms(&block), region, chunk);
-            } else {
-                T::write(program, region, chunk);
+        match self.chunk() {
+            Some(manifold::Chunk::Row {
+                width: chunk_w,
+                offset_x,
+            }) if rows == 1 => {
+                let step = chunk_w as usize;
+                let mut x = x;
+                let mut rest = words;
+                let mut scratch = [T::ZERO; manifold::ROW_CHUNK as usize];
+                while !rest.is_empty() {
+                    let bound = bind_offset(self, offset_x, x);
+                    let program = bound.as_ref().unwrap_or(self);
+                    let region = crate::PlaneRegion::new(step, 1);
+                    if rest.len() >= step {
+                        let (chunk, tail) = rest.split_at_mut(step);
+                        T::write(program, region, chunk);
+                        rest = tail;
+                        x = x.checked_add(step).expect("row X overflow");
+                    } else {
+                        T::write(program, region, &mut scratch[..step]);
+                        rest.copy_from_slice(&scratch[..rest.len()]);
+                        break;
+                    }
+                }
             }
-            x = x.checked_add(count).expect("row X overflow");
-            rest = tail;
+            Some(manifold::Chunk::Band {
+                width: chunk_w,
+                rows: chunk_h,
+                offset_y,
+            }) if width == chunk_w as usize => {
+                let ch = chunk_h as usize;
+                let band_words = width * ch;
+                let mut y = y;
+                let mut rest = words;
+                while !rest.is_empty() {
+                    let bound = bind_offset(self, offset_y, y);
+                    let program = bound.as_ref().unwrap_or(self);
+                    let region = crate::PlaneRegion::new(width, ch);
+                    if rest.len() >= band_words {
+                        let (chunk, tail) = rest.split_at_mut(band_words);
+                        T::write(program, region, chunk);
+                        rest = tail;
+                        y = y.checked_add(ch).expect("band Y overflow");
+                    } else {
+                        T::with_scratch(band_words, |scratch| {
+                            T::write(program, region, scratch);
+                            rest.copy_from_slice(&scratch[..rest.len()]);
+                        });
+                        break;
+                    }
+                }
+            }
+            _ => {
+                let offset = self.chunk().and_then(|c| match c {
+                    manifold::Chunk::Band { offset_y, .. } => offset_y,
+                    manifold::Chunk::Row { .. } => None,
+                });
+                let bound = bind_offset(self, offset, y);
+                let program = bound.as_ref().unwrap_or(self);
+                T::write(program, crate::PlaneRegion::new(width, rows), words);
+            }
         }
     }
 }
