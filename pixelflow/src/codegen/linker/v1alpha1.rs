@@ -2554,6 +2554,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn eliminating_a_bitwise_port_must_preserve_the_result_sort() {
+        let mut a = ExprArena::new();
+        let real = a.push_var(0);
+        let word = a.push_unary(OpKind::Bits, real);
+        let mask = a.push_binary(OpKind::Lt, real, real);
+        let mixed = a.push_binary(OpKind::BitAnd, mask, word);
+        let projection = a.push_binary(OpKind::BitOr, mask, mixed);
+        assert_eq!(infer_range_sort(a.term(projection)), RangeSort::Int);
+        let clear = a.push_lit(Lit::Mask(false));
+        let cleared = a.push_binary(OpKind::BitAnd, real, clear);
+        assert_eq!(infer_range_sort(a.term(cleared)), RangeSort::Real);
+    }
+
     /// A bitwise and, or or, of a word and a real answers in one sort
     /// whichever operand comes first, as the operation does.
     #[test]

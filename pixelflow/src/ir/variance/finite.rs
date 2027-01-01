@@ -197,33 +197,62 @@ impl super::At<'_> {
             return None;
         };
         let args = [a.index(), b.index()];
+        // Literal-only gates have no input to remove. Keep the operation
+        // visible to sort inference and leave evaluation to the folder.
+        if args
+            .iter()
+            .all(|&id| matches!(arena.dag().get(id).get(), ExprData::Const(_)))
+        {
+            return None;
+        }
         // None names the pending gate. No unreachable node is interned.
         let mut budget = 32usize;
-        let mut word = op == O::BitXor;
+        // Replacing a wire must preserve its ABI sort. Mixed cones and
+        // opaque sorts keep their structural residual.
+        let mut word = (op == O::BitXor).then_some(true);
         let cut = Circuit::read(None, |id: Option<u32>| {
             budget = budget.checked_sub(1)?;
             let Some(id) = id else {
                 return Some(Step::Binary(op, args.map(Some)));
             };
             let n = arena.dag().get(id);
-            Some(match (n.get(), &*n.kids()) {
-                (ExprData::Const(Lit::Mask(v)), _) => Step::Literal(-i32::from(*v)),
-                (ExprData::Const(Lit::Int(v @ (-1 | 0))), _) => {
-                    word = true;
-                    Step::Literal(*v)
+            let (is_word, step) = match (n.get(), &*n.kids()) {
+                (ExprData::Const(Lit::Mask(v)), _) => (false, Step::Literal(-i32::from(*v))),
+                (ExprData::Const(Lit::Int(v @ (-1 | 0))), _) => (true, Step::Literal(*v)),
+                (ExprData::Const(Lit::Int(_)) | ExprData::Op(O::Bits | O::TruncToInt), _) => {
+                    (true, Step::Port)
                 }
+                (
+                    ExprData::Op(
+                        O::Lt
+                        | O::Le
+                        | O::Gt
+                        | O::Ge
+                        | O::Eq
+                        | O::Ne
+                        | O::AbsLt
+                        | O::AbsLe
+                        | O::AbsGt
+                        | O::AbsGe,
+                    ),
+                    _,
+                ) => (false, Step::Port),
                 (ExprData::Op(gate @ (O::BitAnd | O::BitOr | O::BitXor)), &[a, b]) => {
-                    word |= *gate == O::BitXor;
-                    Step::Binary(*gate, [a, b].map(|c| Some(c.index())))
+                    let step = Step::Binary(*gate, [a, b].map(|c| Some(c.index())));
+                    if *gate != O::BitXor {
+                        return Some(step);
+                    }
+                    (true, step)
                 }
-                _ => Step::Port,
-            })
+                _ => return None,
+            };
+            (*word.get_or_insert(is_word) == is_word).then_some(step)
         })?;
         let bits = cut.bits();
         let live = predicate_support(bits, cut.key.len());
         if live == 0 {
             return Some(arena.intern(
-                ExprData::Const(if word {
+                ExprData::Const(if word.expect("a finite residual needs a typed leaf") {
                     Lit::Int(bits as i32)
                 } else {
                     Lit::Mask(bits != 0)
