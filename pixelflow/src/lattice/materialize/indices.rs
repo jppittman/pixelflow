@@ -178,7 +178,7 @@ impl Decisions {
                 let ux = Uniform::new(0.0);
                 let uy = Uniform::new(0.0);
                 let shifted = body.at(ux.kernel(), uy.kernel());
-                let code = Manifold::regions_with(&shifted, [1, 1], [], compile);
+                let code = Manifold::compile_unfactored_with(&shifted, [1, 1], compile);
                 let mut block = code.block();
                 for (y, &(start, end)) in rows.iter().enumerate() {
                     assert!(end <= decl.width && start <= end, "invalid cell support");
@@ -189,7 +189,8 @@ impl Decisions {
                     }
                 }
             } else {
-                let code = Manifold::regions_with(body, [decl.width, decl.height], [], compile);
+                let code =
+                    Manifold::compile_unfactored_with(body, [decl.width, decl.height], compile);
                 code.collapse_rows(PlaneRegion::new(width, height), &mut data);
             }
             if *TRACE {
@@ -244,10 +245,9 @@ impl Decisions {
                 // different rounded values for the same hash or threshold.
                 let resident = decisions.persistent.get(&decl.id).map(|h| {
                     families.prepare(h, params, |k| {
-                        Manifold::regions_with(k, [1, 1], [], &compile)
+                        Manifold::compile_unfactored_with(k, [1, 1], &compile)
                     })
                 });
-                let edges = [[grid[0], 1], [1, 1]];
                 let update = decisions.updates.get(&decl.id).map(|u| {
                     assert!(
                         u.captures.is_empty() && resident.is_none(),
@@ -255,17 +255,7 @@ impl Decisions {
                     );
                     Update::new(u.spans.clone())
                 });
-                let regions = if resident.is_some() { &edges[..] } else { &[] };
-                let spans = update
-                    .iter()
-                    .flat_map(|u| u.spans.rows())
-                    .filter_map(|&(x, end)| (end > x).then_some([end - x, 1]));
-                let code = Manifold::regions_with(
-                    &body,
-                    grid,
-                    regions.iter().copied().chain(spans),
-                    &compile,
-                );
+                let code = Manifold::compile_unfactored_with(&body, grid, &compile);
                 let args = params
                     .iter()
                     .copied()
@@ -621,7 +611,7 @@ mod tests {
         let (mut tables, _) = plan_for(&field, [960, 540], &[t]);
         assert_eq!(tables.size(), (1, 40));
         let mut expected = [0f32; 40];
-        let reference = Manifold::regions_with(&hash(&Kernel::x()), [40, 1], [], |k, s| {
+        let reference = Manifold::compile_unfactored_with(&hash(&Kernel::x()), [40, 1], |k, s| {
             crate::codegen::jit_cache::FrameImages::new(None).extracted(k, s)
         });
         reference.collapse_rows(PlaneRegion::new(40, 1), &mut expected);

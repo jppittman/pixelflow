@@ -48,14 +48,12 @@ mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
 pub use super::uniform::{ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments};
-use crate::search::egraph::decision::SearchModel;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use cache::{PlaneCache, TileTable};
 pub(super) use cache::{Reuse, Source};
 pub use record::RecordManifold;
 use std::collections::HashMap;
-use std::sync::RwLock;
 
 use crate::codegen::{
     emit::{CallContext, CompiledKernel},
@@ -362,32 +360,48 @@ impl Manifold {
         program
     }
 
-    pub(super) fn regions_with(
+    /// Compile `kernel` as one unfactored fixed-strip `[STRIP_W, 1]` manifold
+    /// through an explicit `compile` callback (preserving policy isolation and
+    /// pre-extracted rounding for index producers).
+    pub(super) fn compile_unfactored_with(
         kernel: &Kernel,
         extent: [u32; 2],
-        regions: impl IntoIterator<Item = [u32; 2]>,
+        compile: impl FnMut(
+            &Kernel,
+            LatticeShape,
+        ) -> Result<jit_cache::Linked, crate::codegen::CompileError>,
+    ) -> Self {
+        assert!(!extent.contains(&0), "empty manifold extent");
+        let expanded = &kernel.link_signature().expanded;
+        let plan = Arc::new(ac::StripPlan::build_unfactored_with(
+            kernel, expanded, compile,
+        ));
+        let linked = jit_cache::Linked {
+            kernel: (),
+            buffers: expanded.buffers.clone(),
+            uniforms: expanded.uniforms.clone(),
+        };
+        let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh unfactored manifold");
+        codes.resident = plan.entries();
+        codes.strip = Some(plan);
+        program
+    }
+
+    /// Compile one fixed cacheline-aligned tile kernel directly (used by
+    /// [`PlaneCache`] tiles whose shape is fixed at `[16, step_h]`).
+    pub(super) fn compile_tile_with(
+        kernel: &Kernel,
+        tile: [u32; 2],
         mut compile: impl FnMut(
             &Kernel,
             LatticeShape,
         ) -> Result<jit_cache::Linked, crate::codegen::CompileError>,
     ) -> Self {
-        assert!(!extent.contains(&0), "empty resident extent");
-        let shape = LatticeShape::new(extent);
-        let linked = compile(kernel, shape).expect("compile region");
-        let mut program = Self::from_link(kernel, shape, linked);
-        let codes = Arc::get_mut(&mut program.codes).expect("fresh region program");
-        codes.make_resident();
-        for size in regions {
-            assert!(!size.contains(&0), "empty resident region");
-            let shape = LatticeShape::new(size);
-            if codes.resident.iter().any(|(s, _)| *s == shape) {
-                continue;
-            }
-            let entry = compile(kernel, shape).expect("compile edge region");
-            codes.check_link(&entry);
-            codes.resident.push((shape, entry.kernel));
-        }
-        program
+        assert!(!tile.contains(&0), "empty tile extent");
+        let shape = LatticeShape::new(tile);
+        let linked = compile(kernel, shape).expect("compile tile");
+        Self::from_link(kernel, shape, linked)
     }
 
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
@@ -480,11 +494,7 @@ impl SourceProgram {
                 parameters,
                 link,
                 strip: None,
-                resident: Vec::new(),
-                compiled: RwLock::new(ShapeCache {
-                    schedule: None,
-                    entries: compiled,
-                }),
+                resident: compiled,
             }),
             extent,
             directory,
@@ -607,24 +617,17 @@ fn buffer_len(decl: &BufferDecl) -> usize {
         .expect("Manifold: declared buffer length overflows usize")
 }
 
-/// The code a manifold's kernel compiles to, per shape it has been collapsed
-/// at. The shape is what the code *is* — its loop bounds are the extent —
-/// so a band of a new shape is a compile, through the global shape-keyed
-/// cache, and a band of a shape seen before is a lookup that allocates
-/// nothing. Shared between a [`Manifold`] and every [`Manifold`] made
-/// from it, so a shape one frame compiled is the next frame's hit.
+/// The compiled code a manifold owns: either an AC-factored fixed-strip plan
+/// (`strip: Some(_)`) or one fixed cacheline-aligned tile (`resident`). No
+/// dynamic shape cache or lock exists on the collapse path.
 struct Codes {
     captured: Vec<Option<usize>>,
     parameters: usize,
     source: SourceProgram,
-    /// The link every shape's code binds against — the same for all of
-    /// them, since the link is a function of the kernel's structure alone,
-    /// and checked to be when a new shape is compiled.
     slots: Arc<[BufferDecl]>,
     link: Arc<Link>,
     strip: Option<Arc<ac::StripPlan>>,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
-    compiled: RwLock<ShapeCache>,
 }
 
 struct SourceProgram(Kernel);
@@ -634,69 +637,6 @@ impl SourceProgram {
     }
     fn captures(&self) -> HashMap<BufferIdentity, &Arc<[f32]>> {
         self.0.buffer_data().collect()
-    }
-}
-struct ShapeCache {
-    // A new shape must use the same policy as the prepared bands. This
-    // ownership also distinguishes producer caches across model fits.
-    schedule: Option<Arc<SearchModel>>,
-    entries: Vec<(LatticeShape, Arc<CompiledKernel>)>,
-}
-
-impl Codes {
-    fn check_link(&self, linked: &jit_cache::Linked) {
-        assert!(
-            linked.buffers[..] == self.slots[..] && linked.uniforms[..] == self.link.decls[..],
-            "Manifold: a kernel's link changed with the shape it was compiled at"
-        );
-    }
-
-    fn make_resident(&mut self) {
-        let shapes = self.compiled.get_mut().expect("fresh shape cache poisoned");
-        self.resident = core::mem::take(&mut shapes.entries);
-    }
-
-    fn retain_policy(&mut self, policy: Option<Arc<SearchModel>>) {
-        let shapes = self.compiled.get_mut().expect("fresh shape cache poisoned");
-        shapes.schedule = policy;
-    }
-
-    fn same_policy(&self, model: Option<&Arc<SearchModel>>) -> bool {
-        let cache = self.compiled.read().expect("shape cache poisoned");
-        match (&cache.schedule, model) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-
-    /// Run `f` on the code for `shape`, compiling it first on the first
-    /// request for that shape.
-    fn with<R>(&self, shape: LatticeShape, f: impl FnOnce(&Arc<CompiledKernel>) -> R) -> R {
-        if let Some((_, code)) = self.resident.iter().find(|(s, _)| *s == shape) {
-            return f(code);
-        }
-        let policy = {
-            let table = self.compiled.read().expect("Manifold: code table poisoned");
-            if let Some((_, code)) = table.entries.iter().find(|(s, _)| *s == shape) {
-                return f(code);
-            }
-            table.schedule.clone()
-        };
-        let linked = jit_cache::FrameImages::new(policy.as_deref())
-            .rows(self.source.kernel(), shape)
-            .expect("Manifold: kernel failed to compile at a band's shape");
-        self.check_link(&linked);
-        let mut table = self
-            .compiled
-            .write()
-            .expect("Manifold: code table poisoned");
-        // A concurrent compiler can have published this shape under the
-        // same policy. Keep a single entry in this manifold.
-        if !table.entries.iter().any(|(s, _)| *s == shape) {
-            table.entries.push((shape, Arc::clone(&linked.kernel)));
-        }
-        f(&linked.kernel)
     }
 }
 
@@ -845,11 +785,17 @@ impl Manifold {
             tables,
             uniforms: uniforms.as_ptr(),
         };
-        self.codes.with(shape, |code| {
-            // SAFETY: the directory owners outlive the call. Each extent
-            // matches the link and the caller checked output capacity.
-            unsafe { code.call_tables(context, out) }
-        });
+        let (_, code) = self
+            .codes
+            .resident
+            .iter()
+            .find(|(s, _)| *s == shape)
+            .unwrap_or_else(|| {
+                panic!("Manifold: tile manifold collapsed at unexpected shape {shape:?}")
+            });
+        // SAFETY: the directory owners outlive the call. The resident tile
+        // matches the link and the caller checked output capacity.
+        unsafe { code.call_tables(context, out) }
     }
 }
 
@@ -928,12 +874,6 @@ mod tests {
         let mut block = program.block();
         block.set(offset, 0.5).unwrap();
         let bound = program.with_uniforms(&block);
-        // Any fallback lookup must fail loudly rather than deadlock this test.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = program.codes.compiled.write().unwrap();
-            panic!("poison dynamic shape cache");
-        }))
-        .expect_err("test requires a poisoned shape cache");
         for (width, rows) in [(1, 1), (19, 1), (7, 2), (8, 2)] {
             let mut samples = [-1.; 66];
             bound.collapse_rows(
@@ -1031,10 +971,6 @@ mod tests {
                 );
             }
         }
-        assert!(
-            program.codes.compiled.read().unwrap().entries.is_empty(),
-            "fixed-strip execution must never compile dynamic band shapes"
-        );
     }
 
     /// An int-domain root reaches memory as the bit pattern the kernel built,
@@ -1404,7 +1340,6 @@ mod tests {
                 assert_eq!(got, expected(i + 5, 0), "row len={len} i={i}");
             }
         }
-        assert!(row.codes.compiled.read().unwrap().entries.is_empty());
 
         for (w, h) in [(13usize, 3usize), (13, 8), (13, 19)] {
             let pixels = crate::Lattice::frame(w, h).compile_pixels(&field);
@@ -1427,7 +1362,6 @@ mod tests {
                     assert_eq!(full[r * w + c], want, "{w}x{h} ({c},{r})");
                 }
             }
-            assert!(pixels.codes.compiled.read().unwrap().entries.is_empty());
         }
     }
 
