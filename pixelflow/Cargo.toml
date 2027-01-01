@@ -222,3 +222,8 @@ name = "validate_corpus"
 path = "src/bin/validate_corpus.rs"
 required-features = ["pipeline"]
 bench = false
+
+[[test]]
+name = "resize_is_a_reschedule"
+path = "tests/resize_is_a_reschedule.rs"
+required-features = ["pipeline"]
