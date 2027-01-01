@@ -45,15 +45,10 @@ impl LatticeBackend for Metal {
         ))
     }
 
-    type Real = Result<Program<f32>, Box<dyn core::error::Error>>;
-    type Pixels = Result<Program<u32>, Box<dyn core::error::Error>>;
+    type Real = Result<crate::Manifold<Metal, f32>, Box<dyn core::error::Error>>;
 
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real {
-        Program::compile(kernel, LatticeShape::new(extent))
-    }
-
-    fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels {
-        Program::pixels(kernel, LatticeShape::new(extent))
+        Program::indices(kernel, LatticeShape::new(extent))
     }
 }
 
@@ -62,7 +57,7 @@ impl Lattice<Metal> {
     pub fn compile_surface(
         &self,
         kernel: &Kernel,
-    ) -> Result<Program<Surface>, Box<dyn core::error::Error>> {
+    ) -> Result<crate::Manifold<Metal, Surface>, Box<dyn core::error::Error>> {
         Program::bgra(kernel, self.extent)
     }
 }

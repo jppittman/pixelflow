@@ -17,7 +17,7 @@ fn metal_matches_cpu_at_each_point_after_rebinding() {
     let inside = Kernel::any_over(9, |i| x.lt(i)).select(&x, &y);
     for kernel in [field, sum, minimum, inside] {
         let cpu = jit_cache::compile(&kernel, shape).unwrap();
-        let mut gpu = Program::compile(&kernel, shape).unwrap();
+        let mut gpu = Program::indices(&kernel, shape).unwrap();
         let mut address = None;
         for value in [3., -5.] {
             if !cpu.uniforms.is_empty() {
@@ -42,7 +42,7 @@ fn metal_matches_cpu_at_each_point_after_rebinding() {
 #[test]
 fn refuses_a_mask_as_a_real_output() {
     let mask = Kernel::x().gt(&Kernel::y());
-    let Err(error) = Program::compile(&mask, LatticeShape::new([2, 2])) else {
+    let Err(error) = Program::indices(&mask, LatticeShape::new([2, 2])) else {
         panic!("accepted a mask as real")
     };
     assert!(error.to_string().contains("expected Real"), "{error}");
@@ -56,7 +56,7 @@ fn bench_metal_isa_comparison() {
     const ITERS: usize = 50;
 
     let bench_f32 = |name: &str, kernel: &Kernel, shape: LatticeShape| {
-        let mut gpu = Program::compile(kernel, shape).unwrap();
+        let mut gpu = Program::indices(kernel, shape).unwrap();
         let mut times = Vec::with_capacity(ITERS);
         for i in 0..WARM + ITERS {
             let (_, t) = gpu.profile().unwrap();
@@ -177,7 +177,7 @@ fn metal_product_fold_matmul_and_native_dot_match_rust() {
     let x = Kernel::x();
     let y = Kernel::y();
     let mm = Kernel::sum_over(128, |k| a.kernel().at(k, &y).mul(&b.kernel().at(&x, k)));
-    let mut gpu = Program::compile(&mm, LatticeShape::new([128, 128])).unwrap();
+    let mut gpu = Program::indices(&mm, LatticeShape::new([128, 128])).unwrap();
     let got = gpu.collapse().unwrap();
     for row in [0, 3, 63, 127] {
         for col in [0, 1, 63, 64, 127] {
@@ -282,7 +282,7 @@ fn an_open_argument_is_refused_by_name_until_it_is_set() {
     };
     let pose = Uniform::open(&POSE);
     let field = Kernel::x().add(&pose.kernel());
-    let mut gpu = Program::compile(&field, LatticeShape::new([2, 1])).unwrap();
+    let mut gpu = Program::indices(&field, LatticeShape::new([2, 1])).unwrap();
     let error = gpu.collapse().expect_err("nobody set pose").to_string();
     assert!(error.contains("`hero.pose`"), "{error}");
     gpu.set(pose, 0.).unwrap();
@@ -452,7 +452,7 @@ fn metal_eval_1d(inputs: &[f32], build: impl FnOnce(Kernel) -> Kernel) -> Vec<f3
     let input_k =
         Kernel::from_parts(a, loaded).with_buffer_data(decl.id, std::sync::Arc::from(inputs));
     let kernel = build(input_k);
-    let mut gpu = Program::compile(&kernel, LatticeShape::new([n, 1])).unwrap();
+    let mut gpu = Program::indices(&kernel, LatticeShape::new([n, 1])).unwrap();
     gpu.collapse().unwrap().to_vec()
 }
 
@@ -486,7 +486,7 @@ fn metal_eval_2d(pairs: &[(f32, f32)], build: impl FnOnce(Kernel, Kernel) -> Ker
     let ka = load_table(decl_a, xs);
     let kb = load_table(decl_b, ys);
     let kernel = build(ka, kb);
-    let mut gpu = Program::compile(&kernel, LatticeShape::new([n, 1])).unwrap();
+    let mut gpu = Program::indices(&kernel, LatticeShape::new([n, 1])).unwrap();
     gpu.collapse().unwrap().to_vec()
 }
 
@@ -918,7 +918,7 @@ mod table_bindings {
         field = field.sub(&second);
         let mut gpu = Staged::compile(&field, shape).unwrap();
         let plane = |v| {
-            Program::compile(&Kernel::constant(v), shape)
+            Program::indices(&Kernel::constant(v), shape)
                 .unwrap()
                 .into_plane()
                 .unwrap()

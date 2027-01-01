@@ -140,7 +140,7 @@ pub const PIXEL_CENTER: f32 = 0.5;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cpu;
 
-mod backend;
+pub(crate) mod backend;
 mod record;
 pub use record::{Record, RecordField, RecordKernel, RecordTable};
 pub(crate) mod materialize;
@@ -149,6 +149,7 @@ pub mod quotient;
 pub use backend::Evaluated;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use backend::Metal;
+pub use backend::Pixels;
 #[cfg(target_arch = "wasm32")]
 pub use backend::WebGpu;
 pub use backend::{Borrowed, Collapse, LatticeBackend, LatticeKernel, Placement};
@@ -213,6 +214,15 @@ impl Lattice {
     #[must_use]
     pub fn index2(width: usize, height: usize) -> Self {
         Self::new([width as u32, height as u32])
+    }
+}
+
+impl<B: LatticeBackend + Default> From<[u32; AXES]> for Lattice<B> {
+    fn from(extent: [u32; AXES]) -> Self {
+        Self {
+            backend: B::default(),
+            extent,
+        }
     }
 }
 
@@ -468,15 +478,16 @@ mod native_exports;
 /// Platform-specific exports for the crate root.
 #[doc(hidden)]
 pub mod exports {
-    #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
-    pub use super::Metal;
-    #[cfg(target_arch = "wasm32")] // cfg-encapsulation: device export
-    pub use super::WebGpu;
+    pub use super::Pixels;
     pub use super::native_exports::*;
     pub use super::uniform::{
         ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments,
     };
     pub use super::union::IndexRange;
+    #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
+    pub use super::{Metal, Metal as PlatformGpu};
+    #[cfg(target_arch = "wasm32")] // cfg-encapsulation: device export
+    pub use super::{WebGpu, WebGpu as PlatformGpu};
     pub use crate::ir::arena::{Admits, Parameter};
     pub use crate::ir::{Inadmissible, OpenArguments};
 }

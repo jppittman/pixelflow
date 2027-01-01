@@ -79,6 +79,15 @@ rust_test(
 )
 
 rust_test(
+    name = "manifold",
+    srcs = ["tests/manifold.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_core"],
+)
+
+rust_test(
     name = "row",
     srcs = ["tests/row.rs"],
     compile_data = ["Cargo.toml"],

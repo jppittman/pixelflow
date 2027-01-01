@@ -148,9 +148,21 @@ mod host {
 #[cfg(not(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32")))]
 pub(super) use host::Buffer;
 
+/// Execution storage stays inside the lattice implementation.
+pub trait Storage: Sized {
+    fn pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> PixelResult<crate::Manifold<Self>>
+    where
+        Self: LatticeBackend;
+    fn words(field: &mut crate::Manifold<Self>) -> PixelResult<alloc::vec::Vec<u32>>
+    where
+        Self: LatticeBackend;
+    type State<T>;
+    fn rebound<T>(state: &mut Self::State<T>);
+}
+
 /// Specialize a field once at the requested extent. Implementations retain
 /// their own binding and error types and defer execution until collapse.
-pub trait LatticeBackend {
+pub trait LatticeBackend: Storage {
     /// Storage returned by a single terminal demand.
     type Baked;
     /// Tabulate the whole expression at its default uniform values.
@@ -158,13 +170,9 @@ pub trait LatticeBackend {
 
     /// Prepared real-valued field, including any compilation error.
     type Real;
-    /// Prepared packed word field, including any compilation error.
-    type Pixels;
 
     /// Prepare an index-sampled field.
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real;
-    /// Prepare a packed field for pixel-center sampling.
-    fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels;
 }
 
 /// A result shape that a backend can prepare and tabulate.
@@ -234,10 +242,26 @@ impl<B: LatticeBackend> Lattice<B> {
     pub fn compile<K: LatticeKernel<B>>(&self, kernel: &K) -> K::Program {
         kernel.prepare(self)
     }
+}
 
-    /// Specialize the entire packed output without sampling it.
-    pub fn compile_pixels(&self, kernel: &Kernel) -> B::Pixels {
-        self.backend.compile_pixels(kernel, self.extent)
+type PixelResult<T> = Result<T, Box<dyn core::error::Error>>;
+
+/// A packed word field sampled at pixel centers.
+pub struct Pixels<'a>(pub &'a Kernel);
+
+impl<B: LatticeBackend> LatticeKernel<B> for Pixels<'_> {
+    type Program = PixelResult<crate::Manifold<B>>;
+    type Table = PixelResult<alloc::vec::Vec<u32>>;
+
+    fn prepare(&self, grid: &Lattice<B>) -> Self::Program {
+        if grid.extent.contains(&0) {
+            return Err("empty pixel lattice".into());
+        }
+        grid.backend.pixels(self.0, grid.extent)
+    }
+
+    fn tabulate(&self, grid: &Lattice<B>) -> Self::Table {
+        B::words(&mut self.prepare(grid)?)
     }
 }
 

@@ -142,7 +142,7 @@ impl Plane {
                 images.rows(kernel, shape)
             }
         });
-        Arc::get_mut(&mut program.codes)
+        Arc::get_mut(&mut program.state.codes)
             .expect("fresh plane entries")
             .retain_policy(schedule.cloned());
         let mut plane = Self::reserved(program, grid, edges);
@@ -437,7 +437,7 @@ impl Manifold {
     /// reports its first page, the same one used by [`Self::plane_entries`].
     #[must_use]
     pub fn resident_samples(&self) -> (usize, usize) {
-        let Some(cache) = &self.cache else {
+        let Some(cache) = &self.state.cache else {
             return (0, 0);
         };
         let mut result = (0, 0);
@@ -456,7 +456,8 @@ impl Manifold {
     /// Resident producer code in input slot order. This remains available
     /// after the cache handle has been dropped.
     pub fn plane_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
-        self.cache
+        self.state
+            .cache
             .iter()
             .flat_map(|r| r.inputs.iter())
             .flat_map(|p| p.plane.source.resident_entries())
@@ -466,7 +467,7 @@ impl Manifold {
     /// for the image of its own region under the final program's reads.
     #[must_use]
     pub fn with_cache(self, cache: &PlaneCache) -> Self {
-        if self.codes.parameters == 0 || cache.0.is_empty() {
+        if self.state.codes.parameters == 0 || cache.0.is_empty() {
             return self;
         }
         self.with_cached_planes(cache, &[])
@@ -480,16 +481,16 @@ impl Manifold {
     /// or an already bound program.
     #[must_use]
     pub(crate) fn with_cached_planes(self, cache: &PlaneCache, frame: &[DiscreteParam]) -> Self {
-        if self.codes.parameters == 0 {
+        if self.state.codes.parameters == 0 {
             assert!(frame.is_empty(), "frame input on a closed program");
             return self;
         }
         assert!(
-            matches!(self.directory, Directory::Open) && self.cache.is_none(),
+            matches!(self.state.directory, Directory::Open) && self.state.cache.is_none(),
             "inputs already bound"
         );
         let keys: Vec<_> = cache.0.iter().map(|p| p.param.id).collect();
-        let mut demand = readers(self.codes.source.kernel(), self.uniforms(), &keys);
+        let mut demand = readers(self.state.codes.source.kernel(), self.uniforms(), &keys);
         // The residual may also read application tables alongside its index
         // factors. Both get a new snapshot when the frame is bound.
         let mut slots = frame.to_vec();
@@ -518,8 +519,8 @@ impl Manifold {
         mut lookup: impl FnMut(&BufferDecl) -> Input,
     ) -> Self {
         let mut inputs = Vec::new();
-        let mut bases = self.codes.captured.clone();
-        for (slot, d) in self.codes.slots.iter().enumerate() {
+        let mut bases = self.state.codes.captured.clone();
+        for (slot, d) in self.state.codes.slots.iter().enumerate() {
             if bases[slot].is_some() || frame.iter().any(|p| p.matches(d)) {
                 continue;
             }
@@ -534,12 +535,12 @@ impl Manifold {
         }
         assert_eq!(
             inputs.len() + frame.len(),
-            self.codes.parameters,
+            self.state.codes.parameters,
             "unknown or duplicate frame input"
         );
         if frame.is_empty() {
             // Reuse one directory for the entire lifetime of a static cache.
-            self.directory = Directory::Shared(Arc::new(Tables {
+            self.state.directory = Directory::Shared(Arc::new(Tables {
                 bases: core::mem::take(&mut bases)
                     .into_iter()
                     .map(|p| p.expect("unbound cached input"))
@@ -547,7 +548,7 @@ impl Manifold {
                 owners: Vec::new(),
             }));
         }
-        self.cache = Some(Arc::new(Resident {
+        self.state.cache = Some(Arc::new(Resident {
             inputs,
             table: None,
             bases,
@@ -568,7 +569,7 @@ impl Manifold {
     #[must_use]
     pub fn with_tiles(mut self, param: DiscreteParam, table: Arc<TileTable>) -> Self {
         assert!(
-            matches!(self.directory, Directory::Open) && self.cache.is_none(),
+            matches!(self.state.directory, Directory::Open) && self.state.cache.is_none(),
             "inputs already bound"
         );
         assert_eq!(
@@ -577,14 +578,15 @@ impl Manifold {
             "tile table extent disagreement"
         );
         let slot = self
+            .state
             .codes
             .slots
             .iter()
             .position(|d| param.matches(d))
             .expect("the program does not read this table");
-        let mut bases = self.codes.captured.clone();
+        let mut bases = self.state.codes.captured.clone();
         bases[slot] = Some(table.base());
-        self.cache = Some(Arc::new(Resident {
+        self.state.cache = Some(Arc::new(Resident {
             inputs: Vec::new(),
             table: Some(table),
             bases,

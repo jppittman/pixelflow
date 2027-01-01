@@ -76,7 +76,7 @@ impl Schedule {
 impl Manifold {
     pub(super) fn scheduled(self, kernel: &Kernel) -> Self {
         let [w, h] = self.extent;
-        if self.codes.parameters != 0 {
+        if self.state.codes.parameters != 0 {
             return self;
         }
         let selected = if h == 1 && self.uniforms().is_empty() {
@@ -92,10 +92,10 @@ impl Manifold {
 
     fn with_schedule(mut self, selected: Option<Schedule>) -> Self {
         if let Some(plan) = selected {
-            let Directory::Shared(tables) = self.directory else {
+            let Directory::Shared(tables) = self.state.directory else {
                 unreachable!("a freshly compiled closed program owns its tables");
             };
-            self.directory = Directory::Scheduled {
+            self.state.directory = Directory::Scheduled {
                 tables,
                 plan: Arc::new(plan),
             };
@@ -104,7 +104,7 @@ impl Manifold {
     }
 
     fn schedule(&self) -> Option<&Schedule> {
-        match &self.directory {
+        match &self.state.directory {
             Directory::Scheduled { plan, .. } => Some(plan),
             _ => None,
         }
@@ -113,7 +113,9 @@ impl Manifold {
     fn prepared_indices(&self, kernel: &Kernel) -> Option<Arc<Indexed>> {
         // A caller that explicitly names resident shapes owns that exact set.
         // Do not let a previous full-grid plan remove its edge programs.
-        if !self.codes.resident.is_empty() || !kernel.link_signature().expanded.buffers.is_empty() {
+        if !self.state.codes.resident.is_empty()
+            || !kernel.link_signature().expanded.buffers.is_empty()
+        {
             return self.index_plan(kernel).map(Arc::new);
         }
         let extent = self.extent;
@@ -167,11 +169,16 @@ impl Manifold {
         if tables.size().0 == 0 {
             return None;
         }
-        let residual = if self.codes.resident.is_empty() {
+        let residual = if self.state.codes.resident.is_empty() {
             Self::compile_output(&field, self.extent, "index residual")
         } else {
             // Compile the selected residual, without recursively planning another one.
-            let shapes = self.codes.resident.iter().map(|(shape, _)| shape.extent());
+            let shapes = self
+                .state
+                .codes
+                .resident
+                .iter()
+                .map(|(shape, _)| shape.extent());
             Self::regions_with(
                 &field,
                 self.extent,
@@ -210,6 +217,7 @@ impl Manifold {
                     let mut block = plan.residual.block();
                     for &u in &plan.args {
                         let slot = self
+                            .state
                             .codes
                             .link
                             .offset(u.identity())

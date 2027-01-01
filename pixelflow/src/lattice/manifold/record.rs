@@ -192,12 +192,16 @@ impl<R: Record> RecordManifold<R> {
             "record block belongs to a different program"
         );
         let planes = self.planes.map(|_, plane| {
-            let values = plane.program.uniforms.filled(&block.values, &plane.offsets);
+            let values = plane
+                .program
+                .uniforms
+                .values
+                .filled(&block.values, &plane.offsets);
             let values =
                 values.unwrap_or_else(|open| panic!("RecordManifold::with_uniforms: {open}"));
             let local = UniformBlock {
                 values,
-                link: Arc::clone(&plane.program.codes.link),
+                link: Arc::clone(&plane.program.state.codes.link),
             };
             Plane {
                 program: plane.program.with_uniforms(&local),
@@ -269,7 +273,7 @@ impl<R: Record> Collapse for RecordManifold<R> {
         );
         for (name, plane) in self.planes.outputs.iter() {
             assert!(
-                !matches!(plane.program.directory, Directory::Open),
+                !matches!(plane.program.state.directory, Directory::Open),
                 "CPU output `{name}`: missing discrete arguments"
             );
         }

@@ -127,7 +127,7 @@ pub(super) fn obtain(
                 recent.remove(idx).expect("dead entry is in the index");
                 continue;
             };
-            if plane.source.codes.same_policy(schedule)
+            if plane.source.state.codes.same_policy(schedule)
                 && plane.extent == grid
                 // Page offsets can agree at build time and diverge later.
                 // A scheduled exact plane must retain its own argument identities.
@@ -135,7 +135,7 @@ pub(super) fn obtain(
                     let prior = plane
                         .body
                         .as_ref()
-                        .unwrap_or_else(|| plane.source.codes.source.kernel());
+                        .unwrap_or_else(|| plane.source.state.codes.source.kernel());
                     (source != Source::Rows
                         || schedule.is_none()
                         || prior.link_signature().expanded.uniforms

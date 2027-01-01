@@ -276,7 +276,7 @@ impl<T> Staged<T> {
             // program, and the array retains the immutable buffer on success.
             let bound = unsafe {
                 pf_bind_plane(
-                    self.program.pipeline.0.as_ptr(),
+                    self.program.state.pipeline.0.as_ptr(),
                     slot,
                     storage.handle.as_ptr(),
                 )
@@ -289,14 +289,30 @@ impl<T> Staged<T> {
     }
 }
 
-/// A device pipeline specialized to one lattice and its linked arguments.
-pub struct Program<T = f32> {
-    output: std::marker::PhantomData<T>,
-    pipeline: Pipeline,
-    extent: [u32; 2],
-    identities: Vec<crate::ir::arena::UniformIdentity>,
-    args: crate::ir::Bindings,
+pub(crate) type Program<T = f32> = crate::Manifold<crate::Metal, T>;
+
+mod resident {
+    use super::*;
+    pub struct State<T> {
+        pub(super) pipeline: Pipeline,
+        pub(super) output: std::marker::PhantomData<T>,
+    }
+
+    impl crate::lattice::backend::Storage for crate::Metal {
+        type State<T> = State<T>;
+
+        fn pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
+            Program::pixels(kernel, LatticeShape::new(extent))
+        }
+
+        fn words(field: &mut Program<u32>) -> Result<Vec<u32>, Error> {
+            Ok(field.collapse()?.to_vec())
+        }
+
+        fn rebound<T>(_: &mut State<T>) {}
+    }
 }
+
 impl Program {
     /// Demand one complete plane, keeping its shared storage immutable.
     pub fn into_plane(mut self) -> Result<Plane, Error> {
@@ -307,7 +323,7 @@ impl Program {
         let samples = NonNull::from(self.collapse()?);
         // SAFETY: dispatch completed synchronously and initialized the
         // full buffer. Detachment prevents writes after this transfer.
-        let handle = NonNull::new(unsafe { pf_take_plane(self.pipeline.0.as_ptr()) })
+        let handle = NonNull::new(unsafe { pf_take_plane(self.state.pipeline.0.as_ptr()) })
             .ok_or("completed Metal program has no output")?;
         Ok(Plane {
             storage: Some(Storage {
@@ -319,14 +335,14 @@ impl Program {
     }
 
     /// Compile a real-valued kernel. Unsupported operations and inputs are errors.
-    pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    pub(crate) fn indices(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Metal::indices())
     }
 }
 
 impl Program<u32> {
     /// Compile a packed GF(2) product with one indexed invocation per output word.
-    pub fn packed(
+    pub(crate) fn packed(
         product: crate::ir::contraction::PackedRows,
         inputs: [&[u32]; 2],
     ) -> Result<Self, Error> {
@@ -340,7 +356,7 @@ impl Program<u32> {
 
     /// Reference dispatch for schedule comparisons on identical inputs.
     #[cfg(feature = "schedule-experiment")]
-    pub fn frame_pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    pub(crate) fn frame_pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(
             kernel,
             shape,
@@ -353,12 +369,12 @@ impl Program<u32> {
     }
 
     /// Compile a packed word kernel sampled at pixel centers.
-    pub fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    pub(crate) fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::pixels_with_run_model(kernel, shape, metal_search_model())
     }
 
     /// Compile pixels with trial run-height prices. Other stages retain their production models.
-    pub fn pixels_with_run_model(
+    pub(crate) fn pixels_with_run_model(
         kernel: &Kernel,
         shape: LatticeShape,
         model: &SearchModel,
@@ -399,7 +415,7 @@ impl<'m> Prices<'m> {
 
 impl Program<Surface> {
     /// Compile a BGRA word kernel for direct presentation at pixel centers.
-    pub fn bgra(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
+    pub(crate) fn bgra(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
         Self::build(
             kernel,
             LatticeShape::new(extent),
@@ -444,7 +460,6 @@ impl<T> Program<T> {
         if w == 0 || h == 0 || w.checked_mul(h).is_none() {
             return Err("invalid Metal grid for 32-bit output indices".into());
         }
-        let plan = &kernel.link_signature().expanded;
         let linked = Linked::new(kernel, &metal, slots)?;
         let pipeline = linked.compile_with_search(kernel, shape, prices.frame)?;
         for (slot, binding) in linked.inputs.iter().enumerate() {
@@ -475,25 +490,14 @@ impl<T> Program<T> {
                 }
             }
         }
-        let args = crate::ir::Bindings::new(&plan.uniforms);
         Ok(Self {
-            output: std::marker::PhantomData,
-            pipeline,
-            extent,
-            args,
-            identities: plan.uniforms.iter().map(|u| u.id).collect(),
+            state: resident::State {
+                output: std::marker::PhantomData,
+                pipeline,
+            },
+            extent: shape.extent(),
+            uniforms: crate::UniformBlock::for_kernel(kernel),
         })
-    }
-
-    /// Rebind a linked argument by identity without recompiling.
-    pub fn set(&mut self, uniform: crate::ir::Uniform, value: f32) -> Result<(), Error> {
-        let index = self
-            .identities
-            .iter()
-            .position(|id| *id == uniform.identity())
-            .ok_or("unknown Metal uniform")?;
-        self.args.set(index, value)?;
-        Ok(())
     }
 
     fn dispatch(
@@ -505,16 +509,16 @@ impl<T> Program<T> {
         let mut out = std::ptr::null();
         let mut message = [0u8; DIAGNOSTIC_BYTES];
         // Metal requires a nonempty resource even for an unused argument block.
-        let args = match self.args.values()? {
+        let args = match self.uniforms.values()? {
             [] => &[0.],
             args => args,
         };
-        let ([tile_w, tile_h], lanes) = self.pipeline.1.dispatch_geometry([w, h]);
+        let ([tile_w, tile_h], lanes) = self.state.pipeline.1.dispatch_geometry([w, h]);
         // SAFETY: the synchronous call borrows the pipeline and both slices
         // until completion. The checked grid product sizes the output exactly.
         let ok = unsafe {
             pf_dispatch(
-                self.pipeline.0.as_ptr(),
+                self.state.pipeline.0.as_ptr(),
                 w,
                 h,
                 tile_w,
@@ -1021,10 +1025,10 @@ fn measure<const N: usize>(
         .map(|p| Program::priced_pixels(kernel, shape, p))
         .collect::<Result<Vec<_>, _>>()?;
     let ids = std::array::from_fn(|i| {
-        let a = &programs[i].pipeline;
+        let a = &programs[i].state.pipeline;
         (0..=i)
             .find(|&j| {
-                let b = &programs[j].pipeline;
+                let b = &programs[j].state.pipeline;
                 a.1 == b.1
             })
             .expect("non-reflexive Metal identity")

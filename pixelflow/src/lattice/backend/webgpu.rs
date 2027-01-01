@@ -45,21 +45,19 @@ impl LatticeBackend for WebGpu {
         ))
     }
 
-    type Real = Result<Program<f32>, Error>;
-    type Pixels = Result<Program<u32>, Error>;
+    type Real = Result<crate::Manifold<WebGpu, f32>, Error>;
 
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real {
-        Program::compile(kernel, LatticeShape::new(extent))
-    }
-
-    fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels {
-        Program::pixels(kernel, LatticeShape::new(extent))
+        Program::indices(kernel, LatticeShape::new(extent))
     }
 }
 
 impl Lattice<WebGpu> {
     /// Prepare packed RGBA output for a browser-owned WebGPU canvas surface.
-    pub fn compile_surface(&self, kernel: &Kernel) -> Result<Program<Surface>, Error> {
+    pub fn compile_surface(
+        &self,
+        kernel: &Kernel,
+    ) -> Result<crate::Manifold<WebGpu, Surface>, Error> {
         Program::rgba(kernel, self.extent)
     }
 }

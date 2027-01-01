@@ -253,22 +253,32 @@ impl Shader {
     }
 }
 
-/// A compiled WebGPU pipeline specialized to one lattice and its linked arguments.
-pub struct Program<T = f32> {
-    output: std::marker::PhantomData<T>,
-    handle: u32,
-    extent: [u32; 2],
-    workgroups: [u32; 2],
-    identities: Vec<crate::ir::arena::UniformIdentity>,
-    args: crate::ir::Bindings,
-    out: Vec<T>,
+pub(crate) type Program<T = f32> = crate::Manifold<crate::WebGpu, T>;
+
+mod resident {
+    use super::*;
+    pub struct State<T> {
+        pub(super) handle: u32,
+        pub(super) workgroups: [u32; 2],
+        pub(super) out: Vec<T>,
+    }
+
+    impl crate::lattice::backend::Storage for crate::WebGpu {
+        type State<T> = State<T>;
+
+        fn pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
+            Program::pixels(kernel, LatticeShape::new(extent))
+        }
+
+        fn words(field: &mut Program<u32>) -> Result<Vec<u32>, Error> {
+            Ok(field.collapse()?.to_vec())
+        }
+
+        fn rebound<T>(_: &mut State<T>) {}
+    }
 }
 
-// SAFETY: WebGPU handles live on the browser principal; the bridge serializes all calls
-// onto the principal event loop and Program requires exclusive `&mut self` for dispatch.
-unsafe impl<T: Send> Send for Program<T> {}
-
-impl<T> Drop for Program<T> {
+impl<T> Drop for resident::State<T> {
     fn drop(&mut self) {
         if self.handle != 0 {
             // SAFETY: handle was returned by pf_wg_link_v2 and has not yet been released.
@@ -279,7 +289,7 @@ impl<T> Drop for Program<T> {
 
 impl Program {
     /// Compile a real-valued compute kernel over index coordinates.
-    pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    pub(crate) fn indices(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Target::Compute(ComputeKind::RealIndices))
     }
 
@@ -287,7 +297,7 @@ impl Program {
     pub fn into_plane(mut self) -> Result<Plane, Error> {
         self.collapse()?;
         Ok(Plane {
-            samples: std::mem::take(&mut self.out),
+            samples: std::mem::take(&mut self.state.out),
             extent: self.extent,
         })
     }
@@ -295,14 +305,14 @@ impl Program {
 
 impl Program<u32> {
     /// Compile a packed-word compute kernel sampled at pixel centers.
-    pub fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    pub(crate) fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Target::Compute(ComputeKind::WordPixels))
     }
 }
 
 impl Program<Surface> {
     /// Compile an RGBA fragment shader for direct canvas presentation.
-    pub fn rgba(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
+    pub(crate) fn rgba(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
         Self::build(kernel, LatticeShape::new(extent), Target::Surface)
     }
 
@@ -310,11 +320,11 @@ impl Program<Surface> {
     pub fn render(&mut self, _target: &mut Surface) -> Result<(), Error> {
         let [w, h] = self.extent;
         let mut message = [0u8; DIAGNOSTIC_BYTES];
-        let args = self.args.values()?;
+        let args = self.uniforms.values()?;
         // SAFETY: args and message are borrowed for the synchronous call.
         let ok = unsafe {
             pf_wg_render_v2(
-                self.handle,
+                self.state.handle,
                 w,
                 h,
                 args.as_ptr(),
@@ -342,18 +352,18 @@ impl<T: Copy + Default> Program<T> {
             .ok()
             .and_then(|width| width.checked_mul(usize::try_from(h).ok()?))
             .ok_or("WebGPU compute output length overflow")?;
-        if self.out.len() != count {
-            self.out = vec![T::default(); count];
+        if self.state.out.len() != count {
+            self.state.out = vec![T::default(); count];
         }
         let dispatch = Dispatch {
-            handle: self.handle,
+            handle: self.state.handle,
             extent: self.extent,
-            workgroups: self.workgroups,
-            args: self.args.values()?,
+            workgroups: self.state.workgroups,
+            args: self.uniforms.values()?,
             inputs: Vec::new(),
         };
-        execute(&[dispatch], &mut self.out)?;
-        Ok(&self.out)
+        execute(&[dispatch], &mut self.state.out)?;
+        Ok(&self.state.out)
     }
 }
 
@@ -431,10 +441,10 @@ impl<'a> Batch<'a> {
         let id = self.0.len();
         let program = &stage.program;
         self.0.push(Dispatch {
-            handle: program.handle,
+            handle: program.state.handle,
             extent: program.extent,
-            workgroups: program.workgroups,
-            args: program.args.values()?,
+            workgroups: program.state.workgroups,
+            args: program.uniforms.values()?,
             inputs: ordered,
         });
         Ok(Input::Output(id))
@@ -510,27 +520,15 @@ impl<T> Program<T> {
         }
         .prepare(kernel, open)?;
         let handle = shader.install()?;
-        let plan = &kernel.link_signature().expanded;
         Ok(Self {
-            output: std::marker::PhantomData,
-            handle,
+            state: resident::State {
+                handle,
+                workgroups: shader.workgroups,
+                out: Vec::new(),
+            },
             extent: shape.extent(),
-            workgroups: shader.workgroups,
-            identities: plan.uniforms.iter().map(|u| u.id).collect(),
-            args: crate::ir::Bindings::new(&plan.uniforms),
-            out: Vec::new(),
+            uniforms: crate::UniformBlock::for_kernel(kernel),
         })
-    }
-
-    /// Rebind a linked argument by identity without recompiling.
-    pub fn set(&mut self, uniform: crate::ir::Uniform, value: f32) -> Result<(), Error> {
-        let index = self
-            .identities
-            .iter()
-            .position(|id| *id == uniform.identity())
-            .ok_or("unknown WebGPU uniform")?;
-        self.args.set(index, value)?;
-        Ok(())
     }
 }
 

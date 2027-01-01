@@ -411,7 +411,9 @@ mod comparison {
         let cpu = PackedManifold::<Bgra8>::compile_field(&kernel, extent);
         let cpu_compile = start.elapsed();
         let start = Instant::now();
-        let mut gpu = Lattice::new(extent).on(Metal).compile_pixels(&kernel)?;
+        let mut gpu = Lattice::new(extent)
+            .on(Metal)
+            .compile(&pixelflow_core::Pixels(&kernel))?;
         let gpu_compile = start.elapsed();
         eprintln!(
             "workers={workers} build={build:?} cpu_compile={cpu_compile:?} metal_compile={gpu_compile:?}"
@@ -503,9 +505,11 @@ mod comparison {
         let time = Uniform::new(0.);
         let color = Rgba::from(psychedelic::channels(w, h, time));
         let kernel = packed_kernel(&color, [16, 8, 0, 24]);
-        let cpu = Lattice::new(extent).compile_pixels(&kernel);
+        let cpu = Lattice::new(extent).compile(&pixelflow_core::Pixels(&kernel))?;
         let mut args = cpu.block();
-        let mut gpu = Lattice::new(extent).on(Metal).compile_pixels(&kernel)?;
+        let mut gpu = Lattice::new(extent)
+            .on(Metal)
+            .compile(&pixelflow_core::Pixels(&kernel))?;
         let mut plane = vec![0; (w * h) as usize];
         for (frame, t) in times.into_iter().enumerate() {
             args.set(time, t)?;
