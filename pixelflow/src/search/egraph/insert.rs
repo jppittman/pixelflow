@@ -400,22 +400,18 @@ fn insert_root(
                     // No vocabulary check: a fold is not an op, so there is
                     // nothing for a vocabulary to admit or refuse. It enters
                     // as itself, under either.
-                    ExprData::Reduce(header) => {
+                    ExprData::Fold(header) => {
                         let header = *header;
-                        // Constness discovered as `push_reduce` discovers it: a
-                        // value bound whose term is a literal naming a count
-                        // is the node's data, neither visited nor made a
-                        // class. Refused before anything is built.
-                        let (body, lo, hi) = fold_parts(n, header);
+                        let (init, step, lo, hi) = fold_parts(n, header);
                         let (lo, hi) = Bound::discover(lo, hi, node_literal)
                             .unwrap_or_else(|refusal| panic!("{refusal}: {:?}", header.fold()));
                         tasks.push(Task::Complete(n));
-                        // Reverse, so children pop in `children()` order: the
-                        // body, then `lo`'s, then `hi`'s.
+                        // Reverse, so children pop in `[init, step, lo?, hi?]` order.
                         for child in [hi.value(), lo.value()].into_iter().flatten() {
                             tasks.push(Task::Visit(child));
                         }
-                        tasks.push(Task::Visit(body));
+                        tasks.push(Task::Visit(step));
+                        tasks.push(Task::Visit(init));
                         continue;
                     }
                 };
@@ -460,16 +456,15 @@ fn insert_root(
                             add_node_maybe_record(egraph, node, &mut witness)
                         }
                     },
-                    ExprData::Reduce(header) => {
-                        let (_, lo, hi) = fold_parts(n, header);
+                    ExprData::Fold(header) => {
+                        let (_, _, lo, hi) = fold_parts(n, header);
                         let (lo, hi) = Bound::discover(lo, hi, node_literal)
                             .expect("a fold's bounds were discovered when it was visited");
-                        // The header refuses a value bound its fold cannot
-                        // take before `built` is touched.
                         let header = FoldHeader::new(header.fold(), lo.erased(), hi.erased());
                         let start = built.len() - header.arity();
-                        let (lo, hi) = header.attach(built[start + 1..].iter().copied());
-                        let node = ENode::reduce(header.fold(), lo, hi, built[start]);
+                        let (lo, hi) = header.attach(built[start + 2..].iter().copied());
+                        let node =
+                            ENode::fold(header.fold(), [lo, hi], [built[start], built[start + 1]]);
                         built.truncate(start);
                         add_node_maybe_record(egraph, node, &mut witness)
                     }
@@ -484,23 +479,22 @@ fn insert_root(
     Ok(built.pop().expect("insert: root produced no e-class"))
 }
 
-/// A fold node's body and its bounds, each a literal or the child that
-/// computes it: the node's children after the body are the value bounds, in
-/// the header's order.
-fn fold_parts<'a>(
-    n: Node<'a, ExprData>,
-    header: FoldHeader,
-) -> (
+type FoldParts<'a> = (
+    Node<'a, ExprData>,
     Node<'a, ExprData>,
     Bound<Node<'a, ExprData>>,
     Bound<Node<'a, ExprData>>,
-) {
+);
+
+/// A fold node's body and its bounds, each a literal or the child that
+/// computes it: the node's children after the body are the value bounds, in
+/// the header's order.
+fn fold_parts<'a>(n: Node<'a, ExprData>, header: FoldHeader) -> FoldParts<'a> {
     let mut children = n.children();
-    let body = children
-        .next()
-        .expect("a Reduce node has its body as its first child");
+    let init = children.next().expect("a Fold node has init as child 0");
+    let step = children.next().expect("a Fold node has step as child 1");
     let (lo, hi) = header.attach(children);
-    (body, lo, hi)
+    (init, step, lo, hi)
 }
 
 /// The literal `n` is, if it is one: how a fold's value bound is read for
@@ -558,9 +552,10 @@ fn visit<'a>(
             // A value bound's class counts, as `insert` makes it; one read as
             // a literal makes none. A mask, which `insert` refuses, counts as
             // the class it would be: a measure, not a check.
-            ExprData::Reduce(header) => {
-                let (body, lo, hi) = fold_parts(n, header);
-                stack.push(body);
+            ExprData::Fold(header) => {
+                let (init, step, lo, hi) = fold_parts(n, header);
+                stack.push(init);
+                stack.push(step);
                 let (lo, hi) = Bound::discover(lo, hi, node_literal).unwrap_or((lo, hi));
                 stack.extend(lo.value());
                 stack.extend(hi.value());
@@ -619,7 +614,7 @@ impl<'a> Expansions<'a, '_> {
             visit(body, &mut seen, |n| {
                 added.push(n);
                 input.calls += u128::from(matches!(n.get(), ExprData::Ref(_) | ExprData::Apply(_)));
-                input.folds += u128::from(matches!(n.get(), ExprData::Reduce(_)));
+                input.folds += u128::from(matches!(n.get(), ExprData::Fold(_)));
                 input.operands += n.child_count() as u128;
             });
             input.nodes = added.len() as u128;
@@ -674,7 +669,7 @@ impl<'a> Expansions<'a, '_> {
 mod tests {
     use super::*;
     use crate::ir::arena::{UniformDecl, UniformIdentity};
-    use crate::ir::fold::{Binder, Fold, Monoid};
+    use crate::ir::fold::{Binder, Monoid};
     use crate::ir::{Bound, ExprArena, ExprId, Kernel, KernelKey, KernelStore, OpKind, Variance};
 
     /// `Ref(named)·Y` over a fresh arena, the reference, and the key it names.
@@ -1095,19 +1090,22 @@ mod tests {
         });
         let lo = arena.push_uniform(slot);
         let body = arena.push_var(0);
-        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).expect("a binder"));
-        let root = arena.push_reduce(fold, Bound::Value(lo), Bound::Lit(4), body);
+        let root = arena.push_monoid_fold(
+            (Monoid::SUM, Binder::from_slot(0).expect("a binder")),
+            [Bound::Value(lo), Bound::Lit(4)],
+            body,
+        );
         (arena, root)
     }
 
-    /// The fold `class` holds, and the class of its body.
+    /// The fold `class` holds, and the class of its step.
     fn the_fold(eg: &EGraph, class: EClassId) -> (ENode, EClassId) {
         let node = eg
             .nodes(class)
-            .find(|node| node.as_reduce().is_some())
+            .find(|node| node.as_fold().is_some())
             .expect("the class holds a fold");
-        let (_, _, _, body) = node.as_reduce().expect("a fold");
-        (*node, body)
+        let (_, _, _, _, step) = node.as_fold().expect("a fold");
+        (*node, step)
     }
 
     /// A value bound that is not a literal stays a child, and its class
@@ -1117,14 +1115,13 @@ mod tests {
         let (arena, root) = over_a_uniform();
         let mut eg = EGraph::new();
         let class = insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("a fold inserts");
-        let (node, body) = the_fold(&eg, class);
-        let (_, lo, hi, _) = node.as_reduce().expect("a fold");
+        let (node, step) = the_fold(&eg, class);
+        let (_, lo, hi, _, _) = node.as_fold().expect("a fold");
         assert!(matches!(lo, Bound::Value(_)), "a uniform is no literal");
         assert_eq!(hi, Bound::Lit(4));
-        assert_eq!(node.children_slice().len(), 2);
-        assert_ne!(node.children_slice()[1], body);
-        assert_eq!(inserted_class_count(arena.term(root)), 3);
-        assert_eq!(eg.num_classes(), 3, "the fold, its body and its bound");
+        assert_eq!(node.children_slice().len(), 3);
+        assert_ne!(node.children_slice()[2], step);
+        assert_eq!(inserted_class_count(arena.term(root)), eg.num_classes());
     }
 
     /// A key names one referent, so it has one variance: admitting it again

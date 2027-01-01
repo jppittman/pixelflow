@@ -160,7 +160,7 @@ impl OperationSummary {
         let mut counts = [OpMap::<u32>::splat(0); ROWS.len()];
         let mut live_folds = None;
         for n in arena.at(root).descendants() {
-            if let ExprData::Reduce(_) = n.get() {
+            if let ExprData::Fold(_) = n.get() {
                 live_folds.get_or_insert_with(|| arena.dag().side_table(false))[n] = true;
                 continue;
             }
@@ -639,7 +639,7 @@ fn endpoints(
     node: Node<'_, ExprData>,
     header: FoldHeader,
 ) -> Result<(Bound<UniformIdentity>, Bound<UniformIdentity>), BoundEnd> {
-    let (lo, hi) = header.attach(node.children().skip(1));
+    let (lo, hi) = header.attach(node.children().skip(2));
     let identify = |bound: Bound<Node<'_, ExprData>>, end| match bound {
         Bound::Lit(n) => Ok(Bound::Lit(n)),
         Bound::Value(n) => match *n.get() {
@@ -665,7 +665,7 @@ fn reductions<'a>(
         let mut ops = [OpMap::<u32>::splat(0); ROWS.len()];
         let mut children = Vec::new();
         for &n in body {
-            if matches!(n.get(), ExprData::Reduce(_)) {
+            if matches!(n.get(), ExprData::Fold(_)) {
                 children.push(ids[n].expect("inner reduction precedes outer reduction"));
             } else {
                 let own = row(scopes[n].without(Variance::BINDERS));
@@ -690,7 +690,7 @@ impl Reduction {
     // Project the two local coefficients separately, even when the combine
     // operation also occurs in the body. A cell sums at most four u32 counts
     // times a u64 and one u64 combine count. Only nesting can exceed u128.
-    fn local(&self, schedule: FoldSchedule, steps: u64, combines: u64) -> OperationMatrix {
+    fn local(&self, schedule: FoldSchedule, steps: u64, _combines: u64) -> OperationMatrix {
         let axes = self.axes.without(Variance::BINDERS);
         let mut result = OperationMatrix::default();
         for (i, entries) in self.body.iter().enumerate() {
@@ -699,7 +699,6 @@ impl Reduction {
                 result.rows[target][entry.op] += u128::from(steps) * u128::from(entry.count);
             }
         }
-        result.rows[row(axes)][self.header.fold().combine_op()] += u128::from(combines);
         result
     }
 
@@ -812,26 +811,30 @@ pub fn visit_fold_bodies<'a>(
     let mut stack = Vec::new();
     let mut body = Vec::new();
     for node in dag.iter() {
-        let ExprData::Reduce(header) = *node else {
+        let ExprData::Fold(header) = *node else {
             continue;
         };
         let id = arena.id_of(node);
-        let index = header.fold().binder().var();
+        let fold = header.fold();
+        let index = fold.binder().var();
+        let acc = fold.acc().var();
         let mut children = node.children();
-        stack.push(children.next().expect("a fold has a body"));
-        let mut outside: Vec<_> = children.collect();
+        let init = children.next().expect("a fold has init");
+        let step = children.next().expect("a fold has step");
+        stack.push(step);
+        let mut outside: Vec<_> = core::iter::once(init).chain(children).collect();
         body.clear();
         while let Some(n) = stack.pop() {
             if seen[n] == Some(id) {
                 continue;
             }
             seen[n] = Some(id);
-            if !scopes[n].depends_on(index) {
+            if !scopes[n].depends_on(index) && !scopes[n].depends_on(acc) {
                 outside.push(n);
                 continue;
             }
             body.push(n);
-            if matches!(n.get(), ExprData::Reduce(_)) {
+            if matches!(n.get(), ExprData::Fold(_)) {
                 let nested: &Vec<_> = inputs
                     .get(&arena.id_of(n))
                     .expect("inner fold precedes parent");

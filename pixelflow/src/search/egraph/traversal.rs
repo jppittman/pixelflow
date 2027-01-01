@@ -20,14 +20,21 @@ impl Rewrite for PairFolds {
     fn root_shapes(&self) -> RootShapes {
         RootShapes::Any
     }
-    fn apply(&self, eg: &EGraph, _: Id, node: &N) -> Option<RewriteAction> {
+    fn apply(&self, eg: &EGraph, id: Id, node: &N) -> Option<RewriteAction> {
         let N::Pair([a, b]) = *node else { return None };
         for left in eg.nodes(a) {
-            let Some((f, Bound::Lit(lo), Bound::Lit(hi), x)) = left.as_reduce() else {
+            let Some((f, Bound::Lit(lo), Bound::Lit(hi), init_a, step_a)) = left.as_fold() else {
                 continue;
             };
+            if eg.nodes(id).any(|existing| {
+                existing.as_fold().is_some_and(|(ef, el, eh, ..)| {
+                    (ef, el, eh) == (f, Bound::Lit(lo), Bound::Lit(hi))
+                })
+            }) {
+                continue;
+            }
             for right in eg.nodes(b) {
-                let Some((g, l, h, y)) = right.as_reduce() else {
+                let Some((g, l, h, init_b, step_b)) = right.as_fold() else {
                     continue;
                 };
                 if (f, Bound::Lit(lo), Bound::Lit(hi)) != (g, l, h) {
@@ -35,15 +42,17 @@ impl Rewrite for PairFolds {
                 }
                 return Some(RewriteAction::Plan(Plan {
                     nodes: vec![
-                        HeadNode::Pair([HeadRef::Class(x), HeadRef::Class(y)]),
-                        HeadNode::Reduce {
+                        HeadNode::Pair([HeadRef::Class(init_a), HeadRef::Class(init_b)]),
+                        HeadNode::Pair([HeadRef::Class(step_a), HeadRef::Class(step_b)]),
+                        HeadNode::Fold {
                             fold: f,
                             lo: Bound::Lit(lo),
                             hi: Bound::Lit(hi),
-                            body: HeadRef::Plan(0),
+                            init: HeadRef::Plan(0),
+                            step: HeadRef::Plan(1),
                         },
                     ],
-                    root: HeadRef::Plan(1),
+                    root: HeadRef::Plan(2),
                 }));
             }
         }
@@ -135,12 +144,16 @@ pub(crate) fn derive(eg: &mut Saturation, root: Id, rule: super::RuleIdx) -> Opt
         if !visited.insert(id) {
             continue;
         }
+        let has_fold = eg.nodes(id).any(|n| matches!(n, N::Fold { .. }));
         for n in eg.nodes(id) {
             let node = eg.canonical_node(*n);
+            if has_fold && !matches!(node, N::Fold { .. }) {
+                continue;
+            }
             if let N::Op { .. } = node {
                 stack.extend_from_slice(node.children_slice());
             }
-            if matches!(node, N::Op { .. } | N::Reduce { .. }) {
+            if matches!(node, N::Op { .. } | N::Fold { .. }) {
                 if spine.len() == SPINE_LIMIT {
                     return None;
                 }
@@ -152,16 +165,16 @@ pub(crate) fn derive(eg: &mut Saturation, root: Id, rule: super::RuleIdx) -> Opt
     let mut packs = BTreeMap::new();
     let mut folds = BTreeSet::new();
     for &(id, node) in &spine {
-        if let Some((f, l, h, body)) = node.as_reduce() {
+        if let Some((f, l, h, init, step)) = node.as_fold() {
             if !matches!((l, h), (Bound::Lit(_), Bound::Lit(_))) {
                 continue;
             }
             folds.insert(id);
-            // At(i, reduce(s,b)) = reduce(s, At(i,b)).
             for offset in 0..4 {
                 let a = pack(eg, &mut packs, id, offset, 1);
-                let b = pack(eg, &mut packs, body, offset, 1);
-                let r = eg.add(N::reduce(f, l, h, b));
+                let pi = pack(eg, &mut packs, init, offset, 1);
+                let ps = pack(eg, &mut packs, step, offset, 1);
+                let r = eg.add(N::fold(f, [l, h], [pi, ps]));
                 eg.union(a, r);
             }
         }
@@ -191,9 +204,16 @@ pub(crate) fn derive(eg: &mut Saturation, root: Id, rule: super::RuleIdx) -> Opt
             eg.rebuild();
             for &id in &folds {
                 let pair = pack(eg, &mut packs, id, start, count);
-                let tags: Vec<_> = eg.tags(pair).collect();
-                for tag in tags {
-                    eg.apply_single_rule(rule, pair, tag);
+                loop {
+                    let before = eg.nodes(pair).count();
+                    let tags: Vec<_> = eg.tags(pair).collect();
+                    for tag in tags {
+                        eg.apply_single_rule(rule, pair, tag);
+                    }
+                    eg.rebuild();
+                    if eg.nodes(pair).count() == before {
+                        break;
+                    }
                 }
             }
         }
@@ -246,12 +266,47 @@ impl Walk {
     pub(crate) fn choose(
         &self,
         problem: super::and_or::Problem<'_>,
-        selected: &super::optimizer::Optimized,
+        selected: &mut super::optimizer::Optimized,
         optimizer: &super::optimizer::Optimizer,
         lanes: u32,
     ) -> Option<ProductFold> {
         let shape = optimizer.lattice();
         let g = problem.egraph();
+        let root = g.find(selected.selection.root());
+        let root_is_fold = selected
+            .choices
+            .get(root.index())
+            .and_then(|&idx| idx)
+            .and_then(|idx| g.nodes(root).nth(idx))
+            .is_some_and(|n| matches!(n, N::Fold { .. }));
+        let folded: Option<super::optimizer::Optimized> = (!root_is_fold)
+            .then(|| {
+                let mut best: Option<(u64, super::optimizer::Optimized)> = None;
+                for (tag, node) in g.nodes(root).enumerate() {
+                    if !matches!(node, N::Fold { .. }) {
+                        continue;
+                    }
+                    let mut choices = selected.choices.clone();
+                    choices[root.index()] = Some(tag);
+                    let Ok(selection) = super::extract::Selection::of_map(g, root, &choices) else {
+                        continue;
+                    };
+                    let candidate = super::optimizer::Optimized {
+                        choices,
+                        selection,
+                        cost: selected.cost,
+                        extraction: selected.extraction,
+                        stats: selected.stats.clone(),
+                    };
+                    let price = optimizer.product_price(problem, &candidate, lanes, [1, 1]);
+                    if best.as_ref().is_none_or(|(b, _)| price < *b) {
+                        best = Some((price, candidate));
+                    }
+                }
+                best.map(|(_, cand)| cand)
+            })
+            .flatten();
+        let fold_selected = folded.as_ref().unwrap_or(selected);
         let N::Collect {
             axis: 1,
             children: [col, h],
@@ -292,7 +347,7 @@ impl Walk {
                 let base_fold = if col_block == 1 {
                     None
                 } else {
-                    match self.product(g, selected, body, col_block) {
+                    match self.product(g, fold_selected, body, col_block) {
                         Some(p) => Some(p),
                         None => return per_col,
                     }
@@ -326,8 +381,13 @@ impl Walk {
                             offsets: p.offsets.clone(),
                         }
                     });
+                    let priced_sel = if col_block == 1 {
+                        &*selected
+                    } else {
+                        fold_selected
+                    };
                     let price =
-                        optimizer.product_price(problem, selected, lanes, [col_block, row_block]);
+                        optimizer.product_price(problem, priced_sel, lanes, [col_block, row_block]);
                     let vectors = col_block * row_block;
                     let input = product::Inputs {
                         work: price as u128 * u128::from(extent),
@@ -347,7 +407,7 @@ impl Walk {
                 per_col
             })
             .unzip();
-        policy
+        let winner = policy
             .evaluator
             .schedule(product::COLUMNS, &rows)
             .into_iter()
@@ -355,7 +415,13 @@ impl Walk {
             .min_by_key(|(score, (vectors, row_block, col_block, _))| {
                 (*score, *vectors, *row_block, *col_block)
             })
-            .and_then(|(_, (_, _, _, fold))| fold)
+            .and_then(|(_, (_, _, _, fold))| fold);
+        if winner.is_some()
+            && let Some(folded) = folded
+        {
+            *selected = folded;
+        }
+        winner
     }
 
     fn product(
@@ -382,16 +448,16 @@ impl Walk {
                 return None;
             }
             let node = g.canonical_node(map[&scalar]);
-            if let Some((fold, Bound::Lit(lo), Bound::Lit(hi), body)) = node.as_reduce() {
+            if let Some((fold, Bound::Lit(lo), Bound::Lit(hi), _init, step)) = node.as_fold() {
                 if found.is_some() {
                     return None;
                 }
                 let product = g.nodes(tuple).find_map(|p| {
-                    let (f, l, h, b) = p.as_reduce()?;
+                    let (f, l, h, _pi, ps) = p.as_fold()?;
                     if (f, l, h) != (fold, Bound::Lit(lo), Bound::Lit(hi)) {
                         return None;
                     }
-                    let offsets = offsets(g, b, body, block)?;
+                    let offsets = offsets(g, ps, step, block)?;
                     Some(ProductFold {
                         fold,
                         lo,
@@ -451,22 +517,32 @@ mod tests {
     use super::*;
     use crate::ir::fold::{Binder, Monoid};
 
-    fn reductions(hi: u64, op: Monoid) -> (Saturation, Id) {
+    #[derive(Clone, Copy)]
+    enum Accumulator {
+        Shared,
+        Separate,
+    }
+
+    fn reductions(hi: u64, acc: Accumulator) -> (Saturation, Id) {
         let mut eg = Saturation::over(RuleSet::products());
         let i = Binder::from_slot(0).unwrap();
+        let a0 = Binder::from_slot(1).unwrap();
+        let a1 = match acc {
+            Accumulator::Shared => a0,
+            Accumulator::Separate => Binder::from_slot(2).unwrap(),
+        };
         let x = eg.add(N::Var(0));
         let y = eg.add(N::Var(1));
-        let l = eg.add(N::reduce(
-            Fold::new(Monoid::SUM, i),
-            Bound::Lit(0),
-            Bound::Lit(7),
-            x,
+        let init = eg.add(N::constant(0.0));
+        let l = eg.add(N::fold(
+            Fold::new(i, a0),
+            [Bound::Lit(0), Bound::Lit(7)],
+            [init, x],
         ));
-        let r = eg.add(N::reduce(
-            Fold::new(op, i),
-            Bound::Lit(0),
-            Bound::Lit(hi),
-            y,
+        let r = eg.add(N::fold(
+            Fold::new(i, a1),
+            [Bound::Lit(0), Bound::Lit(hi)],
+            [init, y],
         ));
         let pair = eg.add(N::Pair([l, r]));
         let rule = eg
@@ -480,9 +556,9 @@ mod tests {
     }
     #[test]
     fn same_domain_derives_reduce_of_a_pair() {
-        let (eg, pair) = reductions(7, Monoid::SUM);
-        let (_, _, _, body) = eg.nodes(pair).find_map(N::as_reduce).expect("product fold");
-        let N::Pair([a, b]) = *eg.nodes(body).next().unwrap() else {
+        let (eg, pair) = reductions(7, Accumulator::Shared);
+        let (_, _, _, _, step) = eg.nodes(pair).find_map(N::as_fold).expect("product fold");
+        let N::Pair([a, b]) = *eg.nodes(step).next().unwrap() else {
             panic!("not a pair")
         };
         assert_eq!(eg.nodes(a).next(), Some(&N::Var(0)));
@@ -490,9 +566,9 @@ mod tests {
     }
     #[test]
     fn differing_bounds_or_monoids_keep_separate_loops() {
-        for (hi, op) in [(6, Monoid::SUM), (7, Monoid::MAX)] {
-            let (eg, pair) = reductions(hi, op);
-            assert!(!eg.nodes(pair).any(|n| n.as_reduce().is_some()));
+        for (hi, acc) in [(6, Accumulator::Shared), (7, Accumulator::Separate)] {
+            let (eg, pair) = reductions(hi, acc);
+            assert!(!eg.nodes(pair).any(|n| n.as_fold().is_some()));
         }
     }
     #[test]
@@ -504,12 +580,7 @@ mod tests {
         let i = a.push_var(idx.var());
         let c = a.push_unary(OpKind::Sqrt, i);
         let v = a.push_binary(OpKind::Sub, x, c);
-        let f = a.push_reduce(
-            Fold::new(Monoid::SUM, idx),
-            Bound::Lit(0),
-            Bound::Lit(64),
-            v,
-        );
+        let f = a.push_monoid_fold((Monoid::SUM, idx), [Bound::Lit(0), Bound::Lit(64)], v);
         let at = |w, h| {
             crate::search::runtime::optimize_columns(
                 a.term(f),

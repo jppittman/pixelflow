@@ -693,7 +693,7 @@ mod tests {
     use super::*;
     use crate::ir::Kernel;
     use crate::ir::arena::{BufferIdentity, ExprArena, UniformIdentity};
-    use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+    use crate::ir::fold::{Binder, Bound, Monoid};
     use crate::ir::key::Canonical;
     use crate::ir::kind::OpKind;
 
@@ -1057,17 +1057,15 @@ mod tests {
         let mut a = ExprArena::new();
         let x = a.push_var(0);
         let body1 = a.push_binary(OpKind::Add, x, x);
-        let r1 = a.push_reduce(
-            Fold::new(Monoid::SUM, slot(0)),
-            Bound::Lit(0),
-            Bound::Lit(3),
+        let r1 = a.push_monoid_fold(
+            (Monoid::SUM, slot(0)),
+            [Bound::Lit(0), Bound::Lit(3)],
             body1,
         );
         let body2 = a.push_binary(OpKind::Mul, x, x);
-        let r2 = a.push_reduce(
-            Fold::new(Monoid::PRODUCT, slot(1)),
-            Bound::Lit(0),
-            Bound::Lit(6),
+        let r2 = a.push_monoid_fold(
+            (Monoid::PRODUCT, slot(1)),
+            [Bound::Lit(0), Bound::Lit(6)],
             body2,
         );
         let root = a.push_binary(OpKind::Add, r1, r2);
@@ -1075,18 +1073,16 @@ mod tests {
         let mut a2 = ExprArena::new();
         let x2 = a2.push_var(0);
         let body1b = a2.push_binary(OpKind::Add, x2, x2);
-        let r1b = a2.push_reduce(
-            Fold::new(Monoid::SUM, slot(0)),
-            Bound::Lit(0),
-            Bound::Lit(3),
+        let r1b = a2.push_monoid_fold(
+            (Monoid::SUM, slot(0)),
+            [Bound::Lit(0), Bound::Lit(3)],
             body1b,
         );
         let body2b = a2.push_binary(OpKind::Mul, x2, x2);
         // The extent differs only here.
-        let r2b = a2.push_reduce(
-            Fold::new(Monoid::PRODUCT, slot(1)),
-            Bound::Lit(0),
-            Bound::Lit(9),
+        let r2b = a2.push_monoid_fold(
+            (Monoid::PRODUCT, slot(1)),
+            [Bound::Lit(0), Bound::Lit(9)],
             body2b,
         );
         let root2 = a2.push_binary(OpKind::Add, r1b, r2b);

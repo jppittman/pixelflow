@@ -76,7 +76,7 @@ impl Edges {
                 }
                 let id = encode((p.kind(), n.kind(), port.try_into().expect("invalid port")));
                 let uses = match (n.get(), port) {
-                    (ExprData::Reduce(h), 0) => i128::from(model.costs.trips(*h)),
+                    (ExprData::Fold(h), 1) => i128::from(model.costs.trips(*h)),
                     _ => 1,
                 };
                 if let Some(&v) = weights.0.get(&id) {
@@ -1174,7 +1174,7 @@ pub(crate) fn frame(
         .map(|&(site, _)| graph.find(classes[arena.at(site)].expect("missing fold class")))
         .collect::<BTreeSet<_>>();
     let root = graph.find(entry);
-    let graph = graph.freeze_restricting(lifted, |node| !matches!(node, ENode::Reduce { .. }));
+    let graph = graph.freeze_restricting(lifted, |node| !matches!(node, ENode::Fold { .. }));
     let frozen = Frozen::new(graph, root);
     let problem = frozen.problem();
     let picked = extract_dag_over(

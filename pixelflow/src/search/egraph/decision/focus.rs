@@ -45,9 +45,7 @@ pub(crate) fn token(term: Term<'_>, path: &[u16]) -> Option<u64> {
     }
     Some(match n.get() {
         ExprData::Op(op) => OP_TAG + u64::from(op.marshal().to_bytes()[0]),
-        ExprData::Reduce(h) => {
-            REDUCE_TAG + u64::from(h.fold().combine_op().marshal().to_bytes()[0])
-        }
+        ExprData::Fold(_) => REDUCE_TAG,
         ExprData::Var(i) => VAR_TAG + u64::from(*i),
         ExprData::Const(Lit::Real(_)) => REAL_TAG,
         ExprData::Const(Lit::Int(_)) => INT_TAG,
@@ -74,9 +72,7 @@ pub(crate) fn node_token(node: &ENode) -> u64 {
         ENode::Derivative { .. } => {
             OP_TAG + u64::from(crate::ir::OpKind::Dwrt.marshal().to_bytes()[0])
         }
-        ENode::Reduce { header, .. } => {
-            REDUCE_TAG + u64::from(header.fold().combine_op().marshal().to_bytes()[0])
-        }
+        ENode::Fold { .. } => REDUCE_TAG,
         ENode::Var(i) => VAR_TAG + u64::from(*i),
         ENode::Const(Lit::Real(_)) => REAL_TAG,
         ENode::Const(Lit::Int(_)) => INT_TAG,

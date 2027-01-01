@@ -133,16 +133,16 @@ pub(super) fn close_bounds(
     if !a
         .dag()
         .iter()
-        .any(|n| matches!(*n, ExprData::Reduce(h) if h.known_range().is_none()))
+        .any(|n| matches!(*n, ExprData::Fold(h) if h.known_range().is_none()))
     {
         return;
     }
     crate::ir::passes::rebuild_many(a, roots, |a, data, kids| {
-        let ExprData::Reduce(header) = *data else {
+        let ExprData::Fold(header) = *data else {
             return None;
         };
         header.known_range().is_none().then(|| {
-            let (lo, hi) = header.attach(kids[1..].iter().copied());
+            let (lo, hi) = header.attach(kids[2..].iter().copied());
             let mut fixed = |id| {
                 if let ExprData::Uniform(u) = *a.at(id) {
                     let decl = a.uniform_decl(u);
@@ -155,7 +155,7 @@ pub(super) fn close_bounds(
                 id
             };
             let bounds = [lo, hi].map(|b| b.map(&mut fixed));
-            a.push_reduce(header.fold(), bounds[0], bounds[1], kids[0])
+            a.push_fold(header.fold(), [bounds[0], bounds[1]], [kids[0], kids[1]])
         })
     });
 }
@@ -164,36 +164,36 @@ pub(super) fn close_bounds(
 // products and sums are exact: 0 <= j*stride <= lo+j*stride < hi <= 2^24.
 // The gather consumes j directly, so even odd strides need no division.
 fn ordinal(a: &mut ExprArena, root: ExprId) -> Option<ExprId> {
-    let ExprData::Reduce(header) = *a.at(root) else {
-        panic!("ordinal projection requires a reduction");
+    let ExprData::Fold(header) = *a.at(root) else {
+        panic!("ordinal projection requires a fold");
     };
     let range = header
         .known_range()
         .expect("ordinal projection requires fixed bounds");
     let fold = header.fold();
     let axis = fold.binder();
-    let body = a.at(root).kids()[0];
-    if body
+    let init = a.id_of(a.at(root).kids()[0]);
+    let step = a.at(root).kids()[1];
+    if step
         .descendants()
-        .any(|n| matches!(n.get(), ExprData::Reduce(h) if h.fold().binder() == axis))
+        .any(|n| matches!(n.get(), ExprData::Fold(h) if h.fold().binder() == axis || h.fold().acc() == axis))
     {
         return None;
     }
     if range.range().start == 0 && range.stride() == 1 {
         return Some(root);
     }
-    let body = a.id_of(body);
+    let step = a.id_of(step);
     let j = a.push_var(axis.var());
     let stride = a.push_const(range.stride() as f32);
     let offset = a.push_const(range.range().start as f32);
     let distance = a.push_binary(OpKind::Mul, j, stride);
     let i = a.push_binary(OpKind::Add, offset, distance);
-    let mapped = a.substitute_vars_with(body, &[(axis.var(), i)]);
-    Some(a.push_reduce(
-        Fold::new(fold.monoid(), axis),
-        Bound::Lit(0),
-        Bound::Lit(range.len()),
-        mapped,
+    let mapped = a.substitute_vars_with(step, &[(axis.var(), i)]);
+    Some(a.push_fold(
+        Fold::new(axis, fold.acc()),
+        [Bound::Lit(0), Bound::Lit(range.len())],
+        [init, mapped],
     ))
 }
 
@@ -282,7 +282,7 @@ impl Domains {
         let audit = std::env::var_os("PF_PATH_AUDIT").is_some();
         let differentiated = super::differentiated(a.dag());
         for node in a.dag().iter() {
-            let ExprData::Reduce(header) = *node else {
+            let ExprData::Fold(header) = *node else {
                 continue;
             };
             let Some(range) = header.known_range() else {
@@ -332,7 +332,7 @@ impl Domains {
             if !matches!(scopes[node], Variance::COORDS | Variance::X | Variance::Y) {
                 continue;
             }
-            let body = node.kids()[0];
+            let body = node.kids()[1];
             let mut eligible = a.dag().side_table(false);
             for n in a.dag().iter() {
                 eligible[n] = !matches!(
@@ -497,19 +497,9 @@ mod tests {
         let binder = crate::ir::Binder::from_slot(0).unwrap();
         let mut a = ExprArena::new();
         let i = a.push_var(binder.var());
-        let inner = a.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Lit(7),
-            i,
-        );
+        let inner = a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(7)], i);
         let both = a.push_binary(OpKind::Mul, inner, i);
-        let outer = a.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Lit(4),
-            both,
-        );
+        let outer = a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(4)], both);
         assert!(ordinal(&mut a, outer).is_none());
     }
 

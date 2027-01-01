@@ -99,7 +99,7 @@ impl AndOrGraph {
                     if node.op() != Some(OpKind::If) {
                         for (i, &child) in inputs.iter().enumerate() {
                             // A fold body has its own binder environment.
-                            if i == 0 && matches!(node, ENode::Reduce { .. }) {
+                            if i == 1 && matches!(node, ENode::Fold { .. }) {
                                 send(live(child), &empty);
                             } else {
                                 send(live(child), &path);

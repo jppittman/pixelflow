@@ -105,8 +105,8 @@ fn dylib_cost_matrix_round_trips_identically_with_operation_matrix_including_fol
         .matrix(|h| h.known_range().map_or(DEFAULT_UNKNOWN_TRIPS, |r| r.len()));
     assert_eq!(expected_matrix.row(Variance::COORDS)[OpKind::Sin], 10);
     assert_eq!(expected_matrix.row(Variance::COORDS)[OpKind::Mul], 10);
-    // 10 body adds + 9 fold-combiner adds + 1 outer add = 20.
-    assert_eq!(expected_matrix.row(Variance::COORDS)[OpKind::Add], 20);
+    // 10 body adds + 10 fold-step adds + 1 outer add = 21.
+    assert_eq!(expected_matrix.row(Variance::COORDS)[OpKind::Add], 21);
     // `cos(y)` is invariant in the fold binder `i`, so OperationSummary hoists it to `Y` once.
     assert_eq!(expected_matrix.row(Variance::Y)[OpKind::Cos], 1);
     assert_eq!(expected_matrix.row(Variance::Y)[OpKind::Abs], 1);

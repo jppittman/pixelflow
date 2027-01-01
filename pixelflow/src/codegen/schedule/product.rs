@@ -27,7 +27,7 @@ impl Pass for AttachProduct {
             let mut reductions = scoped.folds.iter().enumerate().flat_map(|(j, f)| {
                 f.schedule.iter().filter_map(move |d| match d.op {
                     ScheduledOp::Reduce {
-                        looping: Looping::Fold(fold),
+                        looping: Looping::Fold(fold, _),
                         lo,
                         hi,
                         body,

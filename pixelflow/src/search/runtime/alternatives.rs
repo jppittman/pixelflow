@@ -166,7 +166,7 @@ fn opportunity(
             .nodes(id)
             .all(|node| matches!(node, ENode::Ref { .. }))
             || graph.nodes(id).any(|node| {
-                matches!(node, ENode::Reduce { .. })
+                matches!(node, ENode::Fold { .. })
                     || matches!(node.op(), Some(OpKind::RawGather | OpKind::Dwrt))
             })
         {
@@ -184,7 +184,7 @@ fn opportunity(
             !outside.contains(&id)
                 && graph
                     .nodes(id)
-                    .any(|n| n.op().is_some() || matches!(n, ENode::Reduce { .. }))
+                    .any(|n| n.op().is_some() || matches!(n, ENode::Fold { .. }))
         })
         .count();
     Some(chain::Inputs {

@@ -51,14 +51,14 @@ pub(crate) fn guard_value_bounds_owned(mut arena: ExprArena, root: ExprId) -> (E
         return (arena, root);
     }
     let root = rebuild_arena(&mut arena, root, |arena, data, kids| {
-        let (ExprData::Reduce(header), &[body, ref values @ ..]) = (data, kids) else {
+        let (ExprData::Fold(header), &[init, step, ref values @ ..]) = (data, kids) else {
             return None;
         };
         if !has_a_value_bound(data) {
             return None;
         }
         let (lo, hi) = header.attach(values.iter().copied());
-        let folded = arena.push_reduce(header.fold(), lo, hi, body);
+        let folded = arena.push_fold(header.fold(), [lo, hi], [init, step]);
         Some(guard(arena, folded))
     });
     (arena, root)
@@ -67,7 +67,7 @@ pub(crate) fn guard_value_bounds_owned(mut arena: ExprArena, root: ExprId) -> (E
 /// Whether `node` is a fold with a bound that is a value.
 fn has_a_value_bound(node: &ExprData) -> bool {
     match *node {
-        ExprData::Reduce(header) => header.lo().value().is_some() || header.hi().value().is_some(),
+        ExprData::Fold(header) => header.lo().value().is_some() || header.hi().value().is_some(),
         _ => false,
     }
 }
@@ -77,15 +77,15 @@ fn has_a_value_bound(node: &ExprData) -> bool {
 /// every value an arm reads was constructed before the arm (the order `Layout`
 /// relies on).
 fn guard(arena: &mut ExprArena, folded: ExprId) -> ExprId {
-    // `push_reduce` discovers constness again, so the bounds are read from the
+    // `push_fold` discovers constness again, so the bounds are read from the
     // node it kept, and a pair that came out literal needs no guard.
-    let (fold, lo, hi) = {
+    let (init, lo, hi) = {
         let n = arena.at(folded);
-        let (ExprData::Reduce(header), &[_, ref values @ ..]) = (n.get(), &*n.kids()) else {
-            unreachable!("push_reduce pushes a Reduce");
+        let (ExprData::Fold(header), &[init, _, ref values @ ..]) = (n.get(), &*n.kids()) else {
+            unreachable!("push_fold pushes a Fold");
         };
         let (lo, hi) = header.attach(values.iter().map(|v| arena.id_of(*v)));
-        (header.fold(), lo, hi)
+        (arena.id_of(init), lo, hi)
     };
     let domain = match (lo.value(), hi.value()) {
         (Some(low), Some(high)) if low != high => {
@@ -99,8 +99,7 @@ fn guard(arena: &mut ExprArena, folded: ExprId) -> ExprId {
     let start = term(arena, lo);
     let end = term(arena, hi);
     let runs = arena.push_binary(OpKind::Lt, start, end);
-    let identity = arena.push_lit(fold.monoid().identity());
-    let ran = arena.push_ternary(OpKind::If, runs, folded, identity);
+    let ran = arena.push_ternary(OpKind::If, runs, folded, init);
     let nan = arena.push_const(f32::NAN);
     arena.push_ternary(OpKind::If, domain, ran, nan)
 }
@@ -151,7 +150,7 @@ mod tests {
         let binder = Binder::from_slot(0).expect("slot 0 exists");
         let (x, k) = (arena.push_var(0), arena.push_var(binder.var()));
         let body = arena.push_binary(OpKind::Add, x, k);
-        arena.push_reduce(Fold::new(monoid, binder), lo, hi, body)
+        arena.push_monoid_fold((monoid, binder), [lo, hi], body)
     }
 
     /// The nodes reachable from `root`.
@@ -359,15 +358,18 @@ mod tests {
         let outer = Binder::from_slot(1).expect("slot 1 exists");
         let i = arena.push_var(outer.var());
         let inner = counted(Monoid::SUM, &mut arena, Bound::Lit(0), Bound::Value(i));
-        let fold = Fold::new(Monoid::SUM, outer);
-        let root = arena.push_reduce(fold, Bound::Lit(0), Bound::Lit(8), inner);
+        let root =
+            arena.push_monoid_fold((Monoid::SUM, outer), [Bound::Lit(0), Bound::Lit(8)], inner);
         let (arena, root) = guard_value_bounds_owned(arena, root);
 
         let outer_fold = arena.at(root);
-        let (ExprData::Reduce(_), &[body, ..]) = (outer_fold.get(), &*outer_fold.kids()) else {
+        let (ExprData::Fold(_), &[_, step, ..]) = (outer_fold.get(), &*outer_fold.kids()) else {
             panic!("the outer fold stays the root");
         };
-        let guard = Guard::of(&arena, arena.id_of(body));
+        let (_, &[guarded_inner, _]) = (step.get(), &*step.kids()) else {
+            panic!("the outer step is Add(guarded_inner, acc)");
+        };
+        let guard = Guard::of(&arena, arena.id_of(guarded_inner));
         assert_eq!(guard.fold, inner);
         assert_eq!(readers(&arena, root, inner), 1);
         let variance = crate::ir::variance::table(arena.dag());

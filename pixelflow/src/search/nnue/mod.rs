@@ -178,7 +178,7 @@ pub fn pattern_match_arena(
             // decompositions of a fold are rules with their own constructors
             // rather than a pattern to match. A fold in the *target* still
             // matches nothing, which is what this arm says.
-            (ExprData::Reduce(_), _) => return None,
+            (ExprData::Fold(_), _) => return None,
             (data, kids) => panic!(
                 "pattern_match_arena: template node {data:?} has {} children, a shape no builder makes",
                 kids.len()
@@ -257,7 +257,7 @@ pub fn substitute_template_arena(
             (ExprData::Ref(k) | ExprData::Apply(k), _) => panic!(
                 "{k:?} in a rewrite template — a reference names a                  kernel this rewrite cannot see; expand_refs first"
             ),
-            (ExprData::Reduce(_), _) => panic!(
+            (ExprData::Fold(_), _) => panic!(
                 "a fold in a rewrite template — templates are arithmetic, and a \
                  fold binds; its decompositions are rules of their own"
             ),
@@ -925,9 +925,9 @@ impl BwdGenerator {
                 (ExprData::Ref(k) | ExprData::Apply(k), _) => {
                     panic!("junkify: {k:?} names a kernel in a corpus expression")
                 }
-                (ExprData::Reduce(header), &[body, ref values @ ..]) => {
+                (ExprData::Fold(header), &[init, step, ref values @ ..]) => {
                     let (lo, hi) = header.attach(values.iter().copied());
-                    self.arena.push_reduce(header.fold(), lo, hi, body)
+                    self.arena.push_fold(header.fold(), [lo, hi], [init, step])
                 }
                 (ExprData::Op(op), &[]) => panic!("junkify: {op:?} with 0 children"),
                 (ExprData::Op(op), &[a]) => self.arena.push_unary(*op, a),

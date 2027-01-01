@@ -421,11 +421,25 @@ fn real_matmul_lowers_to_2d_outer_product_tile_and_matches_oracle() {
         core::num::NonZeroU32::new(4).unwrap(),
     )
     .unwrap();
-    let fold = selected.product.expect("matmul must select a tiled fold");
+    let fold = selected.product.unwrap_or_else(|| {
+        panic!(
+            "matmul must select a tiled fold; got term: {}",
+            selected.term.0.display(selected.term.1)
+        )
+    });
     assert!(
         fold.axis_factor(0) > 1 && fold.axis_factor(1) > 1,
         "matmul must select a 2-D outer-product tile (row x col), got {:?}",
         fold.axes()
+    );
+    let (arena, root) = selected.term.as_ref();
+    assert!(
+        arena
+            .at(*root)
+            .descendants()
+            .any(|n| n.kind() == crate::ir::OpKind::MulAdd),
+        "matmul fold step must fuse Add(Mul(a, b), acc) into MulAdd(a, b, acc): {}",
+        arena.display(*root)
     );
 
     let linked = jit_cache::compile(product.canonical(), product.shape()).unwrap();
@@ -467,6 +481,87 @@ fn real_matmul_lowers_to_2d_outer_product_tile_and_matches_oracle() {
                 expected.to_bits(),
                 "matmul mismatch at ({i},{j}): got {} expected {expected}",
                 out[i * PITCH + j]
+            );
+        }
+    }
+}
+
+#[test]
+fn non_associative_fold_over_horner_and_porter_duff_match_oracle() {
+    use crate::codegen::jit_cache;
+    use crate::ir::{Kernel, LatticeShape};
+
+    const W: usize = 16;
+    const H: usize = 4;
+    let shape = LatticeShape::new([W as u32, H as u32]);
+
+    // 1. Horner's rule: p(x, y) = foldl (|acc, k| acc * (x * 0.0625) + (k + 1) + y * 0.125) 0.0 [0..12)
+    // Non-associative in `acc`, and fuses `acc * t + c` into `MulAdd`.
+    let horner = Kernel::fold_over(&Kernel::constant(0.0), 0..12, |k, acc| {
+        let t = Kernel::x().mul(&Kernel::constant(0.0625));
+        let coeff = k
+            .add(&Kernel::constant(1.0))
+            .add(&Kernel::y().mul(&Kernel::constant(0.125)));
+        acc.mul(&t).add(&coeff)
+    });
+    let linked = jit_cache::compile(&horner, shape).expect("compile horner fold_over");
+    let origin = [0.0f32; 2];
+    let ctx = [origin.as_ptr(), origin.as_ptr()];
+    let mut out = vec![0.0f32; W * H];
+    // SAFETY: origin and out live for the duration of the call.
+    unsafe {
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), W);
+    }
+    for row in 0..H {
+        for col in 0..W {
+            let x = col as f32;
+            let y = row as f32;
+            let t = x * 0.0625;
+            let mut acc = 0.0f32;
+            for k in 0..12 {
+                let coeff = (k as f32 + 1.0) + y * 0.125;
+                acc = acc.mul_add(t, coeff);
+            }
+            let got = out[row * W + col];
+            assert!(
+                (got - acc).abs() <= 1e-3 * acc.abs().max(1.0),
+                "horner mismatch at ({row},{col}): got {got}, expected {acc}"
+            );
+        }
+    }
+
+    // 2. Porter-Duff over compositing: acc = c_k + (1 - a_k) * acc over 32 layers.
+    let composited = Kernel::fold_over(&Kernel::constant(0.0), 0..32, |k, acc| {
+        let alpha = k
+            .add(&Kernel::constant(1.0))
+            .mul(&Kernel::constant(0.02))
+            .add(&Kernel::y().mul(&Kernel::constant(0.01)));
+        let color = Kernel::x()
+            .mul(&Kernel::constant(0.03))
+            .add(&k.mul(&Kernel::constant(0.01)));
+        let one_minus_a = Kernel::constant(1.0).sub(&alpha);
+        color.add(&one_minus_a.mul(acc))
+    });
+    let linked = jit_cache::compile(&composited, shape).expect("compile porter-duff fold_over");
+    let mut out = vec![0.0f32; W * H];
+    // SAFETY: origin and out live for the duration of the call.
+    unsafe {
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), W);
+    }
+    for row in 0..H {
+        for col in 0..W {
+            let x = col as f32;
+            let y = row as f32;
+            let mut acc = 0.0f32;
+            for k in 0..32 {
+                let alpha = (k as f32 + 1.0) * 0.02 + y * 0.01;
+                let color = x * 0.03 + (k as f32) * 0.01;
+                acc = (1.0 - alpha).mul_add(acc, color);
+            }
+            let got = out[row * W + col];
+            assert!(
+                (got - acc).abs() <= 1e-4,
+                "porter-duff mismatch at ({row},{col}): got {got}, expected {acc}"
             );
         }
     }

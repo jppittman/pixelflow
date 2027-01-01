@@ -525,55 +525,14 @@ pub(crate) fn eval_node(node: &ENode, child: impl Fn(EClassId) -> Enclosure) -> 
             (OpKind::If, &[_, t, f]) => child(t).hull(child(f)),
             _ => Enclosure::ALL,
         },
-        ENode::Reduce { header, children } => {
-            use crate::ir::Monoid;
-            let Some(&body) = children.as_ref().first() else {
-                return Enclosure::ALL;
-            };
-            let body_enc = child(body);
+        ENode::Fold { header, operands } => {
             let Some(range) = header.known_range() else {
                 return Enclosure::ALL;
             };
-            let trips = range.len();
-            if trips == 0 {
-                return match header.fold().monoid() {
-                    Monoid::SUM => Enclosure::exact(0.0),
-                    Monoid::PRODUCT => Enclosure::exact(1.0),
-                    _ => Enclosure::ALL,
-                };
+            if range.is_empty() {
+                return child(operands[0]);
             }
-            if !body_enc.is_finite_ordered() {
-                return Enclosure::ALL;
-            }
-            match header.fold().monoid() {
-                Monoid::MIN | Monoid::MAX => body_enc,
-                Monoid::SUM => {
-                    if trips > (1u64 << 53) {
-                        return Enclosure::ALL;
-                    }
-                    let t = trips as f64;
-                    let (lo, _) = mul_outward(body_enc.lo, t);
-                    let (_, hi) = mul_outward(body_enc.hi, t);
-                    let err = if body_enc.abs_error == 0.0 {
-                        0.0
-                    } else {
-                        mul_outward(body_enc.abs_error, t).1
-                    };
-                    if lo.is_finite() && hi.is_finite() && err.is_finite() {
-                        Enclosure {
-                            lo,
-                            hi,
-                            abs_error: err,
-                            unordered: false,
-                            integral: body_enc.integral && err == 0.0,
-                            contradictory: false,
-                        }
-                    } else {
-                        Enclosure::ALL
-                    }
-                }
-                _ => Enclosure::ALL,
-            }
+            Enclosure::ALL
         }
         _ => Enclosure::ALL,
     }

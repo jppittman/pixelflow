@@ -262,7 +262,7 @@ pub fn discover_with_search(
     assert!(
         a.dag().iter().all(|n| !matches!(
             *n,
-            ExprData::Reduce(_) | ExprData::Ref(_) | ExprData::Apply(_)
+            ExprData::Fold(_) | ExprData::Ref(_) | ExprData::Apply(_)
         )),
         "requires a flat pointwise program"
     );

@@ -90,7 +90,7 @@ impl Frontier {
         for &id in active {
             let choice = pass.chosen(id);
             let node = pass.problem.egraph().node(graph.node_id(choice));
-            reduction |= matches!(node, ENode::Reduce { .. });
+            reduction |= matches!(node, ENode::Fold { .. });
             guarded |= node.op() == Some(OpKind::If);
             for child in graph.children(choice) {
                 self.uses[child.live] += 1;
@@ -365,7 +365,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work> SharedPricer<'_, '
     }
 
     fn scoped(&self, choice: Candidate, node: &ENode) -> bool {
-        matches!(node, ENode::Reduce { .. }) || self.if_operands(choice, node).is_some()
+        matches!(node, ENode::Fold { .. }) || self.if_operands(choice, node).is_some()
     }
 
     /// A freshly priced scope has already put exactly the exported members
@@ -456,7 +456,7 @@ impl<C: CostFunction, T: TieBreak, R: StageRecorder, W: Work>
             for &id in &readers[1..] {
                 let parent = self.chosen(id);
                 let node = self.problem.egraph().node(graph.node_id(parent));
-                if matches!(node, ENode::Reduce { .. }) {
+                if matches!(node, ENode::Fold { .. }) {
                     // The step must use the same binder classification and count.
                     if price.var != self.best[choice.live()].expect("settled class").0.var
                         || self.problem.egraph().node(graph.node_id(choice)).literal()

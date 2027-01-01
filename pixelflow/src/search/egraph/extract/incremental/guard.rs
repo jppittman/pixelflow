@@ -202,14 +202,19 @@ impl<W: Work> Changes<W> {
             }
             own = own.add(W::arms(prices, self.adjust(a, yes), self.adjust(b, no)));
             kept
-        } else if let ENode::Reduce { header, .. } = form {
+        } else if let ENode::Fold { header, .. } = form {
             let trips = p.state.dp.costs.trips(*header);
-            let index = header.fold().binder().var();
+            let fold = header.fold();
+            let index = fold.binder().var();
+            let acc = fold.acc().var();
             let mut inputs = p.state.problem.operands(choice, node);
-            let body = inputs.next().expect("a fold has a body");
-            let mut keep = inputs.fold(Membership::default(), |total, id| {
-                total.union(self.read(&p.sets, id))
-            });
+            let init = inputs.next().expect("a fold has init");
+            let step_id = inputs.next().expect("a fold has step");
+            let mut keep = core::iter::once(init)
+                .chain(inputs)
+                .fold(Membership::default(), |total, id| {
+                    total.union(self.read(&p.sets, id))
+                });
             if trips != 0 {
                 let step = *self.steps[site].get_or_insert_with(|| {
                     p.fold_scope(choice, node, form)
@@ -219,10 +224,11 @@ impl<W: Work> Changes<W> {
                 if step.prior() == u64::MAX {
                     return None;
                 }
-                let reach = self.read(&p.sets, body);
+                let reach = self.read(&p.sets, step_id);
                 let mut varying = 0;
                 for &(live, _, _) in &self.rows {
-                    if p.state.var(live).depends_on(index) {
+                    let v = p.state.var(live);
+                    if v.depends_on(index) || v.depends_on(acc) {
                         varying |= self.bits[live];
                     }
                 }

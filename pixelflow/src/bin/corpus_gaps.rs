@@ -399,21 +399,24 @@ fn hash_cons(arena: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
                 "hash_cons: Ref({k:?}) names a kernel interned in this process; \
                  corpus arenas are self-contained, so expand_refs first"
             ),
-            (&ExprData::Reduce(header), &[body, ref values @ ..]) => {
-                let body = m(body, &map);
+            (&ExprData::Fold(header), &[init, step, ref values @ ..]) => {
+                let init = m(init, &map);
+                let step = m(step, &map);
                 let values: Vec<ExprId> = values.iter().map(|&child| m(child, &map)).collect();
-                // The key is the header's bits and the children's ids.
-                let ids = std::iter::once(body)
+                let ids = [init, step]
+                    .into_iter()
                     .chain(values.iter().copied())
                     .collect();
                 let (lo, hi) = header.attach(values);
                 (
                     Key::Reduce(header.to_bits(), ids),
-                    Box::new(move |a: &mut ExprArena| a.push_reduce(header.fold(), lo, hi, body)),
+                    Box::new(move |a: &mut ExprArena| {
+                        a.push_fold(header.fold(), [lo, hi], [init, step])
+                    }),
                 )
             }
-            (ExprData::Reduce(_), children) => {
-                panic!("hash_cons: a fold with no body: {children:?}")
+            (ExprData::Fold(_), children) => {
+                panic!("hash_cons: a fold with wrong arity: {children:?}")
             }
             (&ExprData::Op(k), &[c]) => {
                 let c = m(c, &map);
@@ -812,18 +815,20 @@ fn measure(k: &Kernel, rules: &RuleSet) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pixelflow::ir::Bound;
-    use pixelflow::ir::{Binder, Fold, Monoid, Uniform};
+    use pixelflow::ir::{Binder, Bound, Fold, Uniform};
 
     /// `Σ_{i<count} i`, the bound a uniform's slot.
     fn counted_by(arena: &mut ExprArena, count: ExprId) -> ExprId {
-        let binder = Binder::from_slot(0).expect("the first binder");
-        let index = arena.push_var(binder.var());
-        arena.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Value(count),
-            index,
+        let index_binder = Binder::from_slot(0).expect("the first binder");
+        let acc_binder = Binder::from_slot(1).expect("the accumulator binder");
+        let index = arena.push_var(index_binder.var());
+        let acc = arena.push_var(acc_binder.var());
+        let init = arena.push_const(0.0);
+        let step = arena.push_binary(OpKind::Add, acc, index);
+        arena.push_fold(
+            Fold::new(index_binder, acc_binder),
+            [Bound::Lit(0), Bound::Value(count)],
+            [init, step],
         )
     }
 
@@ -850,7 +855,7 @@ mod tests {
             assert!(
                 matches!(
                     *fold,
-                    ExprData::Reduce(header) if matches!(header.hi(), Bound::Value(()))
+                    ExprData::Fold(header) if matches!(header.hi(), Bound::Value(()))
                 ),
                 "a fold kept its value bound"
             );

@@ -934,7 +934,7 @@ impl<'a> RowSearch<'a> {
 
 fn product_trips(term: Term<'_>) -> Option<u64> {
     let mut folds = term.node().descendants().filter_map(|n| match *n.get() {
-        ExprData::Reduce(header) => Some(header),
+        ExprData::Fold(header) => Some(header),
         _ => None,
     });
     // Keep the usual linker and tile search for named units, derivatives,
@@ -967,11 +967,11 @@ fn products(
         .map_err(|reason| OptimizationError::Admission { unit: None, reason })?;
     let saturated = &obtained.saturated;
     let problem = saturated.frozen.problem();
-    let selected = optimizer.extract_over(problem, saturated.stats.clone());
+    let mut selected = optimizer.extract_over(problem, saturated.stats.clone());
     let product = saturated
         .walk
         .as_ref()
-        .and_then(|walk| walk.choose(problem, &selected, &optimizer, lanes.get()));
+        .and_then(|walk| walk.choose(problem, &mut selected, &optimizer, lanes.get()));
     let (arena, root) = job.materialize(&obtained, selected);
     let linked =
         crate::ir::passes::lower_dwrt_owned(&arena, root).map_err(OptimizationError::Derivative)?;
@@ -2792,7 +2792,7 @@ mod tests {
         reachable_ids(arena, root)
             .into_iter()
             .any(|n| match (n.get(), &*n.kids()) {
-                (ExprData::Reduce(_), &[body, ..]) => reaches(body),
+                (ExprData::Fold(_), &[init, step, ..]) => reaches(init) || reaches(step),
                 _ => false,
             })
     }
@@ -3901,7 +3901,7 @@ pub(crate) mod production_telemetry {
                 (ExprData::Op(k), &[_] | &[_, _] | &[_, _, _]) => Some(*k),
                 // A fold survives extraction now; the legalizer unrolls it
                 // afterwards, and this walk prices the node it is.
-                (ExprData::Reduce(_), _) => Some(OpKind::Reduce),
+                (ExprData::Fold(_), _) => Some(OpKind::Reduce),
                 (other, _) => {
                     panic!("extracted arena contains {other:?}")
                 }
@@ -4432,10 +4432,10 @@ mod production_equivalence {
                 "Nary({op:?}, NaryChildren {{ start: {nary_start}, len: {} }})",
                 kids.len()
             ),
-            (ExprData::Reduce(header), [body, values @ ..]) => {
+            (ExprData::Fold(header), [init, step, values @ ..]) => {
                 let (lo, hi) = header.attach(values.iter().copied());
                 format!(
-                    "Reduce {{ fold: {:?}, lo: {lo:?}, hi: {hi:?}, body: {body:?} }}",
+                    "Fold {{ fold: {:?}, lo: {lo:?}, hi: {hi:?}, init: {init:?}, step: {step:?} }}",
                     header.fold()
                 )
             }

@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn use_kind_marks_single_flat_block_consumers_and_keeps_boundaries_shared() {
         use crate::codegen::program::{BinaryOp, CompareOp, Looping, UnaryOp};
-        use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+        use crate::ir::fold::{Binder, Bound, Fold};
         use ScheduledOp::{Binary, Compare, Gather, If, MulAdd, Reduce, Unary, Write};
 
         // 1. Straight-line single consumer -> SingleLocal; duplicate operand,
@@ -357,12 +357,12 @@ mod tests {
         assert_eq!(split_sibling.use_kind(0), UseKind::Shared);
 
         // 4. FoldReads and intervening Reduce split flat segments -> Shared.
-        let fold = Fold::new(Monoid::SUM, Binder::from_slot(0).unwrap());
+        let fold = Fold::new(Binder::from_slot(0).unwrap(), Binder::from_slot(1).unwrap());
         let schedule: Vec<_> = [
             Binary(BinaryOp::Sub, V(10), V(11)), // 0: read across Reduce(2) by 3 -> Shared
             Unary(UnaryOp::Abs, V(12)),          // 1: read by FoldReads of Reduce(2) -> Shared
             Reduce {
-                looping: Looping::Fold(fold),
+                looping: Looping::Fold(fold, V(98)),
                 lo: Bound::Lit(0),
                 hi: Bound::Lit(4),
                 body: V(99),

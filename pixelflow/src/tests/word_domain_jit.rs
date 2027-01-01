@@ -10,7 +10,7 @@
 //! `count_ones` on `i32`, or `saturating_add` and `min` on `u32`, bit for bit, on every pair of edge words and a random sample. Each kernel
 //! runs straight through the emitter and through the optimizing entry.
 
-use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+use crate::ir::fold::{Binder, Bound, Monoid};
 use crate::ir::{Bits, Cost, ExprArena, ExprData, ExprId, Int, Lit, OpKind};
 
 use super::lanes;
@@ -247,10 +247,9 @@ fn fold_of_words(
         let k = arena.push_unary(OpKind::TruncToInt, index);
         let scaled = arena.push_binary(OpKind::IMul, ops[0], k);
         let body = arena.push_binary(OpKind::BitXor, scaled, ops[1]);
-        arena.push_reduce(
-            Fold::new(monoid, binder),
-            Bound::Lit(range.start),
-            Bound::Lit(range.end),
+        arena.push_monoid_fold(
+            (monoid, binder),
+            [Bound::Lit(range.start), Bound::Lit(range.end)],
             body,
         )
     }
@@ -261,10 +260,14 @@ fn fold_of_words(
 /// monoids.
 fn folds_under(word: &Bits) -> Monoid {
     let kernel = word.clone().into_kernel();
-    let ExprData::Reduce(header) = *kernel.term().node().get() else {
-        panic!("a fold builds a Reduce");
+    let node = kernel.term().node();
+    let (ExprData::Fold(_), &[_, step, ..]) = (node.get(), &*node.kids()) else {
+        panic!("a fold builds a Fold");
     };
-    header.fold().monoid()
+    let ExprData::Op(op) = *step else {
+        panic!("a monoid fold's step is its op");
+    };
+    Monoid::of(op).expect("a monoid op")
 }
 
 /// The word folds against a Rust loop: an empty range is the identity, `0` or

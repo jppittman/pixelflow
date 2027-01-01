@@ -187,7 +187,7 @@ impl<S: Settling> Settlement<'_, S> {
                     let node = self.problem.egraph().node(graph.node_id(candidate));
                     // Only guards and fold scopes can discount an operand.
                     let discounted =
-                        matches!(node, ENode::Reduce { .. }) || node.op() == Some(OpKind::If);
+                        matches!(node, ENode::Fold { .. }) || node.op() == Some(OpKind::If);
                     if graph.children(candidate).iter().any(|c| {
                         c.live == live
                             || (!S::Work::SIGNED && !discounted && {

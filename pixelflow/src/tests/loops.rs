@@ -3,7 +3,7 @@
 
 use crate::codegen::emit::CompileResult;
 use crate::codegen::lattice::compile;
-use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+use crate::ir::fold::{Binder, Bound, Monoid};
 use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
 
 /// The one sample of a kernel compiled at one point, at `(x, y)`.
@@ -37,10 +37,9 @@ fn a_fold_result_given_up_after_its_loop_is_read_at_its_value() {
     let binder = Binder::from_slot(0).expect("slot 0 exists");
     let i = a.push_var(binder.var());
     let along = a.push_binary(OpKind::Add, x, i);
-    let sum = a.push_reduce(
-        Fold::new(Monoid::SUM, binder),
-        Bound::Lit(0),
-        Bound::Lit(TRIPS),
+    let sum = a.push_monoid_fold(
+        (Monoid::SUM, binder),
+        [Bound::Lit(0), Bound::Lit(TRIPS)],
         along,
     );
 

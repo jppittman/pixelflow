@@ -57,21 +57,23 @@ pub(super) fn seed(g: &mut EGraph) -> bool {
             if let Some((i, op)) = exponent(g, node) {
                 powers.push((class, i, op));
             }
-            if let Some((fold, lo, hi, body)) = node.as_reduce()
+            if let Some((fold, lo, hi, init, step)) = node.as_fold()
+                && let Some((monoid, _, body)) =
+                    crate::search::egraph::fold_rules::monoid_step(g, fold.acc(), [init, step])
                 && matches!(
-                    fold.monoid(),
+                    monoid,
                     Monoid::SUM | Monoid::MIN | Monoid::MAX | Monoid::PRODUCT
                 )
                 && let Some(range) = KnownRange::of(fold, lo, hi)
                 && !range.is_empty()
                 && g.variance(g.find(body)) == Variance::from_var(fold.binder().var())
             {
-                folds.push((class, fold, range, g.find(body)));
+                folds.push((class, fold, monoid, range, g.find(body)));
             }
         }
     }
     let mut changed = false;
-    for (class, fold, range, body) in folds {
+    for (class, fold, monoid, range, body) in folds {
         let axis = fold.binder().var();
         // Never recurse on the host stack. Keep a nested reduction opaque
         // here. It gets its own proof in the outer worklist.
@@ -127,13 +129,20 @@ pub(super) fn seed(g: &mut EGraph) -> bool {
         let Some(result) = exact.get(&body) else {
             continue;
         };
-        if let Some(sum) = result.closed(fold, range) {
+        if let Some(sum) = result.closed(monoid, range) {
             let literal = g.add(ENode::constant(sum));
             g.union(class, literal);
             changed = true;
         }
         let a = &mut scratch;
-        if let Some(root) = result.reduction(fold, range, a) {
+        if let Some(root) = result.reduction(
+            crate::search::representation::MonoidRange {
+                fold,
+                monoid,
+                range,
+            },
+            a,
+        ) {
             let other = crate::search::egraph::insert(
                 a.term(root),
                 g,
@@ -161,13 +170,27 @@ mod tests {
     fn axis() -> Binder {
         Binder::from_slot(0).unwrap()
     }
-    fn sum(g: &mut EGraph, b: Id, start: u64, end: u64, stride: u64) -> Id {
-        g.add(ENode::reduce(
-            Fold::strided(Monoid::SUM, axis(), stride),
-            Bound::Lit(start),
-            Bound::Lit(end),
-            b,
+    fn acc() -> Binder {
+        Binder::from_slot(2).unwrap()
+    }
+    fn mfold(g: &mut EGraph, op: Monoid, stride: u64, [lo, hi]: [Bound<Id>; 2], body: Id) -> Id {
+        let init = g.add(ENode::Const(op.identity()));
+        let acc_c = g.add(ENode::Var(acc().var()));
+        let step = g.add(ENode::apply(op.op(), &[acc_c, body]));
+        g.add(ENode::fold(
+            Fold::strided(axis(), acc(), stride),
+            [lo, hi],
+            [init, step],
         ))
+    }
+    fn sum(g: &mut EGraph, b: Id, start: u64, end: u64, stride: u64) -> Id {
+        mfold(
+            g,
+            Monoid::SUM,
+            stride,
+            [Bound::Lit(start), Bound::Lit(end)],
+            b,
+        )
     }
     #[test]
     fn clamped_power_is_shared_across_short_long_and_other_monoids() {
@@ -176,18 +199,14 @@ mod tests {
         let p = g.add(ENode::apply(O::Exp2, &[v]));
         let short = sum(&mut g, p, 0, 5, 1);
         let long = sum(&mut g, p, 0, 130, 1);
-        let minimum = g.add(ENode::reduce(
-            Fold::new(Monoid::MIN, axis()),
-            Bound::Lit(0),
-            Bound::Lit(5),
+        let minimum = mfold(&mut g, Monoid::MIN, 1, [Bound::Lit(0), Bound::Lit(5)], p);
+        let product = mfold(
+            &mut g,
+            Monoid::PRODUCT,
+            1,
+            [Bound::Lit(0), Bound::Lit(5)],
             p,
-        ));
-        let product = g.add(ENode::reduce(
-            Fold::new(Monoid::PRODUCT, axis()),
-            Bound::Lit(0),
-            Bound::Lit(5),
-            p,
-        ));
+        );
         assert!(seed(&mut g));
         g.rebuild();
         assert_eq!(g.nodes(g.find(p)).count(), 2);
@@ -225,9 +244,12 @@ mod tests {
         let mut prices = CostModel::latency_prior();
         prices.set_cost(O::Mul, 1000);
         let (a, r, _) = extract(&g, g.find(good), &prices);
-        assert!(a.at(r).descendants().any(
-            |n| matches!(n.get(),crate::ir::ExprData::Reduce(h) if h.fold().combine_op()==O::IAdd)
-        ));
+        assert!(
+            a.at(r)
+                .descendants()
+                .any(|n| matches!(n.get(), crate::ir::ExprData::Fold(_))
+                    && n.kids()[1].op() == Some(O::IAdd))
+        );
     }
     #[test]
     fn negative_slope_uses_visited_endpoints_and_stays_local_to_the_fold() {
@@ -239,22 +261,18 @@ mod tests {
         let body = g.add(ENode::apply(O::Add, &[four, t]));
         let cases =
             [(Monoid::SUM, 2.), (Monoid::MIN, -2.5), (Monoid::MAX, 3.5)].map(|(op, expected)| {
-                let id = g.add(ENode::reduce(
-                    Fold::strided(op, axis(), 4),
-                    Bound::Lit(1),
-                    Bound::Lit(17),
-                    body,
-                ));
+                let id = mfold(&mut g, op, 4, [Bound::Lit(1), Bound::Lit(17)], body);
                 (id, expected)
             });
         let outer = Binder::from_slot(1).unwrap();
         let end = g.add(ENode::Var(outer.var()));
-        let dynamic = g.add(ENode::reduce(
-            Fold::new(Monoid::SUM, axis()),
-            Bound::Lit(0),
-            Bound::Value(end),
+        let dynamic = mfold(
+            &mut g,
+            Monoid::SUM,
+            1,
+            [Bound::Lit(0), Bound::Value(end)],
             body,
-        ));
+        );
         assert!(seed(&mut g));
         g.rebuild();
         for (id, expected) in cases {
@@ -297,14 +315,8 @@ mod tests {
                 let prod = g.add(ENode::apply(O::Mul, &[i, half]));
                 g.add(ENode::apply(O::Sub, &[four, prod]))
             };
-            let ids = [Monoid::SUM, Monoid::MIN, Monoid::MAX].map(|op| {
-                g.add(ENode::reduce(
-                    Fold::strided(op, axis(), 4),
-                    Bound::Lit(1),
-                    Bound::Lit(17),
-                    body,
-                ))
-            });
+            let ids = [Monoid::SUM, Monoid::MIN, Monoid::MAX]
+                .map(|op| mfold(&mut g, op, 4, [Bound::Lit(1), Bound::Lit(17)], body));
             assert!(seed(&mut g));
             g.rebuild();
             ids.map(|id| {
@@ -338,14 +350,8 @@ mod tests {
                 let difference = g.add(ENode::apply(O::Sub, &[i, four]));
                 g.add(ENode::apply(O::Abs, &[difference]))
             };
-            let ids = [Monoid::SUM, Monoid::MIN, Monoid::MAX].map(|op| {
-                g.add(ENode::reduce(
-                    Fold::strided(op, axis(), 4),
-                    Bound::Lit(1),
-                    Bound::Lit(17),
-                    body,
-                ))
-            });
+            let ids = [Monoid::SUM, Monoid::MIN, Monoid::MAX]
+                .map(|op| mfold(&mut g, op, 4, [Bound::Lit(1), Bound::Lit(17)], body));
             let changed = seed(&mut g);
             g.rebuild();
             let closed = ids.map(|id| g.nodes(g.find(id)).find_map(|n| n.literal()));
@@ -362,12 +368,7 @@ mod tests {
         let v = g.add(ENode::Var(0));
         let p = g.add(ENode::apply(O::Exp2, &[v]));
         let k = g.add(ENode::constant(130.));
-        let _root = g.add(ENode::reduce(
-            Fold::new(Monoid::SUM, axis()),
-            Bound::Lit(0),
-            Bound::Value(k),
-            p,
-        ));
+        let _root = mfold(&mut g, Monoid::SUM, 1, [Bound::Lit(0), Bound::Value(k)], p);
         assert!(!seed(&mut g));
     }
 }

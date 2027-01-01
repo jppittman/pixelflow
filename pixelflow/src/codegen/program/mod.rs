@@ -282,8 +282,9 @@ pub(crate) enum LanePair {
 /// loops, which carry nothing and exist for the stores in their bodies.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Looping {
-    /// A fold of the kernel's: its binder, stride and algebra.
-    Fold(Fold),
+    /// A fold of the kernel's: its index binder, accumulator binder, stride,
+    /// and `init` operand.
+    Fold(Fold, ValueId),
     /// A traversal loop of the backend's: its binder and stride.
     Sweep { binder: Binder, stride: u64 },
 }
@@ -292,16 +293,28 @@ impl Looping {
     /// The binder the loop counts with.
     pub(crate) fn binder(self) -> Binder {
         match self {
-            Self::Fold(fold) => fold.binder(),
+            Self::Fold(fold, _) => fold.binder(),
             Self::Sweep { binder, .. } => binder,
         }
     }
 
-    /// The fold whose algebra the loop accumulates under, if it carries one.
+    /// All binders bound inside this loop's body (`index` plus `acc` for a
+    /// `Fold`; `index` alone for a `Sweep`).
+    pub(crate) fn binders(self) -> crate::ir::Variance {
+        use crate::ir::Variance;
+        match self {
+            Self::Fold(fold, _) => {
+                Variance::from_var(fold.binder().var()).union(Variance::from_var(fold.acc().var()))
+            }
+            Self::Sweep { binder, .. } => Variance::from_var(binder.var()),
+        }
+    }
+
+    /// The fold whose state the loop carries, if it carries one.
     #[cfg(test)]
     pub(crate) fn accumulation(self) -> Option<Fold> {
         match self {
-            Self::Fold(fold) => Some(fold),
+            Self::Fold(fold, _) => Some(fold),
             Self::Sweep { .. } => None,
         }
     }
@@ -310,7 +323,7 @@ impl Looping {
     /// value.
     pub(crate) fn range(self, lo: Bound<ValueId>, hi: Bound<ValueId>) -> Option<Counted> {
         let indices = match self {
-            Self::Fold(fold) => IndexDomain::from(KnownRange::of(fold, lo, hi)?),
+            Self::Fold(fold, _) => IndexDomain::from(KnownRange::of(fold, lo, hi)?),
             Self::Sweep { stride, .. } => IndexDomain::new(lo.lit()?..hi.lit()?, stride),
         };
         Some(Counted {
@@ -582,9 +595,11 @@ pub(crate) struct ScopeRegion<A> {
 pub(crate) struct FoldOutput {
     /// The `Reduce` def in `parent` whose result this output binds.
     pub(crate) reduce: ValueId,
-    /// The root value in the fold's body accumulated by this output.
+    /// The initial accumulator value in `parent`.
+    pub(crate) init: ValueId,
+    /// The root value in the fold's body computing the next accumulator.
     pub(crate) body: ValueId,
-    /// The reduction algebra (binder and monoid) for this output.
+    /// The fold's index and accumulator binders.
     pub(crate) fold: Fold,
 }
 
@@ -807,6 +822,12 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         | ScheduledOp::Uniform(..)
         | ScheduledOp::LoadContiguous(LoadStart::Sweep(_), _)
         | ScheduledOp::Seq(..) => (None, None, None),
+        ScheduledOp::Reduce {
+            looping: Looping::Fold(_, init),
+            lo,
+            hi,
+            ..
+        } => (Some(*init), lo.value(), hi.value()),
         ScheduledOp::Reduce { lo, hi, .. } => (lo.value(), hi.value(), None),
         // A gather's base is a pointer, read through `pointer_operand`; the
         // index is its one vector operand.

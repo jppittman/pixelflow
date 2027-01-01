@@ -317,7 +317,7 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
     // 1b. Broadcast with exact loop-binder index (`sum_over(0..8, |i| table[i])`):
     //     exercises `scalar_index` exact-index recovery -> `AddLsl2` + `LD1R`.
     {
-        use crate::ir::fold::{Binder, Bound, Fold, Monoid};
+        use crate::ir::fold::{Binder, Bound, Monoid};
 
         let mut a = ExprArena::new();
         let buf_id = a.declare_buffer(BufferDecl {
@@ -329,10 +329,9 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
         let i = a.push_var(binder.var());
         let zero = a.push_const(0.0);
         let sample = a.push_gather(buf_id, i, zero);
-        let sum = a.push_reduce(
-            Fold::new(Monoid::SUM, binder),
-            Bound::Lit(0),
-            Bound::Lit(8),
+        let sum = a.push_monoid_fold(
+            (Monoid::SUM, binder),
+            [Bound::Lit(0), Bound::Lit(8)],
             sample,
         );
         let x = a.push_var(0);
