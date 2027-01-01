@@ -120,17 +120,19 @@ impl CompiledKernel {
         (self.id, &self.bytes)
     }
 
-    /// Execute a dense region on this worker.
+    /// Execute a pitched region on this worker.
     /// # Safety
-    /// The directory, scalar block and output must satisfy the
+    /// The directory, scalar block, origin and output must satisfy the
     /// compiled link and remain valid until the synchronous call returns.
-    pub unsafe fn call_tables(&self, context: CallContext, out: *mut f32) {
+    pub unsafe fn call_tables(&self, context: CallContext, out: *mut f32, pitch: usize) {
         #[link(wasm_import_module = "jit")]
         unsafe extern "C" {
             fn invoke(
                 id: usize,
                 bytes: *const u8,
                 len: usize,
+                origin: *const f32,
+                pitch: usize,
                 tables: *const *const f32,
                 args: *const f32,
                 out: *mut f32,
@@ -142,6 +144,8 @@ impl CompiledKernel {
                 self.id,
                 self.bytes.as_ptr(),
                 self.bytes.len(),
+                core::ptr::null(),
+                pitch,
                 context.tables,
                 context.uniforms,
                 out,

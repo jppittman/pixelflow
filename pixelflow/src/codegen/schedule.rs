@@ -441,15 +441,11 @@ impl Pass for BindArguments<'_> {
 
 /// Instruction selection accepts only the result of the entire pass chain.
 /// No mutable access to the finished schedule escapes this module.
-pub(crate) struct Ready(ScopedSchedule<Flow>, u32, u32);
+pub(crate) struct Ready(ScopedSchedule<Flow>, u32);
 
 impl Ready {
     pub(crate) fn lanes(&self) -> u32 {
         self.1
-    }
-
-    pub(crate) fn width(&self) -> u32 {
-        self.2
     }
 }
 
@@ -525,7 +521,7 @@ impl<'a> Pass for Schedule<'a> {
             .then(crate::codegen::program::JoinGuards(model))
             .then(crate::codegen::program::PriceCounters(model))
             .run(term)?;
-        Ok(Ready(scoped, lanes, self.shape.extent()[0]))
+        Ok(Ready(scoped, lanes))
     }
 }
 
@@ -556,7 +552,7 @@ mod hoist_affine_tests {
             uniforms: core::ptr::null(),
         };
         // SAFETY: `combined` has no tables or uniforms, and `out` has 8*4 elements with pitch 8.
-        unsafe { compiled.kernel.call_tables(ctx, out.as_mut_ptr()) };
+        unsafe { compiled.kernel.call_tables(ctx, out.as_mut_ptr(), 8) };
 
         for y in 0..4 {
             for x in 0..8 {
@@ -598,7 +594,7 @@ mod hoist_affine_tests {
         unsafe {
             full_compiled
                 .kernel
-                .call_tables(ctx_full, full.as_mut_ptr())
+                .call_tables(ctx_full, full.as_mut_ptr(), 16)
         };
 
         let mut chunk = vec![0.0f32; 8];
@@ -611,7 +607,7 @@ mod hoist_affine_tests {
         unsafe {
             chunk_compiled
                 .kernel
-                .call_tables(ctx_chunk, chunk.as_mut_ptr())
+                .call_tables(ctx_chunk, chunk.as_mut_ptr(), 8)
         };
 
         for i in 0..8 {

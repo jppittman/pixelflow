@@ -981,14 +981,14 @@ impl Manifold {
             self.codes.with_linearized(shape, lin, |code| {
                 // SAFETY: `out` is contiguous for `W * H == lin.len` elements.
                 // The directory owners outlive the call and the link matches.
-                unsafe { code.call_tables(context, out) }
+                unsafe { code.call_tables(context, out, lin.len as usize) }
             });
             return;
         }
         self.codes.with(shape, |code| {
             // SAFETY: the directory owners outlive the call. Each extent
             // matches the link and the caller checked output capacity.
-            unsafe { code.call_tables(context, out) }
+            unsafe { code.call_tables(context, out, region.width) }
         });
     }
 
@@ -1035,7 +1035,7 @@ impl Manifold {
                 let mut buffer = alloc::vec![0.0f32; padded_len as usize];
                 self.codes.with(LatticeShape::new([padded_len, 1]), |code| {
                     // SAFETY: `buffer` holds `padded_len` writable `f32`s.
-                    unsafe { code.call_tables(context, buffer.as_mut_ptr()) }
+                    unsafe { code.call_tables(context, buffer.as_mut_ptr(), padded_len as usize) }
                 });
                 buffer.truncate(logical_len);
                 Some(buffer)
@@ -1044,7 +1044,7 @@ impl Manifold {
                 let mut buffer = alloc::vec![0.0f32; lin.len as usize];
                 self.codes.with_linearized(shape, lin, |code| {
                     // SAFETY: `buffer` holds `lin.len` writable `f32`s.
-                    unsafe { code.call_tables(context, buffer.as_mut_ptr()) }
+                    unsafe { code.call_tables(context, buffer.as_mut_ptr(), lin.len as usize) }
                 });
                 buffer.truncate(logical_len);
                 Some(buffer)

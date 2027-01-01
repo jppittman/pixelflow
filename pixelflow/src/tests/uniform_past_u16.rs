@@ -40,7 +40,7 @@ fn a_uniform_past_u16_is_read_at_its_value() {
     let block: Vec<f32> = (0..ARGUMENTS).map(|i| -(i as f32)).collect();
     let mut out = vec![f32::NAN; WIDTH * ROWS];
     let ctx = [block.as_ptr()];
-    unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
+    unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
     for row in 0..ROWS {
         for col in 0..WIDTH {
             let want = ORIGIN[0] + col as f32 + ORIGIN[1] + row as f32 - PAST_U16 as f32;

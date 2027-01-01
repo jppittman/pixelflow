@@ -191,6 +191,7 @@ impl Program {
                         uniforms: origin.as_ptr(),
                     },
                     out.as_mut_ptr().cast(),
+                    TILE,
                 );
             }
             for (i, local) in chunk.iter_mut().enumerate() {

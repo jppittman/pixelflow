@@ -57,7 +57,7 @@ impl CompiledKernel {
 
 impl CompiledKernel {
     /// Run the collapse this code is: every lattice point the kernel was
-    /// compiled for, stored densely into `out`.
+    /// compiled for, stored into `out`, whose rows are `pitch` elements apart.
     ///
     /// # Safety
     ///
@@ -65,10 +65,10 @@ impl CompiledKernel {
     ///   declared, in slot order, followed by the uniform block's base (when
     ///   the kernel declares a uniform; anything otherwise), each live for the
     ///   call.
-    /// - `out` must be writable for `height * width` elements of the extent
-    ///   the kernel was compiled at.
+    /// - `out` must be writable for `(height - 1) * pitch + width` elements of
+    ///   the extent the kernel was compiled at.
     #[inline(always)]
-    pub unsafe fn call(&self, ctx: *const *const f32, out: *mut f32) {
+    pub unsafe fn call(&self, ctx: *const *const f32, out: *mut f32, pitch: usize) {
         if self.tables != 0 {
             // SAFETY: the flat context contains the table directory followed
             // by the uniform block pointer, as required by the caller contract.
@@ -79,12 +79,13 @@ impl CompiledKernel {
                         uniforms: *ctx.add(self.tables),
                     },
                     out,
+                    pitch,
                 );
             }
             return;
         }
         // SAFETY: table-free programs only address the uniform block entry.
-        unsafe { self.invoke(ctx, out) }
+        unsafe { self.invoke(ctx, out, pitch) }
     }
 
     /// Execute with a persistent table directory and call-local arguments.
@@ -98,17 +99,17 @@ impl CompiledKernel {
     /// word stores and publish demanded samples before this call. No table
     /// may be accessed through a Rust float slice while being populated.
     #[inline(always)]
-    pub unsafe fn call_tables(&self, context: CallContext, out: *mut f32) {
+    pub unsafe fn call_tables(&self, context: CallContext, out: *mut f32, pitch: usize) {
         let ctx = [context.uniforms, context.tables.cast()];
         // SAFETY: the context lives through the synchronous kernel call.
-        unsafe { self.invoke(ctx.as_ptr(), out) }
+        unsafe { self.invoke(ctx.as_ptr(), out, pitch) }
     }
 
-    unsafe fn invoke(&self, ctx: *const *const f32, out: *mut f32) {
+    unsafe fn invoke(&self, ctx: *const *const f32, out: *mut f32, pitch: usize) {
         // SAFETY: the code is a `KernelFn` — every compile emits one — and the
         // caller upholds its contract, above.
         let func: KernelFn = unsafe { core::mem::transmute_copy(&self.ptr) };
-        unsafe { func(ctx, out) }
+        unsafe { func(ctx, out, pitch) }
     }
 }
 
@@ -340,31 +341,34 @@ mod page_tests {
 mod abi_tests {
     use super::*;
 
-    /// `mov [rsi], rdi ; ret` — the two arguments, SysV.
+    /// `mov [rsi], rdx ; ret` — the second and third arguments, SysV.
     #[cfg(target_arch = "x86_64")]
     mod hand_assembled {
-        pub(super) const STORE_CTX_THROUGH_OUT: &[u8] = &[0x48, 0x89, 0x3E, 0xC3];
+        pub(super) const STORE_PITCH_THROUGH_OUT: &[u8] = &[0x48, 0x89, 0x16, 0xC3];
     }
 
-    /// `str x0, [x1] ; ret` — the two arguments, AAPCS64.
+    /// `str x2, [x1] ; ret` — the second and third arguments, AAPCS64.
     #[cfg(target_arch = "aarch64")]
     mod hand_assembled {
-        pub(super) const STORE_CTX_THROUGH_OUT: &[u8] =
-            &[0x20, 0x00, 0x00, 0xF9, 0xC0, 0x03, 0x5F, 0xD6];
+        pub(super) const STORE_PITCH_THROUGH_OUT: &[u8] =
+            &[0x22, 0x00, 0x00, 0xF9, 0xC0, 0x03, 0x5F, 0xD6];
     }
 
-    /// A kernel that stores its `ctx` argument through `out` and returns:
-    /// the two-argument ABI, exercised without an emitter in the way.
+    /// A kernel that stores its `pitch` argument through `out` and returns:
+    /// the three-argument ABI, exercised without an emitter in the way.
     #[test]
-    fn a_hand_assembled_kernel_reads_the_two_arguments() {
-        let code = hand_assembled::STORE_CTX_THROUGH_OUT;
-        let mut out = [0usize; 1];
-        let sentinel = 0x1234_5678usize as *const *const f32;
-        // SAFETY: the code writes one pointer-sized word at `out` and returns.
+    fn a_hand_assembled_kernel_reads_the_three_arguments() {
+        let code = hand_assembled::STORE_PITCH_THROUGH_OUT;
+        let mut out = [0u32; 2];
+        // SAFETY: the code writes exactly eight bytes at `out` and returns.
         unsafe {
             let exec = CompiledKernel::from_code(code).expect("map + flip");
-            exec.call(sentinel, out.as_mut_ptr().cast::<f32>());
+            exec.call(
+                core::ptr::null(),
+                out.as_mut_ptr().cast::<f32>(),
+                0x1234_5678,
+            );
         }
-        assert_eq!(out[0], 0x1234_5678);
+        assert_eq!(out, [0x1234_5678, 0]);
     }
 }

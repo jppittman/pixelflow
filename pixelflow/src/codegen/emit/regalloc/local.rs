@@ -640,9 +640,13 @@ impl<'m, B: IsaBackend, M: Prices> RegisterAllocator<'m, B> for LinearScan<'m, B
             leases.flags.into_iter().map(Lent::Flags).collect(),
         ];
         // The ABI's registers are the entry parameters' to begin with.
-        let entry = [function.entry.ctx.name(), function.entry.out.name()];
+        let entry = [
+            function.entry.ctx.name(),
+            function.entry.out.name(),
+            function.entry.pitch.name(),
+        ];
         let mut held = Held(Vec::new());
-        let abi = [leases.entry.ctx, leases.entry.out];
+        let abi = [leases.entry.ctx, leases.entry.out, leases.entry.pitch];
         for (value, lease) in entry.iter().zip(abi) {
             held.insert(value.id, Lent::General(lease));
         }

@@ -456,7 +456,9 @@ fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
         let mut out = vec![0.0f32; (extent[0] * extent[1]) as usize];
         // SAFETY: `compiled` was compiled for `shape` with 0 tables.
         unsafe {
-            compiled.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
+            compiled
+                .kernel
+                .call(ctx.as_ptr(), out.as_mut_ptr(), extent[0] as usize);
         }
         out
     };

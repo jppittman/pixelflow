@@ -12,9 +12,9 @@ use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameBytes, FrameSlot, Reg};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
-    Bound, Cell, Class, ClassId, Edges, File, FrameSize, GeneralFile, IfArm, Integer, IsaBackend,
-    Label, LaneOp, Operand, Patch, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Target,
-    Test, Value, ValueName, Vector, frame_bytes, slot_disp,
+    Bound, Cell, Class, ClassId, Edges, Entry, File, FrameSize, GeneralFile, IfArm, Integer,
+    IsaBackend, Label, LaneOp, Operand, Patch, Pointer, Rebind, Reread, STACK_PAGE, Selected,
+    Stage, Target, Test, Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::codegen::error::CompileError;
 use crate::codegen::program::{
@@ -2075,8 +2075,12 @@ impl IsaBackend for Neon {
             opmask: &[],
             flags: &[],
         },
-        // AAPCS64: the arguments arrive in `x0` and `x1`.
-        EntryRegisters { ctx: 0, out: 1 },
+        // AAPCS64: the arguments arrive in `x0`, `x1` and `x2`.
+        EntryRegisters {
+            ctx: 0,
+            out: 1,
+            pitch: 2,
+        },
         16,
     );
     // Standalone C-ABI kernels have access to all 32 vector registers, with
@@ -2093,7 +2097,11 @@ impl IsaBackend for Neon {
             opmask: &[],
             flags: &[],
         },
-        EntryRegisters { ctx: 0, out: 1 },
+        EntryRegisters {
+            ctx: 0,
+            out: 1,
+            pitch: 2,
+        },
         16,
     )
     .with_callee_saved(Members {
@@ -2113,7 +2121,11 @@ impl IsaBackend for Neon {
             opmask: &[],
             flags: &[],
         },
-        EntryRegisters { ctx: 0, out: 1 },
+        EntryRegisters {
+            ctx: 0,
+            out: 1,
+            pitch: 2,
+        },
         16,
     );
     const POOL_REACH: u64 = 4096;
@@ -2490,17 +2502,16 @@ impl IsaBackend for Neon {
         });
     }
 
-    fn address(b: &mut Builder<Self>, out: Value<Pointer>, cell: Cell) -> Value<Pointer> {
-        let stride = Self::index(b, cell.width);
+    fn address(b: &mut Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer> {
         let index = define(b, |dst| Inst::Madd {
             dst,
             a: cell.row,
-            b: stride,
+            b: entry.pitch,
             addend: cell.col,
         });
         define(b, |dst| Inst::AddLsl2 {
             dst,
-            base: out,
+            base: entry.out,
             index,
         })
     }
@@ -2897,7 +2908,6 @@ impl IsaBackend for Neon {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Entry;
     use super::*;
 
     #[test]

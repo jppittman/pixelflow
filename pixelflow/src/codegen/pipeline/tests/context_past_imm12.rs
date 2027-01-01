@@ -47,7 +47,7 @@ fn a_context_slot_past_imm12_loads() {
     let mut ctx: Vec<*const f32> = (0..BUFFERS - 1).map(|_| zeros.as_ptr()).collect();
     ctx.extend([table.as_ptr(), uniforms.as_ptr()]);
     let mut out = vec![f32::NAN; ROWS * WIDTH];
-    unsafe { code.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
+    unsafe { code.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
     for row in 0..ROWS {
         for col in 0..WIDTH {
             let (x, y) = (ORIGIN[0] + col as f32, ORIGIN[1] + row as f32);

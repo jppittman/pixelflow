@@ -101,6 +101,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     let shape = LatticeShape::new(extent);
     let width = extent[0] as usize;
     let height = extent[1] as usize;
+    let pitch = width;
 
     let target = host_target();
     let format = target.format;
@@ -164,7 +165,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     unsafe {
         linked_cached
             .kernel
-            .call(ctx.as_ptr(), out_cached.as_mut_ptr());
+            .call(ctx.as_ptr(), out_cached.as_mut_ptr(), pitch);
     }
 
     // Compare against a freshly JIT-compiled baseline at `[width, height + 1]`.
@@ -173,7 +174,9 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     let mut out_jit = vec![0.0f32; width * (height + 1)];
     // SAFETY: `ctx` and `out_jit` satisfy `CompiledKernel::call` bounds for `baseline_shape`.
     unsafe {
-        jit_baseline.kernel.call(ctx.as_ptr(), out_jit.as_mut_ptr());
+        jit_baseline
+            .kernel
+            .call(ctx.as_ptr(), out_jit.as_mut_ptr(), pitch);
     }
 
     for i in 0..(width * height) {
@@ -239,10 +242,10 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     unsafe {
         inlined_jit
             .kernel
-            .call(ctx_inlined.as_ptr(), out_inlined.as_mut_ptr());
+            .call(ctx_inlined.as_ptr(), out_inlined.as_mut_ptr(), pitch);
         ref_jit
             .kernel
-            .call(ctx_inlined.as_ptr(), out_ref.as_mut_ptr());
+            .call(ctx_inlined.as_ptr(), out_ref.as_mut_ptr(), pitch);
     }
 
     for i in 0..(width * height) {

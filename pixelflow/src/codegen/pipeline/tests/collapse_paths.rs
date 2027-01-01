@@ -16,6 +16,7 @@ use crate::ir::{LatticeShape, OpKind};
 /// Width with a non-zero remainder on 4-, 8-, and 16-lane vectors alike.
 const WIDTH: usize = 35;
 const ROWS: usize = 3;
+const PITCH: usize = WIDTH + 2;
 const ORIGIN: [f32; 2] = [0.0, 0.0];
 
 /// Run `root` over the plane and hand back `(x, y) -> sample`, with the
@@ -24,24 +25,31 @@ const ORIGIN: [f32; 2] = [0.0, 0.0];
 fn collapse(arena: &ExprArena, root: ExprId, buffers: &[&[f32]], uniforms: &[f32]) -> Vec<f32> {
     let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
     let code = compile(arena, root, shape).expect("compile");
-    let mut out = vec![f32::NAN; ROWS * WIDTH];
+    let mut out = vec![f32::NAN; ROWS * PITCH];
     let mut ctx: Vec<*const f32> = buffers.iter().map(|b| b.as_ptr()).collect();
     ctx.push(uniforms.as_ptr());
     unsafe {
-        code.code.call(ctx.as_ptr(), out.as_mut_ptr());
+        code.code.call(ctx.as_ptr(), out.as_mut_ptr(), PITCH);
     }
     out
 }
 
 fn check(out: &[f32], want: impl Fn(f32, f32) -> f32) {
+    let (width, pitch) = (WIDTH, PITCH);
     for row in 0..ROWS {
-        for col in 0..WIDTH {
+        for col in 0..width {
             let (x, y) = (ORIGIN[0] + col as f32, ORIGIN[1] + row as f32);
-            let got = out[row * WIDTH + col];
+            let got = out[row * pitch + col];
             let want = want(x, y);
             assert!(
                 (got - want).abs() <= 1e-3 * want.abs().max(1.0),
                 "row {row} col {col} (x={x}, y={y}): got {got}, want {want}"
+            );
+        }
+        for col in width..pitch {
+            assert!(
+                out[row * pitch + col].is_nan(),
+                "row {row} col {col} past the width was written"
             );
         }
     }
@@ -301,15 +309,19 @@ fn a_shape_narrower_than_a_batch_is_all_remainder() {
     let root = a.push_binary(OpKind::Sub, x, y);
     let shape = LatticeShape::new([3, 2]);
     let code = compile(&a, root, shape).expect("compile");
-    let mut out = vec![f32::NAN; 2 * 3];
+    let mut out = vec![f32::NAN; 2 * 4];
     let ctx: [*const f32; 1] = [core::ptr::null()];
     unsafe {
-        code.code.call(ctx.as_ptr(), out.as_mut_ptr());
+        code.code.call(ctx.as_ptr(), out.as_mut_ptr(), 4);
     }
     for row in 0..2 {
         for col in 0..3 {
             let want = col as f32 - row as f32;
-            assert_eq!(out[row * 3 + col], want, "row {row} col {col}");
+            assert_eq!(out[row * 4 + col], want, "row {row} col {col}");
         }
+        assert!(
+            out[row * 4 + 3].is_nan(),
+            "row {row}: the pitch gap was written"
+        );
     }
 }

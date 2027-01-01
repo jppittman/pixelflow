@@ -37,7 +37,7 @@ fn eval_point(jit: &crate::codegen::emit::CompiledKernel, x: f32) -> f32 {
     // `out` holds the one sample a single-point lattice writes.
     let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];
     unsafe {
-        jit.call(ctx.as_ptr(), out.as_mut_ptr());
+        jit.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
     }
     out[0]
 }

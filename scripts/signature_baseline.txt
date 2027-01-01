@@ -246,6 +246,7 @@ pixelflow/src/pipeline/circuit_eval.rs dfs arguments
 pixelflow/src/pipeline/circuit_eval.rs eval_bwd_node arguments
 pixelflow/src/pipeline/circuit_eval.rs sparse_update arguments
 pixelflow/src/pipeline/collapse_bench/mod.rs run_calls arguments
+pixelflow/src/pipeline/collapse_bench/mod.rs time_kernel arguments
 pixelflow/src/pipeline/collapse_bench/mod.rs write_jsonl arguments
 pixelflow/src/pipeline/collapse_bench/mod.rs write_jsonl like
 pixelflow/src/pipeline/collapse_bench/predict.rs comparisons arguments
