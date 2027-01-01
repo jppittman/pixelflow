@@ -23,9 +23,6 @@ use crate::ir::{LatticeShape, OpKind};
 /// batches and a partial tail.
 const WIDTH: usize = 63;
 const ROWS: usize = 2;
-/// Wider than the extent: the rows are not contiguous, so a store that
-/// stepped by the width rather than the pitch would land in the wrong row.
-const PITCH: usize = WIDTH + 5;
 const BIAS: f32 = 1.75;
 const ORIGIN: [f32; 2] = [0.0, 0.0];
 
@@ -44,37 +41,26 @@ fn kernel() -> (ExprArena, crate::ir::arena::ExprId) {
 
 #[test]
 fn one_call_fills_the_plane() {
-    let (width, pitch) = (WIDTH, PITCH);
     let (arena, root) = kernel();
-    let shape = LatticeShape::new([width as u32, ROWS as u32]);
+    let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
     let code = compile(&arena, root, shape).expect("the smoke kernel must compile");
 
     const UNWRITTEN: f32 = -1000.0;
-    let mut out = vec![UNWRITTEN; ROWS * pitch];
-    // This kernel declares neither a buffer nor a uniform, so the context is
-    // the origin block alone at the slot after the (empty) buffer table and
-    // the (absent) uniform block.
+    let mut out = vec![UNWRITTEN; ROWS * WIDTH];
     let ctx: [*const f32; 1] = [core::ptr::null()];
     unsafe {
-        code.code.call(ctx.as_ptr(), out.as_mut_ptr(), pitch);
+        code.code.call(ctx.as_ptr(), out.as_mut_ptr());
     }
 
     for row in 0..ROWS {
         let y = ORIGIN[1] + row as f32;
-        for col in 0..pitch {
-            let got = out[row * pitch + col];
-            if col < width {
-                let want = (ORIGIN[0] + col as f32) * y + BIAS;
-                assert!(
-                    (got - want).abs() <= 1e-4,
-                    "row {row} col {col}: got {got}, want {want}"
-                );
-            } else {
-                assert_eq!(
-                    got, UNWRITTEN,
-                    "row {row} col {col}: past the width was written"
-                );
-            }
+        for col in 0..WIDTH {
+            let got = out[row * WIDTH + col];
+            let want = (ORIGIN[0] + col as f32) * y + BIAS;
+            assert!(
+                (got - want).abs() <= 1e-4,
+                "row {row} col {col}: got {got}, want {want}"
+            );
         }
     }
 }

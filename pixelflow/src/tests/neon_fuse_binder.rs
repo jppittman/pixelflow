@@ -90,7 +90,7 @@ fn gt_nan_is_true() -> bool {
         let block = [f32::NAN];
         let mut out = [0.0f32; 4];
         let ctx = [block.as_ptr()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), 4) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
         out[0] > 0.0
     })
 }
@@ -172,7 +172,7 @@ fn transcendentals_execute_accurately_and_use_indexed_element_packs_on_neon() {
 
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [core::ptr::null::<f32>()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
         for row in 0..ROWS {
             for col in 0..WIDTH {
@@ -266,7 +266,7 @@ fn ten_coeff_high_pressure_exercises_all_four_pack_lanes_dedup_and_high_regs() {
 
     let mut out = vec![f32::NAN; WIDTH * ROWS];
     let ctx = [UNIFORMS.as_ptr()];
-    unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+    unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
     for row in 0..ROWS {
         for col in 0..WIDTH {
@@ -383,7 +383,7 @@ fn neg_mul_add_packs_into_fmls_elem_across_all_four_lanes_and_high_regs() {
 
     let mut out = vec![f32::NAN; WIDTH * ROWS];
     let ctx = [UNIFORMS.as_ptr()];
-    unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+    unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
     for row in 0..ROWS {
         for col in 0..WIDTH {
@@ -532,7 +532,7 @@ fn compare_zero_both_orders_and_all_edge_values_match_oracle() {
                 let u_val = [val];
                 let mut out = [0.0f32; 4];
                 let ctx = [u_val.as_ptr(), origin.as_ptr()];
-                unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), 4) };
+                unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
                 let cond = if zero_on_lhs {
                     host_compare(op, 0.0, val)
                 } else {
@@ -593,7 +593,7 @@ fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
             .expect("compile manhattan sdf");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [core::ptr::null::<f32>()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
         for row in 0..ROWS {
             for col in 0..WIDTH {
@@ -638,7 +638,7 @@ fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
             .expect("compile shared sub");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [core::ptr::null::<f32>()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
         for row in 0..ROWS {
             for col in 0..WIDTH {
@@ -698,7 +698,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
 
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [core::ptr::null::<f32>()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
         for row in 0..ROWS {
             for col in 0..WIDTH {
@@ -792,7 +792,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
                         let u_val = [v];
                         let mut out = [0.0f32; 4];
                         let ctx = [u_val.as_ptr(), origin.as_ptr()];
-                        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), 4) };
+                        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
                         let cond = if const_on_lhs {
                             host_compare(op, rhs_c, v.abs())
                         } else {
@@ -853,7 +853,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
             .expect("compile shared abs");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [core::ptr::null::<f32>()];
-        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+        unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
         for row in 0..ROWS {
             for col in 0..WIDTH {
@@ -949,7 +949,7 @@ fn const_pack_and_fusions_are_dominance_safe_across_arms_and_loops() {
 
     let mut out = vec![f32::NAN; WIDTH * ROWS];
     let ctx = [core::ptr::null::<f32>()];
-    unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+    unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
 
     for row in 0..ROWS {
         for col in 0..WIDTH {

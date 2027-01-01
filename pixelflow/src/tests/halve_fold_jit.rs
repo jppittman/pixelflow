@@ -75,7 +75,7 @@ fn eval_point(arena: &ExprArena, root: ExprId) -> f32 {
     // single-point lattice writes.
     let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];
     unsafe {
-        jit.code.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
+        jit.code.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     out[0]
 }

@@ -2075,12 +2075,8 @@ impl IsaBackend for Neon {
             opmask: &[],
             flags: &[],
         },
-        // AAPCS64: the arguments arrive in `x0`, `x1` and `x2`.
-        EntryRegisters {
-            ctx: 0,
-            out: 1,
-            pitch: 2,
-        },
+        // AAPCS64: the arguments arrive in `x0` and `x1`.
+        EntryRegisters { ctx: 0, out: 1 },
         16,
     );
     // Standalone C-ABI kernels have access to all 32 vector registers, with
@@ -2097,11 +2093,7 @@ impl IsaBackend for Neon {
             opmask: &[],
             flags: &[],
         },
-        EntryRegisters {
-            ctx: 0,
-            out: 1,
-            pitch: 2,
-        },
+        EntryRegisters { ctx: 0, out: 1 },
         16,
     )
     .with_callee_saved(Members {
@@ -2121,11 +2113,7 @@ impl IsaBackend for Neon {
             opmask: &[],
             flags: &[],
         },
-        EntryRegisters {
-            ctx: 0,
-            out: 1,
-            pitch: 2,
-        },
+        EntryRegisters { ctx: 0, out: 1 },
         16,
     );
     const POOL_REACH: u64 = 4096;
@@ -2502,16 +2490,17 @@ impl IsaBackend for Neon {
         });
     }
 
-    fn address(b: &mut Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer> {
+    fn address(b: &mut Builder<Self>, out: Value<Pointer>, cell: Cell) -> Value<Pointer> {
+        let stride = Self::index(b, cell.width);
         let index = define(b, |dst| Inst::Madd {
             dst,
             a: cell.row,
-            b: entry.pitch,
+            b: stride,
             addend: cell.col,
         });
         define(b, |dst| Inst::AddLsl2 {
             dst,
-            base: entry.out,
+            base: out,
             index,
         })
     }

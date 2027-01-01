@@ -39,7 +39,7 @@ fn eval_point(jit: &CompiledKernel, x: f32, y: f32, block: &[f32]) -> f32 {
     // a single-point lattice writes.
     let ctx: [*const f32; 1] = [uniforms.as_ptr()];
     unsafe {
-        jit.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
+        jit.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     out[0]
 }

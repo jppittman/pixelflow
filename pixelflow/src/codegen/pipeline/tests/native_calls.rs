@@ -161,7 +161,7 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
         assert!(link.buffers.is_empty());
         // SAFETY: context and output match the checked ABI.
         unsafe {
-            link.kernel.call(ctx.as_ptr(), result.as_mut_ptr(), 16);
+            link.kernel.call(ctx.as_ptr(), result.as_mut_ptr());
         }
         for (i, v) in result.into_iter().enumerate() {
             let expected = 2016.0 * (1 + i / 16) as f32 + 64.0 * gain + (i % 16) as f32;
@@ -260,28 +260,18 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
             .collect::<Vec<_>>();
         let ctx = [block.as_ptr()];
         let run = |entry: &emit::CompiledKernel| {
-            let mut dst = vec![f32::NAN; (width + 3) * height];
-            // SAFETY: live uniform block, no tables and padded pitch.
+            let mut dst = vec![f32::NAN; width * height];
+            // SAFETY: live uniform block, no tables, dense buffer.
             unsafe {
-                entry.call(ctx.as_ptr(), dst.as_mut_ptr(), width + 3);
+                entry.call(ctx.as_ptr(), dst.as_mut_ptr());
             }
             dst
         };
         let got_calls = run(&code);
         let got_ref = run(&reference);
-        let pitch = width + 3;
         for row in 0..height {
-            for col in 0..pitch {
-                let idx = row * pitch + col;
-                if col >= width {
-                    // Untouched padding lanes remain exact NaN.
-                    assert!(
-                        got_calls[idx].is_nan(),
-                        "calls clobbered padding ({col},{row})"
-                    );
-                    assert!(got_ref[idx].is_nan(), "ref clobbered padding ({col},{row})");
-                    continue;
-                }
+            for col in 0..width {
+                let idx = row * width + col;
                 let x = f64::from(origin[0]) + col as f64;
                 let y = f64::from(origin[1]) + row as f64;
                 let expected = (x * x + 8.0 * y + 3.0) * (5.0 * x + 10.0) * y + x;

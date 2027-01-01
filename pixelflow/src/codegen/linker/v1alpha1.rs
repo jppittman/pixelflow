@@ -211,18 +211,16 @@ pub const ABI_VERSION_TAG: u32 = ABI_VERSION.to_u32();
 /// One signature on every target, because the loop nest, the coordinates, and
 /// the lane width are all inside the emitted code:
 ///
-/// - `ctx`: a valid read-only pointer table (`[uniforms, origin]` or
-///   `[uniforms, origin, tables_dir]`) live for the duration of the call
+/// - `ctx`: a valid read-only pointer table (`[uniforms]` or
+///   `[uniforms, tables_dir]`) live for the duration of the call
 ///   (`rdi` under SysV, `x0` under AAPCS64).
-/// - `out`: a writable output plane of at least `(height - 1) * pitch + width`
+/// - `out`: a writable dense output plane of at least `height * width`
 ///   `f32` elements (`rsi` / `x1`).
-/// - `pitch`: row stride of `out` in `f32` elements (`pitch >= width`,
-///   `rdx` / `x2`).
 ///
 /// # Safety
 ///
 /// Callers must uphold the pointer validity, alignment, and extent bounds above.
-pub type KernelFn = unsafe extern "C" fn(ctx: *const *const f32, out: *mut f32, pitch: usize);
+pub type KernelFn = unsafe extern "C" fn(ctx: *const *const f32, out: *mut f32);
 
 /// Target CPU ISA tag carried by native realizations and C descriptors.
 ///
@@ -266,7 +264,7 @@ impl IsaTag {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AbiKind {
-    /// Whole-lattice C ABI: `KernelFn(ctx, out, pitch)`.
+    /// Whole-lattice C ABI: `KernelFn(ctx, out)`.
     Collapse = 1,
     /// Reserved (L5): internal SIMD-batch kernel-to-kernel call ABI.
     BatchCall = 2,

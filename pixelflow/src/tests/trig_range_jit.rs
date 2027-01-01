@@ -68,7 +68,7 @@ fn eval_point(jit: &crate::codegen::emit::CompiledKernel, x: f32) -> f32 {
     let block = [x];
     let ctx: [*const f32; 1] = [block.as_ptr()];
     unsafe {
-        jit.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
+        jit.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     out[0]
 }

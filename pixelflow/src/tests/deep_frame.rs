@@ -49,7 +49,7 @@ fn a_spill_area_past_64_kib_holds_the_kernels_values() {
     let uniforms: [f32; 0] = [];
     let ctx = [uniforms.as_ptr()];
     unsafe {
-        compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH);
+        compiled.code.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     for row in 0..ROWS {
         for col in 0..WIDTH {

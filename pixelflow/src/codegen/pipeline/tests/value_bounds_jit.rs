@@ -147,7 +147,7 @@ fn call(code: &emit::CompiledKernel, block: &[f32], shape: LatticeShape) -> Vec<
     // SAFETY: the kernels here declare no buffer, `ctx` holds the uniform
     // block they were linked against and the origin block, each live for the
     // call, and `out` is the whole plane of the extent they were compiled at.
-    unsafe { code.call(ctx.as_ptr(), out.as_mut_ptr(), width) };
+    unsafe { code.call(ctx.as_ptr(), out.as_mut_ptr()) };
     out
 }
 
