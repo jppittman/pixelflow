@@ -10,7 +10,7 @@ use crate::search::{
         tiles::invocation::{Inputs, LinkOracle, Protocol, RefContract},
     },
 };
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 
 pub(crate) struct Resolver;
 
@@ -44,12 +44,7 @@ impl Resolver {
         arena: &crate::ir::ExprArena,
         root: crate::ir::ExprId,
     ) -> Result<(crate::ir::ExprArena, crate::ir::ExprId), CompileError> {
-        use super::{InliningLinker, StaticLinkScope, StaticLinker};
-        let mut quote = arena.clone();
-        let value = InliningLinker::new()
-            .link(&mut quote, root, StaticLinkScope::All)
-            .map_err(|_| CompileError::Legalize("unresolved definition in sweep quote"))?;
-        Ok((quote, value))
+        Ok(crate::ir::passes::expand_refs_owned(arena, root))
     }
 
     pub(crate) fn resolve(
@@ -70,11 +65,18 @@ impl Resolver {
         entry: Term<'_>,
         mut emit: impl FnMut(u64, Term<'_>) -> Result<(), CompileError>,
     ) -> Result<(), CompileError> {
-        Graph {
-            entry,
-            resolved: BTreeSet::new(),
+        let mut graph = Graph::default();
+        graph.walk(entry)?;
+        // A dynamic bound is an operand of a compiled loop. Only definitions
+        // with a schedule dependency wait for the schedule binding layout.
+        for name in graph.fixed.into_iter().chain(graph.scheduled) {
+            let env = entry.env();
+            let mut arena = crate::ir::ExprArena::new();
+            let root = arena.splice_term(name.kernel().term());
+            let (arena, root) = arena.relink(root, &env.buffers, &env.uniforms);
+            emit(name.key().bits(), arena.term(root))?;
         }
-        .walk(entry, &mut emit)
+        Ok(())
     }
 }
 
@@ -91,8 +93,9 @@ impl Selection<'_> {
             assert!(existing.is_some(), "cyclic definition {key:?}");
             return Ok(());
         }
-        if Resolver.contract(key).is_some_and(|c| !c.inlineable) {
-            return Err(crate::search::runtime::OptimizationError::OpaqueRef(key).into());
+        if k.body().is_none() || Resolver.contract(key).is_some_and(|c| !c.inlineable) {
+            self.definitions.insert(key, Some(k.clone()));
+            return Ok(());
         }
         self.definitions.insert(key, None);
         let mut body = RowSearch::for_kernel(k.kernel(), self.shape)
@@ -116,16 +119,9 @@ impl Selection<'_> {
             return Ok(());
         }
         let (arena, root) = alloc::sync::Arc::make_mut(&mut program.term);
-        for n in arena.at(*root).descendants() {
-            if let ExprData::Ref(k) = n.get()
-                && Resolver.contract(k.key()).is_some_and(|c| !c.inlineable)
-            {
-                return Err(crate::search::runtime::OptimizationError::OpaqueRef(k.key()).into());
-            }
-        }
         *root = rebuild_arena(arena, *root, |a, n, _| {
             let ExprData::Ref(site) = n else { return None };
-            let body = site.kernel().term();
+            let body = site.body()?.term();
             matches!(body.node().get(), ExprData::Apply(_)).then(|| a.splice_term(body))
         });
         for n in arena.at(*root).descendants() {
@@ -149,36 +145,51 @@ impl Selection<'_> {
     }
 }
 
-struct Graph<'a> {
-    entry: Term<'a>,
-    resolved: BTreeSet<KernelKey>,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Fixed,
+    Scheduled,
 }
 
-impl Graph<'_> {
-    fn walk(
-        &mut self,
-        term: Term<'_>,
-        emit: &mut impl FnMut(u64, Term<'_>) -> Result<(), CompileError>,
-    ) -> Result<(), CompileError> {
-        for node in term.node().descendants() {
-            let (ExprData::Ref(name) | ExprData::Apply(name)) = node.get() else {
-                continue;
-            };
-            let key = name.key();
-            if self.resolved.contains(&key) {
-                continue;
-            }
-            let env = self.entry.env();
-            let mut arena = crate::ir::ExprArena::new();
-            let root = arena.splice_term(name.kernel().term());
-            let (arena, root) = arena.relink(root, &env.buffers, &env.uniforms);
-            let body = arena.term(root);
-            self.walk(body, emit)?;
-            emit(key.bits(), body)?;
+/// Classify the reachable graph before relinking to the entry environment.
+/// Looking at that environment would charge every sibling for all parameters.
+#[derive(Default)]
+struct Graph {
+    resolved: BTreeMap<KernelKey, Stage>,
+    fixed: Vec<KernelRef>,
+    scheduled: Vec<KernelRef>,
+}
 
-            self.resolved.insert(key);
+impl Graph {
+    fn walk(&mut self, term: Term<'_>) -> Result<Stage, CompileError> {
+        let mut stage = Stage::Fixed;
+        for node in term.node().descendants() {
+            match node.get() {
+                ExprData::Uniform(id)
+                    if term.uniform_decl(*id).id.stage() == crate::BindingStage::Schedule =>
+                {
+                    stage = Stage::Scheduled;
+                }
+                ExprData::Ref(name) | ExprData::Apply(name) => {
+                    let key = name.key();
+                    let dependency = if let Some(&known) = self.resolved.get(&key) {
+                        known
+                    } else {
+                        let definition = name.body().ok_or(CompileError::MissingDefinition(key))?;
+                        let dependency = self.walk(definition.term())?;
+                        match dependency {
+                            Stage::Fixed => self.fixed.push(name.clone()),
+                            Stage::Scheduled => self.scheduled.push(name.clone()),
+                        }
+                        self.resolved.insert(key, dependency);
+                        dependency
+                    };
+                    stage = stage.max(dependency);
+                }
+                _ => {}
+            }
         }
-        Ok(())
+        Ok(stage)
     }
 }
 
@@ -206,6 +217,19 @@ pub(crate) mod tests {
         let mut held = model.clone();
         held.boundary.invoke = crate::search::runtime::tiles::invocation::Weights::ZERO;
         held
+    }
+
+    #[test]
+    fn stage_follows_calls_but_does_not_leak_to_siblings() {
+        let count = crate::ScheduleParam::new(3);
+        let leaf = Kernel::x().add(&Uniform::new(2.).kernel()).by_ref();
+        let sum = Kernel::over_schedule(crate::ir::Monoid::SUM, count, |i| leaf.add(i)).by_ref();
+        let parent = sum.add(&leaf).by_ref();
+        let root = parent.add(&sum).add(&leaf);
+        let mut graph = Graph::default();
+        assert!(graph.walk(root.term()).unwrap() == Stage::Scheduled);
+        assert_eq!(graph.fixed.len(), 1);
+        assert_eq!(graph.scheduled.len(), 2);
     }
 
     #[test]

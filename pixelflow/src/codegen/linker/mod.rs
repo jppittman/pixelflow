@@ -19,6 +19,7 @@ mod definitions;
 pub(crate) use definitions::Resolver;
 #[cfg(test)]
 pub(crate) use definitions::tests::{held, nested};
+pub(crate) use dynamic_link::DeviceTarget;
 pub mod dynamic_link;
 #[doc(hidden)]
 pub mod factored;
@@ -82,9 +83,7 @@ pub unsafe fn compiled_kernel_from_impl(
 /// Validate and register build-time linked [`StaticUnitDesc`] units directly
 /// into the process-global [`LinkRegistry`].
 ///
-/// Portable across native CPU and WebAssembly targets: on `wasm32`, `tiers` is
-/// empty ([`crate::codegen::aot::LinkedTier`] is uninhabited), so only the decoded
-/// [`Contract`] and optional IR body are registered.
+/// The target supplies its native tiers or SIMD module and its device program.
 ///
 /// # Safety
 ///

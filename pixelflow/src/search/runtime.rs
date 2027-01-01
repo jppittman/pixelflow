@@ -445,10 +445,11 @@ impl<'a> Callees<'a> {
         // unless the oracle marks it opaque (no IR body), in which case keep
         // the `Ref` intact rather than opening it.
         if let ExprData::Ref(k) = term.node().get() {
-            if self
-                .oracle
-                .and_then(|o| o.contract(k.key()))
-                .is_some_and(|c| !c.inlineable)
+            if k.body().is_none()
+                || self
+                    .oracle
+                    .and_then(|o| o.contract(k.key()))
+                    .is_some_and(|c| !c.inlineable)
             {
                 let mut arena = ExprArena::new();
                 let root = arena.push_ref(k.clone());
@@ -526,7 +527,8 @@ impl OpaqueDwrtCheck<'_> {
             }
             match n.get() {
                 ExprData::Ref(r) | ExprData::Apply(r) => {
-                    let is_opaque = self.oracle.contract(r.key()).is_some_and(|c| !c.inlineable);
+                    let is_opaque = r.body().is_none()
+                        || self.oracle.contract(r.key()).is_some_and(|c| !c.inlineable);
                     if scope == DwrtScope::Under && is_opaque {
                         return Err(OptimizationError::OpaqueRef(r.key()));
                     }
@@ -1050,10 +1052,9 @@ impl<'a> Program<'a> {
             if units.contains_key(&key) {
                 continue;
             }
-            if let Some(contract) = oracle.and_then(|o| o.contract(key))
-                && !contract.inlineable
-            {
-                let variance = contract.variance;
+            let contract = oracle.and_then(|o| o.contract(key));
+            if referent.body().is_none() || contract.as_ref().is_some_and(|c| !c.inlineable) {
+                let variance = contract.map_or_else(|| referent.variance(), |c| c.variance);
                 assert!(
                     variance.without(Variance::COORDS).is_const(),
                     "optimize_runtime: opaque unit {key:?} varies as {variance:?}"

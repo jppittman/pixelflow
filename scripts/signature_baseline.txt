@@ -169,7 +169,6 @@ pixelflow/src/codegen/web/wasm.rs next_fold arguments
 pixelflow/src/codegen/web/wasm.rs pixels arguments
 pixelflow/src/codegen/web/wasm.rs repeat arguments
 pixelflow/src/codegen/web/wasm.rs union_product like
-pixelflow/src/codegen/webgpu/mod.rs link arguments
 pixelflow/src/codegen/wgsl_compute.rs compute arguments
 pixelflow/src/frontend/emit/host.rs entry_arena arguments
 pixelflow/src/frontend/lower/walk.rs lower_with arguments

@@ -1,7 +1,8 @@
 //! Browser device installation and dispatch.
-use super::{
-    BufferDecl, Compilation, ComputeKind, Error, Kernel, LatticeShape, Shader, Target, WgslCaps,
-};
+use super::wgsl_program::{Compilation, Shader, Target};
+use crate::codegen::{wgsl::WgslCaps, wgsl_compute::ComputeKind};
+use crate::ir::{Kernel, LatticeShape, arena::BufferDecl};
+type Error = Box<dyn std::error::Error>;
 use crate::codegen::wgsl_compute::decode_device_caps;
 use std::ffi::CStr;
 
@@ -288,8 +289,7 @@ impl Staged {
         let mut slots = Vec::new();
         let program = Program::link(
             kernel,
-            shape,
-            Target::Compute(ComputeKind::RealIndices),
+            Compilation::on_device(shape, Target::Compute(ComputeKind::RealIndices))?,
             Some(&mut slots),
         )?;
         Ok(Self { program, slots })
@@ -412,22 +412,34 @@ fn execute<T>(steps: &[Dispatch<'_>], out: &mut [T]) -> Result<(), Error> {
     Ok(())
 }
 
-impl<T> Program<T> {
-    fn build(kernel: &Kernel, shape: LatticeShape, target: Target) -> Result<Self, Error> {
-        Self::link(kernel, shape, target, None)
-    }
-    fn link(
-        kernel: &Kernel,
-        shape: LatticeShape,
-        target: Target,
-        open: Option<&mut Vec<BufferDecl>>,
-    ) -> Result<Self, Error> {
-        let shader = Compilation {
+impl Compilation {
+    fn on_device(shape: LatticeShape, target: Target) -> Result<Self, Error> {
+        Ok(Self {
             shape,
             target,
             caps: device_caps()?,
-        }
-        .prepare(kernel, open)?;
+        })
+    }
+}
+
+impl<T> Program<T> {
+    fn build(kernel: &Kernel, shape: LatticeShape, target: Target) -> Result<Self, Error> {
+        Self::link(kernel, Compilation::on_device(shape, target)?, None)
+    }
+    fn link(
+        kernel: &Kernel,
+        compilation: Compilation,
+        open: Option<&mut Vec<BufferDecl>>,
+    ) -> Result<Self, Error> {
+        use crate::codegen::linker::{DeviceTarget, LinkRegistry};
+        let shape = compilation.shape;
+        let output = match compilation.target {
+            Target::Compute(ComputeKind::RealIndices) => Some(DeviceTarget::Samples),
+            Target::Compute(ComputeKind::WordIndices) => Some(DeviceTarget::Words),
+            Target::Surface => Some(DeviceTarget::Surface),
+        };
+        let image = output.and_then(|t| LinkRegistry::global().device(kernel, shape, t));
+        let shader = compilation.prepare(kernel, open, image)?;
         let handle = shader.install()?;
         Ok(Self {
             state: resident::State {
@@ -440,4 +452,3 @@ impl<T> Program<T> {
         })
     }
 }
-

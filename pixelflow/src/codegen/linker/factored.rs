@@ -692,7 +692,7 @@ impl Splitter {
             };
 
             let built = match n.get() {
-                ExprData::Ref(k) => {
+                ExprData::Ref(k) if k.body().is_some() => {
                     let child_top_out = if lift_target.is_some() {
                         pulled_v
                     } else {
@@ -701,7 +701,7 @@ impl Splitter {
                     let child_res = self.split_kernel(k.kernel(), warp, child_top_out);
                     res_arena.push_ref(KernelStore::intern(&child_res))
                 }
-                ExprData::Apply(k) => {
+                ExprData::Apply(k) if k.body().is_some() => {
                     let kids = n.kids();
                     let wx = kids[0];
                     let wy = kids[1];
@@ -857,11 +857,11 @@ impl StripExtents<'_> {
         let mut mapped: Vec<Option<ExprId>> = vec![None; dag.len()];
         for n in dag.iter() {
             let id = match n.get() {
-                ExprData::Ref(k) => {
+                ExprData::Ref(k) if k.body().is_some() => {
                     let child = self.retarget(k.kernel());
                     arena.push_ref(KernelStore::intern(&child))
                 }
-                ExprData::Apply(k) => {
+                ExprData::Apply(k) if k.body().is_some() => {
                     let kids = n.kids();
                     let child = self.retarget(k.kernel());
                     let wx = mapped[crate::ir::internal::node_index(kids[0]) as usize]

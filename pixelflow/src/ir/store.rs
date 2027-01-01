@@ -73,7 +73,40 @@ struct Interned {
     /// The whole value — arena, root, and the tabulations it carries — so a
     /// reference expands to everything the referent was, not to its graph
     /// alone.
-    kernel: Kernel,
+    definition: Definition,
+}
+
+/// Scalar field sort used in record ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FieldSort {
+    /// Floating-point real lane (`f32`).
+    Real,
+    /// Signed 32-bit integer lane (`i32`).
+    Int,
+    /// Boolean mask lane.
+    Mask,
+}
+
+/// Output range sort of a kernel.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RangeSort {
+    /// Single real scalar field.
+    Real,
+    /// Single integer scalar field.
+    Int,
+    /// Single mask field.
+    Mask,
+    /// Fixed-arity tuple/record of fields.
+    Record(Vec<FieldSort>),
+}
+
+enum Definition {
+    Local(Kernel),
+    Import {
+        symbol: u64,
+        variance: Variance,
+        range: RangeSort,
+    },
 }
 
 // Only keep the values at a change of projection. Arena positions are
@@ -115,8 +148,8 @@ impl Factors {
 impl Drop for Interned {
     fn drop(&mut self) {
         // Remove the dead weak entry under the lock, then release the lock
-        // before Rust drops `self.canonical` and `self.kernel` so nested
-        // `KernelRef` drops inside `self.kernel` never re-enter the lock.
+        // before Rust drops `self.canonical` and `self.definition` so nested
+        // `KernelRef` drops inside `self.definition` never re-enter the lock.
         if let Some(store) = STORE.get()
             && let Ok(mut guard) = store.lock()
         {
@@ -147,7 +180,7 @@ impl KernelRef {
         *self
             .0
             .precision
-            .get_or_init(|| self.kernel().term().has_precision())
+            .get_or_init(|| self.body().is_some_and(|k| k.term().has_precision()))
     }
 
     /// The content-addressed key naming this interned kernel.
@@ -158,7 +191,13 @@ impl KernelRef {
     }
 
     fn summary(&self) -> &Factors {
-        self.0.factors.get_or_init(|| Factors::of(self.kernel()))
+        self.0.factors.get_or_init(|| match &self.0.definition {
+            Definition::Local(kernel) => Factors::of(kernel),
+            Definition::Import { variance, .. } => Factors {
+                result: *variance,
+                roots: Box::default(),
+            },
+        })
     }
 
     pub(crate) fn captures(&self) -> &crate::ir::variance::InputFactors {
@@ -180,18 +219,43 @@ impl KernelRef {
     /// [`Variance::pullback`] without linking, copying or saturating the body.
     /// Names in the definition retain their own summaries.
     pub fn factors(&self) -> impl ExactSizeIterator<Item = (Term<'_>, Variance)> + '_ {
-        let term = self.kernel().term();
-        self.summary()
-            .roots
-            .iter()
-            .map(move |&(index, axes)| (term.at(term.node().dag().get(index)), axes))
+        self.summary().roots.iter().map(move |&(index, axes)| {
+            let term = self.kernel().term();
+            (term.at(term.node().dag().get(index)), axes)
+        })
     }
 
-    /// The interned kernel this reference owns and names.
+    /// The definition, when supplied for inlining.
+    pub fn body(&self) -> Option<&Kernel> {
+        match &self.0.definition {
+            Definition::Local(k) => Some(k),
+            Definition::Import { .. } => None,
+        }
+    }
+
+    pub(crate) fn import_range(&self) -> Option<&RangeSort> {
+        match &self.0.definition {
+            Definition::Import { range, .. } => Some(range),
+            Definition::Local(_) => None,
+        }
+    }
+
+    pub(crate) fn import(&self) -> Option<u64> {
+        match self.0.definition {
+            Definition::Import { symbol, .. } => Some(symbol),
+            Definition::Local(_) => None,
+        }
+    }
+
+    /// The body of a local definition.
+    ///
+    /// # Panics
+    /// Panics on an external symbol. Use [Self::body] at a link boundary.
     #[must_use]
     #[inline]
     pub fn kernel(&self) -> &Kernel {
-        &self.0.kernel
+        self.body()
+            .expect("an imported definition has no inline body")
     }
 }
 
@@ -276,6 +340,38 @@ impl KernelStore {
         intern_with(key, form, kernel)
     }
 
+    /// An import owns the symbol and its coordinate contract. The linker
+    /// owns its realizations. The reserved first byte separates the identity
+    /// from every encoding of a local term.
+    pub(crate) fn import(symbol: u64, variance: Variance, range: RangeSort) -> KernelRef {
+        let mut key = vec![u8::MAX];
+        key.extend_from_slice(&symbol.to_le_bytes());
+        key.extend_from_slice(&variance.bits().to_le_bytes());
+        match &range {
+            RangeSort::Real => key.push(0),
+            RangeSort::Int => key.push(1),
+            RangeSort::Mask => key.push(2),
+            RangeSort::Record(fields) => {
+                key.push(3);
+                key.extend(fields.iter().map(|field| *field as u8));
+            }
+        }
+        let form = Canonical {
+            key,
+            buffers: Vec::new(),
+            uniforms: Vec::new(),
+        };
+        intern_definition(
+            KernelKey::of_canonical(&form),
+            form,
+            Definition::Import {
+                symbol,
+                variance,
+                range,
+            },
+        )
+    }
+
     /// The kernel `key` names, or `None` if nothing is currently resident under it.
     ///
     /// A `Kernel` is `Arc<KernelData>`, so this is a refcount bump handing
@@ -288,7 +384,7 @@ impl KernelStore {
             let guard = store.lock().expect("KernelStore: lock poisoned");
             guard.entries.get(&key).and_then(Weak::upgrade)
         };
-        held.map(|entry| entry.kernel.clone())
+        held.and_then(|entry| KernelRef(entry).body().cloned())
     }
 
     /// Snapshot of current residency and cumulative interning activity.
@@ -307,7 +403,9 @@ impl KernelStore {
         let mut measure = KernelHeapMeasure::new();
         for entry in &live {
             canonical_bytes += entry.canonical.heap_bytes();
-            measure.add(&entry.kernel);
+            if let Definition::Local(kernel) = &entry.definition {
+                measure.add(kernel);
+            }
             if let Some(summary) = entry.factors.get() {
                 measure.kernel_bytes += core::mem::size_of_val(summary.roots.as_ref());
             }
@@ -333,6 +431,10 @@ impl KernelStore {
 /// reached by a test: forcing two canonical byte strings onto one key is not
 /// something the digest will do on demand.
 fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelRef {
+    intern_definition(key, form, Definition::Local(kernel.clone()))
+}
+
+fn intern_definition(key: KernelKey, form: Canonical, definition: Definition) -> KernelRef {
     let offered = form.key.len();
     // Detect collisions under the lock and panic *outside* it so the store
     // lock is never poisoned. Also drop any temporary `Arc` outside the lock.
@@ -360,7 +462,7 @@ fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelRef {
                     canonical: form,
                     precision: OnceLock::new(),
                     factors: OnceLock::new(),
-                    kernel: kernel.clone(),
+                    definition,
                 });
                 slot.insert(Arc::downgrade(&entry));
                 KernelRef(entry)
@@ -372,7 +474,7 @@ fn intern_with(key: KernelKey, form: Canonical, kernel: &Kernel) -> KernelRef {
                 canonical: form,
                 precision: OnceLock::new(),
                 factors: OnceLock::new(),
-                kernel: kernel.clone(),
+                definition,
             });
             slot.insert(Arc::downgrade(&entry));
             KernelRef(entry)

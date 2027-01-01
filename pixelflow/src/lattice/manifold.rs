@@ -396,6 +396,16 @@ impl Manifold {
             extent.iter().all(|&e| e > 0),
             "Manifold::compile: degenerate extent {extent:?}"
         );
+        let shape = LatticeShape::new(extent);
+        if let Some(code) =
+            crate::codegen::linker::LinkRegistry::global().lookup_compiled_kernel(kernel, shape)
+        {
+            let mut program = Self::from_link(kernel, shape, jit_cache::explicit(kernel, code));
+            Arc::get_mut(&mut program.state.codes)
+                .expect("newly linked program")
+                .make_resident();
+            return program;
+        }
         // Always attempt AC spatial factorization (cost-gated inside
         // `CutStages::try_compile` so trivial kernels produce `None` and
         // degenerate cleanly to the single residual with zero overhead).
@@ -414,16 +424,7 @@ impl Manifold {
                 );
             }
             Ok(None) => {}
-            Err(
-                error @ crate::codegen::CompileError::Optimization(
-                    crate::search::runtime::OptimizationError::Admission { .. },
-                ),
-            ) => {
-                panic!("Manifold: CPU output `{output}` failed to compile: {error:?}");
-            }
-            Err(_) => {
-                // Non-admission cut compile decline: fall back to single-stage compilation.
-            }
+            Err(error) => panic!("Manifold: CPU output `{output}` failed to compile: {error:?}"),
         }
         // The cache keys on structure — buffers and uniforms by dense slot,
         // not identity — so two compositions of one shape share code, and
@@ -431,7 +432,6 @@ impl Manifold {
         // identity each slot binds, in the order the code was compiled
         // against. That order, not the arena's declaration order, is the
         // one used to lay out the directory.
-        let shape = LatticeShape::new(extent);
         let linked = crate::codegen::jit_cache::compile(kernel, shape).unwrap_or_else(|error| {
             panic!("Manifold: CPU output `{output}` failed to compile: {error:?}")
         });
@@ -693,6 +693,17 @@ impl<B: crate::LatticeBackend, T> Manifold<B, T> {
         }
         self.uniforms.values = block.values.clone();
         B::rebound::<T>(&mut self.state);
+    }
+
+    /// Bind a scheduler count to the resident program.
+    pub fn set_schedule(
+        &mut self,
+        param: crate::ScheduleParam,
+        count: u32,
+    ) -> Result<(), crate::WrongArguments> {
+        self.uniforms.set_schedule(param, count)?;
+        B::rebound::<T>(&mut self.state);
+        Ok(())
     }
 
     /// Update one linked argument by identity.

@@ -338,6 +338,13 @@ impl ExtentSpec {
 pub struct PortableKey(u64);
 
 impl PortableKey {
+    pub(super) fn of_ref(r: &crate::ir::KernelRef) -> Self {
+        r.import().map_or_else(
+            || Contract::from_kernel(r.kernel()).portable_key,
+            Self::from_bits,
+        )
+    }
+
     /// Construct from raw digest bits.
     #[must_use]
     pub const fn from_bits(bits: u64) -> Self {
@@ -387,29 +394,7 @@ pub enum DomainSort {
     Lattice([u32; 2]),
 }
 
-/// Scalar field sort used in record ranges.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum FieldSort {
-    /// Floating-point real lane (`f32`).
-    Real,
-    /// Signed 32-bit integer lane (`i32`).
-    Int,
-    /// Boolean mask lane.
-    Mask,
-}
-
-/// Output range sort of a kernel.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RangeSort {
-    /// Single real scalar field.
-    Real,
-    /// Single integer scalar field.
-    Int,
-    /// Single mask field.
-    Mask,
-    /// Fixed-arity tuple/record of fields.
-    Record(Vec<FieldSort>),
-}
+pub use crate::ir::store::{FieldSort, RangeSort};
 
 /// Sort of a declared uniform slot.
 #[repr(u8)]
@@ -889,7 +874,7 @@ impl Factorization {
     pub fn from_term(term: Term<'_>) -> Self {
         Self::from_term_with_contracts(
             term,
-            |r| Some(Contract::from_kernel(r.kernel())),
+            |r| r.body().map(Contract::from_kernel),
             default_fold_trips,
         )
     }
@@ -1633,6 +1618,33 @@ pub struct Contract {
 }
 
 impl Contract {
+    /// A stand-alone executable binds all transitive arguments through its
+    /// entry directory, including those only read by retained definitions.
+    pub(crate) fn for_image(kernel: &Kernel) -> Self {
+        let mut contract = Self::from_kernel(kernel);
+        if kernel.root().names_a_kernel() {
+            let slots = &kernel.link_signature().expanded;
+            contract.signature.buffers = slots
+                .buffers
+                .iter()
+                .copied()
+                .map(BufferSchema::from_decl)
+                .collect();
+            contract.signature.uniforms = slots
+                .uniforms
+                .iter()
+                .copied()
+                .map(UniformSchema::from_decl)
+                .collect();
+            let names = kernel
+                .term()
+                .canonical_with_ref_ids(|r| PortableKey::of_ref(r).bits());
+            contract.portable_key =
+                PortableKey::derive(ABI_VERSION, &contract.signature, &names.key);
+        }
+        contract
+    }
+
     /// Derive a complete [`Contract`] from a live [`Kernel`].
     #[must_use]
     pub fn from_kernel(kernel: &Kernel) -> Self {
@@ -1643,7 +1655,7 @@ impl Contract {
     /// `Ref`/`Apply` callee's [`Contract`] recursively from its kernel body.
     #[must_use]
     pub fn from_term(term: Term<'_>) -> Self {
-        Self::from_term_with_contracts(term, |r| Some(Self::from_kernel(r.kernel())))
+        Self::from_term_with_contracts(term, |r| r.body().map(Self::from_kernel))
     }
 
     /// Derive a complete [`Contract`] from `term`, resolving nested `Ref`/`Apply`
@@ -1663,10 +1675,7 @@ impl Contract {
             cache
                 .get(&r.key())
                 .and_then(|c| c.as_ref())
-                .map_or_else(
-                    || Self::from_kernel(r.kernel()).portable_key,
-                    |c| c.portable_key,
-                )
+                .map_or_else(|| PortableKey::of_ref(r), |c| c.portable_key)
                 .bits()
         });
         let range = infer_range_sort(term);
@@ -1743,7 +1752,7 @@ impl Contract {
             if let ExprData::Ref(r) | ExprData::Apply(r) = n.get() {
                 cache
                     .entry(r.key())
-                    .or_insert_with(|| Some(Self::from_kernel(r.kernel())));
+                    .or_insert_with(|| r.body().map(Self::from_kernel));
             }
         }
         let spatial_closed = !term.has_precision()
@@ -1865,7 +1874,12 @@ impl Sorts {
                 };
                 return scalar_range(sort);
             }
-            ExprData::Ref(r) | ExprData::Apply(r) => return infer_range_sort(r.kernel().term()),
+            ExprData::Ref(r) | ExprData::Apply(r) => {
+                return r
+                    .import_range()
+                    .cloned()
+                    .unwrap_or_else(|| infer_range_sort(r.kernel().term()));
+            }
             ExprData::Var(v) => {
                 return scalar_range(self.acc_sorts.get(v).copied().unwrap_or(FieldSort::Real));
             }

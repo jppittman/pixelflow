@@ -68,7 +68,7 @@ impl Graph {
     /// Emit a fullscreen triangle and fragment shader. The low byte is red.
     /// Storage bindings 0 and 1 hold canonical arguments and tables respectively.
     pub fn wgsl(&self) -> Result<String, Error> {
-        crate::codegen::webgpu::surface(&self.kernel, self.shape)
+        crate::codegen::wgsl_program::surface(&self.kernel, self.shape)
     }
 }
 
@@ -239,6 +239,36 @@ mod tests {
             .unwrap();
         child.stdin.take().unwrap().write_all(bytes).unwrap();
         assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn linked_schedule_reuses_the_same_module() {
+        let count = crate::ScheduleParam::new(3);
+        let child = Kernel::x().add(&Kernel::constant(7.)).by_ref();
+        let kernel = Kernel::over_schedule(crate::Monoid::SUM, count, |i| child.add(i));
+        let artifact = crate::Lattice::new([16, 2])
+            .on(crate::codegen::aot::Targets)
+            .compile(&kernel)
+            .unwrap();
+        run_simd(
+            &artifact.wasm,
+            r#"
+            const assert = require("node:assert/strict");
+            const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
+            const code = new WebAssembly.Module(require("node:fs").readFileSync(0));
+            const {collapse} = new WebAssembly.Instance(code,{env:{memory}}).exports;
+            const args = new Float32Array(memory.buffer,0,1);
+            const out = new Float32Array(memory.buffer,512,32);
+            for (const n of [0,3,5]) {
+                args[0] = n;
+                out.fill(-1);
+                collapse(0,16,8,0,512);
+                for (let i=0; i<32; ++i)
+                    assert.equal(out[i],n*(7+i%16)+n*(n-1)/2);
+            }
+        "#,
+        );
     }
 
     #[test]

@@ -7,11 +7,6 @@ use crate::codegen::{
 use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use std::sync::Arc;
 
-#[cfg(target_arch = "wasm32")]
-mod device;
-#[cfg(target_arch = "wasm32")]
-pub use device::*;
-
 type Error = Box<dyn std::error::Error>;
 
 const KIND_SURFACE: u32 = 0;
@@ -19,7 +14,7 @@ const KIND_COMPUTE_REAL: u32 = 1;
 const KIND_COMPUTE_WORD: u32 = 2;
 const KIND_ARGS_STORAGE: u32 = 1 << 8;
 #[derive(Clone, Copy)]
-enum Target {
+pub(super) enum Target {
     Surface,
     Compute(ComputeKind),
 }
@@ -93,26 +88,27 @@ impl Backend for WebGpuCompiler<'_> {
 }
 
 /// Device-independent result of a WebGPU compilation.
-struct Shader {
-    kind: u32,
-    source: String,
-    tables: Vec<Arc<[f32]>>,
-    planes: usize,
-    workgroups: [u32; 2],
+pub(super) struct Shader {
+    pub(super) kind: u32,
+    pub(super) source: String,
+    pub(super) tables: Vec<Arc<[f32]>>,
+    pub(super) planes: usize,
+    pub(super) workgroups: [u32; 2],
 }
 
 /// Device and lattice for which extraction is priced.
-struct Compilation {
-    shape: LatticeShape,
-    target: Target,
-    caps: WgslCaps,
+pub(super) struct Compilation {
+    pub(super) shape: LatticeShape,
+    pub(super) target: Target,
+    pub(super) caps: WgslCaps,
 }
 
 impl Compilation {
-    fn prepare(
+    pub(super) fn prepare(
         self,
         kernel: &Kernel,
         mut open: Option<&mut Vec<BufferDecl>>,
+        image: Option<(u32, &str)>,
     ) -> Result<Shader, Error> {
         let Self {
             shape,
@@ -183,7 +179,10 @@ impl Compilation {
             options,
             runs,
         };
-        let (kind, source) = compiler.compile(kernel, shape)?;
+        let (kind, source) = match image {
+            Some((kind, source)) => (kind, source.to_owned()),
+            None => compiler.compile(kernel, shape)?,
+        };
         Ok(Shader {
             kind,
             source,
@@ -196,11 +195,25 @@ impl Compilation {
 
 /// Cross-compile with the portable WebGPU capabilities.
 pub(super) fn surface(kernel: &Kernel, shape: LatticeShape) -> Result<String, Error> {
-    Ok(Compilation {
+    portable(kernel, shape, Target::Surface).map(|(_, source)| source)
+}
+
+/// Emit a portable module using the baseline capabilities.
+pub(super) fn portable(
+    kernel: &Kernel,
+    shape: LatticeShape,
+    target: Target,
+) -> Result<(u32, String), Error> {
+    let mut slots = Vec::new();
+    let open = match target {
+        Target::Surface => None,
+        Target::Compute(_) => Some(&mut slots),
+    };
+    let shader = Compilation {
         shape,
-        target: Target::Surface,
+        target,
         caps: WgslCaps::default(),
     }
-    .prepare(kernel, None)?
-    .source)
+    .prepare(kernel, open, None)?;
+    Ok((shader.kind, shader.source))
 }

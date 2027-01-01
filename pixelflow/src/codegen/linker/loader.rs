@@ -156,12 +156,29 @@ pub unsafe fn register_manifest(
     }
 
     // Phase 2: atomically commit all units to `registry`, then install host Collapse entries.
+    let mut images = Vec::new();
     let mut install_plan = Vec::new();
     let mut exports = Vec::with_capacity(staged.units.len());
     let mut commit_batch = Vec::with_capacity(staged.units.len());
     for unit in staged.units {
-        if let (Some(kernel), Some((shape, digest, native))) = (&unit.body, unit.host_install) {
-            install_plan.push((kernel.clone(), shape, digest, native));
+        if let Some((shape, digest, native)) = unit.host_install {
+            if let Some(kernel) = &unit.body {
+                install_plan.push((kernel.clone(), shape, digest, native));
+            } else {
+                // SAFETY: the manifest guarantees permanent executable storage.
+                let code = unsafe {
+                    crate::codegen::host_policy::compiled_kernel_from_impl(
+                        native,
+                        unit.contract.signature.buffers.len(),
+                    )
+                }?;
+                images.push((
+                    unit.contract.portable_key,
+                    shape,
+                    digest,
+                    alloc::sync::Arc::new(code),
+                ));
+            }
         }
         exports.push(unit.export);
         commit_batch.push((unit.contract, unit.body, unit.impls));
@@ -169,6 +186,9 @@ pub unsafe fn register_manifest(
 
     let committed = registry.commit_units(commit_batch)?;
 
+    for (owner, shape, digest, code) in images {
+        registry.install_image(owner, (digest, shape), code);
+    }
     for (kernel, shape, digest, native) in install_plan {
         registry.install_compiled(
             CompiledSlot {
@@ -203,7 +223,7 @@ struct ValidatedUnit {
 struct StagedManifest<'a> {
     registry: &'a LinkRegistry,
     units: Vec<ValidatedUnit>,
-    staged_refs: BTreeMap<PortableKey, Option<KernelRef>>,
+    staged_refs: BTreeMap<PortableKey, KernelRef>,
 }
 
 impl<'a> StagedManifest<'a> {
@@ -217,9 +237,7 @@ impl<'a> StagedManifest<'a> {
 
     fn resolve_ref(&self, key: PortableKey) -> Result<KernelRef, LinkerError> {
         if let Some(entry) = self.staged_refs.get(&key) {
-            return entry
-                .clone()
-                .ok_or(LinkerError::OpaqueRefCannotInline { key });
+            return Ok(entry.clone());
         }
         self.registry.resolve_ref(key)
     }
@@ -304,7 +322,13 @@ impl<'a> StagedManifest<'a> {
             ),
         )?;
 
-        let (body, host_install) = match wire_ir {
+        let install = match host_collapse.extent {
+            ExtentSpec::Fixed(extent) => {
+                Some((LatticeShape::new(extent), desc.cache_digest, host_collapse))
+            }
+            ExtentSpec::Dynamic => None,
+        };
+        let body = match wire_ir {
             Some(wire) => {
                 // Verify Contract's portable_key matches its decoded WireIr + signature.
                 let expected_key =
@@ -335,28 +359,15 @@ impl<'a> StagedManifest<'a> {
                     }
                 }
 
-                let install = match host_collapse.extent {
-                    ExtentSpec::Fixed(extent) => {
-                        Some((LatticeShape::new(extent), desc.cache_digest, host_collapse))
-                    }
-                    ExtentSpec::Dynamic => None,
-                };
                 let kref = KernelStore::intern(&kernel);
-                self.staged_refs
-                    .entry(contract.portable_key)
-                    .and_modify(|slot| {
-                        if slot.is_none() {
-                            *slot = Some(kref.clone());
-                        }
-                    })
-                    .or_insert(Some(kref));
-                (Some(kernel), install)
+                self.staged_refs.insert(contract.portable_key, kref);
+                Some(kernel)
             }
             None => {
                 self.staged_refs
                     .entry(contract.portable_key)
-                    .or_insert(None);
-                (None, None)
+                    .or_insert_with(|| contract.import());
+                None
             }
         };
 
@@ -365,7 +376,7 @@ impl<'a> StagedManifest<'a> {
             export,
             body,
             impls,
-            host_install,
+            host_install: install,
         });
         Ok(())
     }

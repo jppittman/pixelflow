@@ -183,7 +183,7 @@ impl WireIr {
 /// referencing callees by their derived [`PortableKey`].
 #[must_use]
 pub fn encode_term(term: Term<'_>) -> WireIr {
-    encode_term_with_ref_key(term, |r| Contract::from_kernel(r.kernel()).portable_key)
+    encode_term_with_ref_key(term, |r| super::PortableKey::of_ref(r))
 }
 
 /// Encode `term` into a `v1alpha4` [`WireIr`] envelope using `ref_key` to map
@@ -531,7 +531,7 @@ where
 pub fn write_bound_term(out: &mut Vec<u8>, arena: &ExprArena, root: ExprId) {
     let canonical = arena
         .term(root)
-        .canonical_with_ref_ids(|r| Contract::from_kernel(r.kernel()).portable_key.bits());
+        .canonical_with_ref_ids(|r| super::PortableKey::of_ref(r).bits());
     let wire = WireIr {
         abi_version: ABI_VERSION,
         buffers: canonical
@@ -1029,7 +1029,7 @@ mod tests {
         let unit = registry
             .register_kernel(&callee, Vec::new())
             .expect("register callee");
-        let callee_ref = unit.kernel_ref.expect("body-backed unit has KernelRef");
+        let callee_ref = unit.kernel_ref;
 
         let mut a = ExprArena::new();
         let r = a.push_ref(callee_ref.clone());

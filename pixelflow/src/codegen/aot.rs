@@ -2,7 +2,7 @@
 //! for every tier, linked into the binary, and made the compile of that
 //! kernel again in the process that runs it.
 //!
-//! **What linked code means.** Nothing new. [`compile`] runs the JIT's own
+//! [`crate::Lattice::compile`] on [`Targets`] runs the JIT's own
 //! pipeline (`pipeline::rows_machine`) with the target named rather than
 //! detected, and emission is a function of the kernel, the shape and the
 //! target alone. So the law is: **for one target, linked bytes are the JIT's
@@ -28,6 +28,9 @@
 //! are: the two targets start from one optimized program, and a feature
 //! only changes how an op that is exact on every bit pattern is computed.
 
+use crate::codegen::{backend::Backend, linker, msl};
+use proc_macro2::{Literal, TokenStream};
+use quote::quote;
 use std::fmt;
 
 use crate::ir::{Kernel, LatticeShape};
@@ -47,13 +50,19 @@ pub(crate) type LinkedTier = (IsaTag, crate::codegen::emit::StaticKernel);
 /// Constructed only by `__static_tiers!`. Exposes no tier identity, count,
 /// or machine bytes.
 #[derive(Clone, Copy)]
-pub struct LinkedTiers(&'static [LinkedTier]);
+pub struct LinkedTiers {
+    native: &'static [LinkedTier],
+    pub(crate) device: Option<(DeviceCode, Option<DeviceCode>)>,
+    pub(crate) open: &'static [usize],
+}
 
 impl fmt::Debug for LinkedTiers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("LinkedTiers(..)")
     }
 }
+
+pub(crate) type DeviceCode = (&'static str, [u32; 2], u32);
 
 impl LinkedTiers {
     /// Wrap the target's linked static tiers. Not public API: only
@@ -62,23 +71,50 @@ impl LinkedTiers {
     #[must_use]
     pub const fn __from_raw(
         tiers: &'static [(IsaTag, crate::codegen::emit::StaticKernel)],
+        device: (DeviceCode, Option<DeviceCode>),
+        open: &'static [usize],
     ) -> Self {
-        Self(tiers)
+        Self {
+            native: tiers,
+            device: Some(device),
+            open,
+        }
     }
 
     #[cfg(test)]
     pub(crate) const fn empty() -> Self {
-        Self(&[])
+        Self {
+            native: &[],
+            device: None,
+            open: &[],
+        }
     }
 
-    pub(crate) const fn as_slice(self) -> &'static [LinkedTier] {
-        self.0
+    pub(crate) fn implementations(
+        self,
+        extent: ExtentSpec,
+    ) -> Result<Vec<NativeImpl>, LinkerError> {
+        self.native
+            .iter()
+            .map(|&(isa, code)| code.to_native_impl(isa, extent))
+            .collect()
+    }
+
+    pub(crate) fn module(
+        self,
+    ) -> Result<Option<crate::codegen::emit::CompiledKernel>, LinkerError> {
+        Ok(None)
     }
 }
 
 /// A kernel's row entry at one shape, compiled at build time for every tier.
 #[derive(Debug)]
 pub struct Artifact {
+    contract: linker::Contract,
+    metal: (String, ([u32; 2], u32)),
+    web_gpu: (u32, String),
+    surface: Option<SurfaceCode>,
+    open: Vec<usize>,
     /// The lattice extent the code's loops run over, `[x, y]`.
     pub extent: [u32; 2],
     /// The compile cache's key for this kernel and shape
@@ -88,9 +124,88 @@ pub struct Artifact {
     /// One `KernelFn` per tier, as position-independent bytes that must be
     /// placed on a 4 KiB boundary.
     pub tiers: Vec<(IsaTag, Vec<u8>)>,
+    /// Portable SIMD directory entry with the same slot order.
+    pub wasm: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct SurfaceCode {
+    metal: (String, ([u32; 2], u32)),
+    web_gpu: (u32, String),
 }
 
 impl Artifact {
+    /// The ABI available even when no source is retained.
+    pub fn contract(&self) -> &linker::Contract {
+        &self.contract
+    }
+
+    /// Embed the target-selected executable and its ABI, without duplicating source IR.
+    pub fn static_unit(&self, path: TokenStream) -> TokenStream {
+        let contract = &self.contract;
+        let meta_bytes = linker::encode_metadata(&linker::UnitMetadata {
+            contract: contract.clone(),
+            export: linker::ExportBinding::anonymous(),
+            body: None,
+        });
+        let metadata = Literal::byte_string(&meta_bytes);
+        let mut flags = 0;
+        if contract.cost_matrix.is_some() {
+            flags |= linker::FLAG_HAS_COST_MATRIX;
+        }
+        if !contract.factorization.is_empty() {
+            flags |= linker::FLAG_HAS_FACTORIZATION;
+        }
+        let portable_key = contract.portable_key.bits();
+        let cache_digest = self.digest;
+        let tables =
+            u32::try_from(contract.signature.buffers.len()).expect("kernel buffer count fits u32");
+        let uniforms = u32::try_from(contract.signature.uniforms.len())
+            .expect("kernel uniform count fits u32");
+
+        let code = |isa: linker::IsaTag| -> Literal {
+            let bytes = self.tier_bytes(isa).expect("AOT lattice emits every tier");
+            Literal::byte_string(bytes)
+        };
+        let (avx2, avx512, neon) = (
+            code(linker::IsaTag::Avx2),
+            code(linker::IsaTag::Avx512),
+            code(linker::IsaTag::Neon),
+        );
+        let wasm = Literal::byte_string(&self.wasm);
+        let [w, h] = self.extent;
+
+        let (metal, ([x, y], lanes)) = &self.metal;
+        let (kind, wgsl) = &self.web_gpu;
+        let (texture, fragment) = match &self.surface {
+            Some(surface) => {
+                let (text, ([w, h], width)) = &surface.metal;
+                let (tag, shader) = &surface.web_gpu;
+                (
+                    quote!(Some((#text, [#w,#h], #width))),
+                    quote!(Some((#tag, #shader))),
+                )
+            }
+            None => (quote!(None), quote!(None)),
+        };
+        let open = &self.open;
+        quote! {
+            #path::StaticUnitDesc {
+                extent: [#w, #h],
+                portable_key: #portable_key,
+                cache_digest: #cache_digest,
+                flags: #flags,
+                tables: #tables,
+                uniforms: #uniforms,
+                metadata: #metadata,
+                tiers: #path::static_tiers!(
+                    avx2: #avx2, avx512: #avx512, neon: #neon, wasm: #wasm,
+                    metal: ((#metal, [#x, #y], #lanes), #texture), wgsl: ((#kind, #wgsl), #fragment), open: &[#(#open),*]
+                ),
+            }
+        }
+    }
+
     /// Pair this AOT artifact's source `kernel` with its portable
     /// [`StaticArtifact`] descriptor (contract + `v1alpha4` wire IR + direct
     /// dependencies).
@@ -149,57 +264,140 @@ impl fmt::Display for AotError {
 
 impl std::error::Error for AotError {}
 
-/// Compile `kernel`'s row entry at `extent` for every tier, using only what
-/// the tier guarantees.
-///
-/// The code reads what any compile of `kernel` reads — its tables and
-/// uniforms, bound by the `Manifold` that runs it — so nothing but the code
-/// and the key it belongs to leaves the build.
-///
-/// # Errors
-///
-/// Whatever a tier's pipeline refuses.
-///
-/// # Panics
-///
-/// On a zero extent, which has no sample to compute.
-pub fn compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Artifact, AotError> {
-    let shape = LatticeShape::new(extent);
-    let mut search = crate::search::runtime::RowSearch::for_kernel(kernel, shape);
-    let tiers = Isa::ALL
-        .into_iter()
-        .map(|isa| {
-            let (machine, tables) = crate::codegen::pipeline::rows_machine(
-                isa.guaranteed(),
-                &mut search,
-                &kernel.link_signature().expanded,
-            )
-            .map_err(|error| AotError {
-                isa: IsaTag::from(isa),
-                error,
-            })?;
-            assert_eq!(
-                tables,
-                kernel.link_signature().expanded.buffers.len(),
-                "the row entry reads the tables its link declares"
-            );
-            Ok((IsaTag::from(isa), machine.code))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Artifact {
-        extent,
-        digest: crate::codegen::jit_cache::key_digest(kernel, shape),
-        tiers,
-    })
+/// CPU lattice at build time. A terminal bake evaluates on the build
+/// machine, while a compile produces code for every installation target.
+pub struct Targets;
+
+use crate::codegen::shader::Sort;
+
+trait Output {
+    const SORT: Sort;
 }
 
-/// Convert a build-time linked tier into a validated [`NativeImpl`] at `extent`.
-pub(crate) fn linked_tier_to_native_impl(
-    tier: LinkedTier,
-    extent: ExtentSpec,
-) -> Result<NativeImpl, LinkerError> {
-    let (isa, code) = tier;
-    code.to_native_impl(isa, extent)
+impl Output for crate::Real {
+    const SORT: Sort = Sort::Real;
+}
+impl<T: crate::Refinement> Output for T {
+    const SORT: Sort = Sort::Real;
+}
+impl Output for crate::Word {
+    const SORT: Sort = Sort::Word;
+}
+
+impl<T: Output> crate::lattice::LatticeKernel<Targets> for Kernel<T>
+where
+    Self: crate::lattice::LatticeKernel<crate::Cpu>,
+{
+    type Program = Result<Artifact, Box<dyn std::error::Error>>;
+    type Table = <Self as crate::lattice::LatticeKernel<crate::Cpu>>::Table;
+
+    fn tabulate(&self, grid: &crate::Lattice<Targets>) -> Self::Table {
+        crate::Lattice::new(grid.extent).bake(self)
+    }
+
+    fn prepare(&self, grid: &crate::Lattice<Targets>) -> Self::Program {
+        Targets::emit(&self.expression(), grid.extent, T::SORT)
+    }
+}
+
+impl Targets {
+    fn emit(
+        kernel: &Kernel,
+        extent: [u32; 2],
+        sort: Sort,
+    ) -> Result<Artifact, Box<dyn std::error::Error>> {
+        use crate::codegen::wgsl_compute::ComputeKind;
+        use crate::codegen::wgsl_program::Target;
+        let shape = LatticeShape::new(extent);
+        let mut search = crate::search::runtime::RowSearch::for_kernel(kernel, shape);
+        let tiers = Isa::ALL
+            .into_iter()
+            .map(|isa| {
+                let (machine, tables) = crate::codegen::pipeline::rows_machine(
+                    isa.guaranteed(),
+                    &mut search,
+                    &kernel.link_signature().expanded,
+                )
+                .map_err(|error| AotError {
+                    isa: IsaTag::from(isa),
+                    error,
+                })?;
+                assert_eq!(
+                    tables,
+                    kernel.link_signature().expanded.buffers.len(),
+                    "the row entry reads the tables its link declares"
+                );
+                Ok((IsaTag::from(isa), machine.code))
+            })
+            .collect::<Result<Vec<_>, AotError>>()?;
+        let profile = crate::codegen::web::SimdProfile::Baseline;
+        let model = profile.search_model();
+        let rows = crate::codegen::schedule::Rows::independent(
+            core::num::NonZeroU32::new(crate::codegen::web::wasm::LANES).expect("SIMD width"),
+            model,
+        );
+        let selected = rows.extract(kernel, shape)?;
+        let linked = crate::codegen::backend::linked(&selected, &kernel.link_signature().expanded);
+        let wasm = profile.executable_with_schedule(linked.0.term(linked.1), shape, model)?;
+        let metal = |field: &Kernel, target: msl::Metal| -> Result<_, Box<dyn std::error::Error>> {
+            let linked = msl::Linked::new(field, &target, Some(&mut Vec::new()))?;
+            let (source, grid) = linked.compile(field, shape)?;
+            Ok((source, grid.dispatch_geometry()))
+        };
+        let (plane, compute, surface) = match sort {
+            Sort::Real => (
+                metal(kernel, msl::Metal::indices())?,
+                ComputeKind::RealIndices,
+                None,
+            ),
+            Sort::Word => (
+                metal(kernel, msl::Metal::words())?,
+                ComputeKind::WordIndices,
+                Some(SurfaceCode {
+                    metal: metal(
+                        kernel,
+                        msl::Metal {
+                            destination: msl::Destination::Texture,
+                            ..msl::Metal::words()
+                        },
+                    )?,
+                    web_gpu: crate::codegen::wgsl_program::portable(
+                        kernel,
+                        shape,
+                        Target::Surface,
+                    )?,
+                }),
+            ),
+        };
+        let open = kernel
+            .link_signature()
+            .expanded
+            .buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, decl)| {
+                kernel
+                    .buffer_data()
+                    .all(|(id, _)| id != decl.id)
+                    .then_some(i)
+            })
+            .collect();
+        Ok(Artifact {
+            contract: linker::Contract::for_image(kernel),
+            metal: plane,
+            surface,
+            web_gpu: crate::codegen::wgsl_program::portable(
+                kernel,
+                shape,
+                Target::Compute(compute),
+            )?,
+            open,
+            wasm,
+            extent,
+            digest: crate::codegen::jit_cache::key_digest(kernel, shape),
+            tiers,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -208,6 +406,23 @@ mod tests {
     use crate::codegen::emit::native_ops;
     use crate::codegen::isa::{self, Feature, Target};
     use crate::ir::{BitMatrix, Int, Kernel, OpKind, Word};
+
+    #[test]
+    fn packed_lattice_emits_plane_and_surface_programs() {
+        let k = Kernel::x().add(&Kernel::y()).trunc_to_int();
+        let a = crate::Lattice::new([19, 7])
+            .on(Targets)
+            .compile(&k)
+            .unwrap();
+        assert!(a.web_gpu.1.contains("@compute"));
+        let texture = a.surface.expect("packed programs include presentation");
+        assert!(texture.metal.0.contains("texture2d<float, access::write>"));
+        assert!(texture.web_gpu.1.contains("@fragment"));
+        assert_eq!(
+            a.digest,
+            crate::codegen::jit_cache::key_digest(&k.expression(), LatticeShape::new(a.extent))
+        );
+    }
 
     const MIX: [u32; 2] = [0x9e37_79b1, 0x5bd1_e995];
     const EXTENT: [u32; 2] = [64, 1024];
@@ -440,7 +655,12 @@ mod tests {
     #[test]
     fn an_optional_instruction_is_emitted_only_for_a_target_with_its_feature() {
         for (op, kernel, feature, holds) in served() {
-            for (isa, code) in compile(&kernel, EXTENT).expect("compiles").tiers {
+            for (isa, code) in crate::Lattice::new(EXTENT)
+                .on(Targets)
+                .compile(&kernel)
+                .expect("compiles")
+                .tiers
+            {
                 assert!(!holds(&code), "{op:?} linked for {isa:?}");
             }
             for (_, name) in isa::PROFILES {
@@ -505,7 +725,11 @@ mod tests {
         let running = isa::target();
         for (_, kernel, feature, _) in served() {
             let jit = crate::codegen::jit_cache::compile(&kernel, shape).expect("compiles");
-            let linked = compile(&kernel, EXTENT).expect("compiles").tiers;
+            let linked = crate::Lattice::new(EXTENT)
+                .on(Targets)
+                .compile(&kernel)
+                .expect("compiles")
+                .tiers;
             let (_, linked) = linked
                 .into_iter()
                 .find(|&(isa, _)| isa == IsaTag::from(running.isa()))

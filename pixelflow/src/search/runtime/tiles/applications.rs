@@ -741,9 +741,10 @@ impl Sites {
         // its own exact alternative in caller coordinates, even under a Ref.
         // Never inspect or open opaque units (`!contract.inlineable`).
         let is_opaque = |r: &KernelRef| {
-            oracle
-                .and_then(|o| o.contract(r.key()))
-                .is_some_and(|c| !c.inlineable)
+            r.body().is_none()
+                || oracle
+                    .and_then(|o| o.contract(r.key()))
+                    .is_some_and(|c| !c.inlineable)
         };
         let has_nested_inlineable = source.dag().iter().any(|n| match n.get() {
             ExprData::Apply(r) | ExprData::Ref(r) => {
@@ -835,7 +836,7 @@ fn expand_inlineable_refs(
         if bodies.contains_key(&key) {
             continue;
         }
-        if oracle.contract(key).is_some_and(|c| !c.inlineable) {
+        if k.body().is_none() || oracle.contract(key).is_some_and(|c| !c.inlineable) {
             continue;
         }
         let mut sub = ExprArena::new();
@@ -916,9 +917,10 @@ fn search_with(
     let a = &source;
     let var = variance::table(a.dag());
     let is_opaque_ref = |r: &KernelRef| {
-        oracle
-            .and_then(|o| o.contract(r.key()))
-            .is_some_and(|c| !c.inlineable)
+        r.body().is_none()
+            || oracle
+                .and_then(|o| o.contract(r.key()))
+                .is_some_and(|c| !c.inlineable)
     };
     // Suppress even this census when its coefficient cancels. Pricing
     // the emitted DAG always counts shared arithmetic exactly once.

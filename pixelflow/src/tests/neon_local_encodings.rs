@@ -17,7 +17,10 @@ use crate::ir::{Kernel, LatticeShape, Lit, OpKind};
 
 fn neon_text_words(arena: &ExprArena, root: crate::ir::ExprId, shape: LatticeShape) -> Vec<u32> {
     let kernel = Kernel::from_parts(arena.clone(), root);
-    let artifact = aot::compile(&kernel, shape.extent()).expect("aot neon");
+    let artifact = crate::Lattice::new(shape.extent())
+        .on(aot::Targets)
+        .compile(&kernel)
+        .expect("aot neon");
     let code = artifact.tier_bytes(IsaTag::Neon).expect("neon tier");
     let (chunks, rest) = code.as_chunks::<4>();
     assert!(rest.is_empty(), "AArch64 text is 4-byte aligned");

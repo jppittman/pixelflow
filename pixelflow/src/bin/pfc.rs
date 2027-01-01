@@ -28,7 +28,8 @@ Options:
   --emit <obj|shared>        Artifact kind to emit (default: obj)
   --format <macho|elf>       Object container format (default: host)
   --arch <aarch64|x86_64>    Target 64-bit architecture (default: host)
-  --no-ir                    Emit opaque native units without embedded WireIr
+  --no-ir                    Emit native units without embedded WireIr (default)
+  --embed-ir                 Keep WireIr for further inlining
   -h, --help                 Print this help message";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,9 +162,10 @@ fn compile_kernel_unit(
     args: &CliArgs,
 ) -> Result<ObjectUnit, String> {
     let label = meta.entry_name.as_deref().unwrap_or("<closure>");
-    let aot_artifact = aot::compile(kernel, args.extent)
+    let aot_artifact = pixelflow::Lattice::new(args.extent)
+        .on(aot::Targets)
+        .compile(kernel)
         .map_err(|e| format!("AOT compilation of `{label}` failed: {e}"))?;
-    let static_artifact = aot_artifact.to_static_artifact(kernel);
     let params = param_bindings_for_kernel(kernel, meta.declared)
         .map_err(|e| format!("parameter binding for `{label}` failed: {e}"))?;
     let mut export = ExportBinding::anonymous().with_parameters(params);
@@ -173,12 +175,16 @@ fn compile_kernel_unit(
     let entries = aot_artifact.code_entries(args.arch);
 
     let unit = match args.ir_mode {
-        IrMode::Embed => {
-            ObjectUnit::from_static_artifact(static_artifact, aot_artifact.digest, entries)
-        }
-        IrMode::Opaque => {
-            ObjectUnit::opaque(static_artifact.contract, aot_artifact.digest, entries)
-        }
+        IrMode::Embed => ObjectUnit::from_static_artifact(
+            aot_artifact.to_static_artifact(kernel),
+            aot_artifact.digest,
+            entries,
+        ),
+        IrMode::Opaque => ObjectUnit::opaque(
+            aot_artifact.contract().clone(),
+            aot_artifact.digest,
+            entries,
+        ),
     }
     .with_export(export);
     Ok(unit)
@@ -275,6 +281,12 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
 
         match flag {
             "-h" | "--help" => return Ok(ParseOutcome::Help),
+            "--embed-ir" => {
+                if inline_val.is_some() {
+                    return Err(String::from("`--embed-ir` does not take a value"));
+                }
+                set_once(&mut ir_mode, "--embed-ir", IrMode::Embed)?;
+            }
             "--no-ir" => {
                 if inline_val.is_some() {
                     return Err(String::from("`--no-ir` does not take a value"));
@@ -325,7 +337,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         emit: emit.unwrap_or(EmitKind::Obj),
         format: format.unwrap_or_else(default_format),
         arch: arch.unwrap_or_else(default_arch),
-        ir_mode: ir_mode.unwrap_or(IrMode::Embed),
+        ir_mode: ir_mode.unwrap_or(IrMode::Opaque),
     }))
 }
 

@@ -20,32 +20,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::codegen::aot;
 use crate::codegen::jit_cache;
 use crate::codegen::linker::{
-    CostMatrix, DynamicLinker, LinkRegistry, LinkerError, ObjectArch, ObjectFormat, ObjectTarget,
-    ObjectUnit, link_shared_object, load_shared_object, write_object,
+    CostMatrix, DynamicLinker, LinkRegistry, ObjectArch, ObjectFormat, ObjectTarget, ObjectUnit,
+    link_shared_object, load_shared_object, write_object,
 };
 use crate::ir::operations::OperationMatrix;
-use crate::ir::{ExprArena, Kernel, KernelKey, KernelStore, LatticeShape, OpKind, Variance};
+use crate::ir::{ExprArena, Kernel, LatticeShape, OpKind, Variance};
 use crate::search::egraph::decision::SearchModel;
 use crate::search::egraph::{CostModel, DEFAULT_UNKNOWN_TRIPS};
 use crate::search::runtime::tiles::ApplicationSearch;
-use crate::search::runtime::tiles::invocation::{LinkOracle, Protocol, RefContract, Weights};
+use crate::search::runtime::tiles::invocation::{LinkOracle, Weights};
 use crate::search::runtime::{OptimizationError, RowSearch};
-
-fn collapse_protocol() -> Protocol {
-    use crate::search::runtime::tiles::invocation::Inputs;
-    Protocol {
-        fixed: Inputs {
-            body: 0,
-            branches: 2,
-            moves: 3,
-            stack: 2,
-            loads: 1,
-            stores: 2,
-            calls: 1,
-        },
-        coordinate_loads: 1,
-    }
-}
 
 fn host_target() -> ObjectTarget {
     ObjectTarget {
@@ -111,7 +95,10 @@ fn dylib_cost_matrix_round_trips_identically_with_operation_matrix_including_fol
     assert_eq!(expected_matrix.row(Variance::Y)[OpKind::Cos], 1);
     assert_eq!(expected_matrix.row(Variance::Y)[OpKind::Abs], 1);
 
-    let aot_artifact = aot::compile(&folded, extent).expect("aot::compile folded kernel");
+    let aot_artifact = crate::Lattice::new(extent)
+        .on(aot::Targets)
+        .compile(&folded)
+        .expect("aot::compile folded kernel");
     let mut static_artifact = aot_artifact.to_static_artifact(&folded);
     // Stamp an explicit non-zero call_overhead into the ABI CostMatrix.
     static_artifact.contract.cost_matrix =
@@ -149,10 +136,7 @@ fn dylib_cost_matrix_round_trips_identically_with_operation_matrix_including_fol
         "v1alpha4 CostMatrix must round-trip losslessly with OperationMatrix including fold trips"
     );
 
-    let kref = unit
-        .kernel_ref
-        .as_ref()
-        .expect("body-backed unit has KernelRef");
+    let kref = &unit.kernel_ref;
     let oracle_contract = registry
         .contract(kref.key())
         .expect("LinkOracle projects loaded unit contract");
@@ -177,7 +161,10 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
         .operations()
         .matrix(|h| h.known_range().map_or(DEFAULT_UNKNOWN_TRIPS, |r| r.len()));
 
-    let aot_artifact = aot::compile(&heavy, extent).expect("aot::compile heavy kernel");
+    let aot_artifact = crate::Lattice::new(extent)
+        .on(aot::Targets)
+        .compile(&heavy)
+        .expect("aot::compile heavy kernel");
     let mut static_artifact = aot_artifact.to_static_artifact(&heavy);
     let call_overhead = 33u32;
     static_artifact.contract.cost_matrix = Some(CostMatrix::from_operation_matrix(
@@ -205,55 +192,20 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
         unsafe { load_shared_object(&dylib_path, &registry) }.expect("dlopen opaque shared object");
     assert_eq!(loaded.len(), 1);
     assert!(loaded[0].unit.body.is_none());
-    assert!(loaded[0].unit.kernel_ref.is_none());
+    assert!(loaded[0].unit.kernel_ref.body().is_none());
     let key = loaded[0].unit.contract.portable_key;
-    assert_eq!(
-        registry.resolve_ref(key),
-        Err(LinkerError::OpaqueRefCannotInline { key })
-    );
+    let resolved = registry.resolve_ref(key).expect("registered import");
+    assert_eq!(resolved.import(), Some(key.bits()));
+    assert!(resolved.body().is_none());
 
-    // Feed the loaded ABI `Contract` into a test-local `LinkOracle` keyed by a
-    // zero-`Sin` stub `KernelRef` (without polluting `LinkRegistry`) to verify
-    // `pixelflow-search`'s opaque gating and `CostMatrix` pricing directly.
-    struct TestOpaqueOracle {
-        key: KernelKey,
-        contract: RefContract,
-        protocol: Protocol,
-    }
-    impl LinkOracle for TestOpaqueOracle {
-        fn contract(&self, key: KernelKey) -> Option<RefContract> {
-            (key == self.key).then(|| self.contract.clone())
-        }
-        fn protocol(&self, key: KernelKey) -> Option<Protocol> {
-            (key == self.key).then_some(self.protocol)
-        }
-    }
-
-    let cm = loaded[0]
-        .unit
-        .contract
-        .cost_matrix
-        .as_ref()
-        .expect("opaque unit carries CostMatrix");
-    let opaque_ref = KernelStore::intern(&Kernel::x());
+    let opaque_ref = resolved;
     let opaque_key = opaque_ref.key();
-    let oracle_contract = RefContract {
-        variance: loaded[0].unit.contract.dependencies,
-        operations: cm.to_operation_matrix(),
-        call_overhead: cm.call_overhead,
-        inlineable: false,
-        factorization: Default::default(),
-    };
+    let oracle = registry;
+    let oracle_contract = oracle.contract(opaque_key).expect("loaded contract");
+    assert!(!oracle_contract.inlineable);
     assert_eq!(oracle_contract.operations, expected_matrix);
     assert_eq!(oracle_contract.call_overhead, call_overhead);
-    let oracle = TestOpaqueOracle {
-        key: opaque_key,
-        contract: oracle_contract.clone(),
-        protocol: collapse_protocol(),
-    };
 
-    // 1. `CostModel::with_oracle(&oracle)` prices `ENode::Ref` from the ABI
-    // CostMatrix + call_overhead, NOT `0` (and NOT the stub body).
     let model = CostModel::latency_prior();
     assert_eq!(
         model.ref_cost(opaque_key, None),
@@ -299,7 +251,7 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
     assert_eq!(
         plan.plan.work.counts().row(Variance::X)[OpKind::Sin],
         8,
-        "TileWork must carry the ABI CostMatrix counts (8 Sin ops), not the stub's 0"
+        "TileWork must carry the ABI CostMatrix counts (8 Sin ops)"
     );
 
     // 3. `RowSearch::with_oracle` with native calls keeps the opaque Ref intact.
@@ -348,7 +300,10 @@ fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
     let expected_matrix = callee
         .operations()
         .matrix(|h| h.known_range().map_or(DEFAULT_UNKNOWN_TRIPS, |r| r.len()));
-    let aot_artifact = aot::compile(&callee, extent).expect("aot::compile callee");
+    let aot_artifact = crate::Lattice::new(extent)
+        .on(aot::Targets)
+        .compile(&callee)
+        .expect("aot::compile callee");
     let base_static = aot_artifact.to_static_artifact(&callee);
     let entries = aot_artifact.code_entries(target.arch);
 
@@ -372,11 +327,7 @@ fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
         let registry = LinkRegistry::new();
         // SAFETY: `lib` was just emitted and linked by this test from trusted AOT code.
         let loaded = unsafe { load_shared_object(&lib, &registry) }.expect("dlopen shared object");
-        let kref = loaded[0]
-            .unit
-            .kernel_ref
-            .clone()
-            .expect("IR-carrying unit has KernelRef");
+        let kref = loaded[0].unit.kernel_ref.clone();
         (registry, kref)
     };
 
@@ -488,7 +439,7 @@ fn global_link_registry_round_trips_and_unregisters() {
         .register_kernel(&kernel, Vec::new())
         .expect("register in global registry");
     let pk = unit.contract.portable_key;
-    let kref = unit.kernel_ref.expect("body-backed unit has KernelRef");
+    let kref = unit.kernel_ref;
 
     assert!(global.lookup(pk).is_some());
     assert!(global.lookup_by_kernel_key(kref.key()).is_some());

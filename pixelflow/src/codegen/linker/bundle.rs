@@ -35,8 +35,7 @@ pub fn encode_kernel_bundle<const N: usize>(channels: &[crate::ir::Kernel; N]) -
         .expect("kernel bundle contains only inlineable references");
     let (arena, tuple_root) = arena.compact(tuple_root);
     let term = arena.term(tuple_root);
-    let canonical =
-        term.canonical_with_ref_ids(|r| Contract::from_kernel(r.kernel()).portable_key.bits());
+    let canonical = term.canonical_with_ref_ids(|r| super::PortableKey::of_ref(r).bits());
     let tables: Vec<Vec<u8>> = canonical
         .buffers
         .iter()

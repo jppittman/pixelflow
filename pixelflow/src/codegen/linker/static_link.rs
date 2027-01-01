@@ -75,7 +75,7 @@ fn collect_direct_dependencies(term: Term<'_>) -> Vec<PortableKey> {
         }
         visited[node] = true;
         if let ExprData::Ref(r) | ExprData::Apply(r) = node.get() {
-            deps.insert(Contract::from_kernel(r.kernel()).portable_key);
+            deps.insert(super::PortableKey::of_ref(r));
         }
         stack.extend(node.children());
     }
@@ -135,28 +135,14 @@ pub trait StaticLinker {
 }
 
 /// Default [`StaticLinker`] backed by [`crate::ir::passes`].
-///
-/// Optionally carries an explicit map of opaque `KernelKey -> PortableKey`
-/// exclusions (via [`Self::refusing_opaque`]) that must never be inlined.
 #[derive(Clone, Debug, Default)]
-pub struct InliningLinker {
-    opaque: BTreeMap<KernelKey, PortableKey>,
-}
+pub struct InliningLinker;
 
 impl InliningLinker {
-    /// Create a default inlining linker with no opaque exclusions.
+    /// Inline definitions whose bodies are available.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            opaque: BTreeMap::new(),
-        }
-    }
-
-    /// Create an inlining linker that refuses to inline any reference whose
-    /// [`KernelKey`] appears in `opaque`.
-    #[must_use]
-    pub fn refusing_opaque(opaque: BTreeMap<KernelKey, PortableKey>) -> Self {
-        Self { opaque }
+        Self
     }
 
     fn verify_inlineable(
@@ -165,9 +151,7 @@ impl InliningLinker {
         root: ExprId,
         scope: StaticLinkScope,
     ) -> Result<(), LinkerError> {
-        if self.opaque.is_empty() {
-            return Ok(());
-        }
+        let mut definitions = BTreeSet::new();
         let mut visited = arena.dag().side_table(false);
         let mut stack = alloc::vec![arena.at(root)];
         while let Some(node) = stack.pop() {
@@ -177,7 +161,7 @@ impl InliningLinker {
             visited[node] = true;
             match (node.get(), scope) {
                 (ExprData::Ref(r), StaticLinkScope::All) | (ExprData::Apply(r), _) => {
-                    self.verify_referent_recursive(r)?;
+                    Self::verify_referent_recursive(r, &mut definitions)?;
                 }
                 _ => {}
             }
@@ -187,9 +171,6 @@ impl InliningLinker {
     }
 
     fn verify_direct_inlineable(&self, arena: &ExprArena, root: ExprId) -> Result<(), LinkerError> {
-        if self.opaque.is_empty() {
-            return Ok(());
-        }
         let mut visited = arena.dag().side_table(false);
         let mut stack = alloc::vec![arena.at(root)];
         while let Some(node) = stack.pop() {
@@ -198,7 +179,7 @@ impl InliningLinker {
             }
             visited[node] = true;
             if let ExprData::Ref(r) | ExprData::Apply(r) = node.get()
-                && let Some(&key) = self.opaque.get(&r.key())
+                && let Some(key) = r.import().map(PortableKey::from_bits)
             {
                 return Err(LinkerError::OpaqueRefCannotInline { key });
             }
@@ -207,8 +188,14 @@ impl InliningLinker {
         Ok(())
     }
 
-    fn verify_referent_recursive(&self, referent: &KernelRef) -> Result<(), LinkerError> {
-        if let Some(&key) = self.opaque.get(&referent.key()) {
+    fn verify_referent_recursive(
+        referent: &KernelRef,
+        seen: &mut BTreeSet<KernelKey>,
+    ) -> Result<(), LinkerError> {
+        if !seen.insert(referent.key()) {
+            return Ok(());
+        }
+        if let Some(key) = referent.import().map(PortableKey::from_bits) {
             return Err(LinkerError::OpaqueRefCannotInline { key });
         }
         let body = referent.kernel();
@@ -221,7 +208,7 @@ impl InliningLinker {
             }
             visited[node] = true;
             if let ExprData::Ref(nested) | ExprData::Apply(nested) = node.get() {
-                self.verify_referent_recursive(nested)?;
+                Self::verify_referent_recursive(nested, seen)?;
             }
             stack.extend(node.children());
         }
@@ -287,16 +274,17 @@ mod tests {
 
     #[test]
     fn inlining_linker_refuses_opaque_ref_instead_of_inlining() {
-        let stub = Kernel::x().add(&Kernel::constant(99.0));
-        let stub_ref = KernelStore::intern(&stub);
         let key = PortableKey::from_bits(0xFACE_0001_0000_0001);
-        let mut opaque = BTreeMap::new();
-        opaque.insert(stub_ref.key(), key);
-        let linker = InliningLinker::refusing_opaque(opaque);
+        let import = KernelStore::import(
+            key.bits(),
+            crate::ir::Variance::X,
+            super::super::RangeSort::Real,
+        );
+        let linker = InliningLinker::new();
 
         // Bare Ref(opaque) fails under StaticLinkScope::All, succeeds under AppliedOnly.
         let mut arena = ExprArena::new();
-        let r = arena.push_ref(stub_ref.clone());
+        let r = arena.push_ref(import.clone());
         let err = linker
             .link(&mut arena, r, StaticLinkScope::All)
             .unwrap_err();
@@ -310,7 +298,7 @@ mod tests {
         // Apply(opaque, y, x) fails even under AppliedOnly.
         let x = arena.push_var(0);
         let y = arena.push_var(1);
-        let app = arena.push_apply(stub_ref, y, x);
+        let app = arena.push_apply(import, y, x);
         let err = linker
             .link(&mut arena, app, StaticLinkScope::AppliedOnly)
             .unwrap_err();

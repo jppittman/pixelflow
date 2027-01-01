@@ -27,7 +27,10 @@ use crate::ir::fold::{Binder, Bound, Monoid};
 use crate::ir::{Kernel, LatticeShape, OpKind};
 
 fn neon_text_words(kernel: &Kernel, shape: LatticeShape) -> Vec<u32> {
-    let artifact = aot::compile(kernel, shape.extent()).expect("aot neon");
+    let artifact = crate::Lattice::new(shape.extent())
+        .on(aot::Targets)
+        .compile(kernel)
+        .expect("aot neon");
     let code = artifact.tier_bytes(IsaTag::Neon).expect("neon tier");
     let (chunks, rest) = code.as_chunks::<4>();
     assert!(rest.is_empty(), "AArch64 text is 4-byte aligned");

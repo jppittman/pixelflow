@@ -177,7 +177,7 @@ pub trait LatticeBackend: Storage {
 
 /// A result shape that a backend can prepare and tabulate.
 /// Projecting a record to a scalar keeps the backend's existing ABI.
-pub trait LatticeKernel<B: LatticeBackend> {
+pub trait LatticeKernel<B> {
     /// Prepared demand, including backend-specific errors.
     type Program;
     /// Tabulation, including backend-specific errors.
@@ -228,7 +228,7 @@ pub trait Collapse<B = crate::Cpu> {
     fn collapse_on(&self, grid: Lattice<B>) -> Self::Table;
 }
 
-impl<B: LatticeBackend> Lattice<B> {
+impl<B> Lattice<B> {
     /// Demand the entire composed field at its default uniforms. CPU lattices
     /// return a discrete manifold. Metal lattices return a fallible shared plane.
     /// No intermediate fields need to be materialized.
@@ -237,6 +237,13 @@ impl<B: LatticeBackend> Lattice<B> {
         kernel.tabulate(self)
     }
 
+    /// Specialize the entire field without sampling it.
+    pub fn compile<K: LatticeKernel<B>>(&self, kernel: &K) -> K::Program {
+        kernel.prepare(self)
+    }
+}
+
+impl<B: LatticeBackend> Lattice<B> {
     /// Sample a field at the same pixel centers as a rendered frame.
     /// The underlying index lattice and ordinary `bake` stay integer-valued.
     #[must_use]
@@ -249,11 +256,6 @@ impl<B: LatticeBackend> Lattice<B> {
     #[must_use]
     pub fn compile_samples(&self, field: &Kernel) -> B::Real {
         self.compile(&sample_centers(field))
-    }
-
-    /// Specialize the entire field without sampling it.
-    pub fn compile<K: LatticeKernel<B>>(&self, kernel: &K) -> K::Program {
-        kernel.prepare(self)
     }
 }
 

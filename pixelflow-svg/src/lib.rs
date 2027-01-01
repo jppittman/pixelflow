@@ -19,20 +19,11 @@
 //! **What the expansion is.** A `pixelflow_graphics::svg::Svg`: the
 //! document's painting, premultiplied, one named kernel per channel. It is a
 //! kernel, and it is run the one way any kernel is run — a lattice compiles
-//! and collapses it. What the build added is that compile. During expansion
-//! the 4-channel painting is serialized as `v1alpha4` `.pixelflow` metadata
-//! (`Contract` + `WireIr` + carried piece-row tables), and each channel's
-//! plane producer (what a scene's write-through cache fills the drawing's
-//! plane with) is saturated, extracted, scheduled and emitted for every ISA
-//! tier at every tile shape the plane is filled at, paired with its `v1alpha4`
-//! linker metadata (`pixelflow::codegen::linker`) and placed in the
-//! executable's text section. On first use those units register through
-//! `pixelflow::linker::register_static_units` into
-//! `LinkRegistry::global()`, so the plane fills with code that was there at
-//! load. Nothing reads them but the CPU, and no new way of running a kernel
-//! exists for them.
-//!
-//! It is not a raster: the output of the build is a program.
+//! and collapses it. The macro preserves the painting's wire IR and tables
+//! for composition. Each channel's plane producer is compiled through
+//! `Lattice::compile` for each tile extent. The generated descriptor pairs
+//! its contract with target code and omits the producer's IR. First use
+//! registers those descriptors in PixelFlow's linker.
 //!
 //! **Arguments**, after the path:
 //! - `scale = <f32>`: pixels per user unit (default `1.0`). The drawing is
@@ -76,7 +67,6 @@ use syn::parse::{Parse, ParseStream};
 use syn::{Ident, LitFloat, LitStr, Token};
 
 use pixelflow::__private::aot;
-use pixelflow::__private::linker;
 use pixelflow_graphics::svg::__macro::{encode_painting, producer_shapes};
 use pixelflow_graphics::svg::{Drawing, Library, View};
 
@@ -230,10 +220,14 @@ fn expand(request: &Request) -> syn::Result<TokenStream2> {
     let mut units = Vec::new();
     for (channel, kernel) in drawing.producers().iter().enumerate() {
         for shape in producer_shapes(frame.extent) {
-            let artifact = aot::compile(kernel, shape)
+            let artifact = pixelflow::Lattice::new(shape)
+                .on(aot::Targets)
+                .compile(kernel)
                 .map_err(|e| fail(format!("{}: {e}", path.display())))?;
-            let static_artifact = artifact.to_static_artifact(kernel);
-            units.push(linked_unit(channel, &artifact, &static_artifact));
+            let unit = artifact.static_unit(quote!(::pixelflow_graphics::svg::__macro));
+            units.push(quote! {
+                ::pixelflow_graphics::svg::__macro::LinkedUnitDesc { channel: #channel, unit: #unit }
+            });
         }
     }
     let [w, h] = frame.extent;
@@ -257,66 +251,6 @@ fn expand(request: &Request) -> syn::Result<TokenStream2> {
             UNITS,
         )
     }})
-}
-
-/// One channel's producer at one tile shape in `v1alpha4` linker format:
-/// `.pixelflow` metadata (`Contract` + `WireIr`), descriptor header fields,
-/// and machine code for every tier handed to the target's tier seam.
-fn linked_unit(
-    channel: usize,
-    artifact: &aot::Artifact,
-    static_artifact: &linker::StaticArtifact,
-) -> TokenStream2 {
-    let contract = &static_artifact.contract;
-    let meta_bytes = linker::encode_metadata(&linker::UnitMetadata {
-        contract: contract.clone(),
-        export: linker::ExportBinding::anonymous(),
-        body: Some(static_artifact.body.clone()),
-    });
-    let metadata = Literal::byte_string(&meta_bytes);
-    let mut flags = linker::FLAG_HAS_IR_BODY;
-    if contract.cost_matrix.is_some() {
-        flags |= linker::FLAG_HAS_COST_MATRIX;
-    }
-    if !contract.factorization.is_empty() {
-        flags |= linker::FLAG_HAS_FACTORIZATION;
-    }
-    let portable_key = contract.portable_key.bits();
-    let cache_digest = artifact.digest;
-    let tables = u32::try_from(contract.signature.buffers.len())
-        .expect("SVG producer buffer count fits u32");
-    let uniforms = u32::try_from(contract.signature.uniforms.len())
-        .expect("SVG producer uniform count fits u32");
-
-    let code = |isa: linker::IsaTag| -> Literal {
-        let bytes = artifact
-            .tier_bytes(isa)
-            .expect("aot::compile emits every tier");
-        Literal::byte_string(bytes)
-    };
-    let (avx2, avx512, neon) = (
-        code(linker::IsaTag::Avx2),
-        code(linker::IsaTag::Avx512),
-        code(linker::IsaTag::Neon),
-    );
-    let [w, h] = artifact.extent;
-    quote! {
-        ::pixelflow_graphics::svg::__macro::LinkedUnitDesc {
-            channel: #channel,
-            unit: ::pixelflow_graphics::svg::__macro::StaticUnitDesc {
-                extent: [#w, #h],
-                portable_key: #portable_key,
-                cache_digest: #cache_digest,
-                flags: #flags,
-                tables: #tables,
-                uniforms: #uniforms,
-                metadata: #metadata,
-                tiers: ::pixelflow_graphics::svg::__macro::static_tiers!(
-                    avx2: #avx2, avx512: #avx512, neon: #neon
-                ),
-            },
-        }
-    }
 }
 
 /// `value`, bit for bit: a decimal literal would round-trip every finite

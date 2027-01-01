@@ -229,7 +229,7 @@ impl<B: LatticeBackend + Default> From<[u32; AXES]> for Lattice<B> {
 impl<B> Lattice<B> {
     /// Select how this domain will be evaluated. No field is sampled here.
     #[must_use]
-    pub fn on<T: LatticeBackend>(self, backend: T) -> Lattice<T> {
+    pub fn on<T>(self, backend: T) -> Lattice<T> {
         Lattice {
             extent: self.extent,
             backend,
