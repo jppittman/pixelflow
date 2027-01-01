@@ -31,13 +31,14 @@ pub mod dag_attention;
 #[cfg(feature = "dag-policy")]
 pub mod dag_query;
 
-mod error;
-// Select native host services separately from the portable browser compiler.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod emit;
+mod error;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[path = "emit/dispatch.rs"]
+mod execution;
 #[cfg(target_arch = "wasm32")]
 #[path = "web/executable.rs"]
-pub mod emit;
+mod execution;
 mod guards;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod isa;
@@ -113,29 +114,6 @@ mod host_policy {
         })
     }
 
-    /// Resolve a call protocol for `impls` on the running host ISA.
-    pub(crate) fn call_protocol(
-        impls: &[super::linker::NativeImpl],
-    ) -> Option<crate::search::runtime::tiles::invocation::Protocol> {
-        use super::linker::{AbiKind, IsaTag};
-        let host_isa = IsaTag::from(super::isa::target().isa());
-        // Prefer an internal BatchCall realization on the host ISA when present;
-        // otherwise fall back to a host-ISA Collapse realization.
-        if impls
-            .iter()
-            .any(|i| i.isa == host_isa && i.abi == AbiKind::BatchCall)
-        {
-            return Some(super::isa::call_protocol(host_isa, AbiKind::BatchCall));
-        }
-        if impls
-            .iter()
-            .any(|i| i.isa == host_isa && i.abi == AbiKind::Collapse)
-        {
-            return Some(super::isa::call_protocol(host_isa, AbiKind::Collapse));
-        }
-        None
-    }
-
     /// Wrap a validated process-lifetime native realization as a zero-copy
     /// [`super::emit::CompiledKernel`] (`Pages::Linked`), checking that the
     /// host CPU can execute `native.isa`.
@@ -167,20 +145,6 @@ mod host_policy {
         // SAFETY: `StaticKernel` requires a 4 KiB-aligned whole `KernelFn` in executable memory.
         let static_kernel = unsafe { super::emit::StaticKernel::new(slice) };
         Ok(static_kernel.compiled(tables))
-    }
-
-    /// Expand inlineable references into a scratch quote for sweep-order
-    /// pricing using [`super::linker::InliningLinker`].
-    pub(crate) fn inline_for_sweep_quote(
-        arena: &crate::ir::ExprArena,
-        root: crate::ir::ExprId,
-    ) -> Option<(crate::ir::ExprArena, crate::ir::ExprId)> {
-        use super::linker::{InliningLinker, StaticLinkScope, StaticLinker};
-        let mut quote = arena.clone();
-        InliningLinker::new()
-            .link(&mut quote, root, StaticLinkScope::All)
-            .ok()
-            .map(|value| (quote, value))
     }
 }
 #[cfg(target_arch = "wasm32")]
@@ -246,12 +210,6 @@ mod host_policy {
         None
     }
 
-    pub(crate) fn call_protocol(
-        _impls: &[super::linker::NativeImpl],
-    ) -> Option<crate::search::runtime::tiles::invocation::Protocol> {
-        None
-    }
-
     pub(crate) unsafe fn compiled_kernel_from_impl(
         _native: super::linker::NativeImpl,
         _tables: usize,
@@ -263,13 +221,6 @@ mod host_policy {
 
     // The portable compiler has no native named-row checkpoint.
     pub(crate) fn checkpoint(_: &crate::ir::Kernel) -> Option<u64> {
-        None
-    }
-
-    pub(crate) fn inline_for_sweep_quote(
-        _arena: &crate::ir::ExprArena,
-        _root: crate::ir::ExprId,
-    ) -> Option<(crate::ir::ExprArena, crate::ir::ExprId)> {
         None
     }
 }
@@ -285,8 +236,8 @@ pub(crate) static PLATFORM_LANES: std::sync::LazyLock<core::num::NonZeroU32> =
     std::sync::LazyLock::new(host_policy::platform_lanes);
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;
-#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
 mod metal_cost;
+mod msl;
 // AArch64 has a single emission tier, NEON.
 #[cfg(target_arch = "aarch64")]
 mod neon_rows;
@@ -322,13 +273,11 @@ pub mod packed;
 mod pass;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod pipeline;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod prices;
 mod program;
 mod schedule;
 mod selection;
 mod shader;
-#[cfg(target_arch = "wasm32")]
 pub mod webgpu;
 
 /// Device comparison entry point for the opt-in schedule benchmarks.
@@ -408,7 +357,6 @@ pub mod metal_bench {
 pub mod web;
 
 mod wgsl;
-#[cfg(any(test, target_arch = "wasm32"))]
 mod wgsl_compute;
 pub use crate::ir::key::fnv1a64;
 pub use error::CompileError;

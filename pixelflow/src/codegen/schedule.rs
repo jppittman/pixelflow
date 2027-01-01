@@ -31,13 +31,14 @@ impl<'a> Pass for Front<'a, '_> {
     fn run(self, term: Self::Input) -> Result<Self::Output, CompileError> {
         let mut arena = ExprArena::new();
         let root = arena.splice_term(term);
-        if matches!(self.1, Batches::Caller(_)) {
+        if arena.at(root).names_a_kernel() && matches!(self.1, Batches::Caller(_) | Batches::Callee)
+        {
             assert!(
-                !arena.at(root).descendants().any(|node| matches!(
-                    node.get(),
-                    ExprData::Apply(_) | ExprData::Op(OpKind::Dwrt)
-                )),
-                "open application in closed native caller"
+                !arena
+                    .at(root)
+                    .descendants()
+                    .any(|node| matches!(node.get(), ExprData::Op(OpKind::Dwrt))),
+                "unlowered derivative in linked function"
             );
             return Ok((arena, root));
         }

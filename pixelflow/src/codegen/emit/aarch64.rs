@@ -12,9 +12,9 @@ use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameBytes, FrameSlot, Reg};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
-    Bound, Cell, Class, ClassId, Edges, File, FrameSize, GeneralFile, IfArm, Integer, IsaBackend,
-    Label, LaneOp, Operand, Patch, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Target,
-    Test, Value, ValueName, Vector, frame_bytes, slot_disp,
+    Bound, Cell, Class, ClassId, Edges, Entry, File, FrameSize, GeneralFile, IfArm, Integer,
+    IsaBackend, Label, LaneOp, Operand, Patch, Physical, Pointer, Rebind, Reread, STACK_PAGE,
+    Selected, Stage, Target, Test, Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::codegen::error::CompileError;
 use crate::codegen::program::{
@@ -40,23 +40,23 @@ const WORD_BYTES: usize = 4;
 /// token an operand borrows from the allocator's lease (an `In`, `Out` or
 /// `InOut`, which is the register it derefs to), and are where a register
 /// number becomes bits: the only readers of one in this file.
-fn rd<B: IsaBackend, F: File>(reg: &Reg<B, F>) -> u32 {
+fn rd<B: Physical, F: File>(reg: &Reg<B, F>) -> u32 {
     u32::from(reg.number()) & 0x1F
 }
 
 /// `Rn`: the first source or base field, at bit 5.
-fn rn<B: IsaBackend, F: File>(reg: &Reg<B, F>) -> u32 {
+fn rn<B: Physical, F: File>(reg: &Reg<B, F>) -> u32 {
     rd(reg) << 5
 }
 
 /// `Rm`: the second source field, at bit 16.
-fn rm<B: IsaBackend, F: File>(reg: &Reg<B, F>) -> u32 {
+fn rm<B: Physical, F: File>(reg: &Reg<B, F>) -> u32 {
     rd(reg) << 16
 }
 
 /// `Ra`/`Rt2`: the third register field, at bit 10 (the addend of `madd` or
 /// the second register of `stp`/`ldp`).
-fn ra<B: IsaBackend, F: File>(reg: &Reg<B, F>) -> u32 {
+fn ra<B: Physical, F: File>(reg: &Reg<B, F>) -> u32 {
     rd(reg) << 10
 }
 
@@ -788,7 +788,7 @@ impl Inst<Selected> {
     }
 }
 
-impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
+impl<'m, B: Physical> Inst<Bound<'m, B>> {
     /// The instruction's word; for a sequence, [`Inst::words`] has the rest.
     ///
     /// # Panics
@@ -1276,7 +1276,7 @@ const ORR_X: u32 = 0xAA00_0000;
 const MVN_W: u32 = 0x2A20_0000;
 
 /// `mov dst, src` between 64-bit registers.
-fn mov_x<B: IsaBackend>(dst: &Reg<B, GeneralFile>, src: &Reg<B, GeneralFile>) -> u32 {
+fn mov_x<B: Physical>(dst: &Reg<B, GeneralFile>, src: &Reg<B, GeneralFile>) -> u32 {
     ORR_X | XZR_RN | rm(src) | rd(dst)
 }
 
@@ -1981,76 +1981,15 @@ fn half_shift(amount: u8) -> u32 {
 }
 
 impl IsaBackend for Neon {
-    // A deep vector spill forms its address in a separate register.
-    const VECTOR_SPILL_GPRS: usize = 1;
     type Inst<S: Stage> = Inst<S>;
-    fn opcode_token(inst: &Inst<Selected>) -> u64 {
-        match inst {
-            Inst::Call { .. } => 0x101_0000_0000,
-            Inst::Argument { .. } => 0x102_0000_0000,
-            Inst::Alu { op, .. } => 0x103_0000_0000 | *op as u64,
-            Inst::Fmla { .. } => 0x104_0000_0000,
-            Inst::Unary { op, .. } => 0x105_0000_0000 | *op as u64,
-            Inst::Select { form, .. } => 0x106_0000_0000 | *form as u64,
-            Inst::Shl { .. } => 0x107_0000_0000,
-            Inst::Ushr { .. } => 0x108_0000_0000,
-            Inst::Sshr { .. } => 0x109_0000_0000,
-            Inst::Mov { .. } => 0x10a_0000_0000,
-            Inst::DupLane0 { .. } => 0x10b_0000_0000,
-            Inst::UmovW { .. } => 0x10c_0000_0000,
-            Inst::MvnW { .. } => 0x10f_0000_0000,
-            Inst::ModImm { imm, .. } => 0x110_0000_0000 | imm.form() as u64,
-            Inst::Index { .. } => 0x112_0000_0000,
-            Inst::Advance { .. } => 0x113_0000_0000,
-            Inst::Coordinate { .. } => 0x114_0000_0000,
-            Inst::Repeat { .. } => 0x115_0000_0000,
-            Inst::Madd { .. } => 0x116_0000_0000,
-            Inst::AddLsl2 { .. } => 0x117_0000_0000,
-            Inst::StoreBatch { .. } => 0x118_0000_0000,
-            Inst::St1Lane { .. } => 0x119_0000_0000,
-            Inst::FcvtzsX { .. } => 0x11a_0000_0000,
-            Inst::FmovToGp { .. } => 0x11b_0000_0000,
-            Inst::MovX { .. } => 0x11c_0000_0000,
-            Inst::MovInt { .. } => 0x11d_0000_0000,
-            Inst::AddImmHi { .. } => 0x11e_0000_0000,
-            Inst::AddSpHi { .. } => 0x11f_0000_0000,
-            Inst::LdrQ { .. } => 0x120_0000_0000,
-            Inst::StrQ { .. } => 0x121_0000_0000,
-            Inst::LoadConst { .. } => 0x122_0000_0000,
-            Inst::SpillQ { .. } => 0x123_0000_0000,
-            Inst::ReloadQ { .. } => 0x124_0000_0000,
-            Inst::SpillPtr { .. } => 0x125_0000_0000,
-            Inst::ReloadPtr { .. } => 0x126_0000_0000,
-            Inst::SpillInt { .. } => 0x127_0000_0000,
-            Inst::ReloadInt { .. } => 0x128_0000_0000,
-            Inst::LdrX { .. } => 0x129_0000_0000,
-            Inst::LdrS { .. } => 0x12a_0000_0000,
-            Inst::LdrSIndexed { .. } => 0x12c_0000_0000,
-            Inst::B { .. } => 0x12d_0000_0000,
-            Inst::CbzFar { .. } => 0x12e_0000_0000,
-            Inst::AdrpAdd { .. } => 0x12f_0000_0000,
-            Inst::ProbePage => 0x130_0000_0000,
-            Inst::Enter { .. } => 0x131_0000_0000,
-            Inst::Ret { .. } => 0x132_0000_0000,
-            Inst::Fallthrough { .. } => 0x133_0000_0000,
-            Inst::FcvtzsScaled { .. } => 0x134_0000_0000,
-            Inst::Shrn { .. } => 0x135_0000_0000,
-            Inst::Shrn2 { .. } => 0x136_0000_0000,
-            Inst::StpQ { .. } => 0x137_0000_0000,
-            Inst::StorePairBatch { .. } => 0x138_0000_0000,
-            Inst::Ld1rS { .. } => 0x139_0000_0000,
-            Inst::Fmls { .. } => 0x13a_0000_0000,
-            Inst::Sdot { .. } => 0x13f_0000_0000,
-            Inst::Udot { .. } => 0x140_0000_0000,
-            Inst::FmulElem { .. } => 0x13b_0000_0000,
-            Inst::FmlaElem { .. } => 0x13c_0000_0000,
-            Inst::FmlsElem { .. } => 0x13d_0000_0000,
-        }
-    }
+
     type Constant = PoolEntry;
+
     /// Pool base, entry-hoisted constant splat cache, and 4-scalar `ConstPack`s.
     type Anchors = NeonAnchors;
+
     type Lane = NeonLane;
+
     /// `TBL` against a row one `ldr q` hoisted: a lookup. `CNT` and two
     /// pairwise sums: a bit count. `UQADD`: a saturating add. Two `TBL`s over
     /// nibble tables of column ORs or XORs.
@@ -2061,61 +2000,6 @@ impl IsaBackend for Neon {
         .with(OpKind::BitMatXor)
         .with(OpKind::BitMatOr);
 
-    // AAPCS64 callee-saves the low 64 bits of v8-v15, and a kernel has no
-    // prologue that preserves them. The general file is every caller-saved
-    // register but the platform's x18: a leaf kernel makes no call, so no
-    // veneer uses IP0 and IP1, and the allocator may.
-    const FILE: RegisterFile = RegisterFile::new(
-        Members {
-            vector: &[
-                0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
-                31,
-            ],
-            general: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
-            opmask: &[],
-            flags: &[],
-        },
-        // AAPCS64: the arguments arrive in `x0` and `x1`.
-        EntryRegisters { ctx: 0, out: 1 },
-        16,
-    );
-    // Standalone C-ABI kernels have access to all 32 vector registers, with
-    // `v8..v15` marked callee-saved so the allocator prefers volatile
-    // `v0..v7, v16..v31` first and `Enter`/`Ret` lazily emit `STP D`/`LDP D`
-    // (or `STR D`/`LDR D`) only for registers actually written.
-    const STANDALONE_FILE: RegisterFile = RegisterFile::new(
-        Members {
-            vector: &[
-                0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
-                31, 8, 9, 10, 11, 12, 13, 14, 15,
-            ],
-            general: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
-            opmask: &[],
-            flags: &[],
-        },
-        EntryRegisters { ctx: 0, out: 1 },
-        16,
-    )
-    .with_callee_saved(Members {
-        vector: &[8, 9, 10, 11, 12, 13, 14, 15],
-        ..Members::EMPTY
-    });
-    const CALLER_FILE: RegisterFile = RegisterFile::new(
-        Members {
-            vector: &[
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                23, 24, 25, 26, 27, 28, 29, 30, 31,
-            ],
-            general: &[
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28,
-            ],
-            opmask: &[],
-            flags: &[],
-        },
-        EntryRegisters { ctx: 0, out: 1 },
-        16,
-    );
     const POOL_REACH: u64 = 4096;
 
     fn call(
@@ -2150,6 +2034,7 @@ impl IsaBackend for Neon {
             }),
         )?))
     }
+
     fn half(
         b: &mut Builder<Self>,
         op: crate::codegen::program::HalfOp,
@@ -2236,6 +2121,7 @@ impl IsaBackend for Neon {
             }
         }))
     }
+
     fn load_batch(b: &mut Builder<Self>, base: Value<Pointer>, index: Value<Integer>) -> NeonLane {
         let base = define(b, |dst| Inst::AddLsl2 { dst, base, index });
         let addr = Mem { base, offset: 0 };
@@ -2477,7 +2363,8 @@ impl IsaBackend for Neon {
         })
     }
 
-    fn repeat(b: &mut Builder<Self>, index: Value<Integer>, end: Value<Integer>, edges: Edges) {
+    fn repeat(b: &mut Builder<Self>, remaining: core::ops::Range<Value<Integer>>, edges: Edges) {
+        let core::ops::Range { start: index, end } = remaining;
         let next = Target {
             label: edges.next,
             args: Vec::new(),
@@ -2507,9 +2394,11 @@ impl IsaBackend for Neon {
 
     fn store(
         b: &mut Builder<Self>,
-        base: Value<Pointer>,
-        values: &[Self::Lane],
-        lanes: u32,
+        super::Store {
+            base,
+            value: values,
+            lanes,
+        }: super::Store<&[Self::Lane]>,
     ) -> Result<Value<Pointer>, CompileError> {
         let materialized: Vec<Value<Vector>> = values
             .iter()
@@ -2628,6 +2517,153 @@ impl IsaBackend for Neon {
         b.push(Inst::Ret { size: FrameSize });
     }
 
+    fn rematerializable(inst: &Inst<Selected>) -> bool {
+        matches!(
+            inst,
+            Inst::ModImm { .. } | Inst::LoadConst { .. } | Inst::AdrpAdd { .. }
+        )
+    }
+
+    fn walk<T: Stage>(inst: &Inst<Selected>, f: &mut impl Rebind<T>) -> Inst<T> {
+        inst.walk(f)
+    }
+}
+
+impl Physical for Neon {
+    // A deep vector spill forms its address in a separate register.
+    const VECTOR_SPILL_GPRS: usize = 1;
+
+    fn opcode_token(inst: &Inst<Selected>) -> u64 {
+        match inst {
+            Inst::Call { .. } => 0x101_0000_0000,
+            Inst::Argument { .. } => 0x102_0000_0000,
+            Inst::Alu { op, .. } => 0x103_0000_0000 | *op as u64,
+            Inst::Fmla { .. } => 0x104_0000_0000,
+            Inst::Unary { op, .. } => 0x105_0000_0000 | *op as u64,
+            Inst::Select { form, .. } => 0x106_0000_0000 | *form as u64,
+            Inst::Shl { .. } => 0x107_0000_0000,
+            Inst::Ushr { .. } => 0x108_0000_0000,
+            Inst::Sshr { .. } => 0x109_0000_0000,
+            Inst::Mov { .. } => 0x10a_0000_0000,
+            Inst::DupLane0 { .. } => 0x10b_0000_0000,
+            Inst::UmovW { .. } => 0x10c_0000_0000,
+            Inst::MvnW { .. } => 0x10f_0000_0000,
+            Inst::ModImm { imm, .. } => 0x110_0000_0000 | imm.form() as u64,
+            Inst::Index { .. } => 0x112_0000_0000,
+            Inst::Advance { .. } => 0x113_0000_0000,
+            Inst::Coordinate { .. } => 0x114_0000_0000,
+            Inst::Repeat { .. } => 0x115_0000_0000,
+            Inst::Madd { .. } => 0x116_0000_0000,
+            Inst::AddLsl2 { .. } => 0x117_0000_0000,
+            Inst::StoreBatch { .. } => 0x118_0000_0000,
+            Inst::St1Lane { .. } => 0x119_0000_0000,
+            Inst::FcvtzsX { .. } => 0x11a_0000_0000,
+            Inst::FmovToGp { .. } => 0x11b_0000_0000,
+            Inst::MovX { .. } => 0x11c_0000_0000,
+            Inst::MovInt { .. } => 0x11d_0000_0000,
+            Inst::AddImmHi { .. } => 0x11e_0000_0000,
+            Inst::AddSpHi { .. } => 0x11f_0000_0000,
+            Inst::LdrQ { .. } => 0x120_0000_0000,
+            Inst::StrQ { .. } => 0x121_0000_0000,
+            Inst::LoadConst { .. } => 0x122_0000_0000,
+            Inst::SpillQ { .. } => 0x123_0000_0000,
+            Inst::ReloadQ { .. } => 0x124_0000_0000,
+            Inst::SpillPtr { .. } => 0x125_0000_0000,
+            Inst::ReloadPtr { .. } => 0x126_0000_0000,
+            Inst::SpillInt { .. } => 0x127_0000_0000,
+            Inst::ReloadInt { .. } => 0x128_0000_0000,
+            Inst::LdrX { .. } => 0x129_0000_0000,
+            Inst::LdrS { .. } => 0x12a_0000_0000,
+            Inst::LdrSIndexed { .. } => 0x12c_0000_0000,
+            Inst::B { .. } => 0x12d_0000_0000,
+            Inst::CbzFar { .. } => 0x12e_0000_0000,
+            Inst::AdrpAdd { .. } => 0x12f_0000_0000,
+            Inst::ProbePage => 0x130_0000_0000,
+            Inst::Enter { .. } => 0x131_0000_0000,
+            Inst::Ret { .. } => 0x132_0000_0000,
+            Inst::Fallthrough { .. } => 0x133_0000_0000,
+            Inst::FcvtzsScaled { .. } => 0x134_0000_0000,
+            Inst::Shrn { .. } => 0x135_0000_0000,
+            Inst::Shrn2 { .. } => 0x136_0000_0000,
+            Inst::StpQ { .. } => 0x137_0000_0000,
+            Inst::StorePairBatch { .. } => 0x138_0000_0000,
+            Inst::Ld1rS { .. } => 0x139_0000_0000,
+            Inst::Fmls { .. } => 0x13a_0000_0000,
+            Inst::Sdot { .. } => 0x13f_0000_0000,
+            Inst::Udot { .. } => 0x140_0000_0000,
+            Inst::FmulElem { .. } => 0x13b_0000_0000,
+            Inst::FmlaElem { .. } => 0x13c_0000_0000,
+            Inst::FmlsElem { .. } => 0x13d_0000_0000,
+        }
+    }
+
+    // AAPCS64 callee-saves the low 64 bits of v8-v15, and a kernel has no
+    // prologue that preserves them. The general file is every caller-saved
+    // register but the platform's x18: a leaf kernel makes no call, so no
+    // veneer uses IP0 and IP1, and the allocator may.
+    const FILE: RegisterFile = RegisterFile::new(
+        Members {
+            vector: &[
+                0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+                31,
+            ],
+            general: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            opmask: &[],
+            flags: &[],
+        },
+        // AAPCS64: the arguments arrive in `x0`, `x1` and `x2`.
+        EntryRegisters {
+            ctx: 0,
+            out: 1,
+        },
+        16,
+    );
+
+    // Standalone C-ABI kernels have access to all 32 vector registers, with
+    // `v8..v15` marked callee-saved so the allocator prefers volatile
+    // `v0..v7, v16..v31` first and `Enter`/`Ret` lazily emit `STP D`/`LDP D`
+    // (or `STR D`/`LDR D`) only for registers actually written.
+    const STANDALONE_FILE: RegisterFile = RegisterFile::new(
+        Members {
+            vector: &[
+                0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+                31, 8, 9, 10, 11, 12, 13, 14, 15,
+            ],
+            general: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+            opmask: &[],
+            flags: &[],
+        },
+        EntryRegisters {
+            ctx: 0,
+            out: 1,
+        },
+        16,
+    )
+    .with_callee_saved(Members {
+        vector: &[8, 9, 10, 11, 12, 13, 14, 15],
+        ..Members::EMPTY
+    });
+
+    const CALLER_FILE: RegisterFile = RegisterFile::new(
+        Members {
+            vector: &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31,
+            ],
+            general: &[
+                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23,
+                24, 25, 26, 27, 28,
+            ],
+            opmask: &[],
+            flags: &[],
+        },
+        EntryRegisters {
+            ctx: 0,
+            out: 1,
+        },
+        16,
+    );
+
     fn copy(b: &mut Spiller<'_, Self>, src: ValueName) -> ValueName {
         match src.class {
             ClassId::Vector => b.define::<Vector>(|dst| Inst::Mov {
@@ -2692,13 +2728,6 @@ impl IsaBackend for Neon {
         }
     }
 
-    fn rematerializable(inst: &Inst<Selected>) -> bool {
-        matches!(
-            inst,
-            Inst::ModImm { .. } | Inst::LoadConst { .. } | Inst::AdrpAdd { .. }
-        )
-    }
-
     fn reads_pool<S: Stage>(inst: &Inst<S>) -> bool {
         matches!(inst, Inst::LoadConst { .. })
     }
@@ -2754,10 +2783,6 @@ impl IsaBackend for Neon {
             src1: new_src1,
             src2: new_src2,
         })
-    }
-
-    fn walk<T: Stage>(inst: &Inst<Selected>, f: &mut impl Rebind<T>) -> Inst<T> {
-        inst.walk(f)
     }
 
     fn call_live<'a, 'm>(
@@ -3172,7 +3197,11 @@ mod tests {
             for i in 0..count {
                 vals.push(NeonLane::Reg(splat(&mut b, i as u32).expect("const")));
             }
-            let _ = Neon::store(&mut b, entry.out, &vals, 4).expect("store");
+            let _ = Neon::store(
+                &mut b,
+                crate::codegen::emit::Store::new(entry.out, &vals, 4),
+            )
+            .expect("store");
             Neon::ret(&mut b);
             b.finish()
         };
@@ -3397,7 +3426,11 @@ mod tests {
         .expect("gather");
         let sum = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, u0, bcast)).expect("sum");
         // Store 4 vectors so both `StpQ` (+32) and `StorePairBatch` (+64) emit.
-        let _ = Neon::store(&mut b, entry.out, &[u0, bcast, gath, sum], 4).expect("store");
+        let _ = Neon::store(
+            &mut b,
+            crate::codegen::emit::Store::new(entry.out, &[u0, bcast, gath, sum], 4),
+        )
+        .expect("store");
         Neon::ret(&mut b);
 
         let mut function = b.finish();
@@ -3529,7 +3562,11 @@ mod tests {
         let fmls = Neon::lane(&mut b, LaneOp::NegMulAdd(a, x, acc)).expect("fmls");
         let bic = Neon::lane(&mut b, LaneOp::BitAndNot(fmls, a)).expect("bic");
         let orn = Neon::lane(&mut b, LaneOp::BitOrNot(bic, x)).expect("orn");
-        let _ = Neon::store(&mut b, entry.out, &[orn], 4).expect("store");
+        let _ = Neon::store(
+            &mut b,
+            crate::codegen::emit::Store::new(entry.out, &[orn], 4),
+        )
+        .expect("store");
         Neon::ret(&mut b);
 
         let mut function = b.finish();
@@ -3709,7 +3746,11 @@ mod tests {
         let gt0 = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, abd, zero)).expect("gt0");
         let combined = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::BitOr, acgt, acge)).expect("or");
         let out = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::BitOr, combined, gt0)).expect("out");
-        let _ = Neon::store(&mut b, entry.out, &[out], 4).expect("store");
+        let _ = Neon::store(
+            &mut b,
+            crate::codegen::emit::Store::new(entry.out, &[out], 4),
+        )
+        .expect("store");
         Neon::ret(&mut b);
 
         let mut function = b.finish();

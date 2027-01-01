@@ -267,7 +267,7 @@ mod cpu_comparison {
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 mod comparison {
     use super::*;
-    use pixelflow_core::{Lattice, Metal, Uniform};
+    use pixelflow_core::{Lattice, PlatformGpu, Uniform};
 
     #[test]
     fn psychedelic_matches_metal() -> Result<(), Box<dyn std::error::Error>> {
@@ -304,7 +304,7 @@ mod comparison {
         let cpu = PackedManifold::<Bgra8>::compile_field(&kernel, extent);
         let cpu_compile = start.elapsed();
         let start = Instant::now();
-        let mut gpu = Lattice::new(extent).on(Metal).compile_pixels(&kernel)?;
+        let mut gpu = Lattice::new(extent).on(PlatformGpu).compile_pixels(&kernel)?;
         let gpu_compile = start.elapsed();
         eprintln!(
             "workers={workers} build={build:?} cpu_compile={cpu_compile:?} metal_compile={gpu_compile:?}"
@@ -398,7 +398,7 @@ mod comparison {
         let kernel = packed_kernel(&color, [16, 8, 0, 24]);
         let cpu = Lattice::new(extent).compile_pixels(&kernel);
         let mut args = cpu.block();
-        let mut gpu = Lattice::new(extent).on(Metal).compile_pixels(&kernel)?;
+        let mut gpu = Lattice::new(extent).on(PlatformGpu).compile_pixels(&kernel)?;
         let mut plane = vec![0; (w * h) as usize];
         for (frame, t) in times.into_iter().enumerate() {
             args.set(time, t)?;

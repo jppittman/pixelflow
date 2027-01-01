@@ -1,4 +1,4 @@
-//! Cross-compile packed pixel kernels. Both targets share one optimized DAG,
+//! Cross-compile packed pixel kernels. Targets share the authored kernel,
 //! canonical argument order and contiguous, read-only f32 table image.
 pub(crate) mod wasm;
 use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
@@ -8,7 +8,9 @@ type Error = Box<dyn std::error::Error>;
 
 /// A browser program with its linked input data.
 pub struct Pixels {
-    graph: Graph,
+    kernel: Kernel,
+    shape: LatticeShape,
+    profile: SimdProfile,
     /// Read-only tables in little-endian order.
     pub tables: Vec<u8>,
     /// Canonical slot for each caller argument.
@@ -23,17 +25,17 @@ pub struct Pixels {
 struct Graph {
     arena: ExprArena,
     root: ExprId,
-    extent: [u32; 2],
     tables: Vec<(u32, u32)>,
-    words: u32,
-    profile: SimdProfile,
 }
 
 impl Pixels {
     /// Shared memory required by the SIMD module, in 64 KiB Wasm pages.
     pub fn minimum_pages(&self) -> Result<u64, Error> {
-        let g = &self.graph;
-        wasm::minimum_pages(g.extent, g.words, g.arena.uniforms().len())
+        wasm::minimum_pages(
+            self.shape.extent(),
+            u32::try_from(self.tables.len() / 4)?,
+            self.kernel.link_signature().expanded.uniforms.len(),
+        )
     }
 
     /// Emit a Wasm SIMD module importing shared `env.memory`.
@@ -41,16 +43,17 @@ impl Pixels {
     /// takes byte addresses. Output begins at the first pixel of the supplied
     /// stripe.
     pub fn wasm(&self) -> Result<Vec<u8>, Error> {
-        self.wasm_for(self.graph.profile)
+        self.wasm_for(self.profile)
     }
 
     /// Emit a Wasm SIMD module for an explicit [`SimdProfile`] importing
     /// shared `env.memory`.
     pub(crate) fn wasm_for(&self, profile: SimdProfile) -> Result<Vec<u8>, Error> {
-        let g = &self.graph;
+        let g =
+            crate::codegen::backend::Backend::compile(&Browser(profile), &self.kernel, self.shape)?;
         wasm::pixels(
             g.arena.term(g.root),
-            LatticeShape::new(g.extent),
+            self.shape,
             &g.tables,
             wasm::Target {
                 abi: wasm::Abi::Linear {
@@ -65,8 +68,7 @@ impl Pixels {
     /// Emit a fullscreen triangle and fragment shader. The low byte is red.
     /// Storage bindings 0 and 1 hold canonical arguments and tables respectively.
     pub fn wgsl(&self) -> Result<String, Error> {
-        let g = &self.graph;
-        crate::codegen::wgsl::pixels(&g.arena, g.root, &g.tables)
+        crate::codegen::webgpu::surface(&self.kernel, self.shape)
     }
 }
 
@@ -90,7 +92,7 @@ impl crate::codegen::backend::Backend for Browser {
         &self,
         arena: &ExprArena,
         root: ExprId,
-        shape: LatticeShape,
+        _shape: LatticeShape,
     ) -> Result<Self::Program, Error> {
         let mut words = 0u32;
         let mut tables = Vec::new();
@@ -106,10 +108,7 @@ impl crate::codegen::backend::Backend for Browser {
         Ok(Graph {
             arena: arena.clone(),
             root,
-            extent: shape.extent(),
             tables,
-            words,
-            profile: self.0,
         })
     }
 }
@@ -128,7 +127,7 @@ fn slots(
 }
 
 impl SimdProfile {
-    /// Compile a packed-word field sampled at pixel centers for this Wasm SIMD
+    /// Link the inputs of a packed-word field sampled at pixel centers for this Wasm SIMD
     /// profile. Arguments are linked by identity.
     pub(crate) fn pixels(
         self,
@@ -154,9 +153,10 @@ impl SimdProfile {
             }
             tables.extend(data.iter().flat_map(|x| x.to_le_bytes()));
         }
-        let graph = crate::codegen::backend::Backend::compile(&Browser(self), kernel, shape)?;
         Ok(Pixels {
-            graph,
+            kernel: kernel.clone(),
+            shape,
+            profile: self,
             tables,
             slots,
             args: crate::ir::Bindings::new(&plan.uniforms),
@@ -209,7 +209,7 @@ pub(crate) fn host_profile() -> SimdProfile {
     })
 }
 
-/// Compile a packed-word field sampled at pixel centers for portable Wasm
+/// Link the inputs of a packed-word field sampled at pixel centers for portable Wasm
 /// SIMD128. Arguments are linked by identity.
 pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Pixels, Error> {
     SimdProfile::Baseline.pixels(kernel, extent, args)
@@ -239,6 +239,48 @@ mod tests {
             .unwrap();
         child.stdin.take().unwrap().write_all(bytes).unwrap();
         assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "requires Node.js with Wasm SIMD"]
+    fn nested_definitions_preserve_pixel_centers_and_captures() {
+        let gain = Uniform::new(2.);
+        let k = crate::codegen::linker::nested(gain);
+        use crate::codegen::backend::Backend;
+        let shape = LatticeShape::new([16, 2]);
+        let profile = SimdProfile::Baseline;
+        let model = crate::codegen::linker::held(profile.search_model());
+        let graph = Browser(profile)
+            .compile_with_search(&k, shape, &model)
+            .unwrap();
+        assert!(graph.arena.at(graph.root).names_a_kernel());
+        let target = wasm::Target {
+            abi: wasm::Abi::Linear { pages: 1 },
+            profile,
+        };
+        let bytes = wasm::pixels(
+            graph.arena.term(graph.root),
+            shape,
+            &graph.tables,
+            target,
+            &model,
+        )
+        .unwrap();
+        run_simd(
+            &bytes,
+            r#"
+            const assert=require("node:assert/strict");
+            const memory=new WebAssembly.Memory({initial:8,maximum:65536,shared:true});
+            const code=new WebAssembly.Module(require("node:fs").readFileSync(0));
+            const {collapse}=new WebAssembly.Instance(code,{env:{memory}}).exports;
+            const out=new Float32Array(memory.buffer,512,32);
+            for (const gain of [2,-5]) {
+                new Float32Array(memory.buffer,0,1)[0]=gain;
+                collapse(0,2,256,0,512);
+                for(let i=0;i<32;i++) assert.equal(out[i],4032*(i%16+.5)+496*(1.5+(i>>4))+2016+160*gain);
+            }
+        "#,
+        );
     }
 
     fn nested_select() -> (ExprArena, ExprId) {
@@ -1047,6 +1089,8 @@ mod tests {
         // instruction, so `x * y + u` fuses into `f32x4.relaxed_madd`.
         let relaxed_linked = SimdProfile::Relaxed.pixels(&k, [7, 2], &[u]).unwrap();
         let relaxed_default = relaxed_linked.wasm().unwrap();
+        assert_eq!(base_linked.wgsl().unwrap(), relaxed_linked.wgsl().unwrap());
+        assert_eq!(base_as_relaxed, relaxed_default);
         let relaxed_as_base = relaxed_linked.wasm_for(SimdProfile::Baseline).unwrap();
         assert!(contains_bytes(&relaxed_default, &RELAXED_MADD));
         assert!(contains_bytes(&relaxed_default, &RELAXED_MIN));

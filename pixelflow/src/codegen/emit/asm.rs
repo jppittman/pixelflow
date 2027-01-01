@@ -58,7 +58,7 @@ pub(super) struct Encoding<'a> {
     start: usize,
     fields: &'a mut Vec<(usize, Label, Patch)>,
     falls: &'a mut Vec<(usize, Label)>,
-    calls: &'a mut Vec<(usize, u64, Patch)>,
+    imports: &'a mut Vec<Relocation>,
 }
 
 impl Encoding<'_> {
@@ -73,7 +73,7 @@ impl Encoding<'_> {
 
     /// A relative call to a separately assembled, position-independent entry.
     pub(super) fn call(&mut self, symbol: u64, patch: Patch) {
-        self.calls.push((self.code.len(), symbol, patch));
+        self.imports.push((self.code.len(), symbol, patch));
     }
 
     /// A zero-width field at the end of this instruction, after its bytes:
@@ -84,8 +84,11 @@ impl Encoding<'_> {
     }
 }
 
-/// An assembled program: its bytes, and where each label landed.
+pub(super) type Relocation = (usize, u64, Patch);
+
+/// The bytes, external relocations and local addresses of one function.
 pub(super) struct Assembled {
+    pub(super) imports: Vec<Relocation>,
     pub(super) code: Vec<u8>,
     addresses: Vec<Option<usize>>,
 }
@@ -115,19 +118,7 @@ pub(super) fn assemble<I>(
     program: &AsmProgram<I>,
     encode: impl Fn(&I, &mut Encoding<'_>),
 ) -> Assembled {
-    assemble_with(
-        program,
-        encode,
-        &alloc::collections::BTreeMap::<u64, Vec<u8>>::new(),
-    )
-}
-
-pub(super) fn assemble_with<I>(
-    program: &AsmProgram<I>,
-    encode: impl Fn(&I, &mut Encoding<'_>),
-    definitions: &alloc::collections::BTreeMap<u64, impl AsRef<[u8]>>,
-) -> Assembled {
-    let mut calls = Vec::new();
+    let mut imports = Vec::new();
     let mut code = Vec::new();
     let mut fields = Vec::new();
     let mut falls = Vec::new();
@@ -152,7 +143,7 @@ pub(super) fn assemble_with<I>(
                         start,
                         fields: &mut fields,
                         falls: &mut falls,
-                        calls: &mut calls,
+                        imports: &mut imports,
                     },
                 );
             }
@@ -172,21 +163,9 @@ pub(super) fn assemble_with<I>(
             "{label:?} is not bound where the instruction falling through to it ends"
         );
     }
-    let mut targets = alloc::collections::BTreeMap::new();
-    for (at, symbol, patch) in calls {
-        let target = *targets.entry(symbol).or_insert_with(|| {
-            let bytes = definitions
-                .get(&symbol)
-                .expect("undefined batch callee")
-                .as_ref();
-            assert!(!bytes.is_empty(), "empty batch callee");
-            // Every entry's internal pool addressing assumes page alignment.
-            code.resize(code.len().next_multiple_of(4096), 0);
-            let offset = code.len();
-            code.extend_from_slice(bytes);
-            offset
-        });
-        patch(&mut code, at, target);
+    Assembled {
+        code,
+        addresses,
+        imports,
     }
-    Assembled { code, addresses }
 }

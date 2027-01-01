@@ -100,23 +100,19 @@ a row's final partial batch stores only its active remainder.
 
 ### 2.2 `ctx` Memory Layout
 
-Emitted machine code (`pixelflow-codegen/src/emit/select.rs`) reads three
-fixed slots from `ctx`:
+The [native selector](../../pixelflow/src/codegen/emit/select.rs) and
+[invocation](../../pixelflow/src/codegen/emit/executable.rs) agree on the
+pointer table passed to a fixed-extent `KernelFn`.
 
 ```text
-ctx[0] : *const f32         // uniforms block, in ABI slot order (may be dummy if 0 uniforms)
-ctx[1] : *const f32         // origin block: [x0, y0] (2 × f32)
-ctx[2] : *const *const f32  // tables_dir: double-indirected; slot i is ctx[2][i]
+ctx[0] : *const f32         // uniforms in ABI slot order
+ctx[1] : *const *const f32  // directory of table pointers, if any
 ```
 
-Table-free kernels (`tables == 0`) address only `ctx[0]` and `ctx[1]`.
-
-`CompiledKernel::call` (`emit/executable.rs`) also accepts a flat legacy
-host layout `[table_0, ..., table_{T-1}, uniforms, origin]` and adapts it
-via `call_tables` into `[uniforms, origin, tables_dir]` before invoking
-`KernelFn`. Direct C/FFI callers and Stage 2 compiler kernels pass the
-3-slot `[uniforms, origin, tables_dir]` layout directly (or `[uniforms,
-origin]` when `tables == 0`).
+`CompiledKernel::call` accepts the flat host layout
+`[table_0, ..., table_{T-1}, uniforms]`. With tables, `call_tables`
+builds the two-slot directory above. A table-free entry only needs
+`[uniforms]`. The kernel's coordinate map determines its sampling origin.
 
 ### 2.3 Concurrency & Atomic Visibility for Table Gathers
 
