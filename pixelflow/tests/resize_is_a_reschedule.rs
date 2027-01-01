@@ -11,7 +11,6 @@
 
 use pixelflow::codegen::jit_cache;
 use pixelflow::ir::{LatticeShape, Monoid, OpKind, operations::FoldSchedule};
-use pixelflow::raster::Raster;
 use pixelflow::search::{
     egraph::CostModel,
     runtime::{
@@ -135,10 +134,17 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
         let mut frame = vec![0u32; w * h];
         for (y_idx, row) in frame.chunks_exact_mut(w).enumerate() {
             block.set(px_y, y_idx as f32).unwrap();
-            let bound = packed_program.with_uniforms(&block);
-            Raster::new(&bound, [w, 1])
-                .with_origin(Some(px_x), None)
-                .pixels(0, row);
+            let mut x = 0;
+            let mut rem = row;
+            while !rem.is_empty() {
+                let count = (1usize << rem.len().ilog2()).min(32);
+                let (region, rest) = rem.split_at_mut(count);
+                block.set(px_x, x as f32).unwrap();
+                let bound = packed_program.with_uniforms(&block);
+                Lattice::from_buffer(IndexRange::new(0, 0, count, 1), region).collapse(&bound);
+                x += count;
+                rem = rest;
+            }
         }
         for (y_idx, row) in frame.chunks_exact(w).enumerate() {
             for (x_idx, &word) in row.iter().enumerate() {
