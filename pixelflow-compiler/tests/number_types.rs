@@ -40,7 +40,7 @@ kernel! {
 }
 
 fn at(kernel: &Kernel, x: f32) -> f32 {
-    Lattice::eval_at(kernel, x, 0.0)
+    Manifold::compile(kernel, [1, 1]).eval_at(x, 0.0)
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn args_carry_the_types_and_rebind() {
     }
     .write_into(&mut block)
     .expect("its own");
-    assert_eq!(program.with_uniforms(&block).eval(), 7.0);
+    assert_eq!(program.with_uniforms(&block).eval_at(0.0, 0.0), 7.0);
 }
 
 /// A plain `f32` has every finite value and no other.

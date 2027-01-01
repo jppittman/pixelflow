@@ -150,11 +150,7 @@ impl Scene {
         let (shifts, bands) = match self {
             Self::Packed(packed) => (
                 packed.shifts(),
-                if packed.has_band_y() {
-                    Raster::new(packed.manifold(), plane).bands()
-                } else {
-                    Bands::of_rows(plane, plane.height)
-                },
+                Raster::new(packed.manifold(), plane).bands(),
             ),
             Self::CellGrid(grid) => (grid.shifts(), Bands::of_rows(plane, grid.band_rows())),
         };
@@ -171,15 +167,7 @@ impl Scene {
     /// Draw one of [`bands`](Self::bands): the words from `start` on.
     pub(crate) fn draw(&self, plane: PitchedPlane, start: usize, out: &mut [u32]) {
         match self {
-            Self::Packed(packed) => {
-                // SAFETY: restores the thread's mode when the band is done.
-                let _guard = unsafe { pixelflow_core::FastMathGuard::new() };
-                let PitchedPlane { width, pitch, .. } = plane;
-                let y0 = start / pitch;
-                let rows = (out.len() / pitch).max(1);
-                let band = pixelflow_core::IndexRange::new(0, y0, width.min(out.len()), rows);
-                packed.collapse_band(band, out, pitch);
-            }
+            Self::Packed(packed) => Raster::new(packed.manifold(), plane).pixels(start, out),
             Self::CellGrid(grid) => {
                 // SAFETY: restores the thread's mode when the band is done.
                 let _guard = unsafe { pixelflow_core::FastMathGuard::new() };

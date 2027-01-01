@@ -215,10 +215,10 @@ fn a_uniform_argument_is_bound_per_call() {
         "default cx = 1"
     );
 
-    let program = Manifold::compile(&k.at(Kernel::constant(5.0), Kernel::constant(0.0)), [1, 1]);
+    let program = Manifold::compile(&k, [1, 1]);
     let mut block = program.block();
     block.set_declared([3.0, 2.0]).expect("cx and r");
-    let moved = program.with_uniforms(&block).eval();
+    let moved = program.with_uniforms(&block).eval_at(5.0, 0.0);
     assert!((moved - 4.0).abs() < 1e-5, "(5 − 3)·2");
 
     let squared = kernel!(|a: f32| a * a)(3.0);

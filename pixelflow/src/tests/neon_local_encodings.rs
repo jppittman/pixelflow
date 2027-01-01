@@ -127,7 +127,7 @@ fn multi_batch_stores_preserve_layout_and_emit_stp_on_neon() {
     let sx = a.push_binary(OpKind::Mul, x, c3);
     let root = a.push_binary(OpKind::Add, sx, sy);
 
-    const ORIGIN: [f32; 2] = [0.0, 0.0];
+    const ORIGIN: [f32; 2] = [1.5, -2.0];
     const SENTINEL: u32 = 0xDEAD_BEEF;
     const ROWS: usize = 3;
     const PAD: usize = 5;
@@ -143,7 +143,7 @@ fn multi_batch_stores_preserve_layout_and_emit_stp_on_neon() {
 
         let pitch = width + PAD;
         let mut out = vec![f32::from_bits(SENTINEL); pitch * ROWS];
-        let ctx = [core::ptr::null::<f32>()];
+        let ctx = [core::ptr::null::<f32>(), ORIGIN.as_ptr()];
         unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), pitch) };
 
         for row in 0..ROWS {
@@ -186,7 +186,7 @@ fn multi_batch_stores_preserve_layout_and_emit_stp_on_neon() {
 /// uniforms use `LD1R {Vt.4S}, [Xn]`.
 #[test]
 fn uniform_offset_zero_and_page_aligned_use_ld1r_and_match_oracle() {
-    const ORIGIN: [f32; 2] = [0.0, 0.0];
+    const ORIGIN: [f32; 2] = [0.5, 1.25];
     const WIDTH: usize = 8;
     const ROWS: usize = 2;
     // `ld1r {vt.4s}, [xn]`: bits 31..10 == 0x4D40_C800 >> 10.
@@ -218,7 +218,7 @@ fn uniform_offset_zero_and_page_aligned_use_ld1r_and_match_oracle() {
             .map(|i| (i as f32) * 0.25 + 11.0)
             .collect();
         let mut out = vec![f32::NAN; WIDTH * ROWS];
-        let ctx = [block.as_ptr()];
+        let ctx = [block.as_ptr(), ORIGIN.as_ptr()];
         unsafe { compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
 
         let expected_u = block[target_slot];

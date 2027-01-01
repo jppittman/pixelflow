@@ -344,7 +344,7 @@ mod tests {
             let a = Lattice::eval_at(&unwarped, x, y);
             let b = Lattice::eval_at(&fb, x, y);
             assert!(
-                (a - b).abs() < 1e-4,
+                (a - b).abs() < 1e-5,
                 "warped_noise(0)={a} != fbm_noise={b} at ({x}, {y})"
             );
         }

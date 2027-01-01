@@ -17,7 +17,7 @@ use crate::ir::{LatticeShape, OpKind};
 const WIDTH: usize = 35;
 const ROWS: usize = 3;
 const PITCH: usize = WIDTH + 2;
-const ORIGIN: [f32; 2] = [0.0, 0.0];
+const ORIGIN: [f32; 2] = [2.0, 5.0];
 
 /// Run `root` over the plane and hand back `(x, y) -> sample`, with the
 /// buffers and uniforms the arena declares supplied from `buffers` and
@@ -26,8 +26,10 @@ fn collapse(arena: &ExprArena, root: ExprId, buffers: &[&[f32]], uniforms: &[f32
     let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
     let code = compile(arena, root, shape).expect("compile");
     let mut out = vec![f32::NAN; ROWS * PITCH];
+    let origin = ORIGIN;
     let mut ctx: Vec<*const f32> = buffers.iter().map(|b| b.as_ptr()).collect();
     ctx.push(uniforms.as_ptr());
+    ctx.push(origin.as_ptr());
     unsafe {
         code.code.call(ctx.as_ptr(), out.as_mut_ptr(), PITCH);
     }
@@ -310,13 +312,14 @@ fn a_shape_narrower_than_a_batch_is_all_remainder() {
     let shape = LatticeShape::new([3, 2]);
     let code = compile(&a, root, shape).expect("compile");
     let mut out = vec![f32::NAN; 2 * 4];
-    let ctx: [*const f32; 1] = [core::ptr::null()];
+    let origin = [1.0f32, 10.0];
+    let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];
     unsafe {
         code.code.call(ctx.as_ptr(), out.as_mut_ptr(), 4);
     }
     for row in 0..2 {
         for col in 0..3 {
-            let want = col as f32 - row as f32;
+            let want = (1.0 + col as f32) - (10.0 + row as f32);
             assert_eq!(out[row * 4 + col], want, "row {row} col {col}");
         }
         assert!(

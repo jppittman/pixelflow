@@ -30,14 +30,11 @@ use crate::ir::{Lit, OpKind};
 /// buffer.
 fn eval_point(jit: &CompiledKernel, x: f32, y: f32, block: &[f32]) -> f32 {
     let mut out = [0.0f32; 1];
-    let mut uniforms = Vec::with_capacity(2 + block.len());
-    uniforms.push(x);
-    uniforms.push(y);
-    uniforms.extend_from_slice(block);
-    // SAFETY: `ctx[0]` is the uniform block — `(ux, uy)` followed by the
-    // kernel's arguments in declaration order — and `out` holds the one sample
-    // a single-point lattice writes.
-    let ctx: [*const f32; 1] = [uniforms.as_ptr()];
+    let origin = [x, y];
+    // SAFETY: `ctx[0]` is the uniform block — one `f32` per declared
+    // argument, in link order — `ctx[1]` is the origin block, and `out`
+    // holds the one sample a single-point lattice writes.
+    let ctx: [*const f32; 2] = [block.as_ptr(), origin.as_ptr()];
     unsafe {
         jit.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
     }
@@ -120,13 +117,9 @@ fn the_reference_forms_disagree_on_these_inputs() {
 #[test]
 fn an_unspilled_muladd_rounds_once() {
     let mut a = ExprArena::new();
-    let ux = arg_leaf(&mut a);
-    let uy = arg_leaf(&mut a);
+    let x = a.push_var(0);
+    let y = a.push_var(1);
     let z = arg_leaf(&mut a);
-    let x0 = a.push_var(0);
-    let y0 = a.push_var(1);
-    let x = a.push_binary(OpKind::Add, x0, ux);
-    let y = a.push_binary(OpKind::Add, y0, uy);
     let root = a.push_ternary(OpKind::MulAdd, x, y, z);
 
     let result = FrameImages::new(None)
@@ -196,14 +189,10 @@ fn a_spilled_muladd_rounds_once_on_every_target() {
     /// The wall and the multiplicands, as one arena, and the `MulAdd` root.
     fn scenario() -> (ExprArena, ExprId) {
         let mut a = ExprArena::new();
-        let ux = arg_leaf(&mut a);
-        let uy = arg_leaf(&mut a);
+        let x = a.push_var(0);
+        let y = a.push_var(1);
         let z = arg_leaf(&mut a);
         let w = arg_leaf(&mut a);
-        let x0 = a.push_var(0);
-        let y0 = a.push_var(1);
-        let x = a.push_binary(OpKind::Add, x0, ux);
-        let y = a.push_binary(OpKind::Add, y0, uy);
 
         let ma = a.push_binary(OpKind::Add, x, x);
         let yy = a.push_binary(OpKind::Add, y, y);

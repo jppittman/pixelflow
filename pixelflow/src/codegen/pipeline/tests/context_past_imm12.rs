@@ -17,7 +17,7 @@ use crate::ir::{LatticeShape, OpKind};
 const BUFFERS: usize = 4097;
 const WIDTH: usize = 11;
 const ROWS: usize = 3;
-const ORIGIN: [f32; 2] = [0.0, 0.0];
+const ORIGIN: [f32; 2] = [2.0, 5.0];
 
 #[test]
 fn a_context_slot_past_imm12_loads() {
@@ -45,7 +45,7 @@ fn a_context_slot_past_imm12_loads() {
     let zeros = [0.0f32; 64];
     let uniforms: [f32; 0] = [];
     let mut ctx: Vec<*const f32> = (0..BUFFERS - 1).map(|_| zeros.as_ptr()).collect();
-    ctx.extend([table.as_ptr(), uniforms.as_ptr()]);
+    ctx.extend([table.as_ptr(), uniforms.as_ptr(), ORIGIN.as_ptr()]);
     let mut out = vec![f32::NAN; ROWS * WIDTH];
     unsafe { code.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
     for row in 0..ROWS {

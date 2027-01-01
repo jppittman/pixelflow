@@ -292,9 +292,12 @@ impl Evaluation<'_> {
         extent: [usize; 2],
         mut request: impl FnMut(IndexRange),
     ) {
-        let origin = [0.0, 0.0];
+        let origin = region.origin();
         let full = IndexRange::new(0, 0, extent[0], extent[1]);
         if self.plan.reads.is_empty() || self.bind(values).is_none() {
+            return request(full);
+        }
+        if origin.iter().any(|v| !v.is_finite()) {
             return request(full);
         }
         self.split(

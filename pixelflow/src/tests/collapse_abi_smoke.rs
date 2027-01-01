@@ -27,7 +27,7 @@ const ROWS: usize = 2;
 /// stepped by the width rather than the pitch would land in the wrong row.
 const PITCH: usize = WIDTH + 5;
 const BIAS: f32 = 1.75;
-const ORIGIN: [f32; 2] = [0.0, 0.0];
+const ORIGIN: [f32; 2] = [0.5, 0.5];
 
 /// `X * Y + BIAS` — reads both axes, so every lane and row must differ, and
 /// a loop that failed to step X or Y would land on the wrong answer rather
@@ -54,7 +54,8 @@ fn one_call_fills_the_plane() {
     // This kernel declares neither a buffer nor a uniform, so the context is
     // the origin block alone at the slot after the (empty) buffer table and
     // the (absent) uniform block.
-    let ctx: [*const f32; 1] = [core::ptr::null()];
+    let origin = ORIGIN;
+    let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];
     unsafe {
         code.code.call(ctx.as_ptr(), out.as_mut_ptr(), pitch);
     }

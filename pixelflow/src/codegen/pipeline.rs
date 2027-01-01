@@ -27,7 +27,7 @@ pub(crate) fn legalization<'a>(
     native: impl Into<crate::codegen::schedule::Native>,
 ) -> impl Pass<Input = Term<'a>, Output = crate::codegen::program::Factored> {
     crate::codegen::schedule::legalization_for(
-        shape,
+        shape.into(),
         lanes,
         native,
         crate::codegen::program::Batches::Independent(crate::codegen::platform_search_model()),
@@ -315,7 +315,7 @@ impl<'m> RowEmitter<'m> {
             let producer = LatticeShape::new([key.keys(), 1]);
             let (_, storage) = bound.expect("a joint key requires a bound grid");
             *storage = Some(key);
-            return self.emit_rows(&program, producer, link);
+            return self.emit_rows(&program, producer.into(), link);
         }
         if let Some(ready) = prepared {
             assert!(
@@ -324,18 +324,22 @@ impl<'m> RowEmitter<'m> {
             );
             return ready.emit(self.target);
         }
-        self.emit_rows(&program, shape, link)
+        self.emit_rows(
+            &program,
+            crate::codegen::program::half::Grid { shape, origin },
+            link,
+        )
     }
 
     fn emit_rows(
         self,
         program: &crate::search::runtime::ColumnProgram,
-        shape: LatticeShape,
+        grid: crate::codegen::program::half::Grid,
         link: crate::codegen::backend::Slots<'_>,
     ) -> Result<(emit::Machine, usize), CompileError> {
         let term = crate::codegen::backend::linked(&program.term, link);
         let (arena, root) = (&term.0, term.1);
-        self.machine(arena.term(root), shape, program.product.clone())
+        self.machine(arena.term(root), grid, program.product.clone())
     }
 }
 /// Emit a selected expression using the target instruction set and register file.
@@ -357,7 +361,7 @@ pub(crate) fn compile_term_with_schedule(
         target: isa::target(),
         model,
     }
-    .machine(term, shape, None)?;
+    .machine(term, shape.into(), None)?;
     let mut result = machine.load()?;
     result.code.tables = tables;
     Ok(result)
@@ -367,14 +371,14 @@ impl<'m> RowEmitter<'m> {
     fn machine(
         self,
         term: Term<'_>,
-        shape: LatticeShape,
+        grid: crate::codegen::program::half::Grid,
         product: Option<ProductFold>,
     ) -> Result<(emit::Machine, usize), CompileError> {
-        self.compiler(shape)
+        self.compiler(grid.shape)
             .prepare(
                 emit::native_schedule(self.target),
                 RowBody { term, product },
-                shape,
+                grid,
             )?
             .emit(self.target)
     }
@@ -880,8 +884,8 @@ pub(crate) mod tests {
         let field = x.lt(&y).select(sum.add(&y), sum.sub(&y));
         let mut arena = ExprArena::new();
         let root = arena.splice_term(field.term());
-        let origin = [0.0f32, 0.0];
-        let ctx = [core::ptr::null()];
+        let origin = [-9.0f32, 5.0];
+        let ctx = [core::ptr::null(), origin.as_ptr()];
         for width in [64, 67] {
             const PITCH: usize = 73;
             const H: usize = 5;
@@ -1044,7 +1048,7 @@ pub(crate) mod tests {
                 target,
                 model: target.search_model(),
             }
-            .machine(arena.term(*root), shape, None)
+            .machine(arena.term(*root), shape.into(), None)
             .unwrap()
             .0;
             let mut tier_search = crate::search::runtime::RowSearch::for_kernel(&kernel, shape)
@@ -1298,7 +1302,14 @@ pub(crate) mod tests {
                 target: neon,
                 model: neon.search_model(),
             }
-            .machine(kernel.term(), shape, None)
+            .machine(
+                kernel.term(),
+                crate::codegen::program::half::Grid {
+                    shape,
+                    origin: Some(origin),
+                },
+                None,
+            )
             .expect("neon grid compiles");
             let (chunks, rest) = machine.code.as_chunks::<4>();
             assert!(rest.is_empty());

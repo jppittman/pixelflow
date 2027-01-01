@@ -54,11 +54,14 @@ fn reference(x: f32, y: f32, freq: f32, amp: f32, bias: f32) -> f32 {
 use crate::codegen::emit::CompiledKernel;
 
 /// One point of a kernel compiled at [`LatticeShape::POINT`]: the sample at
-/// `(x, y)`, passed via two uniforms.
+/// `(x, y)`, read back through the origin block.
 fn eval_at(code: &CompiledKernel, x: f32, y: f32) -> f32 {
     let mut out = [0.0f32; 1];
-    let block = [x, y];
-    let ctx: [*const f32; 1] = [block.as_ptr()];
+    let origin = [x, y];
+    // SAFETY: this arena declares no buffers and no uniform, so `ctx[0]` —
+    // the uniform-block slot — is unread; `ctx[1]` is the origin block, and
+    // `out` holds the one sample a single-point lattice writes.
+    let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];
     unsafe {
         code.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
     }
@@ -69,17 +72,7 @@ fn eval_at(code: &CompiledKernel, x: f32, y: f32) -> f32 {
 fn egraph_extraction_preserves_the_swirl_kernels_values_on_the_jit() {
     let (freq, amp, bias) = (3.0_f32, 0.5, 0.5);
 
-    let (mut orig, orig_root) = build_swirl(freq, amp, bias);
-    let ux = orig.declare_uniform(crate::ir::arena::UniformDecl {
-        id: crate::ir::arena::UniformIdentity::mint(),
-        default: None,
-    });
-    let uy = orig.declare_uniform(crate::ir::arena::UniformDecl {
-        id: crate::ir::arena::UniformIdentity::mint(),
-        default: None,
-    });
-    let (ex, ey) = (orig.push_uniform(ux), orig.push_uniform(uy));
-    let orig_root = orig.substitute_vars_with(orig_root, &[(0, ex), (1, ey)]);
+    let (orig, orig_root) = build_swirl(freq, amp, bias);
     let optimized = optimize_runtime(orig.term(orig_root), LatticeShape::POINT)
         .expect("the e-graph models every op in the swirl");
     let (opt, opt_root) = &*optimized;

@@ -27,8 +27,6 @@ const SIDE: usize = 16;
 pub(super) struct Plane {
     extent: [u32; 2],
     source: Manifold,
-    body: Option<Kernel>,
-    tile_origin: [Option<crate::Uniform>; 2],
     edges: Edges,
     tiles: Tiles,
 }
@@ -94,26 +92,13 @@ impl Plane {
         schedule: Option<&Arc<SearchModel>>,
         images: &jit_cache::FrameImages<'_>,
     ) -> Self {
-        let step_grid = Self::step(grid);
-        let tx = (grid[0] > step_grid[0]).then(|| crate::Uniform::new(0.0));
-        let ty = (grid[1] > step_grid[1]).then(|| crate::Uniform::new(0.0));
-        let half = Kernel::constant(PIXEL_CENTER);
-        let sx = match tx {
-            Some(u) => Kernel::x().add(&u.kernel()).add(&half),
-            None => Kernel::x().add(&half),
-        };
-        let sy = match ty {
-            Some(u) => Kernel::y().add(&u.kernel()).add(&half),
-            None => Kernel::y().add(&half),
-        };
-        let shifted = body.at(sx, sy);
         let padded = match source {
             Source::Bounded => images.padded(
-                &shifted,
+                body,
                 grid,
                 crate::codegen::jit_cache::Padding {
                     limit: [SIDE as u32; 2],
-                    step: step_grid,
+                    step: Self::step(grid),
                 },
             ),
             Source::Rows => None,
@@ -124,7 +109,7 @@ impl Plane {
         };
         let mut shapes = shapes.into_iter();
         let step = shapes.next().expect("a plane has a whole tile");
-        let mut program = Manifold::regions_with(&shifted, step, shapes, |kernel, shape| {
+        let mut program = Manifold::regions_with(body, step, shapes, |kernel, shape| {
             if let Some((tile, entry)) = &padded {
                 assert_eq!(*tile, shape.extent(), "padded image extent");
                 Ok(jit_cache::Linked {
@@ -139,18 +124,13 @@ impl Plane {
         Arc::get_mut(&mut program.codes)
             .expect("fresh plane entries")
             .retain_policy(schedule.cloned());
-        let mut plane = Self::reserved(program, grid, edges);
-        plane.body = Some(body.clone());
-        plane.tile_origin = [tx, ty];
-        plane
+        Self::reserved(program, grid, edges)
     }
     fn reserved(program: Manifold, grid: [u32; 2], edges: Edges) -> Self {
         let tile = program.extent().map(|n| n as usize);
         Self {
             extent: grid,
             source: program,
-            body: None,
-            tile_origin: [None, None],
             edges,
             tiles: Tiles::cold(grid.map(|n| n as usize), tile),
         }
@@ -191,24 +171,14 @@ impl Plane {
             Edges::Padded => self.tiles.tile(),
             Edges::Partial => [at.width(), at.rows()],
         };
+        let region = PlaneRegion {
+            width,
+            rows,
+            origin: [at.x0() as f32 + PIXEL_CENTER, at.y0() as f32 + PIXEL_CENTER],
+            pixel_origin: None,
+        };
         let mut scratch = [0.; SIDE * SIDE];
-        if self.tile_origin.iter().any(Option::is_some) {
-            let mut block = self.source.block();
-            if let Some(tx) = self.tile_origin[0] {
-                block.set(tx, at.x0() as f32).ok();
-            }
-            if let Some(ty) = self.tile_origin[1] {
-                block.set(ty, at.y0() as f32).ok();
-            }
-            self.source.with_uniforms(&block).collapse_rows(
-                PlaneRegion::new(width, rows),
-                &mut scratch,
-                width,
-            );
-        } else {
-            self.source
-                .collapse_rows(PlaneRegion::new(width, rows), &mut scratch, width);
-        }
+        self.source.collapse_rows(region, &mut scratch, width);
         self.tiles.publish(
             index,
             Patch {
@@ -628,11 +598,11 @@ mod tests {
         let first = open.with_inputs(&[live.snapshot(Arc::new(alloc::vec![2.;15]))]);
         let second = open.with_inputs(&[live.snapshot(Arc::new(alloc::vec![8.;15]))]);
         assert_eq!(cache.resident(), 0);
-        assert_eq!(second.eval(), 15.);
+        assert_eq!(second.eval_at(3., 1.), 15.);
         assert_eq!(cache.resident(), 1);
         drop(open);
         drop(cache);
-        assert_eq!(first.eval(), 9.);
+        assert_eq!(first.eval_at(0., 0.), 9.);
     }
 
     #[test]
@@ -643,7 +613,7 @@ mod tests {
         let cache = PlaneCache::new(&[(cached, Kernel::x(), grid)]);
         let field = cached.nearest().add(&live.nearest());
         let open = Manifold::compile(&field, grid).with_cached_planes(&cache, &[live]);
-        let _sample = open.eval();
+        let _sample = open.eval_at(1., 1.);
     }
 
     #[test]
@@ -659,8 +629,9 @@ mod tests {
         for _ in 0..2 {
             let captured = cache.capture(&field);
             assert_eq!(cache.samples(), (2 * 37 * 43, 3 * 37 * 43));
-            assert_eq!(crate::Lattice::eval_at(&captured, 36.5, 42.5), -6.);
-            assert_eq!(crate::Lattice::eval_at(&captured, 20.5, 0.5), 20.);
+            let m = Manifold::compile(&captured, [1, 1]);
+            assert_eq!(m.eval_at(36.5, 42.5), -6.);
+            assert_eq!(m.eval_at(20.5, 0.5), 20.);
         }
     }
 
@@ -674,7 +645,7 @@ mod tests {
         cache.0[0].plane.tiles.abandon();
         let program = Manifold::compile(&p.nearest(), grid).with_cache(&cache);
         let mut out = alloc::vec![0.; 137 * 139];
-        program.collapse_rows(PlaneRegion::new(137, 139), &mut out, 137);
+        program.collapse_rows(PlaneRegion::rows(137, 0, 139), &mut out, 137);
         assert_eq!(cache.samples(), (out.len(), out.len()));
         for (i, &value) in out.iter().enumerate() {
             assert_eq!(value, (i % 137 + i / 137 + 1) as f32);
@@ -733,25 +704,13 @@ mod tests {
         let source = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(100.)));
         let p = DiscreteParam::new(grid);
         let cache = PlaneCache::new(&[(p, source, grid)]);
-        let oy = crate::Uniform::new(0.0);
-        let half = Kernel::constant(0.5);
-        let read = p.nearest().at(
-            Kernel::x().add(&half),
-            Kernel::y().add(&oy.kernel()).add(&half),
-        );
-        let program = Manifold::compile_regions(&read, [37, 8], []).with_cache(&cache);
+        let program = Manifold::compile_regions(&p.nearest(), [37, 8], []).with_cache(&cache);
         std::thread::scope(|scope| {
             for top in [35, 35, 34, 33] {
                 let program = &program;
                 scope.spawn(move || {
-                    let mut block = program.block();
-                    block.set(oy, top as f32).unwrap();
                     let mut out = [0.; 37 * 8];
-                    program.with_uniforms(&block).collapse_rows(
-                        PlaneRegion::new(37, 8),
-                        &mut out,
-                        37,
-                    );
+                    program.collapse_rows(PlaneRegion::rows(37, top, 8), &mut out, 37);
                     for (i, value) in out.into_iter().enumerate() {
                         let expected = (i % 37) as f32 + 0.5 + 100. * ((top + i / 37) as f32 + 0.5);
                         assert_eq!(value, expected);
@@ -767,21 +726,14 @@ mod tests {
         let grid = [64; 2];
         let p = DiscreteParam::new(grid);
         let cache = PlaneCache::new(&[(p, Kernel::x().add(&Kernel::y()), grid)]);
-        let ux = crate::Uniform::new(0.0);
-        let uy = crate::Uniform::new(0.0);
         let read = p.bilinear().at(
-            ux.kernel().sub(&Kernel::constant(0.5)),
-            uy.kernel().sub(&Kernel::constant(0.5)),
+            Kernel::x().sub(&Kernel::constant(0.5)),
+            Kernel::y().sub(&Kernel::constant(0.5)),
         );
         let program = Manifold::compile(&read, [1; 2]).with_cache(&cache);
-        let mut block = program.block();
-        block.set(ux, 16.).unwrap();
-        block.set(uy, 16.).unwrap();
-        assert_eq!(program.with_uniforms(&block).eval(), 32.);
+        assert_eq!(program.eval_at(16., 16.), 32.);
         assert_eq!(cache.samples(), (32 * 32, 64 * 64));
-        block.set(ux, -20.).unwrap();
-        block.set(uy, 90.).unwrap();
-        assert_eq!(program.with_uniforms(&block).eval(), 64.);
+        assert_eq!(program.eval_at(-20., 90.), 64.);
         assert_eq!(cache.samples(), (32 * 32 + 16 * 16, 64 * 64));
     }
 
@@ -810,7 +762,7 @@ mod tests {
             program.plane_entries().next().unwrap(),
             second.resident_entries().next().unwrap(),
         ));
-        assert_eq!(program.eval(), 1.);
+        assert_eq!(program.eval_at(0.5, 0.5), 1.);
         assert_eq!(last.resident(), 0);
         assert_eq!(again.resident(), 1);
     }
@@ -852,7 +804,7 @@ mod tests {
         overpriced.reuse.compare_bytes = u32::MAX;
         assert!(!same(&make(next, 0, overpriced)));
         let out = Manifold::compile(&next.nearest(), grid).with_cache(&shared);
-        assert_eq!(out.eval().to_bits(), 0);
+        assert_eq!(out.eval_at(1.5, 0.5).to_bits(), 0);
         assert_eq!(original.samples(), (64, 64));
     }
 

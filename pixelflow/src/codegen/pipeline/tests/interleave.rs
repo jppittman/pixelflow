@@ -26,7 +26,7 @@ fn interleave_reprices_real_machine_code_only_at_supported_widths() {
         let model = target.search_model();
         let compile = |m: &SearchModel| {
             RowEmitter { target, model: m }
-                .machine(field.term(), shape, None)
+                .machine(field.term(), shape.into(), None)
                 .unwrap()
                 .0
                 .code
@@ -63,10 +63,10 @@ fn interleave_reprices_real_machine_code_only_at_supported_widths() {
     for vectors in [1, 2, 4] {
         let trial = favor(isa::target().search_model(), vectors);
         let kernel = compile_term_with_schedule(field.term(), shape, &trial).unwrap();
-        let origin = [0.0_f32, 0.0];
-        let ctx = [core::ptr::null()];
+        let origin = [-2.0_f32, 16.25];
+        let ctx = [core::ptr::null(), origin.as_ptr()];
         let mut output = [-999_f32; 71 * 5];
-        // SAFETY: this field writes 67 of 71 samples per row.
+        // SAFETY: this field reads only the origin and writes 67 of 71 samples per row.
         unsafe { kernel.code.call(ctx.as_ptr(), output.as_mut_ptr(), 71) };
         for (j, row) in output.as_chunks::<71>().0.iter().enumerate() {
             for (i, &actual) in row.iter().enumerate() {
@@ -112,7 +112,7 @@ fn interleave_excludes_reductions_and_incomplete_groups() {
             target,
             model: &trial,
         }
-        .machine(field.term(), shape, None)
+        .machine(field.term(), shape.into(), None)
         .unwrap();
         assert_eq!(*seen.lock().unwrap(), expected);
         // A tie after excluding the requested group must preserve the single loop.
@@ -121,7 +121,7 @@ fn interleave_excludes_reductions_and_incomplete_groups() {
             target,
             model: &single,
         }
-        .machine(field.term(), shape, None)
+        .machine(field.term(), shape.into(), None)
         .unwrap();
         assert_eq!(image.code, baseline.code);
     }

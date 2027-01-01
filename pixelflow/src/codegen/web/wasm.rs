@@ -220,6 +220,7 @@ struct Index(u32);
 #[derive(Clone, Copy)]
 enum Address {
     Arguments,
+    Origin,
     Table { base: u32, last: u32 },
     Cursor(u32),
 }
@@ -570,20 +571,7 @@ impl Code {
         self.push(I8x16Swizzle);
         self.push(V128Or);
     }
-    fn uniform(
-        &mut self,
-        address: Address,
-        element: u64,
-        linear_row_slot: Option<u64>,
-    ) -> Result<(), CompileError> {
-        if linear_row_slot == Some(element) {
-            self.push(LocalGet(FIRST));
-            self.push(F32ConvertI32U);
-            self.push(F32x4Splat);
-            self.push(vector([0.5; 4]));
-            self.push(F32x4Add);
-            return Ok(());
-        }
+    fn uniform(&mut self, abi: Abi, address: Address, element: u64) -> Result<(), CompileError> {
         let offset = u32::try_from(element)
             .ok()
             .and_then(|v| v.checked_mul(4))
@@ -592,6 +580,19 @@ impl Code {
             ))?;
         match address {
             Address::Arguments => self.push(LocalGet(ARGS)),
+            Address::Origin => match abi {
+                Abi::Directory => self.push(LocalGet(FIRST)),
+                Abi::Linear { .. } => {
+                    self.push(vector([0.5; 4]));
+                    if element == 1 {
+                        self.push(LocalGet(FIRST));
+                        self.push(F32ConvertI32U);
+                        self.push(F32x4Splat);
+                        self.push(F32x4Add);
+                    }
+                    return Ok(());
+                }
+            },
             _ => panic!("expected a uniform block"),
         }
         self.push(V128Load32Splat(mem(offset)));
@@ -606,7 +607,6 @@ struct Simd<'a> {
     profile: SimdProfile,
     tables: &'a [(u32, u32)],
     width: u32,
-    linear_row_slot: Option<u64>,
 }
 
 impl Selection for Simd<'_> {
@@ -649,6 +649,7 @@ impl Selection for Simd<'_> {
     fn context(&mut self, slot: u32) -> Result<Address, CompileError> {
         Ok(match slot {
             0 => Address::Arguments,
+            1 => Address::Origin,
             _ => panic!("unknown context slot {slot}"),
         })
     }
@@ -851,7 +852,7 @@ impl Selection for Simd<'_> {
             LaneOp::UnaryTranscendental(..) | LaneOp::BinaryTranscendental(..) => {
                 crate::codegen::selection::not_native("a native transcendental")
             }
-            LaneOp::Uniform { base, element } => c.uniform(base, element, self.linear_row_slot)?,
+            LaneOp::Uniform { base, element } => c.uniform(self.abi, base, element)?,
             LaneOp::SaturatingAdd(..) => crate::codegen::selection::not_native("a saturating add"),
             LaneOp::Dot(kind, ..) => {
                 panic!("unlegalized {kind:?} byte dot product reached SIMD128")
@@ -1114,8 +1115,7 @@ pub(super) fn pixels(
     let mut code = Code::default();
     // The stripe ABI supplies the row interval dynamically. Its outer loop
     // calls the same single-row traversal with a different Y origin.
-    let linear_arena;
-    let (shape, pages, linear_row_slot, term) = match abi {
+    let (shape, pages) = match abi {
         Abi::Linear { pages } => {
             code.instructions.extend([
                 LocalGet(FIRST),
@@ -1130,30 +1130,9 @@ pub(super) fn pixels(
                 End,
                 Loop(BlockType::Empty),
             ]);
-            let mut shifted = crate::ir::ExprArena::new();
-            for &decl in term.env().uniforms.iter() {
-                shifted.declare_uniform(decl);
-            }
-            for &decl in term.env().buffers.iter() {
-                shifted.declare_buffer(decl);
-            }
-            let orig_root = shifted.splice_term(term);
-            let row_slot =
-                u64::try_from(shifted.uniforms().len()).expect("wasm uniform slot overflow");
-            let row_id = shifted.declare_uniform(crate::ir::arena::UniformDecl {
-                id: crate::ir::arena::UniformIdentity::mint(),
-                default: None,
-            });
-            let x = shifted.push_var(0);
-            let half = shifted.push_const(0.5);
-            let x_center = shifted.push_binary(OpKind::Add, x, half);
-            let y_center = shifted.push_uniform(row_id);
-            let root = shifted.substitute_vars_with(orig_root, &[(0, x_center), (1, y_center)]);
-            linear_arena = Some((shifted, root));
-            let (arena, root) = linear_arena.as_ref().unwrap();
-            ([w, 1], pages, Some(row_slot), arena.term(*root))
+            ([w, 1], pages)
         }
-        Abi::Directory => (extent, 0, None, term),
+        Abi::Directory => (extent, 0),
     };
     let rows = crate::codegen::schedule::Rows::independent(
         core::num::NonZeroU32::new(LANES).expect("SIMD lanes"),
@@ -1162,7 +1141,7 @@ pub(super) fn pixels(
     let ready = rows.prepare(
         Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
         term.into(),
-        LatticeShape::new(shape),
+        LatticeShape::new(shape).into(),
     )?;
     assert_eq!(
         ready.schedule.lanes(),
@@ -1181,7 +1160,6 @@ pub(super) fn pixels(
         profile,
         tables,
         width: w,
-        linear_row_slot,
     };
     Select(target).run(ready.schedule)?;
     if let Abi::Linear { .. } = abi {
@@ -1468,6 +1446,7 @@ mod tests {
 
     #[test]
     fn a_grid_read_indexes_v128_load_with_the_integer_column() {
+        use crate::codegen::program::half::Grid;
         use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena};
 
         let mut a = ExprArena::new();
@@ -1478,10 +1457,8 @@ mod tests {
             height: 1,
         });
         let x = a.push_var(0);
-        let half = a.push_const(0.5);
-        let x_center = a.push_binary(OpKind::Add, x, half);
         let zero = a.push_const(0.);
-        let root = a.push_gather(buf, x_center, zero);
+        let root = a.push_gather(buf, x, zero);
         for profile in SimdProfile::ALL {
             let mut code = Code::default();
             let target = Simd {
@@ -1491,10 +1468,12 @@ mod tests {
                 profile,
                 tables: &[(0, width)],
                 width,
-                linear_row_slot: None,
             };
             crate::codegen::schedule::schedule_for_batches(
-                LatticeShape::new([width, 1]),
+                Grid {
+                    shape: LatticeShape::new([width, 1]),
+                    origin: Some([0.5, 0.]),
+                },
                 LANES,
                 Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
                 profile.search_model(),
@@ -1539,7 +1518,6 @@ mod tests {
                 profile,
                 tables: &[],
                 width: 7,
-                linear_row_slot: None,
             };
             crate::codegen::schedule::schedule_for_batches(
                 LatticeShape::new([7, 2]),
@@ -1595,7 +1573,6 @@ mod tests {
                 profile,
                 tables: &[],
                 width: 4,
-                linear_row_slot: None,
             };
             crate::codegen::schedule::schedule_for_batches(
                 LatticeShape::new([4, 1]),

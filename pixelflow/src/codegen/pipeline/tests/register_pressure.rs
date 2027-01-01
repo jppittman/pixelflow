@@ -33,7 +33,7 @@ const TERMS: usize = 48;
 const PREDICATES: usize = 40;
 const TABLE_LEN: usize = 64;
 const ROWS: usize = 3;
-const ORIGIN: [f32; 2] = [0.0, 0.0];
+const ORIGIN: [f32; 2] = [2.0, 5.0];
 
 const WIDTH: usize = 35;
 
@@ -130,9 +130,11 @@ fn reference(tables: &[Vec<f32>], x: f32, y: f32) -> f64 {
 /// buffers.
 fn run(result: &CompileResult, tables: &[Vec<f32>]) -> Vec<f32> {
     let mut out = vec![f32::NAN; ROWS * pitch()];
+    let origin = ORIGIN;
     let uniforms: [f32; 0] = [];
     let mut ctx: Vec<*const f32> = tables.iter().map(|t| t.as_ptr()).collect();
     ctx.push(uniforms.as_ptr());
+    ctx.push(origin.as_ptr());
     // SAFETY: `ctx` holds one base per buffer the arena declares, in
     // declaration order, then the (empty) uniform block and the origin;
     // `out` holds `ROWS` rows of `pitch()` samples, which the call fills.

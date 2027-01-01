@@ -19,7 +19,7 @@ use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
 
 const ROWS: u32 = 2;
 const WIDTH: usize = 64;
-const ORIGIN: [f32; 2] = [0.0, 0.0];
+const ORIGIN: [f32; 2] = [0.1, 0.3];
 /// The true arm is taken where `X < THRESHOLD`: columns 0 through 20.
 const THRESHOLD: f32 = 21.0;
 const TRIPS: u64 = 4;
@@ -92,7 +92,7 @@ fn a_fold_reads_a_value_a_skipped_arm_would_have_computed() {
         .expect("the kernel compiles");
     let mut out = vec![f32::NAN; ROWS as usize * WIDTH];
     let uniforms: [f32; 0] = [];
-    let ctx = [uniforms.as_ptr()];
+    let ctx = [uniforms.as_ptr(), ORIGIN.as_ptr()];
     // SAFETY: the kernel declares no buffer and no uniform, so the uniform
     // block is unread; the origin block is `ORIGIN`, and `out` holds
     // `ROWS * WIDTH` samples at pitch `WIDTH`.

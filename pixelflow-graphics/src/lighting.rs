@@ -325,8 +325,9 @@ mod tests {
             .through(&shape, [Kernel::x(), k(0.), Kernel::y()])
         };
         let straight = sample([k(0.), k(0.), k(-1.)]);
+        let direct = Lattice::frame(1, 1).compile(&straight.direct);
         for (x, z, want) in [(0., 1., 1.), (3., 1., 0.), (8., 1., 0.), (8., -1., 1.)] {
-            assert!((Lattice::eval_at(&straight.direct, x, z) - want).abs() < 0.001);
+            assert!((direct.eval_at(x, z) - want).abs() < 0.001);
         }
         let parallel = sample([k(1.), k(0.), k(0.)]);
         assert_eq!(Lattice::eval_at(&parallel.direct, 8., 1.), 1.);

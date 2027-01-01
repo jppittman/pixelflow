@@ -7,14 +7,49 @@ use crate::codegen::program::{
     Batches, Collapse, Domain, Factored, Layout, Lowered, Nest, Own, arena_to_schedule,
 };
 use crate::codegen::program::{Flow, ScopedSchedule};
-use crate::ir::LatticeShape;
-use crate::ir::arena::{ExprArena, ExprId};
+use crate::ir::arena::{ExprArena, ExprId, UniformDecl, UniformId, UniformIdentity};
 use crate::ir::kind::{OpKind, OpSet};
 use crate::ir::{ExprData, Node, Term};
 use crate::search::{egraph::decision::SearchModel, runtime::ProductFold};
 use core::marker::PhantomData;
 use product::AttachProduct;
 pub(crate) use rows::Rows;
+
+/// The two per-call scalars every collapse reads: where the lattice's sample
+/// `(0, 0)` lies, `x0` then `y0`.
+///
+/// Declared as uniforms by `program::lattice::collapse`, so the arena names
+/// them the way it names any per-call scalar and the emitter loads them the
+/// way it loads any uniform — once per call, broadcast. What is particular
+/// to them is *where*: not in the link's block, whose layout is the
+/// caller's, but in a block of their own, the context entry after the
+/// link's (see `KernelFn`). One identity
+/// per axis for the whole process, minted once, so every arena declares the
+/// same two instances and [`origin_slots`] can find them by identity
+/// afterwards.
+fn origin() -> [UniformDecl; 2] {
+    static ORIGIN: std::sync::OnceLock<[UniformDecl; 2]> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(|| {
+        [0.0, 0.0].map(|default| UniformDecl {
+            id: UniformIdentity::mint(),
+            default: Some(default),
+        })
+    })
+}
+
+/// The uniform slots [`origin`]'s two instances hold in a legalized arena —
+/// the two `program::lattice::collapse` declared, which is why they are always
+/// present.
+fn origin_slots(arena: &ExprArena) -> [UniformId; 2] {
+    origin().map(|decl| {
+        let slot = arena
+            .uniforms()
+            .iter()
+            .position(|d| d.id == decl.id)
+            .unwrap_or_else(|| panic!("a legalized arena declares the origin; this one does not"));
+        UniformId(slot as u64)
+    })
+}
 
 /// `passes::legalize_front`: names and derivatives, before the lattice.
 ///
@@ -369,12 +404,16 @@ impl Pass for HoistAffine {
 }
 
 pub(crate) fn legalization_for<'a, 'm>(
-    shape: LatticeShape,
+    grid: crate::codegen::program::half::Grid,
     lanes: u32,
     native: impl Into<Native>,
     batches: Batches<'m>,
 ) -> impl Pass<Input = Term<'a>, Output = Factored> {
-    let domain = Domain { shape };
+    let domain = Domain {
+        shape: grid.shape,
+        origin: origin(),
+        fixed_origin: grid.origin,
+    };
     Front(PhantomData, batches)
         .then(Collapse {
             domain,
@@ -401,7 +440,8 @@ impl Pass for Lower {
             root,
             traversal,
         } = factored;
-        let (schedule, value) = arena_to_schedule(&arena, root, Some(&traversal), self.0);
+        let (schedule, value) =
+            arena_to_schedule(&arena, root, origin_slots(&arena), Some(&traversal), self.0);
         Ok(Lowered {
             schedule,
             value,
@@ -447,13 +487,13 @@ impl core::ops::Deref for Ready {
 }
 
 pub(crate) fn schedule_for_batches(
-    shape: LatticeShape,
+    grid: impl Into<crate::codegen::program::half::Grid>,
     lanes: u32,
     native: impl Into<Native>,
     model: &SearchModel,
 ) -> Schedule<'_> {
     Schedule {
-        shape,
+        grid: grid.into(),
         lanes,
         native: native.into(),
         model,
@@ -463,7 +503,7 @@ pub(crate) fn schedule_for_batches(
 }
 
 pub(crate) struct Schedule<'m> {
-    shape: LatticeShape,
+    grid: crate::codegen::program::half::Grid,
     lanes: u32,
     native: Native,
     model: &'m SearchModel,
@@ -494,14 +534,14 @@ impl<'a> Pass for Schedule<'a> {
     type Output = Ready;
     fn run(self, term: Self::Input) -> Result<Ready, CompileError> {
         let Self {
-            shape,
+            grid,
             lanes,
             native,
             batches,
             product,
             model,
         } = self;
-        let scoped = legalization_for(shape, lanes, native, batches)
+        let scoped = legalization_for(grid, lanes, native, batches)
             .then(Lower(native.xor))
             .then(BindArguments(batches))
             .then(Nest)
@@ -537,9 +577,11 @@ mod hoist_affine_tests {
         let compiled =
             crate::codegen::jit_cache::compile(&combined, shape).expect("compile combined kernel");
         let mut out = vec![0.0f32; 8 * 4];
+        let origin = [0.0f32; 4];
         let ctx = crate::codegen::emit::CallContext {
             tables: core::ptr::null(),
             uniforms: core::ptr::null(),
+            origin: origin.as_ptr(),
         };
         // SAFETY: `combined` has no tables or uniforms, and `out` has 8*4 elements with pitch 8.
         unsafe { compiled.kernel.call_tables(ctx, out.as_mut_ptr(), 8) };
@@ -565,8 +607,7 @@ mod hoist_affine_tests {
         // Because `t` has 2 live readers, HoistAffine must not distribute `t`
         // into `(scale * origin_x) + (scale * col)`, preserving bit-exact
         // chunk-size invariance across different origins.
-        let ox = crate::ir::Uniform::new(0.0);
-        let t = Kernel::x().add(&ox.kernel()).mul(&Kernel::constant(0.013));
+        let t = Kernel::x().mul(&Kernel::constant(0.013));
         let kernel = t.sin().add(&t.add(&Kernel::constant(0.7)).cos());
 
         let full_compiled = crate::codegen::jit_cache::compile(&kernel, LatticeShape::new([16, 1]))
@@ -575,12 +616,13 @@ mod hoist_affine_tests {
             .expect("compile chunk");
 
         let mut full = vec![0.0f32; 16];
-        let origin_full = [0.0f32];
+        let origin_full = [0.0f32; 4];
         let ctx_full = crate::codegen::emit::CallContext {
             tables: core::ptr::null(),
-            uniforms: origin_full.as_ptr(),
+            uniforms: core::ptr::null(),
+            origin: origin_full.as_ptr(),
         };
-        // SAFETY: `kernel` has 1 uniform and no tables, `full` has 16 elements with pitch 16.
+        // SAFETY: `kernel` has no tables or uniforms, `full` has 16 elements with pitch 16.
         unsafe {
             full_compiled
                 .kernel
@@ -588,12 +630,13 @@ mod hoist_affine_tests {
         };
 
         let mut chunk = vec![0.0f32; 8];
-        let origin_chunk = [8.0f32];
+        let origin_chunk = [8.0f32, 0.0, 0.0, 0.0];
         let ctx_chunk = crate::codegen::emit::CallContext {
             tables: core::ptr::null(),
-            uniforms: origin_chunk.as_ptr(),
+            uniforms: core::ptr::null(),
+            origin: origin_chunk.as_ptr(),
         };
-        // SAFETY: `kernel` has 1 uniform and no tables, `chunk` has 8 elements with pitch 8.
+        // SAFETY: `kernel` has no tables or uniforms, `chunk` has 8 elements with pitch 8.
         unsafe {
             chunk_compiled
                 .kernel

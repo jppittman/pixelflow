@@ -519,7 +519,7 @@ pub mod exports {
 }
 
 /// Largest exclusive extent for which integer indices remain exact in f32.
-pub(crate) const EXACT_F32_INDEX: usize = 1 << f32::MANTISSA_DIGITS;
+const EXACT_F32_INDEX: usize = 1 << f32::MANTISSA_DIGITS;
 
 impl Lattice {
     /// Length of a cycle on a uniform sample grid when the phase can be

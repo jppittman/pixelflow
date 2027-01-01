@@ -6,11 +6,15 @@ use crate::codegen::lattice::compile;
 use crate::ir::fold::{Binder, Bound, Monoid};
 use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
 
-/// The one sample of a kernel compiled at one point, with `(x, y)` bound as uniforms.
+/// The one sample of a kernel compiled at one point, at `(x, y)`.
 fn eval_point(result: &CompileResult, x: f32, y: f32) -> f32 {
     let mut out = [0.0f32; 1];
-    let block = [x, y];
-    let ctx: [*const f32; 1] = [block.as_ptr()];
+    let origin = [x, y];
+    let no_block: [f32; 0] = [];
+    // SAFETY: `ctx[0]` is the uniform block, which these kernels declare
+    // nothing for, `ctx[1]` is the origin block, and `out` holds the one
+    // sample a single-point lattice writes.
+    let ctx: [*const f32; 2] = [no_block.as_ptr(), origin.as_ptr()];
     unsafe {
         result.code.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
     }
@@ -29,15 +33,7 @@ fn a_fold_result_given_up_after_its_loop_is_read_at_its_value() {
     const TRIPS: u64 = 7;
 
     let mut a = ExprArena::new();
-    let ux = a.declare_uniform(crate::ir::arena::UniformDecl {
-        id: crate::ir::arena::UniformIdentity::mint(),
-        default: None,
-    });
-    let uy = a.declare_uniform(crate::ir::arena::UniformDecl {
-        id: crate::ir::arena::UniformIdentity::mint(),
-        default: None,
-    });
-    let (x, y) = (a.push_uniform(ux), a.push_uniform(uy));
+    let (x, y) = (a.push_var(0), a.push_var(1));
     let binder = Binder::from_slot(0).expect("slot 0 exists");
     let i = a.push_var(binder.var());
     let along = a.push_binary(OpKind::Add, x, i);

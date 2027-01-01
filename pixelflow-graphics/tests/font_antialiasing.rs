@@ -12,32 +12,11 @@ use pixelflow_graphics::fonts::{Contour, Font, Glyph, Outline, Segment, loop_bli
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
-struct PointSample {
-    program: Manifold,
-    ux: pixelflow_core::Uniform,
-    uy: pixelflow_core::Uniform,
-}
-
-impl PointSample {
-    fn eval_at(&self, x: f32, y: f32) -> f32 {
-        let mut block = self.program.block();
-        block.set(self.ux, x).ok();
-        block.set(self.uy, y).ok();
-        self.program.with_uniforms(&block).eval()
-    }
-}
-
-/// `glyph`'s coverage, compiled once to be read point by point via explicit
-/// `(x, y)` uniforms.
-fn pointwise(glyph: &Glyph) -> PointSample {
-    let ux = pixelflow_core::Uniform::new(0.0);
-    let uy = pixelflow_core::Uniform::new(0.0);
-    let shifted = glyph.kernel().at(ux.kernel(), uy.kernel());
-    PointSample {
-        program: Manifold::compile(&shifted, [1, 1]),
-        ux,
-        uy,
-    }
+/// `glyph`'s coverage, compiled once to be read point by point with
+/// [`Manifold::eval_at`]. A compile-cache hit still walks and keys the whole
+/// kernel, so a test that compiled per sample spent its time on the key.
+fn pointwise(glyph: &Glyph) -> Manifold {
+    Manifold::compile(&glyph.kernel(), [1, 1])
 }
 
 /// Bake `kernel` (derived from `glyph` by a coordinate contramap, so it

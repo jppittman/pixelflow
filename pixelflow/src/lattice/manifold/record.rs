@@ -151,7 +151,7 @@ impl<R: Record> RecordKernel<R> {
                 offsets,
             }
         });
-        let values = Bindings::new(&link.decls);
+        let values = Arc::new(Bindings::new(&link.decls));
         RecordManifold {
             planes,
             block: UniformBlock { values, link },
@@ -196,7 +196,7 @@ impl<R: Record> RecordManifold<R> {
             let values =
                 values.unwrap_or_else(|open| panic!("RecordManifold::with_uniforms: {open}"));
             let local = UniformBlock {
-                values,
+                values: Arc::new(values),
                 link: Arc::clone(&plane.program.codes.link),
             };
             Plane {

@@ -31,7 +31,7 @@ impl Origin {
                 .set(u, values[i])
                 .expect("bind coordinate origin");
         }
-        self.code.with_uniforms(&self.block).eval()
+        self.code.with_uniforms(&self.block).eval_at(0., 0.)
     }
 }
 
@@ -236,11 +236,19 @@ impl History {
             used.hit(i, image, width * height);
             p.samples.words = Some(image.data.clone());
         } else {
+            // The original producer evaluates each missing local coordinate.
+            // A partial row only runs scalar entries compiled during preparation.
             let code = p.code.with_uniforms(&p.block);
             let mut out = vec![0.; width * height];
-            code.collapse_rows(PlaneRegion::new(width, height), &mut out, width);
             for (j, row) in out.chunks_exact_mut(width).enumerate() {
                 let v = y + j as i32;
+                if !candidates
+                    .clone()
+                    .any(|r| v >= r.key.offset[1] && v < r.key.offset[1] + r.grid[1] as i32)
+                {
+                    code.collapse_rows(PlaneRegion::at_index(width, 1, 0, j), row, width);
+                    continue;
+                }
                 let mut at = 0;
                 while at < width {
                     let u = x + at as i32;
@@ -252,6 +260,7 @@ impl History {
                         used.hit(i, source, n);
                         at += n;
                     } else {
+                        row[at] = code.eval_at(at as f32, j as f32);
                         at += 1;
                     }
                 }

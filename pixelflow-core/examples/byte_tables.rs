@@ -77,7 +77,7 @@ fn main() {
         let collapse = |manifold: &Manifold| {
             let bound = manifold.with_inputs(&[tables.snapshot(&values)]);
             let mut out = [0u32; WORDS * COEFFICIENTS];
-            bound.collapse_int_rows(PlaneRegion::new(WORDS, COEFFICIENTS), &mut out, WORDS);
+            bound.collapse_int_rows(PlaneRegion::rows(WORDS, 0, COEFFICIENTS), &mut out, WORDS);
             out
         };
         let (got, counted) = (collapse(&products), collapse(&counts));

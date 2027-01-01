@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use pixelflow_core::lattice::cell_grid::fill_tiles;
 use pixelflow_core::{
     CellGridInputs, CellGridKernels, CellGridMetrics, CellGridShape, CellGridSlots, IndexRange,
-    TileTable, UniformBlock,
+    PlaneRegion, TileTable, UniformBlock,
 };
 
 use crate::render::packed::{PackedFrame, PackedManifold, pack_scalar};
@@ -316,7 +316,7 @@ pub struct CellGridPackedFrame {
 impl CellGridPackedFrame {
     #[must_use]
     pub fn band_rows(&self) -> usize {
-        pixelflow_core::Manifold::DEFAULT_BAND_ROWS as usize
+        self.frame.manifold().preferred_band_rows()
     }
 
     /// The byte lanes these words are packed into.
@@ -358,7 +358,11 @@ impl CellGridPackedFrame {
         let claim = self.grid_range().intersect(&band);
         if !claim.is_empty() {
             fill_tiles(self.frame.manifold(), claim, self.cell_px);
-            self.frame.collapse_band(claim, out, stride);
+            self.frame.collapse_rows(
+                PlaneRegion::rows(claim.width(), claim.y0(), claim.rows()),
+                out,
+                stride,
+            );
         }
         band.paint_complement(claim, out, stride, self.border);
     }

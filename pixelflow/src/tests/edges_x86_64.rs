@@ -19,28 +19,22 @@ use crate::ir::{Kernel, LatticeShape};
 
 const NAN: f32 = f32::NAN;
 
-/// The emitter's code for `k`, parameterized by `(ux, uy)` uniforms at one point.
-fn compiled(k: &Kernel) -> (CompiledKernel, [crate::ir::Uniform; 2]) {
-    let ux = crate::ir::Uniform::new(0.0);
-    let uy = crate::ir::Uniform::new(0.0);
-    let shifted = k
-        .at(Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel()))
-        .linked();
-    let code = FrameImages::new(None)
-        .profile_extracted(shifted.term(), LatticeShape::POINT)
+/// The emitter's code for `k`, at one point.
+fn compiled(k: &Kernel) -> CompiledKernel {
+    FrameImages::new(None)
+        .profile_extracted(k.term(), LatticeShape::POINT)
         .expect("the kernel compiles")
-        .code;
-    (code, [ux, uy])
+        .code
 }
 
-/// The kernel's value at `(x, y)`, passed via the uniform block.
-fn eval(compiled: &(CompiledKernel, [crate::ir::Uniform; 2]), x: f32, y: f32) -> f32 {
-    let (code, _) = compiled;
+/// The kernel's value at `(x, y)`, read back through the origin block.
+fn eval(code: &CompiledKernel, x: f32, y: f32) -> f32 {
     let mut out = [0.0f32; 1];
-    let uniforms = [x, y];
-    // SAFETY: these kernels declare no buffer and up to two uniforms (`ux`, `uy`)
-    // in declaration order, and `out` holds the one sample a single-point lattice writes.
-    let ctx: [*const f32; 1] = [uniforms.as_ptr()];
+    let origin = [x, y];
+    // SAFETY: these kernels declare no buffer and no uniform, so `ctx[0]`, the
+    // uniform-block slot, is unread; `ctx[1]` is the origin block, and `out`
+    // holds the one sample a single-point lattice writes.
+    let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];
     unsafe {
         code.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
     }

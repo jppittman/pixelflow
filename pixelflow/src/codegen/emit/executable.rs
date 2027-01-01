@@ -62,21 +62,22 @@ impl CompiledKernel {
     /// # Safety
     ///
     /// - `ctx` must hold one valid base pointer per buffer the kernel
-    ///   declared, in slot order, followed by the uniform block's base (when
-    ///   the kernel declares a uniform; anything otherwise), each live for the
-    ///   call.
+    ///   declared, in slot order, then the uniform block's base (when the
+    ///   kernel declares a uniform; anything otherwise) and then the origin
+    ///   block's — two `f32`s, `x0` then `y0` — each live for the call.
     /// - `out` must be writable for `(height - 1) * pitch + width` elements of
     ///   the extent the kernel was compiled at.
     #[inline(always)]
     pub unsafe fn call(&self, ctx: *const *const f32, out: *mut f32, pitch: usize) {
         if self.tables != 0 {
-            // SAFETY: the flat context contains the table directory followed
-            // by the uniform block pointer, as required by the caller contract.
+            // SAFETY: the flat context contains exactly this directory followed
+            // by both per-call pointers, as required by the caller contract.
             unsafe {
                 self.call_tables(
                     CallContext {
                         tables: ctx,
                         uniforms: *ctx.add(self.tables),
+                        origin: *ctx.add(self.tables + 1),
                     },
                     out,
                     pitch,
@@ -84,15 +85,15 @@ impl CompiledKernel {
             }
             return;
         }
-        // SAFETY: table-free programs only address the uniform block entry.
+        // SAFETY: table-free programs only address the first two entries.
         unsafe { self.invoke(ctx, out, pitch) }
     }
 
     /// Execute with a persistent table directory and call-local arguments.
     ///
     /// # Safety
-    /// As for [`Self::call`], with the table bases and uniforms supplied
-    /// separately. Both must remain live through the call.
+    /// As for [`Self::call`], with the table bases, uniforms and origin
+    /// supplied separately. All three must remain live through the call.
     /// Native table gathers read one aligned 32-bit word per lane (AArch64
     /// scalar loads or x86 VGATHERDPS). Preserve relaxed atomic word access
     /// even for masked lanes. Concurrent producers must use aligned atomic
@@ -100,7 +101,7 @@ impl CompiledKernel {
     /// may be accessed through a Rust float slice while being populated.
     #[inline(always)]
     pub unsafe fn call_tables(&self, context: CallContext, out: *mut f32, pitch: usize) {
-        let ctx = [context.uniforms, context.tables.cast()];
+        let ctx = [context.uniforms, context.origin, context.tables.cast()];
         // SAFETY: the context lives through the synchronous kernel call.
         unsafe { self.invoke(ctx.as_ptr(), out, pitch) }
     }

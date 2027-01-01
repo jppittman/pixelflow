@@ -78,16 +78,17 @@ impl Update {
             "update grid mismatch"
         );
         let data = Arc::make_mut(samples);
-        let height = self.spans.rows().len();
-        let mut scratch = alloc::vec![0.0f32; width * height];
-        code.collapse_rows(PlaneRegion::new(width, height), &mut scratch, width);
         for (y, &(x, end)) in self.spans.rows().iter().enumerate() {
             if x == end {
                 continue;
             }
             let start = y * width + x as usize;
             let count = (end - x) as usize;
-            data[start..start + count].copy_from_slice(&scratch[start..start + count]);
+            code.collapse_rows(
+                PlaneRegion::at_index(count, 1, x as usize, y),
+                &mut data[start..start + count],
+                count,
+            );
         }
         self.last.clear();
         self.last.extend(key);
@@ -175,22 +176,16 @@ impl Decisions {
             let compile = |k: &Kernel, shape| images.extracted(k, shape);
             if let Some(rows) = &recipe.rows {
                 assert_eq!(rows.len(), height, "cell support height mismatch");
-                let ux = Uniform::new(0.0);
-                let uy = Uniform::new(0.0);
-                let shifted = body.at(ux.kernel(), uy.kernel());
-                let code = Manifold::regions_with(&shifted, [1, 1], [], compile);
-                let mut block = code.block();
+                let code = Manifold::regions_with(body, [1, 1], [], compile);
                 for (y, &(start, end)) in rows.iter().enumerate() {
                     assert!(end <= decl.width && start <= end, "invalid cell support");
-                    block.set(uy, y as f32).ok();
                     for x in start..end {
-                        block.set(ux, x as f32).ok();
-                        data[y * width + x as usize] = code.with_uniforms(&block).eval();
+                        data[y * width + x as usize] = code.eval_at(x as f32, y as f32);
                     }
                 }
             } else {
                 let code = Manifold::regions_with(body, [decl.width, decl.height], [], compile);
-                code.collapse_rows(PlaneRegion::new(width, height), &mut data, width);
+                code.collapse_rows(PlaneRegion::at_index(width, height, 0, 0), &mut data, width);
             }
             if *TRACE {
                 std::eprintln!(
@@ -596,12 +591,8 @@ mod tests {
         assert!(residual.root().free_index().is_none());
         let code = Manifold::compile(&residual, [64, 12]).with_inputs(&first);
         let expected = Manifold::compile(&input, [64, 12]);
-        let mut got_buf = vec![0.; 64 * 12];
-        let mut want_buf = vec![0.; 64 * 12];
-        code.collapse_rows(PlaneRegion::new(64, 12), &mut got_buf, 64);
-        expected.collapse_rows(PlaneRegion::new(64, 12), &mut want_buf, 64);
-        for x in [0usize, 5, 31] {
-            assert_eq!(got_buf[2 * 64 + x], want_buf[2 * 64 + x]);
+        for x in [0., 5., 31.] {
+            assert_eq!(code.eval_at(x, 2.), expected.eval_at(x, 2.));
         }
     }
 
@@ -624,7 +615,7 @@ mod tests {
         let reference = Manifold::regions_with(&hash(&Kernel::x()), [40, 1], [], |k, s| {
             crate::codegen::jit_cache::FrameImages::new(None).extracted(k, s)
         });
-        reference.collapse_rows(PlaneRegion::new(40, 1), &mut expected, 40);
+        reference.collapse_rows(PlaneRegion::at_index(40, 1, 0, 0), &mut expected, 40);
         let first = tables.bind(&[98.27]);
         assert_eq!(first[0].binding().1, &expected);
     }
@@ -716,12 +707,7 @@ mod tests {
                 u.mul(&v)
             },
         );
-        let half = Kernel::constant(0.5);
-        let direct = Manifold::compile_output(
-            &field.at(Kernel::x().add(&half), Kernel::y().add(&half)),
-            shape,
-            "reference",
-        );
+        let direct = Manifold::compile_output(&field, shape, "reference");
         let mut model = SearchModel::default();
         for expected in [2, 1] {
             let (residual, choices) = schedule(&field, shape, &[arg], &model);
@@ -730,8 +716,7 @@ mod tests {
             if expected == 2 {
                 assert_eq!(tables.size().1, 8 * (64 + 32));
             }
-            let residual_centered = residual.at(Kernel::x().add(&half), Kernel::y().add(&half));
-            let code = Manifold::compile_regions(&residual_centered, shape, []);
+            let code = crate::Lattice::new(shape).compile_pixels(&residual);
             for value in [0., 0.25] {
                 let inputs = tables.bind(&[value]);
                 let actual = code.with_inputs(&inputs);
@@ -745,8 +730,14 @@ mod tests {
                 let reference = direct.with_uniforms(&block);
                 let mut expected = [0.; 64 * 32];
                 let mut observed = expected;
-                reference.collapse_rows(PlaneRegion::new(64, 32), &mut expected, 64);
-                actual.collapse_rows(PlaneRegion::new(64, 32), &mut observed, 64);
+                reference.collapse_rows(PlaneRegion::rows(64, 0, 32), &mut expected, 64);
+                for y in [24, 0, 16, 8] {
+                    actual.collapse_rows(
+                        PlaneRegion::rows(64, y, 8),
+                        &mut observed[64 * y..][..64 * 8],
+                        64,
+                    );
+                }
                 for (got, want) in observed.into_iter().zip(expected) {
                     assert!((got - want).abs() < 1e-4, "{got} != {want}");
                 }
@@ -875,7 +866,7 @@ mod tests {
         let at = |m: &Manifold| {
             let mut block = m.block();
             block.set(u, tiny).expect("bind guard");
-            m.with_uniforms(&block).eval()
+            m.with_uniforms(&block).eval_at(0., 0.)
         };
         // SAFETY: match raster evaluation and restore this test thread's mode.
         let _guard = unsafe { crate::FastMathGuard::new() };
@@ -959,7 +950,7 @@ fn updated_cells_keep_in_flight_frames_and_reuse_unchanged_growth() {
     let (field, d) = choices.bake(field);
     let mut tables = Tables::compile_with_search(&field, &d, &params);
     let mut program = tables.attach(
-        Manifold::compile_regions(&field, shape, []),
+        crate::Lattice::new(shape).compile_pixels(&field),
         &d.prepare_shared_with_search(),
     );
     let mut bind = |motion_value: f32, g: f32| {
@@ -987,7 +978,7 @@ fn updated_cells_keep_in_flight_frames_and_reuse_unchanged_growth() {
         (outside, 0.),
     ] {
         let mut out = [0.; 25];
-        frame.collapse_rows(PlaneRegion::new(5, 5), &mut out, 5);
+        frame.collapse_rows(PlaneRegion::rows(5, 0, 5), &mut out, 5);
         assert_eq!(out[12], center);
         assert_eq!(out[0], 0.);
         assert_eq!(out[24], 0.);

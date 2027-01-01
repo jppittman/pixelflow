@@ -78,13 +78,9 @@ impl<T: Clone> Slot<T> {
     }
 }
 
-pub(crate) use crate::codegen::program::{DensePlan, Linearize, TailPadding, dense_plan};
-
 struct CpuEntry {
     rows: Slot<Arc<CompiledKernel>>,
     extracted: Slot<Arc<CompiledKernel>>,
-    dense_exact: Slot<Arc<CompiledKernel>>,
-    dense_padded: Slot<Arc<CompiledKernel>>,
 }
 
 /// Key lookups include requests for any of the three lazy slots. A hit can
@@ -177,8 +173,6 @@ impl Cache {
         let entry = Arc::new(CpuEntry {
             rows: Slot(linked.map_or_else(OnceLock::new, OnceLock::from)),
             extracted: Slot(OnceLock::new()),
-            dense_exact: Slot(OnceLock::new()),
-            dense_padded: Slot(OnceLock::new()),
         });
         let resident = Resident {
             last_use: self.clock,
@@ -414,13 +408,14 @@ pub mod grid {
     }
 
     impl Strip {
-        fn fill(key: JointKey, producer: &CompiledKernel) -> Self {
+        fn fill(key: JointKey, producer: &CompiledKernel, grid: Grid) -> Self {
             assert_eq!(producer.tables, 0, "a joint producer cannot read a table");
             let count = key.keys() as usize;
             let mut words = vec![0_u32; count].into_boxed_slice();
             let ctx = emit::CallContext {
                 tables: core::ptr::null(),
                 uniforms: core::ptr::null(),
+                origin: grid.origin.as_ptr(),
             };
             // SAFETY: the selected field has no captures. The same bound
             // origin is live here and the emitted producer writes count
@@ -465,6 +460,7 @@ pub mod grid {
             let ctx = emit::CallContext {
                 tables: inputs.tables,
                 uniforms: inputs.uniforms,
+                origin: self.grid.origin.as_ptr(),
             };
             // SAFETY: the origin lives through the synchronous call. The
             // remaining pointers are covered by the caller's contract.
@@ -491,22 +487,8 @@ pub mod grid {
             grid.origin.into_iter().all(f32::is_finite),
             "nonfinite sampling origin"
         );
-        let shifted;
-        let target = if grid.origin == [0.0, 0.0] {
-            kernel
-        } else {
-            shifted = kernel.at(
-                Kernel::x().add(&Kernel::constant(grid.origin[0])),
-                Kernel::y().add(&Kernel::constant(grid.origin[1])),
-            );
-            &shifted
-        };
-        let (result, key) = crate::codegen::pipeline::ScheduledRows {
-            kernel: target,
-            model,
-        }
-        .grid(grid)?;
-        let strip = key.map(|key| Strip::fill(key, &result.code));
+        let (result, key) = crate::codegen::pipeline::ScheduledRows { kernel, model }.grid(grid)?;
+        let strip = key.map(|key| Strip::fill(key, &result.code, grid));
         Ok(explicit(
             kernel,
             GridRows {

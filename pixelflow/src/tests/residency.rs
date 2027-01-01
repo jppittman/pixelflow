@@ -12,24 +12,20 @@ use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
 /// point.
 fn compiled(build: impl FnOnce(&mut ExprArena, ExprId, ExprId) -> ExprId) -> CompileResult {
     let mut a = ExprArena::new();
-    let ux = a.declare_uniform(crate::ir::arena::UniformDecl {
-        id: crate::ir::arena::UniformIdentity::mint(),
-        default: None,
-    });
-    let uy = a.declare_uniform(crate::ir::arena::UniformDecl {
-        id: crate::ir::arena::UniformIdentity::mint(),
-        default: None,
-    });
-    let [x, y] = [a.push_uniform(ux), a.push_uniform(uy)];
+    let [x, y] = [0, 1].map(|v| a.push_var(v));
     let root = build(&mut a, x, y);
     compile(&a, root, LatticeShape::POINT).expect("the kernel compiles")
 }
 
-/// The one sample of a kernel compiled at one point, with `(x, y)` bound as uniforms.
+/// The one sample of a kernel compiled at one point, at `(x, y)`.
 fn eval_point(kernel: &CompiledKernel, x: f32, y: f32) -> f32 {
     let mut out = [0.0f32; 1];
-    let block = [x, y];
-    let ctx: [*const f32; 1] = [block.as_ptr()];
+    let origin = [x, y];
+    let no_block: [f32; 0] = [];
+    // SAFETY: `ctx[0]` is the uniform block, which these kernels declare
+    // nothing for, `ctx[1]` is the origin block, and `out` holds the one
+    // sample a single-point lattice writes.
+    let ctx: [*const f32; 2] = [no_block.as_ptr(), origin.as_ptr()];
     unsafe {
         kernel.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
     }

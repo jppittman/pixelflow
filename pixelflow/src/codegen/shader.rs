@@ -132,7 +132,7 @@ pub(crate) fn emit<D: Dialect>(
                 term: arena.term(*root),
                 product: choice.program.product,
             },
-            spec.shape,
+            spec.shape.into(),
         )?;
         assert!(
             ready.definitions.is_empty(),
@@ -144,7 +144,7 @@ pub(crate) fn emit<D: Dialect>(
         }
         body
     } else {
-        let ready = rows.prepare(native, term.into(), spec.shape)?;
+        let ready = rows.prepare(native, term.into(), spec.shape.into())?;
         assert!(
             ready.definitions.is_empty(),
             "unexpected shader batch definitions"
@@ -609,6 +609,7 @@ impl<D: Dialect> Selection for Shader<D> {
                         )
                     }
                 }
+                Address::Origin => "0.0f".into(),
                 _ => panic!("invalid uniform base"),
             },
             LaneOp::Gather { base, index }

@@ -96,9 +96,12 @@ impl<'m> Rows<'m> {
         origin: Option<[f32; 2]>,
         link: crate::codegen::backend::Slots<'_>,
     ) -> Result<Choice<'m>, CompileError> {
-        let shape = search.shape();
+        let grid = crate::codegen::program::half::Grid {
+            shape: search.shape(),
+            origin,
+        };
         let selection = search.select_rows(self.target, |candidate, _| {
-            self.layouts(candidate, shape, link)
+            self.layouts(candidate, grid, link)
         })?;
         let key = origin
             .filter(|_| link.uniforms.is_empty() && link.buffers.is_empty())
@@ -114,7 +117,7 @@ impl<'m> Rows<'m> {
     fn layouts(
         self,
         candidate: &crate::search::runtime::ColumnProgram,
-        shape: LatticeShape,
+        grid: crate::codegen::program::half::Grid,
         link: crate::codegen::backend::Slots<'_>,
     ) -> Result<Vec<crate::search::runtime::LaneLayout<Narrow<'m>>>, CompileError> {
         use crate::codegen::program::half;
@@ -136,8 +139,8 @@ impl<'m> Rows<'m> {
             return Ok(Vec::new());
         }
         let term = crate::codegen::backend::linked(&candidate.term, link);
-        let prepared = std::rc::Rc::new(self.prepare(native, term.0.term(term.1).into(), shape)?);
-        let layouts = half::layouts(&prepared.schedule, shape, &ROUTES);
+        let prepared = std::rc::Rc::new(self.prepare(native, term.0.term(term.1).into(), grid)?);
+        let layouts = half::layouts(&prepared.schedule, grid, &ROUTES);
         Ok(layouts
             .into_iter()
             .map(|l| LaneLayout {
@@ -159,9 +162,10 @@ impl<'m> Rows<'m> {
         self,
         native: Native,
         body: RowBody<'_>,
-        shape: LatticeShape,
+        grid: crate::codegen::program::half::Grid,
     ) -> Result<Prepared<'m>, CompileError> {
         let RowBody { term, product } = body;
+        let shape = grid.shape;
 
         let retired = term.node().retired_axis();
         assert!(
@@ -180,7 +184,7 @@ impl<'m> Rows<'m> {
         let model = self
             .model
             .focused(if linked { "caller" } else { "emit" }, term);
-        let entry = schedule_for_batches(shape, lanes, native, model.as_ref());
+        let entry = schedule_for_batches(grid, lanes, native, model.as_ref());
         let schedule = if linked {
             assert!(product.is_none(), "a retained call cannot carry a product");
             for node in term.node().descendants() {

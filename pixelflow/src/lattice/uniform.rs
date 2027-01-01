@@ -27,7 +27,7 @@ use std::collections::HashMap;
 /// before setting next frame's values allocates nothing per frame.
 #[derive(Clone, Debug)]
 pub struct UniformBlock {
-    pub(super) values: Bindings,
+    pub(super) values: Arc<Bindings>,
     /// The link this block is laid out against, shared with the manifold
     /// that made it; a bound manifold checks it is the very same table.
     pub(super) link: Arc<Link>,
@@ -215,7 +215,7 @@ impl UniformBlock {
             kernel.uniforms(),
         );
         Self {
-            values: Bindings::new(&link.decls),
+            values: Arc::new(Bindings::new(&link.decls)),
             link: Arc::new(link),
         }
     }
@@ -233,7 +233,7 @@ impl UniformBlock {
     /// NaN, infinite, or not one its parameter's type has.
     pub fn set(&mut self, u: Uniform, v: f32) -> Result<(), WrongArguments> {
         let i = self.offset(u)?;
-        self.values.set(i, v)?;
+        Arc::make_mut(&mut self.values).set(i, v)?;
         Ok(())
     }
 
@@ -280,7 +280,7 @@ impl UniformBlock {
             }
             _ => {}
         }
-        let block = &mut self.values;
+        let block = Arc::make_mut(&mut self.values);
         for (supplied, (argument, offset)) in declared.iter().enumerate() {
             let value = values.next().ok_or_else(|| mismatch(supplied))?;
             match *offset {

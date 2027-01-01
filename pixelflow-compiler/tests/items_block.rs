@@ -70,15 +70,12 @@ fn an_entrys_parameters_are_uniforms_rebound_through_args() {
     assert_eq!(k.uniforms().len(), 2, "cx and cy");
     assert_eq!(bake(&k), 13.0, "default cx = 1");
 
-    let program = Manifold::compile(
-        &k.at(Kernel::constant(AT.0), Kernel::constant(AT.1)),
-        [1, 1],
-    );
+    let program = Manifold::compile(&k, [1, 1]);
     let mut block = program.block();
     Radius2Args { cx: 3.0, cy: 2.0 }
         .write_into(&mut block)
         .expect("radius2's arguments");
-    let moved = program.with_uniforms(&block).eval();
+    let moved = program.with_uniforms(&block).eval_at(AT.0, AT.1);
     assert_eq!(moved, 9.0, "(3 − 3)² + (5 − 2)²");
 }
 
@@ -215,15 +212,12 @@ fn an_entry_named_by_a_digit_has_an_args_record() {
     assert_eq!(bake(&_2d(2.0)), 2.0);
     assert_eq!(bake(&__3(2.0)), 2.0);
 
-    let program = Manifold::compile(
-        &_1(2.0).at(Kernel::constant(AT.0), Kernel::constant(AT.1)),
-        [1, 1],
-    );
+    let program = Manifold::compile(&_1(2.0), [1, 1]);
     let mut block = program.block();
     _1Args { a: 4.0 }
         .write_into(&mut block)
         .expect("_1's arguments");
-    let moved = program.with_uniforms(&block).eval();
+    let moved = program.with_uniforms(&block).eval_at(AT.0, AT.1);
     assert_eq!(moved, 7.0, "4 + X");
     let _ = (_2dArgs { a: 0.0 }, _3Args { a: 0.0 });
 }
@@ -267,10 +261,7 @@ mod typed_by_a_fragment {
         assert_eq!(bake(&closure(4.0)), 8.0 + 3.0);
 
         // Rebound from its `Args`, the program is the one built at those values.
-        let program = Manifold::compile(
-            &k.at(Kernel::constant(AT.0), Kernel::constant(AT.1)),
-            [1, 1],
-        );
+        let program = Manifold::compile(&k, [1, 1]);
         let mut block = program.block();
         SpelledArgs {
             n: 3,
@@ -279,7 +270,7 @@ mod typed_by_a_fragment {
         }
         .write_into(&mut block)
         .expect("spelled's own arguments");
-        let rebound = program.with_uniforms(&block).eval();
+        let rebound = program.with_uniforms(&block).eval_at(AT.0, AT.1);
         assert_eq!(rebound, bake(&spelled(3, Pair { a: 3.0, b: 1.0 }, 2.0)));
     }
 }

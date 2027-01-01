@@ -65,8 +65,12 @@ use crate::ir::passes::TRIG_DOMAIN;
 /// read back through the origin block.
 fn eval_point(jit: &crate::codegen::emit::CompiledKernel, x: f32) -> f32 {
     let mut out = [0.0f32; 1];
-    let block = [x];
-    let ctx: [*const f32; 1] = [block.as_ptr()];
+    let origin = [x, 0.0f32];
+    // SAFETY: every kernel this file compiles declares no buffer and no
+    // uniform, so `ctx[0]` — the uniform-block slot — is unread; `ctx[1]` is
+    // the origin block, and `out` holds the one sample a single-point
+    // lattice writes.
+    let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];
     unsafe {
         jit.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
     }
@@ -277,9 +281,7 @@ fn sin_cos_tan_stay_in_range_inside_the_domain_and_are_nan_outside_it() {
         ("cos", Bound::Unit, Kernel::x().cos()),
         ("tan", Bound::Unbounded, Kernel::x().tan()),
     ] {
-        let ux = crate::Uniform::new(0.0);
-        let shifted = k.at(ux.kernel(), Kernel::constant(0.0));
-        let jit = jit_cache::compile(&shifted, crate::ir::LatticeShape::POINT)
+        let jit = jit_cache::compile(&k, crate::ir::LatticeShape::POINT)
             .unwrap_or_else(|e| panic!("{name}: kernel failed to compile on this backend: {e}"))
             .kernel;
         let outputs = eval_points_1d(&jit, &samples);

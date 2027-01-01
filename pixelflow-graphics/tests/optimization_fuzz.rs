@@ -122,7 +122,7 @@ proptest! {
         for (program, reference) in BOUNDED_ARITHMETIC.iter().zip([x + y, x - y, x * y]) {
             let mut block = program.block();
             block.set_declared([x, y]).expect("generated operands are in bounds");
-            let actual = program.with_uniforms(&block).eval();
+            let actual = program.with_uniforms(&block).eval_at(0.0, 0.0);
             prop_assert_eq!(actual, reference);
         }
     }

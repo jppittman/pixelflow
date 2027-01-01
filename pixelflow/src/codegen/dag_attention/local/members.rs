@@ -189,6 +189,7 @@ impl Program {
                     CallContext {
                         tables: tables.as_ptr(),
                         uniforms: origin.as_ptr(),
+                        origin: origin.as_ptr(),
                     },
                     out.as_mut_ptr().cast(),
                     TILE,

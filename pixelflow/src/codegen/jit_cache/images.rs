@@ -48,58 +48,6 @@ impl<'m> FrameImages<'m> {
         }
     }
 
-    /// Compile a dense 2D `shape = [W, H]` traversal linearized onto a 1D
-    /// `[lin.len, 1]` sweep via exact contravariant `(x, y) = (i % W, i / W)`.
-    ///
-    /// `legalize_front` (`expand_refs` + `lower_dwrt`) runs on the original 2D
-    /// expression before the contramap, so symbolic derivatives differentiate
-    /// with respect to true `(X, Y)` and the buffer/uniform slot layout matches
-    /// `kernel.link_signature().expanded`.
-    pub(crate) fn linearized(
-        &self,
-        kernel: &Kernel,
-        shape: LatticeShape,
-        lin: Linearize,
-    ) -> Result<Linked, CompileError> {
-        let build = |effective: &SearchModel| -> Result<Arc<CompiledKernel>, CompileError> {
-            let abi = &kernel.link_signature().expanded;
-            let optimized = crate::codegen::schedule::Rows::independent(
-                *crate::codegen::PLATFORM_LANES,
-                effective,
-            )
-            .extract(kernel, shape)?;
-            let (arena, root) = crate::ir::passes::legalize_front(&optimized.0, optimized.1)
-                .map_err(CompileError::Legalize)?;
-            let (mut arena, root) = arena.relink(root, &abi.buffers, &abi.uniforms);
-            let root = crate::codegen::program::contramap_linear_to_2d(&mut arena, root, lin.width);
-            let result =
-                Cpu.scheduled_emit(arena.term(root), LatticeShape::new([lin.len, 1]), effective)?;
-            Ok(Arc::new(result.code))
-        };
-        if let Some(model) = self.model {
-            let code = build(model)?;
-            return Ok(explicit(kernel, code));
-        }
-        let Linked {
-            kernel: entry,
-            buffers,
-            uniforms,
-        } = lookup(kernel, shape);
-        let [w, h] = shape.extent();
-        let exact_len = u64::from(w) * u64::from(h);
-        let slot = if u64::from(lin.len) == exact_len {
-            &entry.dense_exact
-        } else {
-            &entry.dense_padded
-        };
-        let code = slot.get(|| build(Cpu.search_model()))?;
-        Ok(Linked {
-            kernel: code,
-            buffers,
-            uniforms,
-        })
-    }
-
     /// A bounded producer can cover a partial edge using a whole linked
     /// rectangle. Callers must discard the samples outside the grid.
     #[must_use]

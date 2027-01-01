@@ -21,7 +21,7 @@ mod rows {
 const TERMS: usize = rows::DEEP_FRAME_TERMS + rows::DEEP_FRAME_TERMS / 8;
 const WIDTH: usize = 11;
 const ROWS: usize = 3;
-const ORIGIN: [f32; 2] = [0.0, 0.0];
+const ORIGIN: [f32; 2] = [2.0, 5.0];
 /// A balanced `f32` sum of `TERMS` positive terms, squared, errs
 /// about `1e-6` relative, and one misaddressed far slot moves it by `4e-4`.
 const TOLERANCE: f64 = 1e-5;
@@ -47,7 +47,7 @@ fn a_spill_area_past_64_kib_holds_the_kernels_values() {
 
     let mut out = vec![f32::NAN; ROWS * WIDTH];
     let uniforms: [f32; 0] = [];
-    let ctx = [uniforms.as_ptr()];
+    let ctx = [uniforms.as_ptr(), ORIGIN.as_ptr()];
     unsafe {
         compiled.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH);
     }

@@ -434,7 +434,7 @@ impl SelfHostedStructuralEngine {
     /// Execute a single JIT reachability step on the currently bound state tables.
     /// Useful for micro-benchmarking per-step JIT execution latency.
     pub fn step_reachability_once(&mut self) {
-        let region = PlaneRegion::new(JIT_WORDS, self.cap.max_classes);
+        let region = PlaneRegion::rows(JIT_WORDS, 0, self.cap.max_classes);
         let bound = self.reach_manifold.with_inputs(&[
             self.pclass_param.snapshot(&self.pclass_vals),
             self.pnode_param.snapshot(&self.pnode_vals),
@@ -447,7 +447,7 @@ impl SelfHostedStructuralEngine {
     /// Execute a single JIT acyclicity peeling step on the currently bound state tables.
     /// Useful for micro-benchmarking per-step JIT execution latency.
     pub fn step_acyclic_once(&mut self) {
-        let region = PlaneRegion::new(JIT_WORDS, self.cap.max_classes);
+        let region = PlaneRegion::rows(JIT_WORDS, 0, self.cap.max_classes);
         let bound = self.acyclic_manifold.with_inputs(&[
             self.class_node_param.snapshot(&self.class_node_vals),
             self.node_child_param.snapshot(&self.node_child_vals),
@@ -473,7 +473,7 @@ impl SelfHostedStructuralEngine {
         let num_moves = moves.len();
         let num_lanes = num_moves + 1;
         let all_mask = BitMask::all_lanes(num_lanes);
-        let region = PlaneRegion::new(JIT_WORDS, self.cap.max_classes);
+        let region = PlaneRegion::rows(JIT_WORDS, 0, self.cap.max_classes);
         let active_words = c_len * JIT_WORDS;
 
         // 1. Pack `sel` into `sel_vals` (rows `0..n_len`; row `max_nodes` stays 0).
@@ -668,7 +668,7 @@ impl SelfHostedMoveScreener {
 
     /// Execute the JIT screening kernel on the already-packed SoA buffers.
     pub fn collapse_packed(&mut self) -> &[f32] {
-        let region = PlaneRegion::new(self.max_moves, 1);
+        let region = PlaneRegion::rows(self.max_moves, 0, 1);
         let bound = self.screen_manifold.with_inputs(&[
             self.g_param.snapshot(Arc::clone(&self.g_buf)),
             self.h_alt_param.snapshot(Arc::clone(&self.h_alt_buf)),

@@ -8,7 +8,7 @@
 
 use alloc::vec::Vec;
 
-use crate::ir::arena::BufferDecl;
+use crate::ir::arena::{BufferDecl, UniformId};
 use crate::ir::fold::{Binder, Bound, BoundEnd, BoundRefusal, IndexDomain, KnownRange};
 use crate::ir::kind::OpKind;
 use crate::ir::variance::Variance;
@@ -46,6 +46,7 @@ enum FoldAxis {
 
 struct IndexContext<'a> {
     traversal: Option<&'a Traversal>,
+    origin_slots: [UniformId; 2],
     fold_axes: [FoldAxis; Binder::COUNT],
 }
 
@@ -72,7 +73,15 @@ impl IndexContext<'_> {
             (ExprData::Const(Lit::Real(v)), _) if !v.is_sign_negative() => {
                 (IndexForm::literal(*v)?, default_start)
             }
-            (ExprData::Uniform(_), _) => return None,
+            (ExprData::Uniform(u), _) => match t.fixed_origin {
+                Some([x0, _]) if *u == self.origin_slots[0] && !x0.is_sign_negative() => {
+                    (IndexForm::literal(x0)?, default_start)
+                }
+                Some([_, y0]) if *u == self.origin_slots[1] && !y0.is_sign_negative() => {
+                    (IndexForm::literal(y0)?, default_start)
+                }
+                _ => return None,
+            },
             (ExprData::Var(i), _) => {
                 let b = Binder::from_var(*i)?;
                 let form = if b == t.lane {
@@ -454,6 +463,7 @@ fn shift_immediate(op: OpKind, count: f32) -> u8 {
 pub(crate) fn arena_to_schedule(
     arena: &crate::ir::arena::ExprArena,
     root: crate::ir::arena::ExprId,
+    origin: [UniformId; 2],
     traversal: Option<&Traversal>,
     xor: super::XorLayout,
 ) -> (Vec<Def>, ValueId) {
@@ -509,6 +519,7 @@ pub(crate) fn arena_to_schedule(
     let mut masks = MaskValues(Vec::new());
     let index_ctx = IndexContext {
         traversal,
+        origin_slots: origin,
         fold_axes,
     };
     let mut index_facts: Option<SideTable<Option<(IndexForm, LoadStart)>>> = index_ctx
@@ -650,12 +661,16 @@ pub(crate) fn arena_to_schedule(
             (ExprData::Buffer(id), _) => ScheduledOp::Table(id.0),
             // Per-call arguments occupy fixed offsets regardless of table count.
             (ExprData::Uniform(u), _) => {
-                let block = *blocks.entry(0).or_insert_with(|| {
+                let (ctx_slot, offset) = match origin.iter().position(|&o| o == *u) {
+                    Some(axis) => (1, axis as u64),
+                    None => (0, u.0),
+                };
+                let block = *blocks.entry(ctx_slot).or_insert_with(|| {
                     // No node: the call's pointer, the same at every sample.
-                    let base = ScheduledOp::Context(0);
+                    let base = ScheduledOp::Context(ctx_slot);
                     define(&mut schedule, &mut next_id, base, Variance::CONST)
                 });
-                ScheduledOp::Uniform(block, u.0)
+                ScheduledOp::Uniform(block, offset)
             }
             // A reinterpretation is its operand: the same lanes, read as the
             // other sort. It defines nothing and takes no `ValueId`; whatever
@@ -924,6 +939,13 @@ mod tests {
     use crate::ir::arena::{ExprArena, ExprId};
     use crate::ir::fold::Monoid;
 
+    /// The uniform slots a schedule built by hand names for the origin.
+    ///
+    /// A raw arena declares no uniform at all, so `origin_slots` has
+    /// nothing to find; the tests below that feed the scheduler an
+    /// unlegalized arena on purpose name the slots themselves.
+    const RAW_ORIGIN: [UniformId; 2] = [UniformId(0), UniformId(1)];
+
     /// A `Dwrt` that reaches the scheduler (a caller bypassed the lowering
     /// pipeline) must fail loudly at the schedule boundary, not as a cryptic
     /// emit panic. The compile entry points run `lower_dwrt` first, so this
@@ -940,7 +962,13 @@ mod tests {
         let i = a.push_var(Binder::from_slot(0).expect("slot 0 exists").var());
         let v = a.push_const(0.0);
         let root = a.push_binary(OpKind::Dwrt, i, v);
-        let _ = arena_to_schedule(&a, root, None, crate::codegen::program::XorLayout::Rows);
+        let _ = arena_to_schedule(
+            &a,
+            root,
+            RAW_ORIGIN,
+            None,
+            crate::codegen::program::XorLayout::Rows,
+        );
     }
 
     /// A coordinate `Var` is the survivor the collapse ABI added: the
@@ -953,7 +981,13 @@ mod tests {
         let x = a.push_var(0);
         let two = a.push_const(2.0);
         let root = a.push_binary(OpKind::Mul, x, two);
-        let _ = arena_to_schedule(&a, root, None, crate::codegen::program::XorLayout::Rows);
+        let _ = arena_to_schedule(
+            &a,
+            root,
+            RAW_ORIGIN,
+            None,
+            crate::codegen::program::XorLayout::Rows,
+        );
     }
 
     /// A raw reference has no bound coordinates. Only a two-argument
@@ -966,8 +1000,18 @@ mod tests {
             .by_ref();
         let mut arena = ExprArena::new();
         let root = arena.splice_term(named.term());
-        let _ = arena_to_schedule(&arena, root, None, crate::codegen::program::XorLayout::Rows);
+        let _ = arena_to_schedule(
+            &arena,
+            root,
+            RAW_ORIGIN,
+            None,
+            crate::codegen::program::XorLayout::Rows,
+        );
     }
+
+    /// The uniform slots after the one a test below declares for a count, so
+    /// that the count is not read as an origin axis.
+    const AFTER_ONE_UNIFORM: [UniformId; 2] = [UniformId(1), UniformId(2)];
 
     /// The bound that is the count itself.
     fn the_count(_: &mut ExprArena, count: ExprId) -> ExprId {
@@ -1011,8 +1055,13 @@ mod tests {
     #[test]
     fn a_value_bound_is_an_operand_of_its_fold() {
         let (a, _, _, root) = a_guarded_fold(BoundEnd::Hi, the_count);
-        let (schedule, _) =
-            arena_to_schedule(&a, root, None, crate::codegen::program::XorLayout::Rows);
+        let (schedule, _) = arena_to_schedule(
+            &a,
+            root,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::codegen::program::XorLayout::Rows,
+        );
 
         let reduce = schedule
             .iter()
@@ -1050,7 +1099,13 @@ mod tests {
         let (mut a, _, fold, _) = a_guarded_fold(BoundEnd::Hi, the_count);
         let one = a.push_const(1.0);
         let root = a.push_binary(OpKind::Add, fold, one);
-        let _ = arena_to_schedule(&a, root, None, crate::codegen::program::XorLayout::Rows);
+        let _ = arena_to_schedule(
+            &a,
+            root,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::codegen::program::XorLayout::Rows,
+        );
     }
 
     /// An `If`'s false arm is not its true arm: the guard skips the loop for
@@ -1062,7 +1117,13 @@ mod tests {
         let zero = a.push_const(0.0);
         let runs = a.push_binary(OpKind::Lt, zero, count);
         let root = a.push_ternary(OpKind::If, runs, zero, fold);
-        let _ = arena_to_schedule(&a, root, None, crate::codegen::program::XorLayout::Rows);
+        let _ = arena_to_schedule(
+            &a,
+            root,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::codegen::program::XorLayout::Rows,
+        );
     }
 
     /// Two `If`s that both read the fold as their true arm each pass the
@@ -1078,7 +1139,13 @@ mod tests {
         let runs = a.push_binary(OpKind::Lt, one, count);
         let other = a.push_ternary(OpKind::If, runs, fold, one);
         let root = a.push_binary(OpKind::Add, guarded, other);
-        let _ = arena_to_schedule(&a, root, None, crate::codegen::program::XorLayout::Rows);
+        let _ = arena_to_schedule(
+            &a,
+            root,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::codegen::program::XorLayout::Rows,
+        );
     }
 
     /// A value-bounded fold that is the root has no reader at all.
@@ -1086,7 +1153,13 @@ mod tests {
     #[should_panic(expected = "is read by nothing")]
     fn a_value_bounded_fold_nothing_reads_fails_loudly() {
         let (a, _, fold, _) = a_guarded_fold(BoundEnd::Hi, the_count);
-        let _ = arena_to_schedule(&a, fold, None, crate::codegen::program::XorLayout::Rows);
+        let _ = arena_to_schedule(
+            &a,
+            fold,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::codegen::program::XorLayout::Rows,
+        );
     }
 
     /// The fold's own guard is in the arena but unreachable from the root:
@@ -1097,7 +1170,13 @@ mod tests {
         let (mut a, _, fold, guarded) = a_guarded_fold(BoundEnd::Hi, the_count);
         let one = a.push_const(1.0);
         let _stale = a.push_binary(OpKind::Add, fold, one);
-        let _ = arena_to_schedule(&a, guarded, None, crate::codegen::program::XorLayout::Rows);
+        let _ = arena_to_schedule(
+            &a,
+            guarded,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::codegen::program::XorLayout::Rows,
+        );
     }
 
     /// L3 after collapse: a bound reads no coordinate, and collapse spells the
@@ -1124,6 +1203,7 @@ mod tests {
         let traversal = Traversal {
             order: super::super::lattice::SweepOrder::Rows,
             coordinates: Coordinates::Flat,
+            fixed_origin: None,
             row,
             col,
             lane,
@@ -1133,6 +1213,7 @@ mod tests {
         let _ = arena_to_schedule(
             &a,
             root,
+            RAW_ORIGIN,
             Some(&traversal),
             crate::codegen::program::XorLayout::Rows,
         );
@@ -1146,7 +1227,13 @@ mod tests {
     ) -> Option<String> {
         let (a, _, _, root) = a_guarded_fold(at, end);
         let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = arena_to_schedule(&a, root, None, crate::codegen::program::XorLayout::Rows);
+            let _ = arena_to_schedule(
+                &a,
+                root,
+                AFTER_ONE_UNIFORM,
+                None,
+                crate::codegen::program::XorLayout::Rows,
+            );
         }))
         .err()?;
         let message = match payload.downcast::<String>() {
@@ -1247,7 +1334,13 @@ mod tests {
             let zero = a.push_const(0.0);
             a.push_binary(OpKind::Lt, zero, count)
         });
-        let _ = arena_to_schedule(&a, root, None, crate::codegen::program::XorLayout::Rows);
+        let _ = arena_to_schedule(
+            &a,
+            root,
+            AFTER_ONE_UNIFORM,
+            None,
+            crate::codegen::program::XorLayout::Rows,
+        );
     }
 
     fn flat_traversal(extent: [u32; 2], lanes: u32) -> Traversal {
@@ -1255,6 +1348,7 @@ mod tests {
         Traversal {
             order: super::super::lattice::SweepOrder::Rows,
             coordinates: Coordinates::Flat,
+            fixed_origin: None,
             row: slot(0),
             col: slot(1),
             lane: slot(2),
@@ -1264,8 +1358,13 @@ mod tests {
     }
 
     fn lowered_read_op(a: &ExprArena, root: ExprId, traversal: Option<&Traversal>) -> ScheduledOp {
-        let (schedule, vid) =
-            arena_to_schedule(a, root, traversal, crate::codegen::program::XorLayout::Rows);
+        let (schedule, vid) = arena_to_schedule(
+            a,
+            root,
+            AFTER_ONE_UNIFORM,
+            traversal,
+            crate::codegen::program::XorLayout::Rows,
+        );
         schedule
             .into_iter()
             .find(|d| d.value == vid)
@@ -1297,8 +1396,13 @@ mod tests {
             let lo = a.push_binary(OpKind::Max, index, zero);
             let clamped = a.push_binary(OpKind::Min, lo, last);
             let root = a.push_binary(OpKind::RawGather, b, clamped);
-            let (defs, id) =
-                arena_to_schedule(&a, root, Some(&t), crate::codegen::program::XorLayout::Rows);
+            let (defs, id) = arena_to_schedule(
+                &a,
+                root,
+                AFTER_ONE_UNIFORM,
+                Some(&t),
+                crate::codegen::program::XorLayout::Rows,
+            );
             let op = |value| {
                 &defs
                     .iter()
@@ -1465,8 +1569,13 @@ mod tests {
             let read = a.push_binary(OpKind::RawGather, b, idx);
             let root =
                 a.push_monoid_fold((Monoid::SUM, fold_b), [Bound::Lit(0), Bound::Lit(4)], read);
-            let (schedule, _) =
-                arena_to_schedule(&a, root, Some(&t), crate::codegen::program::XorLayout::Rows);
+            let (schedule, _) = arena_to_schedule(
+                &a,
+                root,
+                AFTER_ONE_UNIFORM,
+                Some(&t),
+                crate::codegen::program::XorLayout::Rows,
+            );
             assert!(
                 schedule
                     .iter()
@@ -1743,6 +1852,7 @@ mod tests {
     #[test]
     fn grid_origin_reaches_load_contiguous_through_full_schedule_pipeline() {
         use crate::codegen::pass::Pass;
+        use crate::codegen::program::half::Grid;
         use crate::codegen::schedule::schedule_for_batches;
         use crate::ir::LatticeShape;
         use crate::ir::arena::{BufferDecl, BufferIdentity};
@@ -1756,24 +1866,14 @@ mod tests {
                     width: buf_dims[0],
                     height: buf_dims[1],
                 });
-                let mut x = a.push_var(0);
-                let mut y = a.push_var(1);
-                if let Some([ox, oy]) = origin {
-                    let cx = a.push_const(ox);
-                    let cy = a.push_const(oy);
-                    x = a.push_binary(OpKind::Add, x, cx);
-                    y = a.push_binary(OpKind::Add, y, cy);
-                } else {
-                    let ux = a.declare_uniform(crate::ir::arena::UniformDecl {
-                        id: crate::ir::arena::UniformIdentity::mint(),
-                        default: None,
-                    });
-                    let ux_node = a.push_uniform(ux);
-                    x = a.push_binary(OpKind::Add, x, ux_node);
-                }
+                let x = a.push_var(0);
+                let y = a.push_var(1);
                 let root = a.push_gather(buf, x, y);
                 let scoped = schedule_for_batches(
-                    LatticeShape::new(shape),
+                    Grid {
+                        shape: LatticeShape::new(shape),
+                        origin,
+                    },
                     4,
                     OpSet::EMPTY,
                     crate::codegen::platform_search_model(),
@@ -1842,6 +1942,7 @@ mod tests {
         let (schedule, _) = arena_to_schedule(
             &a,
             lowered,
+            AFTER_ONE_UNIFORM,
             Some(&t),
             crate::codegen::program::XorLayout::Rows,
         );
@@ -1879,8 +1980,13 @@ mod tests {
         let twenty = s.push_const(20.0);
         let selected = s.push_ternary(OpKind::If, both, ten, twenty);
         let root = s.push_monoid_fold((Monoid::SUM, k), [Bound::Lit(0), Bound::Lit(8)], selected);
-        let (sched, _) =
-            arena_to_schedule(&s, root, Some(&t), crate::codegen::program::XorLayout::Rows);
+        let (sched, _) = arena_to_schedule(
+            &s,
+            root,
+            AFTER_ONE_UNIFORM,
+            Some(&t),
+            crate::codegen::program::XorLayout::Rows,
+        );
         assert!(
             !sched
                 .iter()

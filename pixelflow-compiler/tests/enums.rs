@@ -78,7 +78,7 @@ kernel! {
 const EVERY: [Element; 3] = [Element::Fire, Element::Frost, Element::Storm];
 
 fn at(kernel: &Kernel, x: f32) -> f32 {
-    Lattice::eval_at(kernel, x, 0.0)
+    Manifold::compile(kernel, [1, 1]).eval_at(x, 0.0)
 }
 
 #[test]
@@ -129,12 +129,11 @@ fn the_host_enum_is_an_ordinary_one() {
 
 #[test]
 fn a_program_is_rebound_to_another_variant() {
-    let shifted = lit(Element::Fire).at(Kernel::constant(8.0), Kernel::constant(0.0));
-    let program = Manifold::compile(&shifted, [1, 1]);
+    let program = Manifold::compile(&lit(Element::Fire), [1, 1]);
     let mut block = program.block();
     for (element, glow) in EVERY.into_iter().zip([1.0, 0.5, 0.25]) {
         LitArgs { element }.write_into(&mut block).expect("its own");
-        let drawn = program.with_uniforms(&block).eval();
+        let drawn = program.with_uniforms(&block).eval_at(8.0, 0.0);
         assert_eq!(drawn, 8.0 * glow, "{element:?}");
     }
 }

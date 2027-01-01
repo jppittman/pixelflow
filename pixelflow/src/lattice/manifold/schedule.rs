@@ -25,12 +25,14 @@ pub(super) enum Schedule {
     Product(Arc<crate::lattice::quotient::Quotient>),
     Indexed {
         plan: Arc<Indexed>,
-        indices: OnceLock<alloc::boxed::Box<Manifold>>,
+        indices: OnceLock<Manifold>,
+        pixels: OnceLock<Manifold>,
     },
 }
 
 pub(super) struct Indexed {
     tables: Tables,
+    pixel_tables: Option<Tables>,
     residual: Manifold,
     args: Vec<Uniform>,
 }
@@ -51,6 +53,7 @@ impl Indexed {
         );
         Self {
             tables,
+            pixel_tables: None,
             residual,
             args,
         }
@@ -62,6 +65,7 @@ impl Schedule {
         Self::Indexed {
             plan,
             indices: OnceLock::new(),
+            pixels: OnceLock::new(),
         }
     }
 
@@ -192,40 +196,58 @@ impl Manifold {
         .then(|| plan.collapse(&[]))
     }
 
-    /// Fill the tables a band reads, which the first one drawn would
+    /// Fill the tables a pixel band reads, which the first one drawn would
     /// otherwise do while the rest waited for it.
     pub(crate) fn tabulate_pixels(&self) {
-        self.projected_on(PlaneRegion::new(1, 1));
+        self.projected_on(PlaneRegion::pixels(0, 0, 1, 1));
     }
 
     pub(super) fn projected_on(&self, region: PlaneRegion) -> Option<&Manifold> {
-        let Schedule::Indexed { plan, indices, .. } = self.schedule()? else {
+        let Schedule::Indexed {
+            plan,
+            indices,
+            pixels,
+        } = self.schedule()?
+        else {
             return None;
         };
-        if region.width > self.extent[0] as usize || region.rows > self.extent[1] as usize {
+        let (offset, snapshot, producer): (_, _, fn(usize, usize) -> PlaneRegion) =
+            match region.pixel_origin {
+                Some(xy) => (xy, pixels, PlaneRegion::ordinal_pixels),
+                None => {
+                    let [x, y] = region.origin;
+                    if x < 0. || y < 0. || x.fract() != 0. || y.fract() != 0. {
+                        return None;
+                    }
+                    ([x as usize, y as usize], indices, PlaneRegion::ordinal)
+                }
+            };
+        if offset[0].checked_add(region.width)? > self.extent[0] as usize
+            || offset[1].checked_add(region.rows)? > self.extent[1] as usize
+        {
             return None;
         }
-        Some(
-            indices
-                .get_or_init(|| {
-                    let values = self
-                        .uniforms
-                        .values()
-                        .unwrap_or_else(|open| panic!("Manifold: {open}"));
-                    let inputs = plan.tables.clone().bind_at(values, PlaneRegion::ordinal);
-                    let mut block = plan.residual.block();
-                    for &u in &plan.args {
-                        let slot = self
-                            .codes
-                            .link
-                            .offset(u.identity())
-                            .expect("linked argument");
-                        block.set(u, values[slot]).expect("residual argument");
-                    }
-                    alloc::boxed::Box::new(plan.residual.with_inputs(&inputs).with_uniforms(&block))
-                })
-                .as_ref(),
-        )
+        Some(snapshot.get_or_init(|| {
+            let values = self
+                .uniforms
+                .values()
+                .unwrap_or_else(|open| panic!("Manifold: {open}"));
+            let tables = match (&plan.pixel_tables, region.pixel_origin) {
+                (Some(pixels), Some(_)) => pixels,
+                _ => &plan.tables,
+            };
+            let inputs = tables.clone().bind_at(values, producer);
+            let mut block = plan.residual.block();
+            for &u in &plan.args {
+                let slot = self
+                    .codes
+                    .link
+                    .offset(u.identity())
+                    .expect("linked argument");
+                block.set(u, values[slot]).expect("residual argument");
+            }
+            plan.residual.with_inputs(&inputs).with_uniforms(&block)
+        }))
     }
 }
 
@@ -265,7 +287,7 @@ mod tests {
         let Some(Schedule::Indexed {
             plan,
             indices: snapshot,
-            ..
+            pixels,
         }) = code.schedule()
         else {
             panic!("missing integer lattice plan");
@@ -274,6 +296,14 @@ mod tests {
         assert!(snapshot.get().is_none());
         let out = grid.collapse(&code);
         assert!(snapshot.get().is_some());
+        assert!(pixels.get().is_none());
+        let mut row = [0.; 64];
+        code.collapse_rows(PlaneRegion::rows(64, 7, 1), &mut row, 64);
+        assert!(pixels.get().is_some());
+        for (x, got) in row.into_iter().enumerate() {
+            let want = code.eval_at(x as f32 + 0.5, 7.5);
+            assert!((got - want).abs() < 0.001, "{got} vs {want}");
+        }
         assert_eq!(out.buffer(), grid.bake(&field).buffer());
         let direct = Manifold::compile_output(&field, [64, 32], "reference");
         for value in [0.25, 1.5] {
@@ -288,6 +318,9 @@ mod tests {
             let reference = grid.collapse(&expected);
             for (got, want) in test.buffer().iter().zip(reference.buffer()) {
                 assert!((got - want).abs() < 0.001, "{got} vs {want}");
+            }
+            for (x, y) in [(0.5, 2.5), (70., 9.), (-1., 0.)] {
+                assert_eq!(actual.eval_at(x, y), expected.eval_at(x, y));
             }
         }
         assert_eq!(out.buffer(), grid.collapse(&code).buffer());

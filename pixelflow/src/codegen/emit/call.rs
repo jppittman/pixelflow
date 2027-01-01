@@ -7,4 +7,6 @@ pub struct CallContext {
     pub tables: *const *const f32,
     /// The uniform block, in offset order.
     pub uniforms: *const f32,
+    /// The region's first sample: X, then Y.
+    pub origin: *const f32,
 }
