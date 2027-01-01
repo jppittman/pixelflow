@@ -13,6 +13,13 @@
       "n": 3,
       "mean": -0.00014874921995514475,
       "sd": 8.017686853233298e-05
+    },
+    {
+      "head": "577877ac8f3c47676f9a9dee349ed578a242e414",
+      "base": "d7cddddb36a210835e3597537b2253246891f09e",
+      "n": 2,
+      "mean": -0.0010745928393603248,
+      "sd": 0.002820369326230493
     }
   ],
   "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_vec_size_10\"]": [
@@ -47,6 +54,13 @@
       "n": 3,
       "mean": 0.0036826485313586235,
       "sd": 0.004373018753230006
+    },
+    {
+      "head": "577877ac8f3c47676f9a9dee349ed578a242e414",
+      "base": "d7cddddb36a210835e3597537b2253246891f09e",
+      "n": 2,
+      "mean": 0.001161936859351897,
+      "sd": 0.0005969344814391092
     }
   ],
   "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_vec_size_1000\"]": [
@@ -72,6 +86,13 @@
       "n": 3,
       "mean": 0.00082650333990304,
       "sd": 0.0004130525547066195
+    },
+    {
+      "head": "577877ac8f3c47676f9a9dee349ed578a242e414",
+      "base": "d7cddddb36a210835e3597537b2253246891f09e",
+      "n": 2,
+      "mean": -0.0010439722221940733,
+      "sd": 0.0002954279471369614
     }
   ],
   "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_vec_size_100\"]": [
@@ -131,6 +152,13 @@
       "n": 2,
       "mean": 0.0002501911288142851,
       "sd": 0.000432310064940499
+    },
+    {
+      "head": "577877ac8f3c47676f9a9dee349ed578a242e414",
+      "base": "d7cddddb36a210835e3597537b2253246891f09e",
+      "n": 2,
+      "mean": -0.0014030893816188521,
+      "sd": 0.002637505058729287
     }
   ],
   "[\"pixelflow-graphics\", \"frame_bake\", \"packed_vs_four_plane_2560x1584/packed_kernel_direct_write\"]": [
@@ -147,6 +175,13 @@
       "n": 2,
       "mean": -6.517601227525936e-05,
       "sd": 0.0005236076957606545
+    },
+    {
+      "head": "577877ac8f3c47676f9a9dee349ed578a242e414",
+      "base": "d7cddddb36a210835e3597537b2253246891f09e",
+      "n": 1,
+      "mean": 0.004618064113424077,
+      "sd": null
     }
   ],
   "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_map_size_10\"]": [
@@ -156,6 +191,13 @@
       "n": 2,
       "mean": -0.05406722127027582,
       "sd": 0.0
+    },
+    {
+      "head": "577877ac8f3c47676f9a9dee349ed578a242e414",
+      "base": "d7cddddb36a210835e3597537b2253246891f09e",
+      "n": 1,
+      "mean": 0.0,
+      "sd": null
     }
   ],
   "[\"core-term\", \"build_scene\", \"terminal_render_2000x960/12_threads\"]": [
@@ -172,6 +214,13 @@
       "n": 2,
       "mean": 0.0022789851136221866,
       "sd": 0.004302553562459643
+    },
+    {
+      "head": "577877ac8f3c47676f9a9dee349ed578a242e414",
+      "base": "d7cddddb36a210835e3597537b2253246891f09e",
+      "n": 2,
+      "mean": 0.0013611944933358414,
+      "sd": 0.0008049657558716056
     }
   ],
   "[\"pixelflow-graphics\", \"frame_bake\", \"packed_kernel_hot_loop\"]": [
@@ -188,6 +237,13 @@
       "n": 2,
       "mean": -0.00019845405712140814,
       "sd": 0.000400755002775422
+    },
+    {
+      "head": "577877ac8f3c47676f9a9dee349ed578a242e414",
+      "base": "d7cddddb36a210835e3597537b2253246891f09e",
+      "n": 1,
+      "mean": 0.0018728193158299876,
+      "sd": null
     }
   ],
   "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_map_size_100\"]": [
@@ -197,6 +253,13 @@
       "n": 2,
       "mean": -0.05406722127027582,
       "sd": 0.0
+    },
+    {
+      "head": "577877ac8f3c47676f9a9dee349ed578a242e414",
+      "base": "d7cddddb36a210835e3597537b2253246891f09e",
+      "n": 1,
+      "mean": 0.0,
+      "sd": null
     }
   ],
   "[\"pixelflow-graphics\", \"frame_bake\", \"packed_vs_four_plane_2560x1584/four_plane_per_pixel_pack\"]": [
@@ -213,6 +276,13 @@
       "n": 2,
       "mean": 1.1072159632038021e-05,
       "sd": 0.0005769701803843396
+    },
+    {
+      "head": "577877ac8f3c47676f9a9dee349ed578a242e414",
+      "base": "d7cddddb36a210835e3597537b2253246891f09e",
+      "n": 1,
+      "mean": 0.016456068643219843,
+      "sd": null
     }
   ],
   "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_map_size_1000\"]": [
