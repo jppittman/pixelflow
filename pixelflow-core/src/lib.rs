@@ -81,11 +81,8 @@ pub use kernel_fn::KernelFn;
 // Re-exports (The "Prelude")
 // ============================================================================
 
-pub use pixelflow::FastMathGuard;
 pub use pixelflow::contraction::{self, Algebra, inner_product};
-pub use pixelflow::fastmath;
 pub use pixelflow::lattice;
-pub use pixelflow::raster;
 pub use pixelflow::{
     BindingStage, BitMatrix, Bits, Cost, Int, Kernel, Monoid, ScheduleBound, ScheduleParam,
     ScheduleRange, Uniform,

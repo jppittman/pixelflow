@@ -14,7 +14,7 @@ use core_term::term::{EmulatorInput, TerminalEmulator};
 use core_term::terminal_app::TerminalApp;
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use pixelflow_graphics::render::renderer::{self, RenderRequest};
-use pixelflow_graphics::render::{Frame, color::PlatformPixel, scene::Scene};
+use pixelflow_graphics::render::{Frame, color::PlatformPixel};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -52,17 +52,10 @@ fn bench_build_scene_single_dirty_row(c: &mut Criterion) {
 
     // Initial full build compiles the JIT cell-grid program and populates the cache.
     let initial = app.build_scene().expect("initial scene");
-    let Scene::CellGrid(grid) = &initial else {
-        panic!("expected terminal grid")
-    };
-    let range = grid.grid_range();
-    let mut frame = Frame::<PlatformPixel>::new(range.width() as u32, range.rows() as u32);
+    let [width, height] = initial.extent();
+    let mut frame = Frame::<PlatformPixel>::new(width, height);
     initial.render(&mut frame);
-    let mut render = c.benchmark_group(format!(
-        "terminal_render_{}x{}",
-        range.width(),
-        range.rows()
-    ));
+    let mut render = c.benchmark_group(format!("terminal_render_{width}x{height}"));
     render.sample_size(30);
     for threads in [1, 12] {
         let (reply, frames) = mpsc::channel();

@@ -13,7 +13,7 @@ impl Binder for CpuBinder {
         for (u, v) in self.params.into_iter().zip(values) {
             block.set(u, v).expect("foldlight uniform");
         }
-        Scene::Packed(self.program.frame_with(&block))
+        Scene::from(self.program.frame_with(&block))
     }
 }
 

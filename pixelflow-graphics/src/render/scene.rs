@@ -3,52 +3,84 @@
 //! Packed scenes write finished pixel words directly to the destination, in
 //! bands that share no word. [`Scene::render`] draws them all on the calling
 //! thread. The [renderer](crate::render::renderer) gives them to several.
-//! The frame's [`Pixel`] type determines byte order.
-//!
-//! A [`Scene::CellGrid`] covers a grid and a constant border. The
-//! [`CellGridView`](crate::render::cell_grid::CellGridView) specializes
-//! metrics at resize. [`compile_cell_grid_for`] supports animated metrics.
+//! The pixel type `P` is carried on [`Scene<P>`], so format agreement between
+//! a compiled scene and its target [`Frame<P, M>`] is enforced at compile time.
 
 use crate::colors::Rgba;
 use crate::render::Pixel;
-use crate::render::cell_grid::{CellGridPackedFrame, CellGridPackedManifold, CellGridShape};
+use crate::render::cell_grid::{
+    CellGridPackedFrame, CellGridPackedManifold, CellGridShape, TileDemand,
+};
 use crate::render::color::PlatformPixel;
 use crate::render::frame::Frame;
 use crate::render::packed::{PackedFrame, PackedManifold};
-use crate::render::pixel::packed_shifts_of;
-use core::ops::{Deref, DerefMut};
-use pixelflow_core::raster::{Bands, Raster};
+use core::ops::{Deref, DerefMut, Range};
+use pixelflow_core::{IndexRange, Lattice};
 
-/// A frame's compiled program and input bindings.
-#[derive(Clone)]
-pub enum Scene {
-    /// A program that answers for the whole frame.
-    Packed(PackedFrame),
-    /// A cell grid: a program that answers for the grid's own index range,
-    /// with a constant border over the rest of the frame.
-    ///
-    /// The grid may cover only part of the frame, even when the metrics
-    /// are fixed. Its program and the border write disjoint regions.
-    CellGrid(CellGridPackedFrame),
+/// A division of a plane's words into whole-row bands that share no word.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bands {
+    len: usize,
+    band: usize,
 }
 
-impl From<PackedFrame> for Scene {
-    fn from(frame: PackedFrame) -> Self {
-        Self::Packed(frame)
+impl Bands {
+    #[must_use]
+    pub(crate) fn of_rows([width, height]: [usize; 2], rows: usize) -> Self {
+        Self {
+            len: width.checked_mul(height).expect("band length overflow"),
+            band: width
+                .checked_mul(rows.min(height))
+                .expect("band size overflow")
+                .max(1),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn count(&self) -> usize {
+        self.len.div_ceil(self.band)
+    }
+
+    #[must_use]
+    pub(crate) fn words(&self, index: usize) -> Option<Range<usize>> {
+        let start = index.checked_mul(self.band)?;
+        (start < self.len).then(|| start..start.saturating_add(self.band).min(self.len))
     }
 }
 
-impl From<CellGridPackedFrame> for Scene {
-    fn from(frame: CellGridPackedFrame) -> Self {
-        Self::CellGrid(frame)
+/// A frame's compiled program and input bindings for pixel format `P`.
+pub struct Scene<P: Pixel = PlatformPixel> {
+    frame: PackedFrame<P>,
+    tiles: Option<TileDemand>,
+}
+
+impl<P: Pixel> Clone for Scene<P> {
+    fn clone(&self) -> Self {
+        Self {
+            frame: self.frame.clone(),
+            tiles: self.tiles.clone(),
+        }
+    }
+}
+
+impl<P: Pixel> From<PackedFrame<P>> for Scene<P> {
+    fn from(frame: PackedFrame<P>) -> Self {
+        Self { frame, tiles: None }
+    }
+}
+
+impl<P: Pixel> From<CellGridPackedFrame<P>> for Scene<P> {
+    fn from(cell: CellGridPackedFrame<P>) -> Self {
+        let (frame, tiles) = cell.into_parts();
+        Self { frame, tiles }
     }
 }
 
 /// Compile a color field for CPU rendering at the frame extent.
 /// The pixel type `P` determines the byte order.
 #[must_use]
-pub fn compile_packed_for<P: Pixel>(color: &Rgba, frame: [u32; 2]) -> PackedManifold {
-    PackedManifold::compile(color, packed_shifts_of::<P>("compile_packed_for"), frame)
+pub fn compile_packed_for<P: Pixel>(color: &Rgba, frame: [u32; 2]) -> PackedManifold<P> {
+    PackedManifold::<P>::compile(color, frame)
 }
 
 /// [`compile_packed_for`] with THIS platform's pixel byte order.
@@ -60,18 +92,14 @@ pub fn compile_platform_packed(color: &Rgba, frame: [u32; 2]) -> PackedManifold 
 /// A solid colour as a packed scene for the pixel format `P`: four constant
 /// channel kernels over a `frame[0] × frame[1]` lattice, nothing bound.
 ///
-/// The simplest scene there is, and the shape every scene has — so a caller
-/// that only needs one flat colour takes the path production takes rather
-/// than a lane of its own.
-///
 /// # Panics
 ///
 /// Panics for a `P` with no packed RGBA form, on a degenerate frame extent,
 /// or if the kernel fails to compile.
 #[must_use]
-pub fn constant_scene_for<P: Pixel>(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
+pub fn constant_scene_for<P: Pixel>(rgba: [f32; 4], frame: [u32; 2]) -> Scene<P> {
     let color = Rgba::from(rgba.map(pixelflow_core::Kernel::constant));
-    Scene::Packed(compile_packed_for::<P>(&color, frame).frame())
+    Scene::from(compile_packed_for::<P>(&color, frame).frame())
 }
 
 /// [`constant_scene_for`] with THIS platform's pixel byte order.
@@ -85,11 +113,7 @@ pub fn constant_platform_scene(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
 }
 
 /// Compose the cell grid's four channel kernels and compile them at its
-/// frame's shape for the pixel format `P`, taking byte order from `P` itself
-/// — so the format the kernel packs for is the format the frame stores, by
-/// construction. Applications pass a shape and colors; they never see a
-/// shift. The grid's metric arrives later, through
-/// `CellGridPackedManifold::params`, without recompiling anything.
+/// frame's shape for the pixel format `P`, taking byte order from `P` itself.
 ///
 /// Use [`compile_platform_cell_grid`] for animated metrics in the platform
 /// format. For layouts that change on resize, use
@@ -97,19 +121,14 @@ pub fn constant_platform_scene(rgba: [f32; 4], frame: [u32; 2]) -> Scene {
 ///
 /// # Panics
 ///
-/// Panics for a `P` with no packed RGBA form ([`Pixel::packed_shifts`]
-/// returns `None`) — a grayscale or exotic format has no byte lanes to pack
-/// into, and silently packing RGBA into it would be garbage.
+/// Panics for a `P` with no packed RGBA form, on a degenerate shape, or if
+/// compilation fails.
 #[must_use]
 pub fn compile_cell_grid_for<P: Pixel>(
     shape: CellGridShape,
     default_bg: [f32; 4],
-) -> CellGridPackedManifold {
-    CellGridPackedManifold::compile(
-        shape,
-        default_bg,
-        super::pixel::packed_shifts_of::<P>("compile_cell_grid_for"),
-    )
+) -> CellGridPackedManifold<P> {
+    CellGridPackedManifold::<P>::compile(shape, default_bg)
 }
 
 /// Compile the packed cell-grid program with THIS platform's pixel byte
@@ -122,21 +141,26 @@ pub fn compile_platform_cell_grid(
     compile_cell_grid_for::<PlatformPixel>(shape, default_bg)
 }
 
-impl core::fmt::Debug for Scene {
+impl<P: Pixel> core::fmt::Debug for Scene<P> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Packed(_) => f.debug_tuple("Scene::Packed").finish(),
-            Self::CellGrid(_) => f.debug_tuple("Scene::CellGrid").finish(),
-        }
+        f.debug_struct("Scene")
+            .field("extent", &self.extent())
+            .finish_non_exhaustive()
     }
 }
 
-impl Scene {
+impl<P: Pixel> Scene<P> {
+    /// The frame extent `[width, height]` this scene was compiled for.
+    #[must_use]
+    pub fn extent(&self) -> [u32; 2] {
+        self.frame.manifold().extent()
+    }
+
     /// Render this scene into `frame` on the calling thread. Finished pixels land
     /// straight in the frame's memory, `frame.pitch()` apart row to row.
-    pub fn render<P: Pixel, M: DerefMut<Target = [P]>>(&self, frame: &mut Frame<P, M>) {
+    pub fn render<M: DerefMut<Target = [P]>>(&self, frame: &mut Frame<P, M>) {
         let plane = plane_of(frame);
-        let bands = self.bands::<P>(plane);
+        let bands = self.bands(plane);
         for band in 0..bands.count() {
             let words = bands.words(band).expect("a band below the count");
             let start = words.start;
@@ -144,43 +168,26 @@ impl Scene {
         }
     }
 
-    /// The bands of a frame of `P` that a CPU scene is drawn in.
-    pub(crate) fn bands<P: Pixel>(&self, extent: [usize; 2]) -> Bands {
-        let (shifts, bands) = match self {
-            Self::Packed(packed) => (
-                packed.shifts(),
-                if packed.band_y().is_some() {
-                    Bands::of_rows(extent, pixelflow_core::Manifold::DEFAULT_BAND_ROWS as usize)
-                } else {
-                    Bands::of_rows(extent, extent[1])
-                },
-            ),
-            Self::CellGrid(grid) => (grid.shifts(), Bands::of_rows(extent, grid.band_rows())),
+    /// The bands of a frame of `P` that this scene is drawn in.
+    pub(crate) fn bands(&self, extent: [usize; 2]) -> Bands {
+        let rows = if self.frame.band_y().is_some() {
+            pixelflow_core::Manifold::DEFAULT_BAND_ROWS as usize
+        } else {
+            extent[1]
         };
-        // The kernel packed its word for the shifts it was compiled with, and a band moves
-        // those bits. Stored as a format of another byte order, every pixel would swap R and B.
-        assert!(
-            bands.count() == 0 || P::packed_shifts() == Some(shifts),
-            "packed frame format does not match the shifts its kernel packed \
-             for — compile it with `compile_packed_for::<P>`"
-        );
-        bands
+        Bands::of_rows(extent, rows)
     }
 
     /// Draw one of [`bands`](Self::bands): the words from `start` on.
     pub(crate) fn draw(&self, extent: [usize; 2], start: usize, out: &mut [u32]) {
-        match self {
-            Self::Packed(packed) => Raster::new(packed.manifold(), extent)
-                .with_origin(None, packed.band_y())
-                .pixels(start, out),
-            Self::CellGrid(grid) => {
-                let width = extent[0];
-                grid.prepare_rows(start / width, out.len() / width);
-                Raster::new(grid.manifold(), extent)
-                    .with_origin(None, grid.band_y())
-                    .pixels(start, out);
-            }
+        let width = extent[0];
+        let y0 = start / width;
+        let rows = out.len() / width;
+        if let Some(tiles) = &self.tiles {
+            tiles.fill(y0, rows);
         }
+        Lattice::from_buffer(IndexRange::new(0, 0, width, rows), out)
+            .collapse(&self.frame.manifold_at(y0));
     }
 }
 
@@ -206,7 +213,7 @@ mod tests {
     use std::sync::Arc;
 
     /// A 2×2 grid of solid/half tiles; oracle is the scalar blend math.
-    fn scene() -> Scene {
+    fn scene() -> Scene<Rgba8> {
         let (aw, ah, slot) = (12usize, 6usize, 6usize);
         let mut atlas = vec![0.0f32; aw * ah];
         for r in 0..4 {
@@ -243,7 +250,7 @@ mod tests {
             // (1,1): solid tile, black on white
             1.0, 1.0,  0.0, 0.0, 0.0, 1.0,  1.0, 1.0, 1.0, 1.0,
         ];
-        Scene::CellGrid(program.frame(&program.params(&metrics), Arc::new(cells), Arc::new(atlas)))
+        Scene::from(program.frame(&program.params(&metrics), Arc::new(cells), Arc::new(atlas)))
     }
 
     #[test]
@@ -285,7 +292,7 @@ mod tests {
         };
         let channels = [ramp(1.0), ramp(3.0), ramp(7.0), Kernel::constant(1.0)];
         let color = Rgba::from(&channels);
-        let scene = Scene::Packed(compile_packed_for::<Rgba8>(&color, [w, h]).frame());
+        let scene = Scene::from(compile_packed_for::<Rgba8>(&color, [w, h]).frame());
         let mut one = Frame::<Rgba8>::new(w, h);
         scene.render(&mut one);
         for threads in [1usize, 2, 3, 8, 16] {
@@ -332,7 +339,7 @@ mod tests {
         // is Bgra8). Alpha is byte 3 in both orders, so the assertion below
         // is the one claim that holds whichever platform runs it.
         let mut frame = Frame::<crate::render::color::PlatformPixel>::new(8, 8);
-        Scene::CellGrid(frame_data).render(&mut frame);
+        Scene::from(frame_data).render(&mut frame);
         assert!(
             frame.data.iter().all(|p| p.0 >> 24 == 255),
             "alpha lane must be opaque regardless of platform byte order"
@@ -352,7 +359,7 @@ mod tests {
             k(1.0),
         ];
         let program = compile_packed_for::<Rgba8>(&Rgba::from(&channels), [8, 8]);
-        let scene = Scene::Packed(program.frame());
+        let scene = Scene::from(program.frame());
         let mut frame = Frame::<Rgba8>::new(8, 8);
         scene.render(&mut frame);
 
@@ -387,7 +394,7 @@ mod tests {
         // Authored over a 16-point-wide surface...
         let points = compile_packed_for::<Rgba8>(&Rgba::from(channels(red.clone())), [16, 16]);
         let mut point_frame = Frame::<Rgba8>::new(16, 16);
-        Scene::Packed(points.frame()).render(&mut point_frame);
+        Scene::from(points.frame()).render(&mut point_frame);
 
         // ...and sampled on a 2x device grid: x_point = x_device / 2.
         let half = |v: &Kernel| v.mul(&k(0.5));
@@ -396,7 +403,7 @@ mod tests {
             [32, 32],
         );
         let mut device_frame = Frame::<Rgba8>::new(32, 32);
-        Scene::Packed(device.frame()).render(&mut device_frame);
+        Scene::from(device.frame()).render(&mut device_frame);
 
         for (x, px) in device_frame.data[..32].iter().enumerate() {
             let expected = (((x as f32 + 0.5) * 0.5 / 16.0) * 255.0) as u8;
@@ -434,7 +441,7 @@ mod tests {
     /// Render `scene` into a `w × h` frame whose rows are `pitch` apart, the
     /// padding pre-filled with a sentinel no kernel here produces.
     fn render_pitched(
-        scene: &Scene,
+        scene: &Scene<Rgba8>,
         (w, h): (u32, u32),
         pitch: u32,
         threads: usize,
@@ -459,7 +466,7 @@ mod tests {
                 .mul(&Kernel::constant(1.0 / 255.0))
         };
         let color = Rgba::from(&[ramp(1.0), ramp(3.0), ramp(7.0), Kernel::constant(1.0)]);
-        let ramp_scene = Scene::Packed(compile_packed_for::<Rgba8>(&color, [w, h]).frame());
+        let ramp_scene = Scene::from(compile_packed_for::<Rgba8>(&color, [w, h]).frame());
 
         for (name, scene, extent) in [
             ("packed ramp", ramp_scene, (w, h)),
@@ -497,41 +504,6 @@ mod pixel_format_tests {
     use crate::render::color::{Bgra8, Rgba8};
     use std::sync::Arc;
 
-    /// The kernel packs for one byte order and the frame stores raw words,
-    /// so a mismatched frame format would swap R and B in every pixel. The
-    /// old per-pixel `from_rgba` path converted; this one must refuse.
-    #[test]
-    #[should_panic(expected = "does not match the shifts its kernel packed for")]
-    fn mismatched_frame_format_is_refused() {
-        let (aw, ah) = (12usize, 6usize);
-        let shape = CellGridShape {
-            cols: 2,
-            rows: 2,
-            atlas_width: aw as u32,
-            atlas_height: ah as u32,
-            frame_w: 8,
-            frame_h: 8,
-        };
-        let metrics = CellGridMetrics {
-            cell_w: 4.0,
-            cell_h: 4.0,
-            density: 1.0,
-            tile_w: 4,
-            tile_h: 4,
-            scale: 1.0,
-        };
-        // Compiled for Rgba8's lanes...
-        let program = compile_cell_grid_for::<Rgba8>(shape, [0.0, 0.0, 0.0, 1.0]);
-        let frame_data = program.frame(
-            &program.params(&metrics),
-            Arc::new(vec![0.0f32; shape.cells_len()]),
-            Arc::new(vec![0.0f32; aw * ah]),
-        );
-        // ...rendered into a Bgra8 frame.
-        let mut frame = Frame::<Bgra8>::new(8, 8);
-        Scene::CellGrid(frame_data).render(&mut frame);
-    }
-
     /// Both packed formats work when the kernel is compiled for them.
     #[test]
     fn each_packed_format_renders_through_its_own_shifts() {
@@ -565,12 +537,12 @@ mod pixel_format_tests {
         let rgba_program = compile_cell_grid_for::<Rgba8>(shape, [1.0, 0.0, 0.0, 1.0]);
         let rgba = rgba_program.frame(&rgba_program.params(&metrics), cells.clone(), atlas.clone());
         let mut rf = Frame::<Rgba8>::new(8, 8);
-        Scene::CellGrid(rgba).render(&mut rf);
+        Scene::from(rgba).render(&mut rf);
 
         let bgra_program = compile_cell_grid_for::<Bgra8>(shape, [1.0, 0.0, 0.0, 1.0]);
         let bgra = bgra_program.frame(&bgra_program.params(&metrics), cells, atlas);
         let mut bf = Frame::<Bgra8>::new(8, 8);
-        Scene::CellGrid(bgra).render(&mut bf);
+        Scene::from(bgra).render(&mut bf);
 
         // Same color through both formats: the raw words differ (byte order),
         // the decoded channels agree.
