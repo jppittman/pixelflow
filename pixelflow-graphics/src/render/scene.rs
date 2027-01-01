@@ -57,6 +57,23 @@ pub fn compile_platform_packed(color: &Rgba, frame: [u32; 2]) -> PackedManifold 
     compile_packed_for::<PlatformPixel>(color, frame)
 }
 
+/// Compile a color field into resident power-of-two row spans up to `max_span`
+/// so window resizes reschedule without recompiling.
+#[must_use]
+pub fn compile_packed_resizable_for<P: Pixel>(color: &Rgba, max_span: u32) -> PackedManifold {
+    PackedManifold::compile_resizable(
+        color,
+        packed_shifts_of::<P>("compile_packed_resizable_for"),
+        max_span,
+    )
+}
+
+/// [`compile_packed_resizable_for`] with THIS platform's pixel byte order.
+#[must_use]
+pub fn compile_platform_packed_resizable(color: &Rgba, max_span: u32) -> PackedManifold {
+    compile_packed_resizable_for::<PlatformPixel>(color, max_span)
+}
+
 /// A solid colour as a packed scene for the pixel format `P`: four constant
 /// channel kernels over a `frame[0] × frame[1]` lattice, nothing bound.
 ///
@@ -149,7 +166,9 @@ impl Scene {
         let (shifts, bands) = match self {
             Self::Packed(packed) => (
                 packed.shifts(),
-                if packed.band_y().is_some() {
+                if packed.row_x().is_some() {
+                    Bands::of_rows(extent, 1)
+                } else if packed.band_y().is_some() {
                     Bands::of_rows(extent, pixelflow_core::Manifold::DEFAULT_BAND_ROWS as usize)
                 } else {
                     Bands::of_rows(extent, extent[1])
@@ -171,7 +190,7 @@ impl Scene {
     pub(crate) fn draw(&self, extent: [usize; 2], start: usize, out: &mut [u32]) {
         match self {
             Self::Packed(packed) => Raster::new(packed.manifold(), extent)
-                .with_origin(None, packed.band_y())
+                .with_origin(packed.row_x(), packed.band_y())
                 .pixels(start, out),
             Self::CellGrid(grid) => {
                 let width = extent[0];
