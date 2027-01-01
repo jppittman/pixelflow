@@ -506,9 +506,9 @@ mod native_exports;
 #[doc(hidden)]
 pub mod exports {
     #[cfg(all(feature = "metal", target_os = "macos"))] // cfg-encapsulation: device export
-    pub use super::Metal;
+    pub use super::{Metal, Metal as PlatformGpu};
     #[cfg(target_arch = "wasm32")] // cfg-encapsulation: device export
-    pub use super::WebGpu;
+    pub use super::{WebGpu, WebGpu as PlatformGpu};
     pub use super::native_exports::*;
     pub use super::uniform::{
         ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments,
