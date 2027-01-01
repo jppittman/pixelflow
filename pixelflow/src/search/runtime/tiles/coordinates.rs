@@ -242,7 +242,7 @@ struct Site {
 }
 
 /// A pure cell function independent of the caller's coordinate map.
-/// A table at (i, j) stores `body(origins[0] + i, origins[1] + j)`.
+/// A table at (i, j) stores body(origins[0] + i, origins[1] + j).
 #[derive(Clone)]
 pub struct Persistent {
     /// Evaluate on absolute signed integer labels. Reuse requires the same

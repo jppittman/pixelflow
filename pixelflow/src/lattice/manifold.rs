@@ -32,7 +32,7 @@
 //!
 //! The store is a raw vector store, type-blind bit movement, so a kernel
 //! whose root is int-domain (a packed pixel, a mask) collapses through
-//! `Manifold::collapse_int_rows` into a `u32` plane exactly: no float
+//! [`Manifold::collapse_int_rows`] into a `u32` plane exactly: no float
 //! operation touches the value between the root and memory.
 
 // The compiled code is executable memory, which is `std`'s business already;
@@ -343,35 +343,6 @@ impl Manifold {
             extent.iter().all(|&e| e > 0),
             "Manifold::compile: degenerate extent {extent:?}"
         );
-        // Always attempt AC spatial factorization (cost-gated inside
-        // `CutStages::try_compile` so trivial kernels produce `None` and
-        // degenerate cleanly to the single residual with zero overhead).
-        match crate::codegen::linker::factored::CutStages::try_compile(kernel, extent) {
-            Ok(Some(cuts)) => {
-                let sig = &kernel.link_signature().expanded;
-                let link = jit_cache::Linked {
-                    kernel: (),
-                    buffers: sig.buffers.clone(),
-                    uniforms: sig.uniforms.clone(),
-                };
-                return SourceProgram(kernel.clone()).bind(
-                    extent,
-                    link,
-                    CompiledForm::Factored(Box::new(cuts)),
-                );
-            }
-            Ok(None) => {}
-            Err(
-                error @ crate::codegen::CompileError::Optimization(
-                    crate::search::runtime::OptimizationError::Admission { .. },
-                ),
-            ) => {
-                panic!("Manifold: CPU output `{output}` failed to compile: {error:?}");
-            }
-            Err(_) => {
-                // Non-admission cut compile decline: fall back to single-stage compilation.
-            }
-        }
         // The cache keys on structure — buffers and uniforms by dense slot,
         // not identity — so two compositions of one shape share code, and
         // what comes back beside it is *this* composition's link: which
@@ -489,21 +460,17 @@ impl Manifold {
         linked: jit_cache::Linked<()>,
         compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     ) -> Self {
-        SourceProgram(kernel.clone()).bind(extent, linked, CompiledForm::Entries(compiled))
+        SourceProgram(kernel.clone()).bind(extent, linked, compiled)
     }
 }
 
-enum CompiledForm {
-    Entries(Vec<(LatticeShape, Arc<CompiledKernel>)>),
-    Factored(Box<crate::codegen::linker::factored::CutStages>),
-}
-
 impl SourceProgram {
-    fn bind(self, extent: [u32; 2], linked: jit_cache::Linked<()>, form: CompiledForm) -> Manifold {
-        let (compiled, cuts) = match form {
-            CompiledForm::Entries(entries) => (entries, None),
-            CompiledForm::Factored(cuts) => (Vec::new(), Some(*cuts)),
-        };
+    fn bind(
+        self,
+        extent: [u32; 2],
+        linked: jit_cache::Linked<()>,
+        compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
+    ) -> Manifold {
         let source = self;
 
         let defaults = Bindings::new(&linked.uniforms);
@@ -559,7 +526,6 @@ impl SourceProgram {
                     entries: compiled,
                     linearized: Vec::new(),
                 }),
-                cuts,
             }),
             extent,
             directory,
@@ -574,11 +540,6 @@ impl Manifold {
     #[must_use]
     pub fn extent(&self) -> [u32; crate::lattice::AXES] {
         self.extent
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cut_counts(&self) -> Option<(usize, usize, usize)> {
-        self.codes.cuts.as_ref().map(|c| c.cut_counts())
     }
 
     /// The kernel's arguments, in the order the block holds them.
@@ -717,7 +678,6 @@ struct Codes {
     row_x: Option<crate::ir::Uniform>,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     compiled: RwLock<ShapeCache>,
-    cuts: Option<crate::codegen::linker::factored::CutStages>,
 }
 
 struct SourceProgram(Kernel);
@@ -851,7 +811,7 @@ impl Manifold {
         width
     }
 
-    /// The row-start uniform injected by `Lattice::compile_row`, if any.
+    /// The row-start uniform injected by [`Lattice::compile_row`], if any.
     pub(crate) fn row_x(&self) -> Option<crate::ir::Uniform> {
         self.codes.row_x
     }
@@ -943,28 +903,6 @@ impl Manifold {
         let tables = self.directory.bases();
         if let Some(cache) = &self.cache {
             cache.prepare(uniforms, region);
-        }
-        if let Some(cuts) = &self.codes.cuts {
-            // SAFETY: `tables` has one base pointer per `self.codes.slots`
-            // entry, `uniforms` has one value per `self.codes.link.decls`
-            // entry, and `check()` established `out` capacity for `region`
-            // at `stride`.
-            unsafe {
-                cuts.collapse(
-                    region,
-                    crate::codegen::linker::factored::CallerBindings {
-                        uniform_decls: &self.codes.link.decls,
-                        uniform_values: uniforms,
-                        buffer_decls: &self.codes.slots,
-                        table_bases: tables,
-                    },
-                    crate::codegen::linker::factored::OutputPlane {
-                        ptr: out,
-                        stride: region.width,
-                    },
-                );
-            }
-            return;
         }
         let shape = LatticeShape::new([region.width as u32, region.rows as u32]);
         let context = CallContext {

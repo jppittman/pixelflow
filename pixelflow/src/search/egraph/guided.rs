@@ -155,7 +155,7 @@ fn guided_order(
 /// episode-level expression size, kept
 /// together so a caller that advances the same e-graph through several
 /// successive application budgets — an anytime curve sampled at 25, 50, 100,
-/// … applications (`super::anytime`) — sees ONE continuous guided run
+/// … applications ([`super::anytime`]) — sees ONE continuous guided run
 /// rather than a fresh episode per checkpoint.
 ///
 /// Why this is state and not a per-call local: with the dedup set recreated

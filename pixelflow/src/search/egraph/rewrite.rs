@@ -306,7 +306,7 @@ impl RootShapes {
     }
 
     /// Every runtime operation, including shifts and the separately stored
-    /// [`ENode::Fold`] header. A reduction has a binder and no op template.
+    /// [`ENode::Reduce`] header. A reduction has a binder and no op template.
     #[must_use]
     pub fn every_op() -> Self {
         Self::Kinds(
@@ -335,7 +335,7 @@ pub trait Rewrite: Send + Sync {
     ///
     /// This is the *family* name, and eleven families have more than one
     /// instance in [`crate::search::egraph::all_rules`], including four
-    /// `Commutative`s and four `Associative`s. Use [`crate::search::egraph::native::rules::rule_label`]
+    /// `Commutative`s and four `Associative`s. Use [`crate::search::egraph::rule_label`]
     /// for a human-readable identity that includes the specializations.
     /// Reach for [`crate::search::egraph::RuleId`] whenever the answer has to survive
     /// a reordering or an insertion.
@@ -349,7 +349,7 @@ pub trait Rewrite: Send + Sync {
         false
     }
 
-    /// Name used by [`crate::search::egraph::native::rules::rule_label`] before appending the
+    /// Name used by [`crate::search::egraph::rule_label`] before appending the
     /// operator specialization. A composite preserves its operands' full
     /// labels here while [`Self::name`] remains the registered family name.
     fn instance_name(&self) -> &str {

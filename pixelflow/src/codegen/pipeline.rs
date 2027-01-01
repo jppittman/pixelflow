@@ -279,16 +279,15 @@ fn row_target(target: Target, shape: LatticeShape) -> crate::search::runtime::Ro
 impl Prepared<'_> {
     fn emit(self, target: Target) -> Result<(emit::Machine, usize), CompileError> {
         let mut definitions = alloc::collections::BTreeMap::new();
-        for (key, schedule, model) in self.definitions {
-            let body =
-                emit::Link::Definition(&definitions).machine(target, schedule, model.as_ref())?;
+        for (key, (schedule, model)) in self.definitions {
+            let body = emit::Link::Definition.machine(target, schedule, model.as_ref())?;
             assert!(
                 definitions.insert(key, body).is_none(),
                 "duplicate machine definition"
             );
         }
         let machine =
-            emit::Link::Entry(&definitions).machine(target, self.schedule, self.model.as_ref())?;
+            emit::Link::Entry(definitions).machine(target, self.schedule, self.model.as_ref())?;
         Ok((machine, self.tables))
     }
 }

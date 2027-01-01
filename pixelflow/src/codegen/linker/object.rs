@@ -13,7 +13,7 @@
 //!   [`WireIr`].
 //! - Relocated `#[repr(C)]` [`CEntryPoint`], [`ExternalKernelDesc`], and
 //!   [`CManifest`] tables in `.data.rel.ro` / `__DATA_CONST,__const`, exporting
-//!   [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha5`; prefixed with `_`
+//!   [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha4`; prefixed with `_`
 //!   automatically on Mach-O so `dlsym` resolves it directly).
 
 use alloc::format;
@@ -23,7 +23,7 @@ use core::mem::{offset_of, size_of};
 use std::path::Path;
 use std::process::Command;
 
-use crate::ir::kind::{OpCode, OpKind, OpMap};
+use crate::ir::kind::{OpCode, OpKind};
 use crate::ir::operations::OperationMatrix;
 use crate::ir::variance::Variance;
 use object::write::{
@@ -37,12 +37,11 @@ use object::{
 use crate::codegen::linker::static_link::StaticArtifact;
 use crate::codegen::linker::v1alpha1::{
     ABI_MAGIC, ABI_VERSION, AbiKind, AbiVersion, AlgebraicAssumptions, BufferSchema, CEntryPoint,
-    CManifest, CParamDesc, Contract, CostMatrix, CostMatrixEntry, CutOpCount, DependencySummary,
-    DomainSort, ExportBinding, ExtentSpec, ExternalKernelDesc, FLAG_HAS_COST_MATRIX,
-    FLAG_HAS_FACTORIZATION, FLAG_HAS_IR_BODY, FactorCut, Factorization, FieldSort, IsaTag,
-    KERNEL_CODE_ALIGN, KernelSignature, LinkerError, MANIFEST_SYMBOL, PARAM_SLOT_DROPPED,
-    ParamBinding, PortableKey, RangeSort, UniformSchema, UniformSort, WireErrorKind,
-    strict_bound_index, variance_from_raw_bits,
+    CManifest, CParamDesc, Contract, CostMatrix, CostMatrixEntry, DependencySummary, DomainSort,
+    ExportBinding, ExtentSpec, ExternalKernelDesc, FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY,
+    FieldSort, IsaTag, KERNEL_CODE_ALIGN, KernelSignature, LinkerError, MANIFEST_SYMBOL,
+    PARAM_SLOT_DROPPED, ParamBinding, PortableKey, RangeSort, UniformSchema, UniformSort,
+    WireErrorKind, variance_from_raw_bits,
 };
 use crate::codegen::linker::wire::WireIr;
 
@@ -233,7 +232,7 @@ impl ObjectUnit {
     }
 }
 
-/// Serialize a `v1alpha5` [`UnitMetadata`] ([`Contract`], [`ExportBinding`], and
+/// Serialize a `v1alpha4` [`UnitMetadata`] ([`Contract`], [`ExportBinding`], and
 /// optional [`WireIr`]) into the `.pixelflow` section payload format (prefixed
 /// with [`ABI_MAGIC`] and [`ABI_VERSION`]).
 #[must_use]
@@ -317,26 +316,6 @@ pub fn encode_metadata_with_version(abi_version: AbiVersion, meta: &UnitMetadata
                 out.push(op_byte);
                 out.extend_from_slice(&entry.count.to_le_bytes());
             }
-        }
-    }
-
-    // Factorization
-    out.extend_from_slice(&(contract.factorization.cuts.len() as u64).to_le_bytes());
-    for cut in &contract.factorization.cuts {
-        out.extend_from_slice(&cut.bound_set.bits().to_le_bytes());
-        out.extend_from_slice(&(cut.wire_fields.len() as u64).to_le_bytes());
-        for field in &cut.wire_fields {
-            out.push(match field {
-                FieldSort::Real => 0,
-                FieldSort::Int => 1,
-                FieldSort::Mask => 2,
-            });
-        }
-        out.extend_from_slice(&(cut.ops.len() as u64).to_le_bytes());
-        for op_entry in &cut.ops {
-            let [op_byte] = op_entry.op.marshal().to_bytes();
-            out.push(op_byte);
-            out.extend_from_slice(&op_entry.count.to_le_bytes());
         }
     }
 
@@ -510,8 +489,8 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
     let assumptions = AlgebraicAssumptions::from_bits(cur.read_u32()?);
 
     let has_cm_off = cur.pos;
-    let (cost_matrix, validated_op_matrix) = match cur.read_u8()? {
-        0 => (None, None),
+    let cost_matrix = match cur.read_u8()? {
+        0 => None,
         1 => {
             let call_overhead = cur.read_u32()?;
             let entry_count = cur.read_u32()? as usize;
@@ -550,13 +529,10 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
                     count,
                 });
             }
-            (
-                Some(CostMatrix {
-                    entries,
-                    call_overhead,
-                }),
-                Some(validate_matrix),
-            )
+            Some(CostMatrix {
+                entries,
+                call_overhead,
+            })
         }
         other => {
             return Err(LinkerError::InvalidWireIr {
@@ -565,127 +541,6 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
             });
         }
     };
-
-    // Factorization
-    let cut_count_off = cur.pos;
-    let cut_count = cur.read_u64()?;
-    if cut_count > 3 {
-        return Err(LinkerError::InvalidWireIr {
-            offset: cut_count_off,
-            reason: WireErrorKind::InvalidFactorization,
-        });
-    }
-    let mut cuts = Vec::with_capacity(cut_count as usize);
-    let mut prev_bound_idx: Option<usize> = None;
-    for _ in 0..cut_count {
-        let bound_off = cur.pos;
-        let bound_set = variance_from_raw_bits(cur.read_u64()?);
-        let Some(bound_idx) = strict_bound_index(bound_set) else {
-            return Err(LinkerError::InvalidWireIr {
-                offset: bound_off,
-                reason: WireErrorKind::InvalidFactorization,
-            });
-        };
-        if bound_set == dependencies.variance
-            || !bound_set.without(dependencies.variance).is_const()
-            || prev_bound_idx.is_some_and(|prev| bound_idx <= prev)
-        {
-            return Err(LinkerError::InvalidWireIr {
-                offset: bound_off,
-                reason: WireErrorKind::InvalidFactorization,
-            });
-        }
-        prev_bound_idx = Some(bound_idx);
-
-        let wf_count_off = cur.pos;
-        let wf_count = cur.read_u64()?;
-        if wf_count == 0 {
-            return Err(LinkerError::InvalidWireIr {
-                offset: wf_count_off,
-                reason: WireErrorKind::InvalidFactorization,
-            });
-        }
-        let remaining = (cur.bytes.len() - cur.pos) as u64;
-        if wf_count > remaining {
-            return Err(LinkerError::InvalidWireIr {
-                offset: wf_count_off,
-                reason: WireErrorKind::UnexpectedEof,
-            });
-        }
-        let wf_count = wf_count as usize;
-        let mut wire_fields = Vec::with_capacity(wf_count.min(1024));
-        for _ in 0..wf_count {
-            let f_off = cur.pos;
-            let field = match cur.read_u8()? {
-                0 => FieldSort::Real,
-                1 => FieldSort::Int,
-                2 => FieldSort::Mask,
-                other => {
-                    return Err(LinkerError::InvalidWireIr {
-                        offset: f_off,
-                        reason: WireErrorKind::UnknownTag(other),
-                    });
-                }
-            };
-            wire_fields.push(field);
-        }
-
-        let op_count_off = cur.pos;
-        let op_count = cur.read_u64()?;
-        let remaining_ops = ((cur.bytes.len() - cur.pos) / 17) as u64;
-        if op_count > remaining_ops {
-            return Err(LinkerError::InvalidWireIr {
-                offset: op_count_off,
-                reason: WireErrorKind::UnexpectedEof,
-            });
-        }
-        let op_count = op_count as usize;
-        let mut ops = Vec::with_capacity(op_count.min(1024));
-        let mut cut_op_totals = OpMap::<u128>::splat(0);
-        for _ in 0..op_count {
-            let op_off = cur.pos;
-            let op_byte = cur.read_u8()?;
-            let op = OpKind::unmarshal(OpCode::from_bytes([op_byte])).ok_or(
-                LinkerError::InvalidWireIr {
-                    offset: op_off,
-                    reason: WireErrorKind::UnknownOpCode(op_byte),
-                },
-            )?;
-            let count_off = cur.pos;
-            let count = cur.read_u128()?;
-            if count == 0 {
-                return Err(LinkerError::InvalidWireIr {
-                    offset: count_off,
-                    reason: WireErrorKind::InvalidFactorization,
-                });
-            }
-            cut_op_totals[op] =
-                cut_op_totals[op]
-                    .checked_add(count)
-                    .ok_or(LinkerError::InvalidWireIr {
-                        offset: count_off,
-                        reason: WireErrorKind::Overflow,
-                    })?;
-            ops.push(CutOpCount { op, count });
-        }
-        if let Some(ref cm_matrix) = validated_op_matrix {
-            let row = cm_matrix.row(bound_set);
-            for (op, &total) in cut_op_totals.iter() {
-                if total > row[op] {
-                    return Err(LinkerError::InvalidWireIr {
-                        offset: op_count_off,
-                        reason: WireErrorKind::InvalidFactorization,
-                    });
-                }
-            }
-        }
-        cuts.push(FactorCut {
-            bound_set,
-            wire_fields,
-            ops,
-        });
-    }
-    let factorization = Factorization { cuts };
 
     let has_name_off = cur.pos;
     let entry_name = match cur.read_u8()? {
@@ -767,7 +622,6 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
         },
         dependencies,
         cost_matrix,
-        factorization,
         assumptions,
     };
     let export = ExportBinding {
@@ -784,7 +638,7 @@ pub fn decode_metadata(bytes: &[u8]) -> Result<UnitMetadata, LinkerError> {
 
 /// Emit a relocatable native object file (`.o`) for `target`,
 /// containing all `units` and exporting [`MANIFEST_SYMBOL`]
-/// (`pixelflow_manifest_v1alpha5`) as a [`CManifest`].
+/// (`pixelflow_manifest_v1alpha4`) as a [`CManifest`].
 ///
 /// # Errors
 ///
@@ -1041,9 +895,6 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
         if unit.contract.cost_matrix.is_some() {
             flags |= FLAG_HAS_COST_MATRIX;
         }
-        if !unit.contract.factorization.is_empty() {
-            flags |= FLAG_HAS_FACTORIZATION;
-        }
         let tables = u32::try_from(unit.contract.signature.buffers.len())
             .map_err(|_| LinkerError::ObjectEmit(String::from("table count overflows u32")))?;
         let uniforms = u32::try_from(unit.contract.signature.uniforms.len())
@@ -1160,7 +1011,7 @@ pub fn emit_object(target: ObjectTarget, units: &[ObjectUnit]) -> Result<Vec<u8>
         Some(sym)
     };
 
-    // Emit exported `CManifest` (`pixelflow_manifest_v1alpha5`, 16 bytes).
+    // Emit exported `CManifest` (`pixelflow_manifest_v1alpha4`, 16 bytes).
     let mut manifest_bytes = Vec::with_capacity(16);
     manifest_bytes.extend_from_slice(&0u64.to_le_bytes()); // ptr (relocated)
     manifest_bytes.extend_from_slice(&(units.len() as u64).to_le_bytes());
@@ -1584,285 +1435,5 @@ mod tests {
                 found_raw: v1_alpha1.to_u32(),
             })
         );
-    }
-
-    #[test]
-    fn decode_metadata_rejects_v1alpha4_payload_with_version_mismatch() {
-        let v1_alpha4 = AbiVersion {
-            major: 1,
-            stage: crate::codegen::linker::v1alpha1::AbiStage::Alpha(4),
-        };
-        let contract = Contract::from_kernel(&Kernel::x().sin().add(&Kernel::y().cos()));
-        let encoded = encode_metadata_with_version(
-            v1_alpha4,
-            &UnitMetadata {
-                contract,
-                export: ExportBinding::anonymous(),
-                body: None,
-            },
-        );
-        assert_eq!(
-            decode_metadata(&encoded),
-            Err(LinkerError::VersionMismatch {
-                expected: ABI_VERSION,
-                found_raw: v1_alpha4.to_u32(),
-            })
-        );
-    }
-
-    #[test]
-    fn encode_decode_metadata_round_trips_factorization() {
-        let kernel = Kernel::x().sin().add(&Kernel::y().cos());
-        let contract = Contract::from_kernel(&kernel);
-        assert_eq!(contract.factorization.cuts.len(), 2);
-        let encoded = encode_metadata(&UnitMetadata {
-            contract: contract.clone(),
-            export: ExportBinding::anonymous(),
-            body: None,
-        });
-        let decoded = decode_metadata(&encoded).expect("valid factorization metadata decodes");
-        assert_eq!(decoded.contract, contract);
-        assert_eq!(decoded.contract.factorization, contract.factorization);
-    }
-
-    #[test]
-    fn decode_metadata_rejects_malformed_factorization_payloads() {
-        let base_kernel = Kernel::x().sin().add(&Kernel::y().cos());
-        let base_contract = Contract::from_kernel(&base_kernel);
-
-        // Helper: encode a modified contract and assert decode fails with expected reason.
-        let assert_invalid = |contract: Contract, expected: WireErrorKind, label: &str| {
-            let encoded = encode_metadata(&UnitMetadata {
-                contract,
-                export: ExportBinding::anonymous(),
-                body: None,
-            });
-            let err = decode_metadata(&encoded).expect_err(&format!(
-                "{label}: malformed factorization must fail decode"
-            ));
-            assert!(
-                matches!(err, LinkerError::InvalidWireIr { reason, .. } if reason == expected),
-                "{label}: expected {expected:?}, got {err:?}"
-            );
-        };
-
-        // 1. Duplicate bound_set (X twice).
-        let mut dup = base_contract.clone();
-        dup.factorization.cuts = alloc::vec![
-            FactorCut {
-                bound_set: Variance::X,
-                wire_fields: alloc::vec![FieldSort::Real],
-                ops: alloc::vec![],
-            },
-            FactorCut {
-                bound_set: Variance::X,
-                wire_fields: alloc::vec![FieldSort::Real],
-                ops: alloc::vec![],
-            },
-        ];
-        assert_invalid(
-            dup,
-            WireErrorKind::InvalidFactorization,
-            "duplicate bound_set",
-        );
-
-        // 2. Unsorted bound_set (Y before X).
-        let mut unsorted = base_contract.clone();
-        unsorted.factorization.cuts = alloc::vec![
-            FactorCut {
-                bound_set: Variance::Y,
-                wire_fields: alloc::vec![FieldSort::Real],
-                ops: alloc::vec![],
-            },
-            FactorCut {
-                bound_set: Variance::X,
-                wire_fields: alloc::vec![FieldSort::Real],
-                ops: alloc::vec![],
-            },
-        ];
-        assert_invalid(
-            unsorted,
-            WireErrorKind::InvalidFactorization,
-            "unsorted bound_set",
-        );
-
-        // 3. Non-strict bound_set (COORDS).
-        let mut coords = base_contract.clone();
-        coords.factorization.cuts = alloc::vec![FactorCut {
-            bound_set: Variance::COORDS,
-            wire_fields: alloc::vec![FieldSort::Real],
-            ops: alloc::vec![],
-        }];
-        assert_invalid(
-            coords,
-            WireErrorKind::InvalidFactorization,
-            "COORDS bound_set",
-        );
-
-        // 4. Cut bound_set equal to dependencies.variance (X in an X-only kernel).
-        let mut non_strict_x = Contract::from_kernel(&Kernel::x().sin());
-        non_strict_x.factorization.cuts = alloc::vec![FactorCut {
-            bound_set: Variance::X,
-            wire_fields: alloc::vec![FieldSort::Real],
-            ops: alloc::vec![],
-        }];
-        assert_invalid(
-            non_strict_x,
-            WireErrorKind::InvalidFactorization,
-            "non-strict X in X-only kernel",
-        );
-
-        // 5. Empty wire_fields.
-        let mut empty_wf = base_contract.clone();
-        empty_wf.factorization.cuts = alloc::vec![FactorCut {
-            bound_set: Variance::X,
-            wire_fields: alloc::vec![],
-            ops: alloc::vec![],
-        }];
-        assert_invalid(
-            empty_wf,
-            WireErrorKind::InvalidFactorization,
-            "empty wire_fields",
-        );
-
-        // 6. Zero CutOpCount::count.
-        let mut zero_op = base_contract.clone();
-        zero_op.factorization.cuts = alloc::vec![FactorCut {
-            bound_set: Variance::X,
-            wire_fields: alloc::vec![FieldSort::Real],
-            ops: alloc::vec![CutOpCount {
-                op: OpKind::Sin,
-                count: 0,
-            }],
-        }];
-        assert_invalid(
-            zero_op,
-            WireErrorKind::InvalidFactorization,
-            "zero op count",
-        );
-
-        // 7. u128 overflow in CutOpCount::count.
-        let mut overflow = base_contract.clone();
-        overflow.cost_matrix = None;
-        overflow.factorization.cuts = alloc::vec![FactorCut {
-            bound_set: Variance::X,
-            wire_fields: alloc::vec![FieldSort::Real],
-            ops: alloc::vec![
-                CutOpCount {
-                    op: OpKind::Sin,
-                    count: u128::MAX,
-                },
-                CutOpCount {
-                    op: OpKind::Sin,
-                    count: 1,
-                },
-            ],
-        }];
-        assert_invalid(
-            overflow,
-            WireErrorKind::Overflow,
-            "u128 overflow in cut ops",
-        );
-
-        // 8. Law L5 violation: cut claims more Sin ops than CostMatrix row X.
-        let mut l5_bad = base_contract.clone();
-        l5_bad.factorization.cuts = alloc::vec![FactorCut {
-            bound_set: Variance::X,
-            wire_fields: alloc::vec![FieldSort::Real],
-            ops: alloc::vec![CutOpCount {
-                op: OpKind::Sin,
-                count: 99,
-            }],
-        }];
-        assert_invalid(
-            l5_bad,
-            WireErrorKind::InvalidFactorization,
-            "L5 violation against CostMatrix",
-        );
-
-        // 9. cut_count > 3 (4 cuts).
-        let mut too_many = base_contract.clone();
-        too_many.cost_matrix = None;
-        too_many.factorization.cuts = alloc::vec![
-            FactorCut {
-                bound_set: Variance::CONST,
-                wire_fields: alloc::vec![FieldSort::Real],
-                ops: alloc::vec![],
-            },
-            FactorCut {
-                bound_set: Variance::X,
-                wire_fields: alloc::vec![FieldSort::Real],
-                ops: alloc::vec![],
-            },
-            FactorCut {
-                bound_set: Variance::Y,
-                wire_fields: alloc::vec![FieldSort::Real],
-                ops: alloc::vec![],
-            },
-            FactorCut {
-                bound_set: Variance::Y,
-                wire_fields: alloc::vec![FieldSort::Real],
-                ops: alloc::vec![],
-            },
-        ];
-        assert_invalid(
-            too_many,
-            WireErrorKind::InvalidFactorization,
-            "cut_count > 3",
-        );
-
-        // 10. Unknown FieldSort tag (patch valid wire byte from 0 -> 9).
-        let mut no_cm = base_contract.clone();
-        no_cm.cost_matrix = None;
-        no_cm.factorization.cuts = alloc::vec![FactorCut {
-            bound_set: Variance::X,
-            wire_fields: alloc::vec![FieldSort::Real],
-            ops: alloc::vec![CutOpCount {
-                op: OpKind::Sin,
-                count: 1,
-            }],
-        }];
-        let valid_bytes = encode_metadata(&UnitMetadata {
-            contract: no_cm,
-            export: ExportBinding::anonymous(),
-            body: None,
-        });
-        // Truncated payload right in the middle of factorization.
-        let truncated = &valid_bytes[..valid_bytes.len() - 10];
-        assert!(matches!(
-            decode_metadata(truncated),
-            Err(LinkerError::InvalidWireIr {
-                reason: WireErrorKind::UnexpectedEof,
-                ..
-            })
-        ));
-
-        // Layout tail when export is anonymous & body is None:
-        //   option_name(1) + param_count(4) + option_body(1) = 6 trailing bytes.
-        // Before those 6 bytes is the single CutOpCount: op_code(1) + count(16) = 17 bytes.
-        // Before that is op_count(8), before that is wire_fields[0](1).
-        let tail = 6;
-        let op_code_pos = valid_bytes.len() - tail - 17;
-        let field_sort_pos = op_code_pos - 8 - 1;
-
-        let mut bad_field = valid_bytes.clone();
-        bad_field[field_sort_pos] = 9;
-        assert!(matches!(
-            decode_metadata(&bad_field),
-            Err(LinkerError::InvalidWireIr {
-                reason: WireErrorKind::UnknownTag(9),
-                ..
-            })
-        ));
-
-        let mut bad_op = valid_bytes;
-        bad_op[op_code_pos] = 255;
-        assert!(matches!(
-            decode_metadata(&bad_op),
-            Err(LinkerError::InvalidWireIr {
-                reason: WireErrorKind::UnknownOpCode(255),
-                ..
-            })
-        ));
     }
 }

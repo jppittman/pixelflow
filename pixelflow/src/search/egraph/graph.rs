@@ -599,13 +599,13 @@ impl EGraph {
         self.saturation.var_fact[self.graph.columns.root(class)]
     }
 
-    /// Sound value-and-error [`Enclosure`](crate::search::egraph::native::enclosure::Enclosure) proven for `class`.
+    /// Sound value-and-error [`Enclosure`] proven for `class`.
     #[must_use]
     pub fn enclosure(&self, class: EClassId) -> super::enclosure::Enclosure {
         self.saturation.enclosure_fact[self.graph.columns.root(class)]
     }
 
-    /// Canonical [`Decomposition`](crate::search::egraph::native::decomposition::Decomposition) discovered for `class`.
+    /// Canonical [`Decomposition`] discovered for `class`.
     #[must_use]
     pub fn decomposition(&self, class: EClassId) -> super::decomposition::Decomposition {
         self.saturation

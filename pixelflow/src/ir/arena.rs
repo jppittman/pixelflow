@@ -1,6 +1,6 @@
 //! Arena-allocated expression storage.
 //!
-//! [`ExprArena`] is a [`Dag`] of expression data, indexed by
+//! [`ExprArena`] is a [`Dag`](crate::ir::dag::Dag) of expression data, indexed by
 //! [`ExprId`] (a 4-byte Copy handle, translated to and from the DAG's own
 //! opaque `Id` at this file's boundary — `ExprId`'s numeric value tracks the
 //! DAG's own dense position, so the translation is free). This eliminates
@@ -694,7 +694,7 @@ impl Ord for UniformDecl {
 /// Arena-allocated expression storage. Append-only, O(1) drop.
 ///
 /// A [`Builder<ExprData>`](crate::ir::dag::Builder) rather than a
-/// [`Dag`]: unlike `Kernel`, which builds once per
+/// [`Dag`](crate::ir::dag::Dag): unlike `Kernel`, which builds once per
 /// combinator call and freezes into a [`Rooted`](crate::ir::dag::Rooted), an
 /// `ExprArena` is grown by an unbounded number of `push_*` calls over its
 /// whole lifetime — every combinator, every rewrite, every corpus read —
@@ -1326,7 +1326,7 @@ impl ExprArena {
     /// # Panics
     ///
     /// Panics if `children.len()` exceeds `u16::MAX`: the content key
-    /// (`KernelKey`) writes a variable count in two bytes.
+    /// ([`KernelKey`]) writes a variable count in two bytes.
     pub fn push_nary(&mut self, op: OpKind, children: &[ExprId]) -> ExprId {
         assert!(
             children.len() <= u16::MAX as usize,
@@ -1807,7 +1807,7 @@ impl ExprArena {
     ///
     /// A value bound whose term is a mask literal
     /// ([`BoundRefusal::BoundSort`](crate::ir::fold::BoundRefusal::BoundSort)), and
-    /// what [`ExprArena::push_fold`] refuses of the closed fold.
+    /// what [`ExprArena::push_reduce`] refuses of the closed fold.
     pub fn close_over(
         &self,
         body: ExprId,
@@ -2246,7 +2246,7 @@ impl ExprArena {
     // ───────────────────── display ───────────────────────────
 
     /// Format the subtree rooted at `root` as an S-expression, matching the
-    /// `Expr` display format.
+    /// [`Expr`] display format.
     pub(crate) fn fmt_expr(&self, root: ExprId, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         enum Task<'a> {
             Visit(Node<'a, ExprData>),
@@ -2335,7 +2335,7 @@ impl ExprArena {
         Ok(())
     }
 
-    /// Return a [`Display`](core::fmt::Display)-able wrapper for the subtree rooted at `root`.
+    /// Return a [`Display`]-able wrapper for the subtree rooted at `root`.
     #[must_use]
     pub fn display(&self, root: ExprId) -> DisplayExpr<'_> {
         DisplayExpr { arena: self, root }

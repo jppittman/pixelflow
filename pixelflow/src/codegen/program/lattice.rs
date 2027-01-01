@@ -424,25 +424,7 @@ fn bind(
             assert_eq!(domain.shape.extent(), [lanes, 1]);
             // Lower maps the lane and row binders to the two incoming
             // vectors. Preserve the exact caller rounding and lane variance.
-            let body = if arena.at(root).names_a_kernel() {
-                let zero = arena.push_const(0.);
-                let source = arena.clone();
-                let mut calls = Vec::new();
-                for n in source.at(root).descendants() {
-                    if let ExprData::Ref(k) = n.get() {
-                        let [u, v] = k.variance().project_coordinates([l, j], zero);
-                        calls.push((source.id_of(n), arena.push_apply(k.clone(), u, v)));
-                    }
-                }
-                if calls.is_empty() {
-                    root
-                } else {
-                    arena.splice_replacing(&source, root, &calls)
-                }
-            } else {
-                root
-            };
-            arena.substitute_vars_with(body, &[(0, l), (1, j)])
+            arena.substitute_vars_with(root, &[(0, l), (1, j)])
         }
         Coordinates::Caller => {
             // Each definition includes its original warp. Only supply
@@ -494,17 +476,13 @@ fn reachable_taken_binders(
         }
         let kids = n.kids();
         match (n.get(), &*kids) {
-            (ExprData::Ref(key), _)
-                if !matches!(mode, Coordinates::Caller | Coordinates::Callee) =>
-            {
-                panic!(
-                    "collapse: {key:?} is a Ref reachable from root — a name, \
+            (ExprData::Ref(key), _) if mode != Coordinates::Caller => panic!(
+                "collapse: {key:?} is a Ref reachable from root — a name, \
                  and substitute_vars_with copies it through without \
                  reaching the referent's Var(0), so the coordinate warp \
                  would silently never reach it; run expand_refs first \
                  ({PASS_ORDER})"
-                )
-            }
+            ),
             (ExprData::Op(OpKind::Dwrt), &[_, _] | [] | [_, _, _, _, ..]) => panic!(
                 "collapse: a Dwrt is reachable from root — it must be taken \
                  with respect to Var(0) before this pass substitutes that \

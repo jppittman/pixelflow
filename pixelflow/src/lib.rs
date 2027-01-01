@@ -77,8 +77,8 @@ pub mod __private {
     }
     pub mod ir {
         pub use crate::ir::{
-            Bound, ExprArena, ExprId, Fold, Kernel, LatticeShape, Lit, Monoid, OpKind, arena, fold,
-            library, requirement, variance,
+            Bound, ExprArena, ExprId, Fold, Kernel, Lit, Monoid, OpKind, arena, fold, library,
+            requirement,
         };
     }
 }

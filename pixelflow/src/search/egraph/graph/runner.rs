@@ -98,7 +98,7 @@ pub enum MaskScope {
 ///
 /// `skip_ordinal` counts in [`Saturation::application_count`]'s currency, the
 /// unconditional budget denominator — the same numbering
-/// `ApplicationId` uses for a run that
+/// [`ApplicationId`](crate::search::egraph::provenance::ApplicationId) uses for a run that
 /// recorded from the start, so a harness can take an ordinal off the journal
 /// and hand it straight back. Replay is deterministic and identical to the
 /// original run up to the point of divergence, so replaying the same
@@ -739,7 +739,7 @@ impl Saturation {
         &self.graph
     }
 
-    /// Preview the exact hash-consed [`PredictedRewrite`](crate::search::egraph::native::graph::PredictedRewrite) that `target` would
+    /// Preview the exact hash-consed [`PredictedRewrite`] that `target` would
     /// produce against the current e-graph without mutating anything.
     #[must_use]
     pub fn preview_predicted_rewrite(
@@ -1511,7 +1511,7 @@ impl Saturation {
 
     /// Commit a rewrite action on behalf of a specific rule, attributing
     /// every e-node created and every union performed while executing it to
-    /// one `ApplicationId` when
+    /// one [`ApplicationId`](crate::search::egraph::provenance::ApplicationId) when
     /// the graph keeps a journal.
     ///
     /// The sole entry point into `apply_action` from rule-driven call sites

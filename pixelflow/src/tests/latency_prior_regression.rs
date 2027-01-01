@@ -1,5 +1,5 @@
 //! Regression tests for the measured latency prior (2026-08-10 re-derivation,
-//! `pixelflow/src/bin/measure_latency_prior.rs`).
+//! `pixelflow-pipeline/examples/measure_latency_prior.rs`).
 //!
 //! The shipping bug this pins down: the prior priced `Pow` at 12, *cheaper*
 //! than a hardware `Sqrt` at 15 — but `expand_transcendentals` lowers

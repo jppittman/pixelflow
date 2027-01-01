@@ -2769,15 +2769,6 @@ impl IsaBackend for Neon {
         }
     }
 
-    fn call_symbol(inst: &Inst<Bound<'_, Self>>) -> Option<u64> {
-        match inst {
-            Inst::Call { symbol, .. } => Some(*symbol),
-            _ => None,
-        }
-    }
-
-    const CALL_CLOBBERS: super::RegisterMask = [0, 0x7, 0, 0];
-
     fn encode_caller(
         inst: &Inst<Bound<'_, Self>>,
         out: &mut Encoding<'_>,
@@ -2801,63 +2792,6 @@ impl IsaBackend for Neon {
                 );
                 step_sp(ADD_SP, frame_bytes(size), &mut |w| word(out, w));
                 outer(out, Transfer::Restore);
-                word(out, RET);
-            }
-            Inst::Call {
-                dst,
-                ctx,
-                x,
-                y,
-                symbol,
-                live,
-            } => {
-                batch_call(
-                    out,
-                    CallSite {
-                        symbol: *symbol,
-                        dst: rd(dst),
-                        ctx: rd(ctx),
-                        point: [rd(x), rd(y)],
-                        live: live.expect("unbound call liveness"),
-                    },
-                    defs[symbol].writes,
-                );
-            }
-            _ => inst.assemble(out),
-        }
-    }
-
-    fn encode_callee(
-        inst: &Inst<Bound<'_, Self>>,
-        out: &mut Encoding<'_>,
-        defs: &super::Definitions,
-    ) {
-        match inst {
-            Inst::Enter { .. } => {
-                // Non-leaf batch definitions use volatile registers only, so
-                // preserving x30 (LR) alone is sufficient across nested BLs.
-                word(out, SUB_SP | 16 << 10);
-                transfer(
-                    out,
-                    Transfer::Save,
-                    Spill::General {
-                        mask: 1 << 30,
-                        offset: 0,
-                    },
-                );
-                inst.assemble(out);
-            }
-            Inst::Ret { size } => {
-                step_sp(ADD_SP, frame_bytes(size), &mut |w| word(out, w));
-                transfer(
-                    out,
-                    Transfer::Restore,
-                    Spill::General {
-                        mask: 1 << 30,
-                        offset: 0,
-                    },
-                );
-                word(out, ADD_SP | 16 << 10);
                 word(out, RET);
             }
             Inst::Call {
