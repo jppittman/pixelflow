@@ -511,8 +511,10 @@ jobs:
           restore-keys: |
             cargo-registry-
 
+      # --keep-going: without it the first crate to fail hides the lints of
+      # every crate that depends on it.
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --keep-going -- -D warnings
 
       # Narrowing an item leaves any doc that links to it pointing at something
       # private or gone, and nothing else in CI renders the docs. Private items
