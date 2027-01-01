@@ -46,7 +46,7 @@ mod schedule;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
-pub use super::uniform::{ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments};
+pub use super::uniform::UniformBlock;
 use crate::search::egraph::decision::SearchModel;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -273,6 +273,7 @@ mod grid {
         ///
         /// # Panics
         /// A zero or unrepresentable extent is a malformed grid.
+        #[expect(dead_code, reason = "unused since CellGrid extraction")]
         pub fn compile(
             self,
             kernel: &Kernel,
@@ -327,7 +328,7 @@ impl Manifold {
     /// `extent` is a [`Lattice`](crate::Lattice)'s own `[x, y]` — the shape,
     /// and nothing else, because the shape is what specializes the code and
     /// where a collapse starts is a property of the collapse
-    /// ([`PlaneRegion`]), not of the manifold. A frame is `[w, h]`.
+    /// (`PlaneRegion`), not of the manifold. A frame is `[w, h]`.
     ///
     /// # Panics
     ///
@@ -631,18 +632,6 @@ impl Manifold {
         frame
     }
 
-    /// The changing values this frame was given, each with its row width.
-    pub(super) fn snapshots(&self) -> impl Iterator<Item = (usize, &[f32])> {
-        let owners = match &self.directory {
-            Directory::Inline { owners, .. } => &owners[..],
-            Directory::Shared(tables) => &tables.owners,
-            // A scheduled program is closed, so it was given none.
-            Directory::Open | Directory::Scheduled { .. } => &[],
-        };
-        let slots = self.codes.slots.iter().zip(owners);
-        slots.filter_map(|(slot, owner)| Some((slot.width as usize, owner.as_ref()?.as_slice())))
-    }
-
     /// Replace the changing discrete values, reusing the directory when
     /// uniquely held. A previous frame keeps its snapshot via copy-on-write.
     ///
@@ -750,11 +739,13 @@ impl Codes {
         self.resident = core::mem::take(&mut shapes.entries);
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     fn retain_policy(&mut self, policy: Option<Arc<SearchModel>>) {
         let shapes = self.compiled.get_mut().expect("fresh shape cache poisoned");
         shapes.schedule = policy;
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     fn same_policy(&self, model: Option<&Arc<SearchModel>>) -> bool {
         let cache = self.compiled.read().expect("shape cache poisoned");
         match (&cache.schedule, model) {
@@ -1103,6 +1094,7 @@ fn linked_row(linked: &Kernel, width: u32) -> Manifold {
 
 #[cfg(test)]
 mod tests {
+    use super::super::uniform::{ArityMismatch, UnknownUniform, WrongArguments};
     use super::*;
     use crate::ir::Uniform;
     use alloc::vec;

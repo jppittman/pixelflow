@@ -43,9 +43,7 @@
     that is exprarena-on-dag Stage D.
   - A `kernel!` entry's `Kernel` comes back already saturated (see kernel!),
     so it is not an unoptimized open value.
-  - `pixelflow-graphics` depends on `pixelflow-ir` directly (its
-    `Cargo.toml`; `ExprArena` in
-    `render/cell_grid.rs`, `render/packed.rs`), and no CI job checks D16.
+  - `pixelflow-graphics` no longer depends on `pixelflow-ir` directly (`render/cell_grid/mod.rs` and `render/packed.rs` compose `Kernel` values through `pixelflow-core`).
 
 ### kernel! (the language)
 

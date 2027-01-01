@@ -17,6 +17,7 @@ use tiles::{Claim, Patch, Tiles};
 /// including its guarded variant. Two equal tables can have different
 /// live scheduling callbacks, so their coefficients cannot key this cache.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 pub(crate) enum Reuse<'a> {
     Platform(&'a SearchModel),
     Scheduled(&'a Arc<SearchModel>),
@@ -24,6 +25,7 @@ pub(crate) enum Reuse<'a> {
 
 const SIDE: usize = 16;
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 pub(super) struct Plane {
     extent: [u32; 2],
     source: Manifold,
@@ -34,12 +36,14 @@ pub(super) struct Plane {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 pub(crate) enum Source {
     Rows,
     Bounded,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 enum Edges {
     /// Each edge shape has its own entry.
     Partial,
@@ -69,6 +73,7 @@ pub fn producer_shapes(grid: [u32; 2]) -> Vec<[u32; 2]> {
 }
 
 /// A producer and the physical grid required by its reader.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 struct Producer<'a> {
     body: &'a Kernel,
     grid: [u32; 2],
@@ -89,6 +94,7 @@ impl Plane {
         )
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     fn compile(
         Producer { body, grid, source }: Producer<'_>,
         schedule: Option<&Arc<SearchModel>>,
@@ -144,6 +150,7 @@ impl Plane {
         plane.tile_origin = [tx, ty];
         plane
     }
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     fn reserved(program: Manifold, grid: [u32; 2], edges: Edges) -> Self {
         let tile = program.extent().map(|n| n as usize);
         Self {
@@ -248,6 +255,7 @@ impl PlaneCache {
 
     /// Planes for local reconstruction recipes, which extend the edge of
     /// their domain and so can share a linked tile.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     pub(crate) fn planned(
         recipes: &[(DiscreteParam, Kernel, [u32; 2])],
         source: Source,
@@ -256,6 +264,7 @@ impl PlaneCache {
         Self::build(recipes, source, reuse)
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     fn build(
         recipes: &[(DiscreteParam, Kernel, [u32; 2])],
         source: Source,
@@ -374,6 +383,7 @@ impl Resident {
         self.inputs.len() + usize::from(self.table.is_some())
     }
 
+    #[expect(dead_code, reason = "unused since CellGrid extraction")]
     pub(super) fn table(&self) -> Option<&TileTable> {
         self.table.as_deref()
     }
@@ -580,11 +590,6 @@ impl Manifold {
             bases,
         }));
         self
-    }
-
-    /// The table bound by [`Self::with_tiles`].
-    pub(crate) fn tiles(&self) -> Option<&TileTable> {
-        self.cache.as_ref()?.table()
     }
 }
 

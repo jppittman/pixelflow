@@ -5,10 +5,11 @@
 mod allocations;
 use actor_scheduler::{Message, RunQueue};
 use allocations::allocations_during;
-use pixelflow_core::{CellGridMetrics, CellGridShape, GridCell, IndexRange, Lattice, TileTable};
+use pixelflow_core::{IndexRange, Lattice, TileTable};
 use pixelflow_graphics::fonts::{Font, GlyphAtlas};
 use pixelflow_graphics::render::cell_grid::{
-    CellAtlas, CellGridPackedFrame, CellGridTables, CellGridView,
+    CELL_STRIDE, CellAtlas, CellGridMetrics, CellGridPackedFrame, CellGridShape, CellGridSnapshot,
+    CellGridView, GridCell,
 };
 use pixelflow_graphics::render::color::PlatformPixel;
 use pixelflow_graphics::render::frame::Frame;
@@ -43,10 +44,10 @@ impl Page {
     }
 
     fn cells(self, atlas: &mut GlyphAtlas, font: &Font) -> Arc<Vec<f32>> {
-        let mut out = vec![0.; COLS * ROWS * pixelflow_core::CELL_STRIDE];
+        let mut out = vec![0.; COLS * ROWS * CELL_STRIDE];
         let text: Vec<char> = self.text.chars().cycle().take(COLS * ROWS).collect();
         for (row, line) in out
-            .as_chunks_mut::<{ COLS * pixelflow_core::CELL_STRIDE }>()
+            .as_chunks_mut::<{ COLS * CELL_STRIDE }>()
             .0
             .iter_mut()
             .zip(text.chunks(COLS))
@@ -86,10 +87,10 @@ impl Page {
         }
     }
 
-    fn frame(self, atlas: &GlyphAtlas, tables: CellGridTables) -> Drawable {
+    fn frame(self, atlas: &GlyphAtlas, snapshot: CellGridSnapshot) -> Drawable {
         let shape = self.shape(atlas);
         Drawable {
-            frame: CellGridView::default().frame(shape, self.metrics(atlas), BORDER, tables),
+            frame: CellGridView::default().frame(shape, self.metrics(atlas), snapshot),
             extent: [shape.frame_w as usize, shape.frame_h as usize],
         }
     }
@@ -101,9 +102,10 @@ impl Page {
         let atlas_table = atlas.table().into();
         self.frame(
             &atlas,
-            CellGridTables {
+            CellGridSnapshot {
                 cells,
                 atlas: atlas_table,
+                border: BORDER,
             },
         )
     }
@@ -133,9 +135,10 @@ impl Page {
         let atlas_table = CellAtlas::Texels(Arc::new(texels));
         let drawable = self.frame(
             &atlas,
-            CellGridTables {
+            CellGridSnapshot {
                 cells,
                 atlas: atlas_table,
+                border: BORDER,
             },
         );
         drawable.bands(rows)
@@ -265,11 +268,12 @@ fn glyphs_added_and_growth_during_a_frame(font: &Font) {
     let show = |page: Page, atlas: &mut GlyphAtlas| {
         let cells = page.cells(atlas, font);
         let table: Arc<TileTable> = atlas.table();
-        let tables = CellGridTables {
+        let snapshot = CellGridSnapshot {
             cells,
             atlas: table.into(),
+            border: BORDER,
         };
-        page.frame(atlas, tables)
+        page.frame(atlas, snapshot)
     };
     let expected = [first, later, grown].map(|page| page.eager(font));
     let start = Barrier::new(3);
@@ -320,11 +324,12 @@ fn a_ready_frame_allocates_nothing(font: &Font) {
     let animated = compile_platform_cell_grid(shape, BORDER);
     let params = animated.params(&metrics);
     let mut bind = || {
-        let tables = CellGridTables {
+        let snapshot = CellGridSnapshot {
             cells: Arc::clone(&cells),
             atlas: atlas.table().into(),
+            border: BORDER,
         };
-        drop(fixed.frame(shape, metrics, BORDER, tables));
+        drop(fixed.frame(shape, metrics, snapshot));
         drop(animated.frame(&params, Arc::clone(&cells), atlas.table()));
     };
     bind();
