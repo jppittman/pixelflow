@@ -1,7 +1,14 @@
+load("//:bazel/app.bzl", "runtime_node")
 load("@rules_cc//cc:defs.bzl", "cc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 
+runtime_node(
+    name = "runtime_node",
+    visibility = ["//visibility:public"],
+)
+
 exports_files([
+    "bazel/playback.mjs",
     "Cargo.lock",
     "Cargo.toml",
     "LICENSE.md",
