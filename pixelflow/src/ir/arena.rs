@@ -1077,11 +1077,13 @@ impl ExprArena {
     /// `Apply(k, X, Y)` is `Ref(k)` — the identity warp — so it is pushed as
     /// one: a meaning has one node.
     pub fn push_apply(&mut self, referent: KernelRef, cx: ExprId, cy: ExprId) -> ExprId {
-        let reads = |id: ExprId, axis: Axis| *self.at(id) == ExprData::Var(axis.var());
-        if reads(cx, Axis::X) && reads(cy, Axis::Y) {
+        let Some(live) = referent.variance().application([cx, cy], |id, axis| {
+            *self.at(id) == ExprData::Var(axis.var())
+        }) else {
             return self.push_ref(referent);
-        }
-        self.intern(ExprData::Apply(referent), &[cx, cy])
+        };
+        let args = live.map(|arg| arg.unwrap_or_else(|| self.push_const(0.0)));
+        self.intern(ExprData::Apply(referent), &args)
     }
 
     /// Get the declaration for a uniform slot.

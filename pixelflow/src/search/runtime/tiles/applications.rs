@@ -1012,7 +1012,7 @@ fn search_with(
         let key = leaf_ref.key();
         let leaf_variance = match &contract {
             Some(c) if matches!(*n, ExprData::Ref(_)) => c.variance,
-            Some(c) => c.pullback_variance([var[a.at(x)], var[a.at(y)]]),
+            Some(c) => c.variance.pullback([var[a.at(x)], var[a.at(y)]]),
             None => var[a.at(id)],
         };
         leaves.insert(key, (leaf_ref.clone(), leaf_variance));
@@ -1445,32 +1445,30 @@ fn search_with(
                 if let Some(contract) = &call.contract {
                     // O(1) pullback pricing directly from the ABI `RefContract`
                     // without walking or splicing the referent's IR body.
-                    let mut actual = [Variance::CONST; 2];
-                    let mut partitioned = [false; 2];
-                    for (i, &arg) in call.args.iter().enumerate() {
-                        if let Some((axis, step, _)) = &partitions[&arg]
-                            && tile[*axis] == *step
-                        {
-                            partitioned[i] = true;
-                            actual[i] = Variance::CONST;
-                        } else {
-                            actual[i] = var[a.at(arg)];
-                        }
-                    }
-                    let scope = contract.pullback_variance(actual);
-                    let mut ops = contract.operations.pullback(actual);
+                    let arguments = call.args.map(|id| match &partitions[&id] {
+                        Some((axis, step, _)) if tile[*axis] == *step => None,
+                        _ => Some(id),
+                    });
+                    let actual =
+                        arguments.map(|arg| arg.map_or(Variance::CONST, |id| var[a.at(id)]));
+                    let mut profile = contract.profile(actual);
+                    let scope = profile.scope();
                     let mut arg_ops = crate::ir::operations::OperationMatrix::default();
-                    let is_apply = call.callee.key() != key;
-                    if is_apply {
-                        for (i, &arg) in call.args.iter().enumerate() {
-                            if !partitioned[i] && !contract.cofactors[i].is_const() {
-                                prices.add_argument_ops(&mut arg_ops, &expanded, coordinates[&arg]);
-                            }
+                    if call.callee.key() != key {
+                        use crate::ir::variance::DependencyKey;
+                        // Repeated actuals contribute one producer to the cut.
+                        let labels = arguments.map(|id| Some([id, None]));
+                        let live = DependencyKey::at(contract.variance, labels)
+                            .expect("a closed two-port call must have a two-label key");
+                        for arg in live.into_iter().flatten() {
+                            prices.add_argument_ops(&mut arg_ops, &expanded, coordinates[&arg]);
                         }
                         for axes in crate::ir::operations::ROWS {
                             for (op, &count) in arg_ops.row(axes).iter() {
                                 if count != 0 {
-                                    ops.record(axes, op, count)
+                                    profile
+                                        .operations
+                                        .record(axes, op, count)
                                         .expect("warped argument operation count exceeds u128");
                                 }
                             }
@@ -1491,7 +1489,7 @@ fn search_with(
                     contract_profiles.insert(
                         key,
                         (
-                            super::invocation::Profile::from_parts(ops, scope),
+                            profile,
                             contract.call_overhead,
                             (!contract.factorization.is_empty()).then_some((actual, arg_ops)),
                         ),
@@ -2733,7 +2731,6 @@ mod tests {
 
         let base_contract = RefContract {
             variance: Variance::COORDS,
-            cofactors: [Variance::X, Variance::Y],
             operations: ops,
             call_overhead: 10,
             inlineable: true,

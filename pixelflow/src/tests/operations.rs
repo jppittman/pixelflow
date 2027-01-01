@@ -13,7 +13,6 @@ fn sum(end: Uniform, body: impl FnOnce(&Kernel) -> Kernel) -> Kernel {
 
 #[test]
 fn linked_fold_prices_survive_rebinding_and_nested_empty_ranges() {
-    use crate::ir::operations::LinkedRows;
     let [n, m] = [Uniform::new(0.), Uniform::new(0.)];
     let k = sum(n, |i| {
         sum(m, |j| Kernel::x().mul(j).add(i).sin().add(&Kernel::y()))
@@ -22,25 +21,28 @@ fn linked_fold_prices_survive_rebinding_and_nested_empty_ranges() {
     for scope in [FoldSchedule::Inline, FoldSchedule::Projected] {
         let s = k.operations().symbolic(scope).unwrap();
         let rows = s.contract(&weights).unwrap();
-        let mut words = Vec::new();
-        rows.write(&[m, n], |w| words.push(w)).unwrap();
-        let slots = [Uniform::new(0.), Uniform::new(0.)];
-        let mut iter = words.into_iter();
-        let linked = LinkedRows::read(|| iter.next().unwrap(), &slots);
-        assert_eq!(iter.next(), None);
+        let (key, _) = k.factor_over(|_| true);
+        let parameters: std::collections::BTreeSet<_> = key
+            .schedule
+            .iter()
+            .map(|input| {
+                let crate::ir::variance::KernelInput::Uniform(u) = input else {
+                    panic!("non-uniform endpoint")
+                };
+                u.id
+            })
+            .collect();
+        assert_eq!(parameters, s.parameters().iter().copied().collect());
         for a in [0., 1., 9., 17., 0.] {
             for b in [4., 0., 1., 12.] {
-                let expected = rows
-                    .bind(|id| Some(if id == n.identity() { a } else { b }))
-                    .unwrap();
-                let actual = linked
-                    .bind(|id| Some(if id == slots[1].identity() { a } else { b }))
-                    .unwrap();
+                let value = |id| Some(if id == n.identity() { a } else { b });
+                let expected = s.bind(value).unwrap().contract(&weights).unwrap();
+                let actual = rows.bind(value).unwrap();
                 assert_eq!(actual, expected);
             }
         }
-        assert!(linked.bind(|_| None).is_err());
-        assert!(linked.bind(|_| Some(2.5)).is_err());
+        assert!(rows.bind(|_| None).is_err());
+        assert!(rows.bind(|_| Some(2.5)).is_err());
     }
 }
 
@@ -215,9 +217,7 @@ fn strip_coefficients_reconstruct_the_general_inline_matrix() {
             for (op, &count) in matrix.row(axis).iter() {
                 assert_eq!(
                     count,
-                    strip.fixed.row(axis)[op]
-                        + a * strip.step.row(axis)[op]
-                        + a.saturating_sub(1) * strip.combine.row(axis)[op]
+                    strip.fixed.row(axis)[op] + a * strip.step.row(axis)[op]
                 );
             }
         }
@@ -306,4 +306,49 @@ fn checked_overflow_only_escapes_a_demanded_product() {
     let max = Fold::EXACT_BOUND as f32;
     assert_eq!(bind(max, 1.), Err(MatrixError::Overflow));
     assert_eq!(bind(max, 0.).unwrap().row(Variance::CONST)[OpKind::Sin], 0);
+}
+
+#[test]
+fn empty_step_contributes_neither_inputs_nor_prices() {
+    let gain = Uniform::new(1.);
+    let mut a = ExprArena::new();
+    let init = a.splice_term(gain.kernel().term());
+    let step = a.splice_term(sum(Uniform::new(5.), |i| i.sin()).term());
+    let fold = Fold::new(Binder::from_slot(2).unwrap(), Binder::from_slot(3).unwrap());
+    let root = a.push_fold(fold, [Bound::Lit(0), Bound::Lit(0)], [init, step]);
+    let field = Kernel::from_parts(a, root);
+    let (key, _) = field.factor_over(|_| true);
+    assert_eq!(key.value, [gain.into()].into());
+    assert!(key.schedule.is_empty());
+    assert!(
+        field
+            .operations()
+            .symbolic(FoldSchedule::Inline)
+            .unwrap()
+            .parameters()
+            .is_empty()
+    );
+}
+
+#[test]
+fn nested_endpoint_inherits_accumulator_inputs() {
+    let seed = Uniform::new(2.);
+    let mut a = ExprArena::new();
+    let init = a.splice_term(seed.kernel().term());
+    let [i, acc, j, inner_acc] = [0, 1, 2, 3].map(|slot| Binder::from_slot(slot).unwrap());
+    let end = a.push_var(acc.var());
+    let body = a.push_var(j.var());
+    let zero = a.push_const(0.);
+    let step = a.push_fold(
+        Fold::new(j, inner_acc),
+        [Bound::Lit(0), Bound::Value(end)],
+        [zero, body],
+    );
+    let root = a.push_fold(
+        Fold::new(i, acc),
+        [Bound::Lit(0), Bound::Lit(3)],
+        [init, step],
+    );
+    let (key, _) = Kernel::from_parts(a, root).factor_over(|_| true);
+    assert_eq!(key.schedule, [seed.into()].into());
 }

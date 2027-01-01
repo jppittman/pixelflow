@@ -4,6 +4,7 @@
 //! equality. The producer evaluates the original DAG on a single row.
 
 use super::{IndexExpr, O, Term as Expr};
+use crate::ir::variance::{SufficientKey, live_children, uses_from};
 use crate::ir::{
     Binder, ExprData, Fold, KnownRange, LatticeShape, Lit, SideTable, Term, arena::UniformDecl,
 };
@@ -75,7 +76,7 @@ impl JointKey {
         let (live, facts) = analyze(&[root], [grid, grid]);
         let key = |n| {
             facts[n].and_then(|f| match f.key {
-                Dependence::Strip(s) if s < width => Some(s),
+                Some([Some(s)]) if s < width => Some(s),
                 _ => None,
             })
         };
@@ -93,16 +94,14 @@ impl JointKey {
         let mut reader = dag.side_table(None);
         // Include edges to unsupported readers, but never to dead terms
         // left behind by an earlier rebuild of the arena.
-        for n in dag.iter().filter(|&n| live[n]) {
-            dynamic[n] = match *n {
-                ExprData::Uniform(u) => {
-                    let decl = &term.env().uniforms
-                        [usize::try_from(u.0).expect("invalid joint uniform slot")];
-                    decl.default.is_none() || varies(decl)
-                }
-                _ => n.children().any(|c| dynamic[c]),
-            };
-            for c in n.children() {
+        for n in dag.iter().filter(|&n| live[n] != 0) {
+            dynamic[n] = crate::ir::variance::binding_changes(
+                term.at(n),
+                &dynamic,
+                |u| u.default.is_none() || varies(u),
+                |_| true,
+            );
+            for c in live_children(n) {
                 if let Some(s) = key(c) {
                     boundary[c] |= key(n) != Some(s)
                         || (dynamic[n] && !dynamic[c])
@@ -125,7 +124,7 @@ impl JointKey {
         if std::env::var_os("PF_PATH_AUDIT").is_some() {
             eprintln!(
                 "JOINT_GRID reachable={} strips={} slopes={} sites={}",
-                dag.iter().filter(|&n| live[n]).count(),
+                dag.iter().filter(|&n| live[n] != 0).count(),
                 dag.iter().filter(|&n| key(n).is_some()).count(),
                 groups.len(),
                 groups.values().map(Vec::len).sum::<usize>(),
@@ -141,7 +140,7 @@ impl JointKey {
             let (_, checked) = analyze(&sites, [grid, strip]);
             for site in sites {
                 if let Some(f) = checked[site]
-                    && f.key == Dependence::Strip(step)
+                    && f.key == Some([Some(step)])
                 {
                     out.push((site, f.sort, key));
                 }
@@ -234,28 +233,24 @@ impl Linear {
     fn key(self) -> Dependence {
         let ([_, x, y], _) = self.forms[0].coefficients();
         if self.may_negative_zero {
-            return Dependence::Independent;
+            return None;
         }
         if x == 0 && y == 0 {
-            return Dependence::Constant;
+            return Dependence::EMPTY;
         }
         if let Some(step) = y.checked_div(x)
             && y.checked_rem(x) == Some(0)
             && step > 0
             && let Ok(step) = u32::try_from(step)
         {
-            return Dependence::Strip(step);
+            return Some([Some(step)]);
         }
-        Dependence::Independent
+        None
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Dependence {
-    Constant,
-    Strip(u32),
-    Independent,
-}
+// A strip admits one distinct slope. Two different slopes exceed the cut.
+type Dependence = Option<[Option<u32>; 1]>;
 
 // A raw arena can be built without the author's typed wrappers. In
 // particular, IAdd(X,Y) adds the representations of two reals. Treating
@@ -339,16 +334,6 @@ impl Sort {
     }
 }
 
-impl Dependence {
-    fn join(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Constant, x) | (x, Self::Constant) => x,
-            (a, b) if a == b => a,
-            _ => Self::Independent,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Fact {
     form: Option<Linear>,
@@ -380,21 +365,11 @@ fn linear(op: O, inputs: &[Fact]) -> Option<Linear> {
 
 // Failure belongs to a node and its users. An open parent does not
 // invalidate the closed fragments underneath it.
-fn analyze(roots: &[Expr<'_>], grids: [Grid; 2]) -> (SideTable<bool>, SideTable<Option<Fact>>) {
-    let dag = roots.first().expect("empty joint proof").dag();
-    let mut live = dag.side_table(false);
-    for &n in roots {
-        live[n] = true;
-    }
-    for n in dag.iter().rev() {
-        if live[n] {
-            for c in n.children() {
-                live[c] = true;
-            }
-        }
-    }
+fn analyze(roots: &[Expr<'_>], grids: [Grid; 2]) -> (SideTable<usize>, SideTable<Option<Fact>>) {
+    let live = uses_from(roots);
+    let dag = roots[0].dag();
     let mut facts: SideTable<Option<Fact>> = dag.side_table(None);
-    for n in dag.iter().filter(|&n| live[n]) {
+    for n in dag.iter().filter(|&n| live[n] != 0) {
         facts[n] = node_fact(n, grids, &facts);
     }
     (live, facts)
@@ -412,7 +387,7 @@ fn node_fact(n: Expr<'_>, grids: [Grid; 2], facts: &SideTable<Option<Fact>>) -> 
                 Lit::Int(_) => (None, Sort::Word),
                 Lit::Mask(_) => (None, Sort::Mask),
             };
-            (form, Dependence::Constant, sort)
+            (form, Dependence::EMPTY, sort)
         }
         ExprData::Var(i @ 0..=1) => {
             let forms = grids.map(|g| g.0[usize::from(i)]);
@@ -423,43 +398,43 @@ fn node_fact(n: Expr<'_>, grids: [Grid; 2], facts: &SideTable<Option<Fact>>) -> 
                     may_negative: start < 0,
                     may_negative_zero: false,
                 }),
-                Dependence::Independent,
+                None,
                 Sort::Real,
             )
         }
         // Compare matching iterations at the same frame binding. Neither
         // input is a literal coefficient for the affine proof.
-        ExprData::Uniform(_) => (None, Dependence::Constant, Sort::Real),
-        ExprData::Var(i) if Binder::from_var(i).is_some() => {
-            (None, Dependence::Constant, Sort::Real)
-        }
+        ExprData::Uniform(_) => (None, Dependence::EMPTY, Sort::Real),
+        ExprData::Var(i) if Binder::from_var(i).is_some() => (None, Dependence::EMPTY, Sort::Real),
         ExprData::Fold(_) => {
-            let init_node = n.kids()[0];
+            let mut ports = live_children(n);
+            let init_node = ports.next().expect("fold residual needs init");
             let init = facts[init_node].or_else(|| match *init_node {
                 ExprData::Const(Lit::Real(_)) => Some(Fact {
                     form: None,
-                    key: Dependence::Constant,
+                    key: Dependence::EMPTY,
                     sort: Sort::Real,
                 }),
                 _ => None,
             })?;
-            let step = facts[n.kids()[1]]?;
-            let sort = init.sort;
-            if step.sort != sort {
+            // An empty fold has only its initializer. Compare the same
+            // iteration at both points, keeping all live endpoint keys.
+            let Some(step) = ports.next() else {
+                return Some(init);
+            };
+            let step = facts[step]?;
+            if step.sort != init.sort {
                 return None;
             }
-            let mut key = match (init.key, step.key) {
-                (Dependence::Constant, other) | (other, Dependence::Constant) => other,
-                (a, _) => a,
-            };
-            for bound in n.children().skip(2) {
-                let fact = facts[bound]?;
-                if fact.sort != Sort::Real {
+            let mut key = init.key.join(step.key);
+            for c in ports {
+                let end = facts[c]?;
+                if end.sort != Sort::Real {
                     return None;
                 }
-                key = key.join(fact.key);
+                key = key.join(end.key);
             }
-            (None, key, sort)
+            (None, key, init.sort)
         }
         ExprData::Op(op) => {
             if n.child_count() != op.arity() {
@@ -470,24 +445,22 @@ fn node_fact(n: Expr<'_>, grids: [Grid; 2], facts: &SideTable<Option<Fact>>) -> 
             }
             let mut inputs = [Fact {
                 form: None,
-                key: Dependence::Constant,
+                key: Dependence::EMPTY,
                 sort: Sort::Real,
             }; 3];
-            for (arg, kid) in inputs.iter_mut().zip(n.children()) {
+            for (arg, kid) in inputs.iter_mut().zip(live_children(n)) {
                 *arg = facts[kid]?;
             }
             let sorts = inputs.map(|arg| arg.sort);
             let args = inputs.get(..op.arity())?;
             let sort = Sort::result(op, &sorts[..args.len()])?;
-            let key = args
-                .iter()
-                .fold(Dependence::Constant, |acc, arg| acc.join(arg.key));
+            let key = Dependence::joint(args.iter().map(|f| f.key));
             (linear(op, args), key, sort)
         }
         _ => return None,
     };
     let key = match inherited {
-        Dependence::Independent => form.map_or(inherited, Linear::key),
+        None => form.map_or(inherited, Linear::key),
         _ => inherited,
     };
     Some(Fact { form, key, sort })
@@ -507,7 +480,7 @@ fn slope(term: Term<'_>, grids: [Grid; 2]) -> Option<u32> {
     }
     let (_, facts) = analyze(&[root], grids);
     match facts[root]?.key {
-        Dependence::Strip(step) => Some(step),
+        Some([Some(step)]) => Some(step),
         _ => None,
     }
 }
@@ -525,6 +498,21 @@ mod tests {
         let [sx, sy] = scale.map(|v| a.push_const(v));
         let u = a.push_binary(O::Mul, x, sx);
         a.push_ternary(O::MulAdd, y, sy, u)
+    }
+
+    #[test]
+    fn fold_requires_one_strip_for_init_and_step_unless_empty() {
+        use crate::ir::Bound;
+        let mut a = ExprArena::new();
+        let init = cut(&mut a, [1., 2.]);
+        let step = cut(&mut a, [1., 3.]);
+        let fold = Fold::new(Binder::from_slot(0).unwrap(), Binder::from_slot(1).unwrap());
+        let grid = Grid::new(SHAPE, [0.5; 2]).unwrap();
+        for (trips, expected) in [(0, Some([Some(2)])), (3, None)] {
+            let root = a.push_fold(fold, [Bound::Lit(0), Bound::Lit(trips)], [init, step]);
+            let (_, facts) = analyze(&[a.at(root)], [grid, grid]);
+            assert_eq!(facts[a.at(root)].unwrap().key, expected);
+        }
     }
 
     #[test]

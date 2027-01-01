@@ -451,6 +451,17 @@ impl<'a> Plan<'a> {
                 Sampling::Fixed(_) => BTreeMap::new(),
             };
             let words = read_as_words(field);
+            let moving =
+                |decl: &crate::UniformDecl| varying.iter().any(|u| u.identity() == decl.id);
+            let mut motion = a.dag().side_table(false);
+            for n in a.dag().iter() {
+                motion[n] = crate::ir::variance::binding_changes(
+                    a.term(a.id_of(n)),
+                    &motion,
+                    moving,
+                    |_| false,
+                );
+            }
             let mut offer = |callee: &KernelRef, args: [ExprId; 2]| {
                 let key = callee.key();
                 if words.contains(&key) {
@@ -461,23 +472,16 @@ impl<'a> Plan<'a> {
                 let (local, v) = facts
                     .entry(key)
                     .or_insert_with(|| {
-                        let local = callee.kernel().linked();
                         let v = callee.variance();
                         if !matches!(v, Variance::X | Variance::Y | Variance::COORDS)
-                            || local.uniforms().iter().any(|decl| {
-                                decl.default.is_none()
-                                    || varying.iter().any(|u| u.identity() == decl.id)
-                            })
-                            || local
-                                .buffers()
-                                .iter()
-                                .any(|b| !field.buffer_data().any(|(id, _)| id == b.id))
-                            || local.root().descendants().any(|n| {
-                                matches!(*n, ExprData::Param(_) | ExprData::Placeholder(_))
-                            })
+                            || callee.captures().changes(
+                                |u| u.default.is_none() || moving(u),
+                                |b| !field.buffer_data().any(|(id, _)| id == b.id),
+                            )
                         {
                             return None;
                         }
+                        let local = callee.kernel().linked();
                         let mut body = ExprArena::new();
                         let r = body.splice_term(local.term());
                         continuous(&body, r).then_some((local, v))
@@ -485,14 +489,7 @@ impl<'a> Plan<'a> {
                     .as_ref()?;
                 let v = *v;
                 let used = v.project_coordinates(args.map(Some), None);
-                let moves = used.into_iter().flatten().any(|arg| {
-                    a.at(arg).descendants().any(|n| match *n {
-                        ExprData::Uniform(id) => {
-                            varying.iter().any(|u| u.decl() == *a.uniform_decl(id))
-                        }
-                        _ => false,
-                    })
-                });
+                let moves = used.into_iter().flatten().any(|arg| motion[a.at(arg)]);
                 if !moves {
                     return None;
                 }

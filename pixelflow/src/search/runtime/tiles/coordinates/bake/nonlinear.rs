@@ -29,39 +29,6 @@ impl Box2 {
     }
 }
 
-// Order by first occurrence in the producer, not by caller arena IDs.
-// None means an uncut path. The empty tuple means a closed constant.
-fn join(n: Term<'_>, cuts: &SideTable<Option<Cut>>) -> Option<Cut> {
-    let mut labels = [None; 2];
-    for child in n.children() {
-        for label in cuts[child]?.into_iter().flatten() {
-            if !labels.contains(&Some(label)) {
-                *labels.iter_mut().find(|x| x.is_none())? = Some(label);
-            }
-        }
-    }
-    Some(labels)
-}
-
-fn abstract_body(a: &ExprArena, id: ExprId, labels: Cut) -> Kernel {
-    let mut h = ExprArena::new();
-    let mut proof = ExprArena::new();
-    let mut inputs = Vec::new();
-    let mut inverse = Vec::new();
-    for (i, label) in labels.into_iter().flatten().enumerate() {
-        let port = h.push_var(u8::try_from(i).expect("invalid label port"));
-        inputs.push((label, port));
-        inverse.push((port, proof.splice(a, label)));
-    }
-    let value = h.splice_replacing(a, id, &inputs);
-    assert_eq!(
-        proof.splice_replacing(&h, value, &inverse),
-        proof.splice(a, id),
-        "label abstraction changed the original expression"
-    );
-    Kernel::from_parts(h, value)
-}
-
 impl Domain<'_> {
     pub(in crate::search::runtime::tiles) fn bounded(
         &self,
@@ -112,7 +79,9 @@ impl Domain<'_> {
                 {
                     Some([Some(id), None])
                 }
-                ExprData::Op(_) if valid[n] && total_arithmetic(n) => join(n, &cuts),
+                ExprData::Op(_) if valid[n] && total_arithmetic(n) => {
+                    crate::ir::variance::factor_key(n, |c| cuts[c])
+                }
                 _ => None,
             };
             for c in n.children() {
@@ -140,7 +109,8 @@ impl Domain<'_> {
                 continue;
             }
             let id = a.id_of(n);
-            let h = abstract_body(a, id, labels);
+            let (body, value) = crate::ir::variance::Residual::axes(a, id, labels);
+            let h = Kernel::from_parts(body, value);
             let sites = groups
                 .entry(h.term().key())
                 .or_insert_with(|| (h.clone(), Vec::new()));

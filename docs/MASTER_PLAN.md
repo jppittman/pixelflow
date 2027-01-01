@@ -40,6 +40,17 @@ expensive work into the row. **Code generation** places the chosen work in
 the outermost scope that supplies its inputs. The [factorization ruling](DENOTATION.md#7-variance-is-factorization-the-schedule-is-a-factorization-of-the-domain)
 connects those two decisions.
 
+[Dependency keys](../pixelflow/src/ir/variance.rs) describe sufficient
+Ashenhurst–Curtis cuts. Ask which inputs may vary before choosing a key.
+Axis keys drive loop placement. [Binding queries](../pixelflow/src/search/runtime/tiles/frontier.rs)
+track selected uniforms and buffers across calls. [Affine strips](../pixelflow/src/search/representation/joint.rs)
+admit one slope and [bounded producers](../pixelflow/src/search/runtime/tiles/coordinates/bake/nonlinear.rs)
+admit two labels. Both reject incompatible cuts. [Word circuits](../pixelflow/src/search/egraph/quotient/keys.rs)
+refine shared partitions over up to five bit positions and share their
+cofactor comparison with [Boolean guards](../pixelflow/src/search/runtime/tiles/cofactor.rs).
+[Named calls](../pixelflow/src/search/runtime/tiles/applications.rs) charge
+each distinct live argument once.
+
 | Stage | What happens | Where to look |
 |---|---|---|
 | Describe | `kernel!` parses, checks and lowers a function. A fully available entry can undergo shape-free optimization at macro expansion. Kernel arguments defer composition to the host. | [Language plan](language/2026-09-25-the-language-is-kernel.md), [host emission](../pixelflow-compiler/src/emit/host.rs), [optimization tiers](../pixelflow-search/src/saturate_pass.rs) |

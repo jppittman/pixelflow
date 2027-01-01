@@ -2,7 +2,7 @@
 //! every Boolean completion of its input wires, regardless of correlation
 //! or the extent that supplied them. Only unrestricted proofs reach union.
 use super::{EClassId, EGraph, ENode, OpKind as O};
-use crate::ir::Lit;
+use crate::ir::{ExprData, Lit, Node, variance::Residual};
 use crate::search::egraph::native::rewrite::RootShapes;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,280 +15,311 @@ pub(crate) const COLUMNS: [u32; 5] = [
     0xffff_0000,
 ];
 
-/// Reduced GF(2) rows. Entry i either vanishes or has pivot i.
-/// The transpose of the pivot selector is an executable right inverse:
-/// put each reduced key bit at its pivot and zero the free coordinates.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-struct Space([u8; COLUMNS.len()]);
+/// A block is a bitset of bound assignments, in original wire positions.
+/// Start indiscrete and split by every observation of every reader.
+/// No ordering or linearity assumption about the resulting classes.
+struct Partition {
+    bound: u8,
+    blocks: Vec<u32>,
+}
 
-impl Space {
-    fn insert(&mut self, mut row: u8) {
-        assert!(
-            usize::from(row) < 1 << COLUMNS.len(),
-            "unknown key coordinate"
-        );
-        for (i, &existing) in self.0.iter().enumerate() {
-            if row & (1 << i) != 0 {
-                row ^= existing;
-            }
+impl Partition {
+    fn new(bound: u8) -> Self {
+        assert!(bound < 32);
+        Self {
+            bound,
+            blocks: vec![cofactor(u32::MAX, 31 ^ bound, 0)],
         }
-        if row == 0 {
-            return;
-        }
-        let pivot = row.trailing_zeros() as usize;
-        for x in &mut self.0 {
-            if *x & (1 << pivot) != 0 {
-                *x ^= row;
-            }
-        }
-        self.0[pivot] = row;
-    }
-    /// Different demanded readers require both keys.
-    fn joint(mut self, other: Self) -> Self {
-        for row in other.0 {
-            self.insert(row);
-        }
-        self
-    }
-    fn orthogonal(self, width: usize) -> Self {
-        let mut null = Self::default();
-        for col in 0..width {
-            if self.0[col] == 0 {
-                let mut row = 1 << col;
-                for (pivot, &x) in self.0.iter().enumerate() {
-                    row |= ((x >> col) & 1) << pivot;
-                }
-                null.insert(row);
-            }
-        }
-        null
     }
 
-    /// Equivalent expressions with the same sources and all bit
-    /// assignments in scope allow chains of either invisible move.
-    fn common(self, other: Self, width: usize) -> Self {
-        self.orthogonal(width)
-            .joint(other.orthogonal(width))
-            .orthogonal(width)
-    }
-
-    fn rank(self) -> usize {
-        self.0.iter().filter(|&&x| x != 0).count()
-    }
-
-    /// Every zero Boolean directional difference supplies another
-    /// invisible translation, even through nonlinear gates.
-    fn invariant(bits: u32, width: usize) -> Self {
-        let mut kernel = Self::default();
-        for direction in 1..1u8 << width {
-            let mut moved = bits;
-            for (i, &ones) in COLUMNS[..width].iter().enumerate() {
-                if direction & (1 << i) != 0 {
-                    moved = ((moved & ones) >> (1 << i)) | ((moved & !ones) << (1 << i));
+    fn refine(&mut self, bits: u32) {
+        let free = 31 ^ self.bound;
+        let mut f = 0;
+        loop {
+            let yes = bits >> f;
+            for i in 0..self.blocks.len() {
+                let block = self.blocks[i];
+                let part = block & yes;
+                if part != 0 && part != block {
+                    self.blocks[i] = block ^ part;
+                    self.blocks.push(part);
                 }
             }
-            if moved == bits {
-                kernel.insert(direction);
+            if f == free || self.blocks.len() == 1 << self.bound.count_ones() {
+                break;
             }
+            f = f.wrapping_sub(free) & free;
         }
-        kernel.orthogonal(width)
     }
+
+    // A wire varies precisely when flipping it crosses a class boundary.
+    fn support(&self) -> u8 {
+        COLUMNS.iter().enumerate().fold(0, |mask, (i, &ones)| {
+            let d = 1 << i;
+            if self.bound & d != 0 && self.blocks.iter().any(|&b| ((b & ones) >> d) != b & !ones) {
+                mask | d
+            } else {
+                mask
+            }
+        })
+    }
+
+    fn joint(bound: u8, readers: &[u32]) -> Self {
+        let mut p = Self::new(bound);
+        for &bits in readers {
+            p.refine(bits);
+        }
+        p.blocks.sort_unstable_by_key(|m| m.trailing_zeros());
+        p
+    }
+}
+
+fn cofactor(bits: u32, mut bound: u8, b: u8) -> u32 {
+    assert!(bound < 32 && b & !bound == 0);
+    let mut row = bits >> b;
+    while bound != 0 {
+        row &= !COLUMNS[bound.trailing_zeros() as usize];
+        bound &= bound - 1;
+    }
+    row
+}
+
+pub(crate) fn classes(bits: u32, bound: u8) -> Vec<(u32, u32)> {
+    Partition::joint(bound, &[bits])
+        .blocks
+        .into_iter()
+        .map(|m| (cofactor(bits, bound, m.trailing_zeros() as u8), m))
+        .collect()
+}
+
+pub(crate) fn predicate_support(bits: u32, width: usize) -> u8 {
+    assert!(width <= COLUMNS.len());
+    Partition::joint((1 << width) - 1, &[bits]).support()
 }
 
 fn bitwise(n: &ENode) -> bool {
     matches!(n.op(), Some(O::BitAnd | O::BitOr | O::BitXor))
 }
 
-/// A single residual in postorder. The cut ends at explicit word
-/// boundaries. Every retained atom is an original eager input.
-struct Cut {
-    atoms: Vec<EClassId>,
-    nodes: Vec<(EClassId, ENode)>,
-}
-
-impl Cut {
-    /// Skip a cyclic or ambiguous interior. At the output we visit every
-    /// member with this source cut, without choosing an extraction witness.
-    fn read(graph: &EGraph, out: EClassId, root: ENode) -> Option<Self> {
-        enum Task {
-            Visit(EClassId, ENode),
-            Emit(EClassId, ENode),
-        }
-        let mut seen = BTreeSet::new();
-        let mut done = BTreeSet::new();
-        let mut atoms = BTreeSet::new();
-        let mut nodes = Vec::new();
-        let mut stack = vec![Task::Visit(out, root)];
-        while let Some(task) = stack.pop() {
-            match task {
-                Task::Emit(id, n) => {
-                    assert!(done.insert(id));
-                    nodes.push((id, graph.canonical_node(n)));
-                }
-                Task::Visit(id, n) => {
-                    if done.contains(&id) {
-                        continue;
-                    }
-                    if !seen.insert(id) {
-                        return None;
-                    }
-                    if bitwise(&n) {
-                        stack.push(Task::Emit(id, n));
-                        for &child in n.children_slice().iter().rev() {
-                            let child = graph.find(child);
-                            let mut members = graph.nodes(child);
-                            let node = *members.next().expect("empty child class");
-                            if members.next().is_some() {
-                                return None;
-                            }
-                            stack.push(Task::Visit(child, node));
-                        }
-                    } else {
-                        match n {
-                            ENode::Const(Lit::Int(-1 | 0)) => nodes.push((id, n)),
-                            ENode::Const(Lit::Int(_)) => {
-                                atoms.insert(id);
-                            }
-                            _ if matches!(n.op(), Some(O::Bits | O::TruncToInt)) => {
-                                atoms.insert(id);
-                            }
-                            _ => return None,
-                        }
-                        if atoms.len() > COLUMNS.len() {
-                            return None;
-                        }
-                        assert!(done.insert(id));
-                    }
-                }
-            }
-        }
-        let atoms = atoms.into_iter().collect::<Vec<_>>();
-        (!atoms.is_empty()).then_some(Self { atoms, nodes })
-    }
-}
-
+// Sparse postorder for a bit slice. Only the adapter knows whether
+// identities are IR nodes or e-classes. Class order fixes the wire ABI.
 #[derive(Clone, Copy)]
-struct Proof {
-    bits: u32,
-    row: Option<u8>,
-    key: Space,
-}
-
-impl Proof {
-    fn port(bits: u32, row: u8) -> Self {
-        let mut key = Space::default();
-        key.insert(row);
-        Self {
-            bits,
-            row: Some(row),
-            key,
-        }
-    }
-    fn use_key(self) -> Space {
-        if let Some(row) = self.row {
-            Self::port(self.bits, row).key
-        } else {
-            self.key
-        }
-    }
-    fn gate(op: O, [l, r]: [Self; 2]) -> Self {
-        let bits = match op {
-            O::BitAnd => l.bits & r.bits,
-            O::BitOr => l.bits | r.bits,
-            O::BitXor => l.bits ^ r.bits,
-            _ => unreachable!("non-word gate in a word cut"),
-        };
-        let row = l
-            .row
-            .zip(r.row)
-            .filter(|_| op == O::BitXor)
-            .map(|(a, b)| a ^ b);
-        Self {
-            bits,
-            row,
-            key: l.use_key().joint(r.use_key()),
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Word {
+enum Step<I> {
+    Port,
     Literal(i32),
-    Atom(EClassId),
+    Binary(O, [I; 2]),
+    Select([I; 3]),
 }
+type Circuit<I> = Residual<Vec<(I, Step<I>)>, I>;
+type Cut = Circuit<EClassId>;
 
-impl Word {
-    fn class(self, graph: &mut EGraph) -> EClassId {
-        match self {
-            Self::Atom(id) => graph.find(id),
-            Self::Literal(x) => graph.add(ENode::Const(Lit::Int(x))),
-        }
-    }
-    fn emit(op: O, args: [Self; 2], graph: &mut EGraph) -> Self {
-        use Word::Literal;
-        let [l, r] = args;
-        match (op, l, r) {
-            (O::BitAnd, Literal(0), _) | (O::BitAnd, _, Literal(0)) => Literal(0),
-            (O::BitAnd, Literal(-1), x)
-            | (O::BitAnd, x, Literal(-1))
-            | (O::BitXor | O::BitOr, Literal(0), x)
-            | (O::BitXor | O::BitOr, x, Literal(0)) => x,
-            (O::BitOr, Literal(-1), _) | (O::BitOr, _, Literal(-1)) => Literal(-1),
-            (O::BitXor, _, _) if l == r => Literal(0),
-            _ if l == r => l,
-            _ => {
-                let inputs = args.map(|x| x.class(graph));
-                Self::Atom(graph.add(ENode::apply(op, &inputs)))
+impl<I: Copy + Ord> Circuit<I> {
+    fn read(root: I, step: impl Fn(I) -> Option<Step<I>>) -> Option<Self> {
+        let mut state = BTreeMap::new();
+        let mut key = BTreeSet::new();
+        let mut source = Vec::new();
+        let mut stack = vec![(root, None)];
+        while let Some((id, emit)) = stack.pop() {
+            if let Some(op) = emit {
+                state.insert(id, true);
+                source.push((id, op));
+                continue;
             }
-        }
-    }
-}
-
-impl Cut {
-    fn evaluate<T: Copy>(
-        &self,
-        inputs: impl Iterator<Item = T>,
-        constant: impl Fn(i32) -> T,
-        mut gate: impl FnMut(O, [T; 2]) -> T,
-    ) -> T {
-        let mut values: BTreeMap<_, _> = self.atoms.iter().copied().zip(inputs).collect();
-        for &(id, n) in &self.nodes {
-            let result = match n {
-                ENode::Const(Lit::Int(word)) => constant(word),
-                _ => {
-                    let (x, y) = n.binary_operands().expect("expected binary gate");
-                    gate(n.op().expect("missing gate op"), [values[&x], values[&y]])
+            match state.get(&id) {
+                Some(true) => continue,
+                Some(false) => return None, // cyclic e-class
+                None => {}
+            }
+            let op = step(id)?;
+            if matches!(op, Step::Port) {
+                key.insert(id);
+                if key.len() > COLUMNS.len() {
+                    return None;
                 }
+                state.insert(id, true);
+                continue;
+            }
+            state.insert(id, false);
+            stack.push((id, Some(op)));
+            let children: &[I] = match &op {
+                Step::Binary(_, args) => args,
+                Step::Select(args) => args,
+                Step::Literal(_) => &[],
+                Step::Port => unreachable!(),
             };
-            values.insert(id, result);
+            stack.extend(children.iter().rev().map(|&c| (c, None)));
         }
-        values[&self.nodes.last().expect("empty word cut").0]
-    }
-
-    fn proof(&self) -> Proof {
-        let inputs = COLUMNS
-            .iter()
-            .enumerate()
-            .map(|(i, &bits)| Proof::port(bits, 1 << i));
-        self.evaluate(inputs, |c| Proof::port(c as u32, 0), Proof::gate)
-    }
-
-    fn residual(&self, key: Space, graph: &mut EGraph) -> EClassId {
-        let mut inputs = Vec::new();
-        for row in &key.0[..self.atoms.len()] {
-            let mut value = Word::Literal(0);
-            for (i, &atom) in self.atoms.iter().enumerate() {
-                if row & (1 << i) != 0 {
-                    value = Word::emit(O::BitXor, [value, Word::Atom(atom)], graph);
-                }
-            }
-            inputs.push(value);
-        }
-        self.evaluate(inputs.into_iter(), Word::Literal, |op, args| {
-            Word::emit(op, args, graph)
+        Some(Residual {
+            source,
+            root,
+            key: key.into_iter().collect(),
         })
-        .class(graph)
     }
+
+    fn bits(&self) -> u32 {
+        self.bits_at(COLUMNS.into_iter())
+    }
+
+    fn bits_at(&self, columns: impl Iterator<Item = u32>) -> u32 {
+        let mut v: BTreeMap<_, _> = self.key.iter().copied().zip(columns).collect();
+        assert_eq!(v.len(), self.key.len(), "missing residual input");
+        for &(id, step) in &self.source {
+            let bits = match step {
+                Step::Literal(x) => x as u32,
+                Step::Binary(op, [a, b]) => match op {
+                    O::BitAnd => v[&a] & v[&b],
+                    O::BitOr => v[&a] | v[&b],
+                    O::BitXor => v[&a] ^ v[&b],
+                    _ => unreachable!("non-bitwise residual"),
+                },
+                Step::Select([p, a, b]) => v[&b] ^ (v[&p] & (v[&a] ^ v[&b])),
+                Step::Port => unreachable!("port in residual body"),
+            };
+            v.insert(id, bits);
+        }
+        v[&self.root]
+    }
+}
+
+pub(crate) fn predicates(root: Node<'_, ExprData>) -> Option<(u32, Vec<Node<'_, ExprData>>)> {
+    let cut = Circuit::read(root, |n| {
+        Some(match (n.get(), &*n.kids()) {
+            (ExprData::Const(Lit::Mask(v)), _) => Step::Literal(-i32::from(*v)),
+            (ExprData::Op(op @ (O::BitAnd | O::BitOr | O::BitXor)), &[a, b]) => {
+                Step::Binary(*op, [a, b])
+            }
+            (ExprData::Op(O::If), &[p, a, b]) => Step::Select([p, a, b]),
+            _ => Step::Port,
+        })
+    })?;
+    Some((cut.bits(), cut.key))
+}
+
+fn word_cut(graph: &EGraph, out: EClassId, root: ENode) -> Option<Cut> {
+    let cut = Cut::read(out, |id| {
+        let n = if id == out {
+            root
+        } else {
+            let mut members = graph.nodes(id);
+            let node = *members.next().expect("empty child class");
+            if members.next().is_some() {
+                return None;
+            }
+            node
+        };
+        match n {
+            ENode::Const(Lit::Int(x @ (-1 | 0))) => Some(Step::Literal(x)),
+            ENode::Const(Lit::Int(_)) => Some(Step::Port),
+            _ if matches!(n.op(), Some(O::Bits | O::TruncToInt)) => Some(Step::Port),
+            _ if bitwise(&n) => {
+                let (a, b) = n.binary_operands().expect("binary gate");
+                Some(Step::Binary(
+                    n.op().expect("bitwise op"),
+                    [graph.find(a), graph.find(b)],
+                ))
+            }
+            _ => None,
+        }
+    })?;
+    (!cut.key.is_empty()).then_some(cut)
+}
+
+// Shannon expansion on at most five wires. Equal branches drop an
+// input. Complementary branches need just one XOR.
+fn lut(g: &mut EGraph, bits: u32, inputs: &[EClassId]) -> EClassId {
+    let Some((&x, rest)) = inputs.split_last() else {
+        return g.add(ENode::Const(Lit::Int(-((bits & 1) as i32))));
+    };
+    let shift = 1 << rest.len();
+    let mask = (1u32 << shift) - 1;
+    let (lo, hi) = (bits & mask, (bits >> shift) & mask);
+    if lo == hi {
+        return lut(g, lo, rest);
+    }
+    if lo == 0 && hi == mask {
+        return x;
+    }
+    if bits & 1 != 0 {
+        let positive = lut(g, !bits, inputs);
+        let ones = g.add(ENode::Const(Lit::Int(-1)));
+        return g.add(ENode::apply(O::BitXor, &[positive, ones]));
+    }
+    if lo == 0 {
+        let b = lut(g, hi, rest);
+        return g.add(ENode::apply(O::BitAnd, &[b, x]));
+    }
+    let a = lut(g, lo, rest);
+    if hi == mask {
+        return g.add(ENode::apply(O::BitOr, &[a, x]));
+    }
+    let m = if lo ^ hi == mask {
+        x
+    } else {
+        let d = lut(g, lo ^ hi, rest);
+        g.add(ENode::apply(O::BitAnd, &[d, x]))
+    };
+    g.add(ENode::apply(O::BitXor, &[a, m]))
+}
+
+impl Partition {
+    // Encode the class ordinal in ceil(log2(count)) shared wires.
+    // Unobserved free bits remain independent arguments of each decoder.
+    fn encode(&self, inputs: &[EClassId], graph: &mut EGraph) -> Vec<EClassId> {
+        assert_eq!(
+            self.bound,
+            (1 << inputs.len()) - 1,
+            "encoder expects packed bound slots"
+        );
+        let width = self.blocks.len().next_power_of_two().trailing_zeros();
+        let mut args = Vec::new();
+        for k in 0..width {
+            let plane = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| j & (1 << k) != 0)
+                .fold(0, |a, (_, m)| a | m);
+            args.push(lut(graph, plane, inputs));
+        }
+        args
+    }
+
+    fn decoder(&self, bits: u32) -> u32 {
+        let stride = self.blocks.len().next_power_of_two();
+        let mut table = 0;
+        let mut f = 0u8;
+        for base in (0..32).step_by(stride) {
+            for (i, &members) in self.blocks.iter().enumerate() {
+                let representative = members.trailing_zeros() as u8;
+                table |= ((bits >> (representative | f)) & 1) << (base + i);
+            }
+            f = f.wrapping_sub(31 ^ self.bound) & (31 ^ self.bound);
+        }
+        table
+    }
+}
+
+// Refining by all XOR-translated observations recovers the old parity
+// alternatives using the same class encoder. No basis or inverse needed.
+fn translated(bound: u8, readers: &[u32]) -> Partition {
+    let mut p = Partition::joint(bound, readers);
+    for delta in 1..=bound {
+        if p.blocks.len() == bound as usize + 1 {
+            break;
+        }
+        for &bits in readers {
+            let mut moved = bits;
+            let mut d = delta;
+            while d != 0 {
+                let i = d.trailing_zeros() as usize;
+                moved = ((moved & COLUMNS[i]) >> (1 << i)) | ((moved & !COLUMNS[i]) << (1 << i));
+                d &= d - 1;
+            }
+            p.refine(moved);
+        }
+    }
+    p.blocks.sort_unstable_by_key(|m| m.trailing_zeros());
+    p
 }
 
 /// Only reachable users external to a word cone observe its result.
@@ -317,77 +348,120 @@ fn readers(g: &EGraph, root: EClassId) -> Vec<bool> {
     external
 }
 
-struct Class {
-    common: Space,
-    exact: Space,
-    members: Vec<Cut>,
+fn offer(graph: &mut EGraph, out: EClassId, alt: EClassId) -> bool {
+    if graph.find(out) == graph.find(alt) {
+        return false;
+    }
+    graph.union(out, alt);
+    assert_eq!(
+        graph.find(out),
+        graph.find(alt),
+        "word cut equality refused"
+    );
+    true
 }
 
-/// Partition by *exact* input identities and slice. An equality justified
-/// only by a relation among inputs cannot transfer its keys to arbitrary
-/// assignments. Each original program remains available after seeding.
+impl Cut {
+    // Move shared identities to the low slots. Remaining slots are local
+    // to this reader: their assignments are quantified independently.
+    fn align(&self, bound: &[EClassId]) -> (u32, Vec<EClassId>) {
+        let mut free = Vec::new();
+        let bits = self.bits_at(self.key.iter().map(|id| {
+            let i = bound.binary_search(id).unwrap_or_else(|_| {
+                free.push(*id);
+                bound.len() + free.len() - 1
+            });
+            COLUMNS[i]
+        }));
+        (bits, free)
+    }
+}
+
 pub(crate) fn seed(graph: &mut EGraph, root: EClassId) -> bool {
     let shapes = RootShapes::kinds(&[O::BitAnd, O::BitOr, O::BitXor]);
     if graph.candidate_classes(shapes).next().is_none() {
         return false;
     }
     let external = readers(graph, root);
-    type Classes = BTreeMap<(EClassId, u32), Class>;
-    let mut groups = BTreeMap::<Vec<EClassId>, Classes>::new();
+    let mut cuts = Vec::new();
     for id in graph
         .candidate_classes(shapes)
         .filter(|id| external[id.index()])
     {
         for &node in graph.nodes(id).filter(|n| bitwise(n)) {
-            let Some(cut) = Cut::read(graph, id, node) else {
-                continue;
-            };
-            let proof = cut.proof();
-            let width = cut.atoms.len();
-            let class = groups
-                .entry(cut.atoms.clone())
-                .or_default()
-                .entry((id, proof.bits))
-                .or_insert_with(|| Class {
-                    common: proof.key,
-                    exact: Space::invariant(proof.bits, width),
-                    members: Vec::new(),
-                });
-            class.common = class.common.common(proof.key, width);
-            class.members.push(cut);
+            if let Some(cut) = word_cut(graph, id, node) {
+                cuts.push(cut);
+            }
         }
     }
     let mut changed = false;
-    for (atoms, classes) in groups {
-        let mut joint = Space::default();
-        for (i, atom) in atoms.iter().enumerate() {
-            if external[atom.index()] {
-                joint.insert(1 << i);
+    let mut groups = BTreeMap::<Vec<EClassId>, Vec<usize>>::new();
+    for (index, cut) in cuts.iter().enumerate() {
+        let bits = cut.bits();
+        let live = predicate_support(bits, cut.key.len());
+        let all = (1u8 << cut.key.len()) - 1;
+        let local = translated(all, &[bits]);
+        if live != all || local.blocks.len() < 1 << cut.key.len() {
+            let code = local.encode(&cut.key, graph);
+            let reduced = lut(graph, local.decoder(bits), &code);
+            changed |= offer(graph, cut.root, reduced);
+        }
+        for mask in 1..=live {
+            if mask & !live != 0 || mask.count_ones() < 2 {
+                continue;
+            }
+            let bound = cut
+                .key
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, x)| *x)
+                .collect();
+            groups.entry(bound).or_default().push(index);
+        }
+    }
+    // Keep the most compressive cut for each family of readers.
+    let mut best = BTreeMap::new();
+    for (bound, ids) in groups {
+        let full = ids.iter().all(|&i| cuts[i].key == bound);
+
+        let mut readers: Vec<_> = bound
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| external[a.index()])
+            .map(|(i, _)| COLUMNS[i])
+            .collect();
+        let outputs: Vec<_> = ids.iter().map(|&i| cuts[i].align(&bound)).collect();
+        readers.extend(outputs.iter().map(|x| x.0));
+        if full && readers.len() > 1 {
+            let p = translated((1 << bound.len()) - 1, &readers);
+            if p.blocks.len() < 1 << bound.len() {
+                let code = p.encode(&bound, graph);
+                for (&i, &(bits, _)) in ids.iter().zip(&outputs) {
+                    let value = lut(graph, p.decoder(bits), &code);
+                    changed |= offer(graph, cuts[i].root, value);
+                }
             }
         }
-        for c in classes.values() {
-            joint = joint.joint(c.exact);
+        if ids.len() == 1 && full {
+            continue;
         }
-        for ((out, _), c) in classes {
-            // Keep both individual and multi-reader residuals. The shared
-            // extractor pays for each projected wire through its last use.
-            for (i, key) in [c.common, c.exact, joint].into_iter().enumerate() {
-                if key.rank() == atoms.len() || [c.common, c.exact][..i].contains(&key) {
-                    continue;
-                }
-                for member in &c.members {
-                    let alternate = member.residual(key, graph);
-                    if graph.find(out) != graph.find(alternate) {
-                        graph.union(out, alternate);
-                        assert_eq!(
-                            graph.find(out),
-                            graph.find(alternate),
-                            "word cut equality refused"
-                        );
-                        changed = true;
-                    }
-                }
-            }
+        let p = Partition::joint((1 << bound.len()) - 1, &readers);
+        let savings = ((1usize << bound.len()) - p.blocks.len()) << (COLUMNS.len() - bound.len());
+        if savings == 0 {
+            continue;
+        }
+        if best.get(&ids).is_none_or(|&(old, _, _, _)| savings > old) {
+            best.insert(ids, (savings, p, bound, outputs));
+        }
+    }
+    for (ids, (_, p, inputs, outputs)) in best {
+        let code = p.encode(&inputs, graph);
+        for (i, (bits, free)) in ids.into_iter().zip(outputs) {
+            let mut args = code.clone();
+            args.extend(free);
+            let value = lut(graph, p.decoder(bits), &args);
+            changed |= offer(graph, cuts[i].root, value);
         }
     }
     changed

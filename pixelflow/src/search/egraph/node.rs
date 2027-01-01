@@ -656,14 +656,13 @@ impl ENode {
         mut unit: impl FnMut(KernelKey) -> Variance,
         mut child: impl FnMut(EClassId) -> Variance,
     ) -> Variance {
+        use crate::ir::variance::{DependencyKey, SufficientKey};
         match self {
             ENode::Extent(_) => Variance::CONST,
             ENode::At { body, .. } => child(*body),
             ENode::Partition { .. } => Variance::CONST,
             ENode::Pair([l, r]) => child(*l).union(child(*r)),
-            ENode::Lift { children, .. } => children
-                .iter()
-                .fold(Variance::CONST, |v, &id| v.union(child(id))),
+            ENode::Lift { children, .. } => Variance::joint(children.iter().copied().map(child)),
             ENode::Collect { axis, children, .. } => child(children[0])
                 .without(Variance::from_var(*axis))
                 .union(child(children[1])),
@@ -679,29 +678,12 @@ impl ENode {
             // A unit varies as its referent does, which the graph recorded
             // because the body is not here to ask.
             ENode::Ref { key } => unit(*key),
-            ENode::Op { children, .. } => children
-                .iter()
-                .fold(Variance::CONST, |acc, &c| acc.union(child(c))),
+            ENode::Op { children, .. } => Variance::joint(children.iter().copied().map(child)),
             ENode::Shift { operand, .. } | ENode::Derivative { operand, .. } => child(*operand),
-            // The one node that *shrinks* the set: its index is bound, so it
-            // is not free in the result. Its value bounds are read outside
-            // that binding (L3), so what they read is free in the fold,
-            // unmasked (L4).
-            ENode::Fold { header, operands }
-                if header.known_range().is_some_and(KnownRange::is_empty) =>
-            {
-                child(operands[0])
-            }
-            ENode::Fold { header, operands } => {
-                let fold = header.fold();
-                let bound = Variance::from_var(fold.binder().var())
-                    .union(Variance::from_var(fold.acc().var()));
-                let arity = header.arity();
-                let base = child(operands[0]).union(child(operands[1]).without(bound));
-                operands[2..arity]
-                    .iter()
-                    .fold(base, |v, &b| v.union(child(b)))
-            }
+            ENode::Fold { header, operands } => Variance::fold_key(
+                header,
+                operands[..header.arity()].iter().copied().map(child),
+            ),
         }
     }
 }

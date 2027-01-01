@@ -823,8 +823,7 @@ impl LinkOracle for LinkRegistry {
         let unit = self.lookup_by_kernel_key(key)?;
         let cm = unit.contract.cost_matrix.as_ref()?;
         Some(RefContract {
-            variance: unit.contract.dependencies.variance,
-            cofactors: unit.contract.dependencies.cofactors,
+            variance: unit.contract.dependencies,
             operations: cm.to_operation_matrix(),
             call_overhead: cm.call_overhead,
             inlineable: unit.body.is_some(),
@@ -844,8 +843,8 @@ mod tests {
     use crate::ir::variance::Variance;
 
     use crate::codegen::linker::v1alpha1::{
-        ABI_VERSION_TAG, AbiKind, AbiStage, AlgebraicAssumptions, DependencySummary, DomainSort,
-        IsaTag, KERNEL_CODE_ALIGN, KernelFn, KernelSignature, RangeSort,
+        ABI_VERSION_TAG, AbiKind, AbiStage, AlgebraicAssumptions, DomainSort, IsaTag,
+        KERNEL_CODE_ALIGN, KernelFn, KernelSignature, RangeSort,
     };
 
     fn dummy_aligned_fn(pages: usize) -> KernelFn {
@@ -960,7 +959,7 @@ mod tests {
                 uniforms: Vec::new(),
                 buffers: Vec::new(),
             },
-            dependencies: DependencySummary::from_variance(Variance::X),
+            dependencies: Variance::X,
             cost_matrix: None,
             factorization: crate::codegen::linker::v1alpha1::Factorization::empty(),
             assumptions: AlgebraicAssumptions::STANDARD,
@@ -1037,7 +1036,7 @@ mod tests {
 
         // Collision with a different contract at the same PortableKey is rejected.
         let mut bad_contract = contract;
-        bad_contract.dependencies = DependencySummary::from_variance(Variance::Y);
+        bad_contract.dependencies = Variance::Y;
         assert_eq!(
             registry
                 .register_opaque(bad_contract, Vec::new())
@@ -1071,7 +1070,6 @@ mod tests {
             .expect("LinkOracle returns RefContract");
         assert!(contract.inlineable);
         assert_eq!(contract.variance, Variance::X);
-        assert_eq!(contract.cofactors, [Variance::X, Variance::CONST]);
         assert_eq!(
             contract.operations.row(Variance::X)[crate::ir::kind::OpKind::Sin],
             6

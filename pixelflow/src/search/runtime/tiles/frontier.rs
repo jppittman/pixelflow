@@ -516,13 +516,12 @@ impl<'a> Frontier<'a> {
         let mut boundary = arena.dag().side_table(false);
         boundary[arena.at(root)] = true;
         for node in arena.dag().iter() {
-            let varying = match *node {
-                ExprData::Uniform(_) | ExprData::Param(_) | ExprData::Placeholder(_) => true,
-                ExprData::Buffer(b) => !field
-                    .buffer_data()
-                    .any(|(key, _)| key == arena.buffer_decl(b).id),
-                _ => node.children().any(|c| dynamic[c]),
-            };
+            let varying = crate::ir::variance::binding_changes(
+                arena.term(arena.id_of(node)),
+                &dynamic,
+                |_| true,
+                |b| !field.buffer_data().any(|(key, _)| key == b.id),
+            );
             dynamic[node] = varying;
             for c in node.children() {
                 readers[c] += 1;
@@ -1189,14 +1188,12 @@ impl FrameInput<'_> {
         let scopes = crate::ir::variance::table(arena.dag());
         let mut dynamic = arena.dag().side_table(false);
         for n in arena.dag().iter() {
-            dynamic[n] = match *n {
-                ExprData::Uniform(u) => !domains.scheduled(arena.uniform_decl(u).id),
-                ExprData::Param(_) | ExprData::Placeholder(_) => true,
-                ExprData::Buffer(b) => !field
-                    .buffer_data()
-                    .any(|(key, _)| key == arena.buffer_decl(b).id),
-                _ => n.children().any(|child| dynamic[child]),
-            };
+            dynamic[n] = crate::ir::variance::binding_changes(
+                arena.term(arena.id_of(n)),
+                &dynamic,
+                |u| !domains.scheduled(u.id),
+                |b| !field.buffer_data().any(|(key, _)| key == b.id),
+            );
             let v = scopes[n];
             if !exact_enabled
                 || dynamic[n]

@@ -211,12 +211,13 @@ impl ExprBuilderExt for Builder<ExprData> {
 
     #[inline]
     fn push_apply(&mut self, referent: KernelRef, cx: Id, cy: Id) -> Id {
-        // `Apply(k, X, Y)` is `Ref(k)`: one meaning, one node.
-        let reads = |id: Id, axis: Axis| matches!(*self.dag().get(id.index()).get(), ExprData::Var(v) if v == axis.var());
-        if reads(cx, Axis::X) && reads(cy, Axis::Y) {
+        let Some(live) = referent.variance().application([cx, cy], |id, axis| {
+            *self.dag().get(id.index()).get() == ExprData::Var(axis.var())
+        }) else {
             return self.push_ref(referent);
-        }
-        self.push_unique(ExprData::Apply(referent), &[cx, cy])
+        };
+        let args = live.map(|arg| arg.unwrap_or_else(|| self.push_lit(Lit::Real(0.0))));
+        self.push_unique(ExprData::Apply(referent), &args)
     }
 }
 
@@ -270,52 +271,41 @@ pub(crate) fn substitute_vars(
         if table[node].is_some() {
             continue;
         }
-        if expanded {
-            let id = if let ExprData::Var(idx) = *node {
-                if let Some(&(_, repl)) = subs.iter().find(|(v, _)| *v == idx) {
-                    repl
-                } else {
-                    builder.push_unique(node.get().clone(), &[])
-                }
-            } else if let ExprData::Ref(referent) = node.get() {
-                // A name reads the coordinates and nothing else, so under a
-                // warp it is `Apply` at the warped coordinates: the
-                // composite is named, not expanded. With no coordinate
-                // substituted both are the axis itself and `push_apply`
-                // gives the `Ref` back.
-                let mut at = |axis: Axis| match subs.iter().find(|(v, _)| *v == axis.var()) {
-                    Some(&(_, repl)) => repl,
-                    None => builder.push_var(axis.var()),
-                };
-                let (cx, cy) = (at(Axis::X), at(Axis::Y));
-                builder.push_apply(referent.clone(), cx, cy)
-            } else if let ExprData::Apply(referent) = node.get() {
-                // The warps compose, and a composite that is the identity
-                // is the bare name again: through `push_apply`, not copied.
-                let mut warp = node
-                    .children()
-                    .map(|c| table[c].expect("child must have been copied"));
-                let cx = warp.next().expect("an Apply node has two children");
-                let cy = warp.next().expect("an Apply node has two children");
-                builder.push_apply(referent.clone(), cx, cy)
-            } else {
-                let child_ids: Vec<Id> = node
-                    .children()
-                    .map(|c| table[c].expect("child must have been copied"))
-                    .collect();
-                builder.push_unique(node.get().clone(), &child_ids)
-            };
-            table[node] = Some(id);
-        } else {
+        let ports = crate::ir::variance::live_children(node);
+        if !expanded {
             stack.push((node, true));
-            if !matches!(*node, ExprData::Var(_)) {
-                for child in node.children() {
-                    if table[child].is_none() {
-                        stack.push((child, false));
-                    }
-                }
-            }
+            stack.extend(ports.map(|c| (c, false)));
+            continue;
         }
+        let mut args = ports.map(|c| table[c].expect("unresolved residual argument"));
+        let mut var = |v| {
+            subs.iter()
+                .find(|(i, _)| *i == v)
+                .map_or_else(|| builder.push_var(v), |&(_, id)| id)
+        };
+        let id = match node.get() {
+            ExprData::Var(v) => var(*v),
+            ExprData::Ref(k) => {
+                let [x, y] = Axis::ALL.map(|a| var(a.var()));
+                builder.push_apply(k.clone(), x, y)
+            }
+            ExprData::Apply(k) => {
+                let formal = k.variance();
+                let [x, y] = Axis::ALL.map(|a| {
+                    if formal.depends_on(a.var()) {
+                        args.next().expect("missing live argument")
+                    } else {
+                        builder.push_lit(Lit::Real(0.))
+                    }
+                });
+                builder.push_apply(k.clone(), x, y)
+            }
+            ExprData::Fold(h) if h.known_range().is_some_and(|r| r.is_empty()) => {
+                args.next().expect("empty fold requires init")
+            }
+            op => builder.push_unique(op.clone(), &args.collect::<Vec<_>>()),
+        };
+        table[node] = Some(id);
     }
     table[root].expect("root must have been copied")
 }

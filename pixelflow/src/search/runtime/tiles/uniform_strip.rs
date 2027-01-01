@@ -33,20 +33,19 @@ pub enum Refusal {
     Overflow,
 }
 
-/// Evaluate fixed + N * step + max(N - 1, 0) * combine > threshold.
+/// Evaluate fixed + N * step > threshold.
 /// Common consumer work and common producer visits have already cancelled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Comparison {
     fixed: u128,
     step: u128,
-    combine: u128,
     threshold: u128,
 }
 impl Comparison {
     /// Coefficients in evaluation order, for replay.
     #[must_use]
-    pub fn coefficients(self) -> [u128; 4] {
-        [self.fixed, self.step, self.combine, self.threshold]
+    pub fn coefficients(self) -> [u128; 3] {
+        [self.fixed, self.step, self.threshold]
     }
 
     /// Evaluate the residual scalar predicate once for this binding.
@@ -60,10 +59,8 @@ impl Comparison {
             return Route::InvalidBound;
         };
         let n = u128::from(count);
-        let combines = if n == 0 { 0 } else { n - 1 };
-        // All three coefficients are nonnegative. The closed interval was
-        // checked once for overflow when this comparison was constructed.
-        let benefit = self.fixed + self.step * n + self.combine * combines;
+        // Compilation checks overflow at the maximum legal count.
+        let benefit = self.fixed + self.step * n;
         if benefit > self.threshold {
             Route::Strip
         } else {
@@ -120,7 +117,6 @@ impl Comparison {
             return Ok(Self {
                 fixed: 0,
                 step: 0,
-                combine: 0,
                 threshold: 0,
             });
         }
@@ -133,10 +129,6 @@ impl Comparison {
             .ok_or(Refusal::Overflow)?;
         let step = x
             .price(&terms.step, prices)
-            .checked_mul(saved)
-            .ok_or(Refusal::Overflow)?;
-        let combine = x
-            .price(&terms.combine, prices)
             .checked_mul(saved)
             .ok_or(Refusal::Overflow)?;
         let setup = model.materialize.dot(Inputs {
@@ -164,12 +156,10 @@ impl Comparison {
         let max = u128::from(Fold::EXACT_BOUND);
         fixed
             .checked_add(step.checked_mul(max).ok_or(Refusal::Overflow)?)
-            .and_then(|v| v.checked_add(combine.checked_mul(max - 1)?))
             .ok_or(Refusal::Overflow)?;
         Ok(Self {
             fixed,
             step,
-            combine,
             threshold,
         })
     }
