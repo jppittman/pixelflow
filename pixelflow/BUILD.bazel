@@ -23,6 +23,11 @@ rust_layer(
     edition = "2024",
     mod_name = "ir",
     mod_root = "src/ir/mod.rs",
+    promote_srcs = [
+        "src/ir/store.rs",
+        "src/ir/variance.rs",
+        "src/ir/variance/finite.rs",
+    ],
     deps = [
         "@crates//:hashbrown",
         "@crates//:libm",

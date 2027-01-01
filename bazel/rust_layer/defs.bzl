@@ -116,17 +116,24 @@ def rust_layer(
         mod_name,
         mod_root,
         srcs,
+        promote_srcs = [],
         layer_deps = {},
         extra_items = [],
         deps = [],
         **kwargs):
     """Define a private Bazel rust_library for a submodule of a Rust crate."""
-    mod_target = "_" + name + "_mod"
+    promoted_targets = []
+    promoted_set = {mod_root: True}
+    all_promote = [mod_root] + [s for s in promote_srcs if s != mod_root]
+    for i, src in enumerate(all_promote):
+        promoted_set[src] = True
+        target = "_{}_mod".format(name) if i == 0 else "_{}_promote_{}".format(name, i)
+        _promote_mod_rs(
+            name = target,
+            mod_root = src,
+        )
+        promoted_targets.append(":" + target)
     root_target = "_" + name + "_root"
-    _promote_mod_rs(
-        name = mod_target,
-        mod_root = mod_root,
-    )
     _layer_root(
         name = root_target,
         mod_name = mod_name,
@@ -134,10 +141,10 @@ def rust_layer(
         layer_deps = layer_deps,
         extra_items = extra_items,
     )
-    filtered_srcs = [s for s in srcs if s != mod_root]
+    filtered_srcs = [s for s in srcs if s not in promoted_set]
     rust_library(
         name = name,
-        srcs = filtered_srcs + [":" + mod_target, ":" + root_target],
+        srcs = filtered_srcs + promoted_targets + [":" + root_target],
         crate_root = ":" + root_target,
         deps = deps,
         visibility = ["//visibility:private"],

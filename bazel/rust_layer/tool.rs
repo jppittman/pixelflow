@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::process;
-use syn::{Attribute, Ident, Item, Visibility, parse_quote};
+use syn::{Attribute, Fields, Ident, ImplItem, Item, Visibility, parse_quote};
 
 fn is_pub_crate(vis: &Visibility) -> bool {
     match vis {
@@ -20,18 +20,52 @@ fn promote_vis(vis: &mut Visibility, attrs: &mut Vec<Attribute>) {
     }
 }
 
+fn promote_fields(fields: &mut Fields) {
+    match fields {
+        Fields::Named(named) => {
+            for field in &mut named.named {
+                promote_vis(&mut field.vis, &mut field.attrs);
+            }
+        }
+        Fields::Unnamed(unnamed) => {
+            for field in &mut unnamed.unnamed {
+                promote_vis(&mut field.vis, &mut field.attrs);
+            }
+        }
+        Fields::Unit => {}
+    }
+}
+
 fn promote_item(item: &mut Item) {
     match item {
         Item::Const(x) => promote_vis(&mut x.vis, &mut x.attrs),
         Item::Enum(x) => promote_vis(&mut x.vis, &mut x.attrs),
         Item::Fn(x) => promote_vis(&mut x.vis, &mut x.attrs),
+        Item::Impl(x) => {
+            for impl_item in &mut x.items {
+                match impl_item {
+                    ImplItem::Const(c) => promote_vis(&mut c.vis, &mut c.attrs),
+                    ImplItem::Fn(f) => promote_vis(&mut f.vis, &mut f.attrs),
+                    ImplItem::Type(t) => promote_vis(&mut t.vis, &mut t.attrs),
+                    _ => {}
+                }
+            }
+        }
         Item::Mod(x) => promote_vis(&mut x.vis, &mut x.attrs),
         Item::Static(x) => promote_vis(&mut x.vis, &mut x.attrs),
-        Item::Struct(x) => promote_vis(&mut x.vis, &mut x.attrs),
+        Item::Struct(x) => {
+            promote_vis(&mut x.vis, &mut x.attrs);
+            promote_fields(&mut x.fields);
+        }
         Item::Trait(x) => promote_vis(&mut x.vis, &mut x.attrs),
         Item::TraitAlias(x) => promote_vis(&mut x.vis, &mut x.attrs),
         Item::Type(x) => promote_vis(&mut x.vis, &mut x.attrs),
-        Item::Union(x) => promote_vis(&mut x.vis, &mut x.attrs),
+        Item::Union(x) => {
+            promote_vis(&mut x.vis, &mut x.attrs);
+            for field in &mut x.fields.named {
+                promote_vis(&mut field.vis, &mut field.attrs);
+            }
+        }
         Item::Use(x) => promote_vis(&mut x.vis, &mut x.attrs),
         _ => {}
     }
