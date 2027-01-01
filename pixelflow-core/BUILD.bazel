@@ -82,6 +82,10 @@ rust_test(
     name = "manifold",
     srcs = ["tests/manifold.rs"],
     compile_data = ["Cargo.toml"],
+    crate_features = select({
+        "//pixelflow:macos_device": ["metal"],
+        "//conditions:default": [],
+    }),
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [":pixelflow_core"],

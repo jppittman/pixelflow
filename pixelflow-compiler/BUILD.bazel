@@ -1,6 +1,7 @@
-load("@rules_rust//rust:defs.bzl", "rust_proc_macro", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//pixelflow:device.bzl", "kernel_proc_macro")
 
-rust_proc_macro(
+kernel_proc_macro(
     name = "pixelflow_compiler",
     srcs = glob(["src/**/*.rs"]),
     compile_data = ["Cargo.toml"],

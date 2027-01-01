@@ -2,6 +2,22 @@ load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("//bazel/rust_layer:defs.bzl", "rust_layer", "rust_layer_facade", "rust_layer_facade_test")
 load("//bazel/rust_layer:transition.bzl", "platform_build")
+load(":device.bzl", "role")
+
+role(name = "role", build_setting_default = "target")
+
+# Proc macros run in the exec configuration. Only the target owns a device.
+config_setting(
+    name = "macos_device",
+    constraint_values = ["@platforms//os:macos"],
+    flag_values = {":role": "target"},
+    visibility = ["//pixelflow-core:__pkg__"],
+)
+
+_DEVICE_FEATURES = select({
+    ":macos_device": ["metal"],
+    "//conditions:default": [],
+})
 
 objc_library(
     name = "pf_metal",
@@ -70,10 +86,10 @@ rust_layer(
         "hash-memo",
         "schedule-model",
     ] + select({
-        "@platforms//os:macos": ["dag-policy", "metal"],
+        "@platforms//os:macos": ["dag-policy"],
         "@platforms//os:wasi": [],
         "//conditions:default": ["dag-policy"],
-    }),
+    }) + _DEVICE_FEATURES,
     edition = "2024",
     extra_items = [
         "#[doc(hidden)] pub mod __private {",
@@ -101,7 +117,7 @@ rust_layer(
         "@crates//:serde_json",
         "@crates//:wasm-encoder",
     ] + select({
-        "@platforms//os:macos": [":pf_metal"],
+        ":macos_device": [":pf_metal"],
         "//conditions:default": [],
     }),
 )
@@ -153,7 +169,6 @@ rust_layer_facade(
         "hash-memo",
         "schedule-model",
     ] + select({
-        "@platforms//os:macos": ["dag-policy", "metal"],
         "@platforms//os:wasi": [],
         "//conditions:default": ["dag-policy"],
     }),
@@ -190,8 +205,9 @@ rust_layer_facade(
         "@crates//:serde_json",
         "@crates//:syn",
         "@crates//:wasm-encoder",
-    ] + select({
-        "@platforms//os:macos": [":pf_metal"],
+    ],
+    link_deps = select({
+        ":macos_device": [":pf_metal"],
         "//conditions:default": [],
     }),
 )
@@ -366,7 +382,6 @@ rust_test(
         "provenance-journal",
         "native-api",
     ] + select({
-        "@platforms//os:macos": ["dag-policy", "metal"],
         "@platforms//os:wasi": [],
         "//conditions:default": ["dag-policy"],
     }),
@@ -394,7 +409,7 @@ rust_test(
         "@crates//:syn",
         "@crates//:wasm-encoder",
     ] + select({
-        "@platforms//os:macos": [":pf_metal"],
+        ":macos_device": [":pf_metal"],
         "//conditions:default": [],
     }),
 )
