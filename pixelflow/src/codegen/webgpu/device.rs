@@ -21,6 +21,7 @@ unsafe extern "C" {
         message: *mut u8,
         capacity: usize,
         frame_words: u32,
+        definition: usize,
     ) -> u32;
     fn pf_wg_render_v2(
         handle: u32,
@@ -131,7 +132,7 @@ impl Plane {
 }
 
 impl Shader {
-    fn install(&self) -> Result<u32, Error> {
+    fn install(&self, definition: usize) -> Result<u32, Error> {
         let Self {
             kind,
             source,
@@ -154,6 +155,7 @@ impl Shader {
                 message.as_mut_ptr(),
                 message.len(),
                 self.frame_words,
+                definition,
             )
         };
         if handle == 0 {
@@ -523,11 +525,11 @@ impl<T> Program<T> {
         };
         let image = output.and_then(|t| LinkRegistry::global().device(kernel, t));
         let mut slots = Vec::new();
-        let shader = compilation.prepare(kernel, Some(&mut slots), image)?;
+        let shader = compilation.prepare(kernel, Some(&mut slots), image.map(|(_, code)| code))?;
         if let Some(out) = open {
             out.extend_from_slice(&slots);
         }
-        let handle = shader.install()?;
+        let handle = shader.install(image.map_or(0, |(id, _)| id))?;
         Ok(Self {
             state: resident::State {
                 surface: None,

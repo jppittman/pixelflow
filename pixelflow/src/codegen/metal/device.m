@@ -18,7 +18,7 @@ static void failure(char *message, size_t capacity, NSString *stage, NSError *er
              error ? error.localizedDescription.UTF8String : "resource unavailable");
 }
 
-void *pf_compile(const char *source, char *message, size_t capacity) {
+void *pf_compile(uintptr_t definition, const char *source, char *message, size_t capacity) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         PFProgram *program = [PFProgram new];
@@ -28,21 +28,33 @@ void *pf_compile(const char *source, char *message, size_t capacity) {
             failure(message, capacity, @"Metal device or queue", nil);
             return NULL;
         }
-        NSError *error = nil;
-        id<MTLLibrary> library = [device newLibraryWithSource:@(source) options:nil error:&error];
-        if (!library) {
-            failure(message, capacity, @"Metal source", error);
-            return NULL;
-        }
-        id<MTLFunction> entry = [library newFunctionWithName:@"collapse"];
-        if (!entry) {
-            failure(message, capacity, @"Metal collapse entry", nil);
-            return NULL;
-        }
-        program.pipeline = [device newComputePipelineStateWithFunction:entry error:&error];
-        if (!program.pipeline) {
-            failure(message, capacity, @"Metal pipeline", error);
-            return NULL;
+        // Only the immutable driver pipeline belongs to a linked definition.
+        // Queues, argument buffers and output storage belong to this instance.
+        @synchronized (PFProgram.class) {
+            static NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *installed;
+            if (definition) {
+                if (!installed) installed = [NSMutableDictionary new];
+                program.pipeline = installed[@(definition)];
+                if (program.pipeline && program.pipeline.device == device)
+                    return (__bridge_retained void *)program;
+            }
+            NSError *error = nil;
+            id<MTLLibrary> library = [device newLibraryWithSource:@(source) options:nil error:&error];
+            if (!library) {
+                failure(message, capacity, @"Metal source", error);
+                return NULL;
+            }
+            id<MTLFunction> entry = [library newFunctionWithName:@"collapse"];
+            if (!entry) {
+                failure(message, capacity, @"Metal collapse entry", nil);
+                return NULL;
+            }
+            program.pipeline = [device newComputePipelineStateWithFunction:entry error:&error];
+            if (!program.pipeline) {
+                failure(message, capacity, @"Metal pipeline", error);
+                return NULL;
+            }
+            if (definition) installed[@(definition)] = program.pipeline;
         }
         return (__bridge_retained void *)program;
     }
@@ -206,4 +218,10 @@ bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t tile_w,
         }
         return true;
     }
+}
+
+// Borrowed identity for checking installation lifetime while a program is live.
+const void *pf_pipeline_identity(void *handle) {
+    PFProgram *program = (__bridge PFProgram *)handle;
+    return (__bridge const void *)program.pipeline;
 }

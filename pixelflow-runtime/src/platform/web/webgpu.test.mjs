@@ -82,6 +82,7 @@ function mockWebGpu({
     const adapterFeatures = new Set(features);
     const records = {
         deviceDescriptors: [],
+        modules: [],
         bindGroupLayouts: [],
         bindGroups: [],
         buffers: [],
@@ -139,6 +140,7 @@ function mockWebGpu({
                     submit() {},
                 },
                 createShaderModule({code}) {
+                    records.modules.push(code);
                     return {
                         code,
                         async getCompilationInfo() { return {messages: []}; },
@@ -926,4 +928,30 @@ test("staging buffer grows cleanly, preserves mapAsync errors, and cleans up on 
     assert.match(lostErrors[0].message, /GPU device lost: driver reset/);
 
     host.bridge.pf_wg_release(h3);
+});
+
+test("linked pipeline survives release and concurrent bindings own separate storage", async t => {
+    const {gpu, records} = mockWebGpu();
+    installWebGpuGlobals(t, gpu);
+    const memory = new WebAssembly.Memory({initial: 2});
+    const {bridge} = createWebGpuBridge({
+        width: 8, height: 4, getMemory: () => memory, browserInput: false,
+        fail(error) { throw error; },
+    });
+    const len = writeCString(memory, 128, "@compute @workgroup_size(8, 8) fn collapse() {}");
+    const bind = id => bridge.pf_wg_link_v2(1, 128, len, 0, 0, 0, 512, 256, 0, id);
+    const [first, second] = await Promise.all([bind(7), bind(7)]);
+    assert.ok(first && second && first !== second);
+    assert.equal(records.modules.length, 1);
+    assert.equal(records.bindGroupLayouts.length, 1);
+    bridge.pf_wg_release(first);
+    bridge.pf_wg_release(second);
+    const next = await bind(7);
+    assert.ok(next);
+    assert.equal(records.modules.length, 1);
+    const other = await bind(8);
+    assert.ok(other);
+    assert.equal(records.modules.length, 2);
+    bridge.pf_wg_release(next);
+    bridge.pf_wg_release(other);
 });

@@ -282,7 +282,9 @@ struct RegistryState {
     // A body-free image cannot reconstruct a process-local CacheKey until
     // the caller supplies its actual arguments and the complete term.
     spans: HashMap<PortableKey, Vec<(LatticeShape, Arc<CompiledKernel>)>>,
-    devices: HashMap<PortableKey, crate::codegen::aot::LinkedTiers>,
+    // A device installation outlives individual argument bindings. Each
+    // definition has distinct plane and surface entries, independent of extent.
+    devices: HashMap<PortableKey, (usize, crate::codegen::aot::LinkedTiers)>,
     images: HashMap<(u64, LatticeShape), HashMap<PortableKey, Arc<CompiledKernel>>>,
 }
 
@@ -491,7 +493,7 @@ impl LinkRegistry {
         &self,
         kernel: &Kernel,
         target: DeviceTarget,
-    ) -> Option<crate::codegen::aot::DeviceCode> {
+    ) -> Option<(usize, crate::codegen::aot::DeviceCode)> {
         let state = self.state.read().expect("LinkRegistry: lock poisoned");
         if state.devices.is_empty() {
             return None;
@@ -499,7 +501,7 @@ impl LinkRegistry {
         let owner = state
             .imported_entry(kernel)
             .unwrap_or_else(|| Contract::for_image(kernel).portable_key);
-        let tiers = *state.devices.get(&owner)?;
+        let (id, tiers) = *state.devices.get(&owner)?;
         let slots = kernel
             .link_signature()
             .expanded
@@ -513,8 +515,8 @@ impl LinkRegistry {
         );
         let (plane, surface) = tiers.device.expect("registered device program");
         match (target, surface) {
-            (DeviceTarget::Samples, None) | (DeviceTarget::Words, Some(_)) => Some(plane),
-            (DeviceTarget::Surface, Some(texture)) => Some(texture),
+            (DeviceTarget::Samples, None) | (DeviceTarget::Words, Some(_)) => Some((id, plane)),
+            (DeviceTarget::Surface, Some(texture)) => Some((id + 1, texture)),
             _ => None,
         }
     }
@@ -830,7 +832,17 @@ impl LinkRegistry {
 
         {
             let mut state = self.state.write().expect("LinkRegistry: lock poisoned");
-            state.devices.extend(devices);
+            for (owner, tiers) in devices {
+                state.devices.entry(owner).or_insert_with(|| {
+                    // Zero denotes a transient, unregistered driver program.
+                    use core::sync::atomic::{AtomicUsize, Ordering};
+                    static NEXT: AtomicUsize = AtomicUsize::new(1);
+                    let id = NEXT
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(2))
+                        .expect("device installation IDs exhausted");
+                    (id, tiers)
+                });
+            }
             state.spans.extend(spans);
         }
         for (owner, shape, digest, code) in images {

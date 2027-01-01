@@ -15,7 +15,12 @@ use std::{
 
 type Error = Box<dyn std::error::Error>;
 unsafe extern "C" {
-    fn pf_compile(source: *const c_char, message: *mut c_char, capacity: usize) -> *mut c_void;
+    fn pf_compile(
+        definition: usize,
+        source: *const c_char,
+        message: *mut c_char,
+        capacity: usize,
+    ) -> *mut c_void;
     fn pf_add_table(handle: *mut c_void, data: *const f32, bytes: usize) -> bool;
     fn pf_add_parameter(handle: *mut c_void) -> bool;
     fn pf_bind_plane(handle: *mut c_void, slot: usize, storage: *mut c_void) -> *const f32;
@@ -483,11 +488,11 @@ impl<T> Program<T> {
             _ => None,
         };
         let image = target.and_then(|t| LinkRegistry::global().device(kernel, t));
-        let pipeline = if let Some((source, tile, lanes)) = image {
-            Pipeline::install((source.to_owned(), (tile, lanes)))?
+        let pipeline = if let Some((id, (source, tile, lanes))) = image {
+            Pipeline::install(id, (source.to_owned(), (tile, lanes)))?
         } else {
             let (source, grid) = linked.compile_with_search(kernel, shape, prices.frame)?;
-            Pipeline::install((source, grid.dispatch_geometry()))?
+            Pipeline::install(0, (source, grid.dispatch_geometry()))?
         };
         for (slot, binding) in linked.inputs.iter().enumerate() {
             match binding {
@@ -620,12 +625,18 @@ impl<T: Copy> Program<T> {
 }
 
 impl Pipeline {
-    fn install((code, grid): (String, ([u32; 2], u32))) -> Result<Self, Error> {
+    fn install(definition: usize, (code, grid): (String, ([u32; 2], u32))) -> Result<Self, Error> {
         let source = CString::new(code)?;
         let mut message = [0u8; DIAGNOSTIC_BYTES];
         // SAFETY: source is terminated and message is writable for its stated length.
-        let raw =
-            unsafe { pf_compile(source.as_ptr(), message.as_mut_ptr().cast(), message.len()) };
+        let raw = unsafe {
+            pf_compile(
+                definition,
+                source.as_ptr(),
+                message.as_mut_ptr().cast(),
+                message.len(),
+            )
+        };
         NonNull::new(raw)
             .map(|raw| Pipeline(raw, grid))
             .ok_or_else(|| diagnostic(&message))
@@ -799,5 +810,25 @@ fn nested_definitions_rebind_and_warp() {
                 4032. * (i % 16) as f32 + 496. * (1 + i / 16) as f32 + 2016. + 160. * value
             );
         }
+    }
+}
+
+#[test]
+fn linked_pipeline_outlives_bindings() {
+    unsafe extern "C" {
+        fn pf_pipeline_identity(handle: *mut c_void) -> *const c_void;
+    }
+    let bind = || {
+        let code = "#include <metal_stdlib>\nkernel void collapse(device float *dst [[buffer(0)]], uint i [[thread_position_in_grid]]) { dst[i] = 1.; }";
+        Pipeline::install(usize::MAX, (code.to_owned(), ([1, 1], 1))).unwrap()
+    };
+    let first = bind();
+    let second = bind();
+    assert_ne!(first.0, second.0);
+    // SAFETY: both owners retain their pipeline throughout this comparison.
+    unsafe {
+        let installed = pf_pipeline_identity(first.0.as_ptr());
+        assert!(!installed.is_null());
+        assert_eq!(installed, pf_pipeline_identity(second.0.as_ptr()));
     }
 }

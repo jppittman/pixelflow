@@ -119,6 +119,7 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
     };
     let nextHandle = 1;
     const pipelines = new Map();
+    const definitions = new Map();
     let stagingBuffer = null;
     let copySharedUploads = false;
     let uploadScratch = null;
@@ -303,25 +304,11 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                     return 2;
                 }
             },
-            async pf_wg_link_v2(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap, frameWords) {
+            async pf_wg_link_v2(kind, srcPtr, srcLen, tablesPtr, tableWords, planes, msgPtr, cap, frameWords, definition = 0) {
                 let tablesBuffer;
                 try {
                     const device = await ensureDevice();
                     const memory = getMemory();
-                    const code = new TextDecoder().decode(
-                        new Uint8Array(memory.buffer, srcPtr >>> 0, srcLen >>> 0).slice(),
-                    );
-                    const module = device.createShaderModule({code});
-                    const {messages} = await module.getCompilationInfo();
-                    const errors = messages.filter(m => m.type === "error");
-                    if (errors.length) {
-                        writeDiagnostic(
-                            msgPtr,
-                            cap,
-                            errors.map(m => m.lineNum + ": " + m.message).join("\n"),
-                        );
-                        return 0;
-                    }
                     const rawKind = kind >>> 0;
                     const baseKind = rawKind & 0xff;
                     const argsStorage = Boolean(rawKind & KIND_ARGS_STORAGE);
@@ -341,36 +328,59 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
                         GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
                     );
                     writeF32Buffer(device, tablesBuffer, memory, tablesPtr >>> 0, wordCount);
-                    let pipeline, layout;
-                    if (baseKind === KIND_SURFACE) {
-                        layout = device.createBindGroupLayout({
-                            entries: [
-                                {binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: {type: argsBufferType}},
-                                {binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: {type: "read-only-storage"}},
-                            ],
-                        });
-                        pipeline = await device.createRenderPipelineAsync({
-                            layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
-                            vertex: {module, entryPoint: "triangle"},
-                            fragment: {module, entryPoint: "pixels", targets: [{format}]},
-                        });
-                    } else {
-                        layout = device.createBindGroupLayout({
-                            entries: [
-                                {binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: {type: "storage"}},
-                                {binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: {type: argsBufferType}},
-                                ...Array.from({length: planes + 1}, (_, i) => ({
-                                    binding: i + 2,
-                                    visibility: GPUShaderStage.COMPUTE,
-                                    buffer: {type: "read-only-storage"},
-                                })),
-                            ],
-                        });
-                        pipeline = await device.createComputePipelineAsync({
-                            layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
-                            compute: {module, entryPoint: "collapse"},
-                        });
+                    // Share the immutable pipeline and layout only. A pending
+                    // installation is shared even across concurrent frame loans.
+                    const install = async () => {
+                        const code = new TextDecoder().decode(
+                            new Uint8Array(memory.buffer, srcPtr >>> 0, srcLen >>> 0).slice(),
+                        );
+                        const module = device.createShaderModule({code});
+                        const {messages} = await module.getCompilationInfo();
+                        const errors = messages.filter(m => m.type === "error");
+                        if (errors.length) {
+                            throw Error(errors.map(m => m.lineNum + ": " + m.message).join("\n"));
+                        }
+                        let pipeline, layout;
+                        if (baseKind === KIND_SURFACE) {
+                            layout = device.createBindGroupLayout({
+                                entries: [
+                                    {binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: {type: argsBufferType}},
+                                    {binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: {type: "read-only-storage"}},
+                                ],
+                            });
+                            pipeline = await device.createRenderPipelineAsync({
+                                layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
+                                vertex: {module, entryPoint: "triangle"},
+                                fragment: {module, entryPoint: "pixels", targets: [{format}]},
+                            });
+                        } else {
+                            layout = device.createBindGroupLayout({
+                                entries: [
+                                    {binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: {type: "storage"}},
+                                    {binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: {type: argsBufferType}},
+                                    ...Array.from({length: planes + 1}, (_, i) => ({
+                                        binding: i + 2,
+                                        visibility: GPUShaderStage.COMPUTE,
+                                        buffer: {type: "read-only-storage"},
+                                    })),
+                                ],
+                            });
+                            pipeline = await device.createComputePipelineAsync({
+                                layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
+                                compute: {module, entryPoint: "collapse"},
+                            });
+                        }
+                        return {pipeline, layout};
+                    };
+                    let ready = definitions.get(definition);
+                    if (!ready) {
+                        ready = install();
+                        if (definition) {
+                            definitions.set(definition, ready);
+                            ready.catch(() => definitions.delete(definition));
+                        }
                     }
+                    const {pipeline, layout} = await ready;
                     const handle = nextHandle++;
                     pipelines.set(handle, {
                         kind: baseKind,
