@@ -68,17 +68,27 @@ impl Grid {
     }
 }
 
-struct Pipeline(
-    NonNull<c_void>,
-    Grid,
-    #[cfg(feature = "schedule-experiment")] CString,
-);
+struct Pipeline {
+    handle: NonNull<c_void>,
+    grid: Grid,
+    /// The compiled MSL, kept to tell whether two schedules are one program.
+    #[cfg(feature = "schedule-experiment")]
+    source: CString,
+}
 // SAFETY: Metal resources are thread-portable and dispatch is exclusive and synchronous.
 unsafe impl Send for Pipeline {}
 impl Drop for Pipeline {
     fn drop(&mut self) {
         // SAFETY: pf_compile transfers one retained reference to this owner.
-        unsafe { pf_release(self.0.as_ptr()) }
+        unsafe { pf_release(self.handle.as_ptr()) }
+    }
+}
+
+#[cfg(feature = "schedule-experiment")]
+impl Pipeline {
+    /// Two schedules are one program when both the source and the grid match.
+    fn same_program(&self, other: &Self) -> bool {
+        self.grid == other.grid && self.source == other.source
     }
 }
 
@@ -280,7 +290,7 @@ impl<T> Staged<T> {
             // program, and the array retains the immutable buffer on success.
             let bound = unsafe {
                 pf_bind_plane(
-                    self.program.pipeline.0.as_ptr(),
+                    self.program.pipeline.handle.as_ptr(),
                     slot,
                     storage.handle.as_ptr(),
                 )
@@ -311,7 +321,7 @@ impl Program {
         let samples = NonNull::from(self.collapse()?);
         // SAFETY: dispatch completed synchronously and initialized the
         // full buffer. Detachment prevents writes after this transfer.
-        let handle = NonNull::new(unsafe { pf_take_plane(self.pipeline.0.as_ptr()) })
+        let handle = NonNull::new(unsafe { pf_take_plane(self.pipeline.handle.as_ptr()) })
             .ok_or("completed Metal program has no output")?;
         Ok(Plane {
             storage: Some(Storage {
@@ -455,7 +465,7 @@ impl<T> Program<T> {
             match binding {
                 Input::Plane(decl) => {
                     // SAFETY: the new placeholder belongs to this live program.
-                    if !unsafe { pf_add_parameter(pipeline.0.as_ptr()) } {
+                    if !unsafe { pf_add_parameter(pipeline.handle.as_ptr()) } {
                         return Err(
                             format!("failed to reserve Metal parameter {:?}", decl.id).into()
                         );
@@ -465,7 +475,7 @@ impl<T> Program<T> {
                     // SAFETY: the device copies this live slice before returning.
                     if !unsafe {
                         pf_add_table(
-                            pipeline.0.as_ptr(),
+                            pipeline.handle.as_ptr(),
                             data.as_ptr(),
                             std::mem::size_of_val(&**data),
                         )
@@ -513,12 +523,12 @@ impl<T> Program<T> {
             [] => &[0.],
             args => args,
         };
-        let ([tile_w, tile_h], lanes) = self.pipeline.1.dispatch_geometry([w, h]);
+        let ([tile_w, tile_h], lanes) = self.pipeline.grid.dispatch_geometry([w, h]);
         // SAFETY: the synchronous call borrows the pipeline and both slices
         // until completion. The checked grid product sizes the output exactly.
         let ok = unsafe {
             pf_dispatch(
-                self.pipeline.0.as_ptr(),
+                self.pipeline.handle.as_ptr(),
                 w,
                 h,
                 tile_w,
@@ -865,13 +875,11 @@ impl Linked<'_> {
         let raw =
             unsafe { pf_compile(source.as_ptr(), message.as_mut_ptr().cast(), message.len()) };
         NonNull::new(raw)
-            .map(|raw| {
-                Pipeline(
-                    raw,
-                    grid,
-                    #[cfg(feature = "schedule-experiment")]
-                    source,
-                )
+            .map(|handle| Pipeline {
+                handle,
+                grid,
+                #[cfg(feature = "schedule-experiment")]
+                source,
             })
             .ok_or_else(|| diagnostic(&message))
     }
@@ -1032,12 +1040,8 @@ fn measure<const N: usize>(
         .map(|p| Program::priced_pixels(kernel, shape, p))
         .collect::<Result<Vec<_>, _>>()?;
     let ids = std::array::from_fn(|i| {
-        let a = &programs[i].pipeline;
         (0..=i)
-            .find(|&j| {
-                let b = &programs[j].pipeline;
-                a.1 == b.1
-            })
+            .find(|&j| programs[i].pipeline.same_program(&programs[j].pipeline))
             .expect("non-reflexive Metal identity")
     });
     let outputs = programs
@@ -1124,6 +1128,22 @@ pub fn compare_pixels(name: &str, kernel: &Kernel, shape: LatticeShape) -> Resul
     });
     eprintln!("Metal {name} frame/selected [GPU, wall] {medians:?}");
     Ok(())
+}
+
+#[cfg(all(test, feature = "schedule-experiment"))]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn different_kernels_on_one_grid_are_different_programs() -> Result<(), Error> {
+        let shape = LatticeShape::new([64, 64]);
+        let one = Program::pixels(&Kernel::constant(1.0), shape)?;
+        let two = Program::pixels(&Kernel::constant(2.0), shape)?;
+        assert!(one.pipeline.grid == two.pipeline.grid);
+        assert!(one.pipeline.same_program(&one.pipeline));
+        assert!(!one.pipeline.same_program(&two.pipeline));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
