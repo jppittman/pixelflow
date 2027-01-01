@@ -17,7 +17,7 @@
 //! flags. What they *do* share — the feature encoding
 //! (`Record`/`Sample`/`to_sample`) and the linear model's forward pass/SGD
 //! step (`Model`) — already lives in
-//! [`pixelflow::pipeline::training::guide_linear`] and is imported here
+//! [`crate::pipeline::training::guide_linear`] and is imported here
 //! unchanged, not restated.
 //!
 //! # Two objectives, one shared linear form
@@ -48,14 +48,14 @@
 //! `--train`/`--dev` JSONL it is given, exactly as far as `train_guide`
 //! goes for the strict-bit head. If the minter has not landed in this tree
 //! yet, point `--train`/`--dev` at a hand-built fixture in
-//! [`pixelflow::pipeline::training::r2g::R2gRecord`]'s schema — every field
+//! [`crate::pipeline::training::r2g::R2gRecord`]'s schema — every field
 //! that schema requires, this binary requires too, so a real mint's output
 //! reads in unchanged.
 //!
 //! # Usage
 //!
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin train_guide_r2g -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- train_guide_r2g \
 //!     --train pixelflow-pipeline/data/r2g_train.jsonl \
 //!     --dev pixelflow-pipeline/data/r2g_dev.jsonl \
 //!     --target centered --label-b 100 \
@@ -70,15 +70,15 @@ use std::io::{BufRead, BufReader};
 use clap::Parser;
 use serde::Serialize;
 
-use pixelflow::pipeline::schema::unix_now_s;
-use pixelflow::pipeline::training::guide_linear::{
+use crate::pipeline::schema::unix_now_s;
+use crate::pipeline::training::guide_linear::{
     Model, Sample, op_index_table, rule_index_table, to_sample,
 };
-use pixelflow::pipeline::training::r2g::{
+use crate::pipeline::training::r2g::{
     LabelBudget, R2gCheckpoint, R2gRecord, RegressionTarget, sample_rank_pairs, target_value,
 };
-use pixelflow::pipeline::training::stats::{shuffled_indices, sigmoid, spearman};
-use pixelflow::search::egraph::native::{RuleId, RuleSet};
+use crate::pipeline::training::stats::{shuffled_indices, sigmoid, spearman};
+use crate::search::egraph::native::{RuleId, RuleSet};
 
 #[derive(Parser)]
 #[command(name = "train_guide_r2g")]
@@ -394,7 +394,7 @@ impl<R: std::io::Read> std::io::Read for HashingRead<'_, R> {
 
 // ── Small stats helpers ─────────────────────────────────────────────────
 // Numerical, shuffle, and correlation helpers live in
-// `pixelflow::pipeline::training::stats`.
+// `crate::pipeline::training::stats`.
 
 // ── Report ───────────────────────────────────────────────────────────────
 
@@ -542,8 +542,8 @@ fn write_md_report(path: &str, report: &Report) {
 
 // ── main ─────────────────────────────────────────────────────────────────
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
 
     let label_b: LabelBudget = args
         .label_b
@@ -898,7 +898,7 @@ mod tests {
             for chunk in bytes.chunks(3) {
                 h.write(chunk);
             }
-            assert_eq!(h.hex(), pixelflow::pipeline::schema::fnv1a64_hex(bytes));
+            assert_eq!(h.hex(), crate::pipeline::schema::fnv1a64_hex(bytes));
         }
     }
 
@@ -989,7 +989,7 @@ mod tests {
             "family_band": 0,
             "family_seed": 0,
             "expr_node_count": 10,
-            "rule_id": pixelflow::search::egraph::RuleId::from_label(&label).get(),
+            "rule_id": crate::search::egraph::RuleId::from_label(&label).get(),
             "rule_name": label,
             "budget_fraction": budget_fraction,
             "match_class_node_count": 3,

@@ -8,11 +8,11 @@
 //!
 //! For each sampled corpus expression this runs ONE unguided saturation
 //! (full rule library) via the shared anytime loop
-//! ([`pixelflow::search::egraph::native::anytime`] — the same single definition the
+//! ([`crate::search::egraph::native::anytime`] — the same single definition the
 //! scoping harness and any future guided run use), sampling best extraction
 //! cost (`CostModel::latency_prior()`, deterministic, no wall-clock in any
 //! reported number) at the geometric application-count grid
-//! [`pixelflow::search::egraph::native::APP_CHECKPOINT_GRID`].
+//! [`crate::search::egraph::native::APP_CHECKPOINT_GRID`].
 //!
 //! From those curves it reports, per production tier and per candidate
 //! budget B, the **truncation loss**: how much worse unguided-at-B (and
@@ -29,7 +29,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin phase3_unguided_baseline -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- phase3_unguided_baseline \
 //!     --corpus-dir pixelflow-pipeline/data --samples 400 \
 //!     --out-csv docs/results/2026-09-01-phase3-unguided-baseline.csv \
 //!     --out-json docs/results/2026-09-01-phase3-unguided-baseline.json
@@ -42,11 +42,11 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use pixelflow::ir::{ExprArena, ExprId};
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::pipeline::training::eval::{loss_pct, stop_name, tier_name};
-use pixelflow::pipeline::training::stats::percentile_sorted;
-use pixelflow::search::egraph::native::{
+use crate::ir::{ExprArena, ExprId};
+use crate::pipeline::training::corpus::read_corpus;
+use crate::pipeline::training::eval::{loss_pct, stop_name, tier_name};
+use crate::pipeline::training::stats::percentile_sorted;
+use crate::search::egraph::native::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, Budget, CostModel, Optimizer, SaturationStop,
     config_for_node_count, run_anytime_curve,
 };
@@ -182,8 +182,8 @@ fn loss_cell(rows: &[(f64, bool)]) -> LossCell {
     }
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     assert!(
         args.samples >= MIN_SAMPLES,
         "phase3_unguided_baseline: --samples {} < the {MIN_SAMPLES} floor the registration \

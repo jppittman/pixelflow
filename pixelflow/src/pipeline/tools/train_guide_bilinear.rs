@@ -45,7 +45,7 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin train_guide_bilinear -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- train_guide_bilinear \
 //!     --train pixelflow-pipeline/data/strict_labels_train.jsonl \
 //!     --dev pixelflow-pipeline/data/strict_labels_dev.jsonl \
 //!     --out-checkpoint pixelflow-pipeline/data/guide_checkpoint_bilinear_v1.json \
@@ -61,20 +61,20 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 use serde::Serialize;
 
-use pixelflow::ir::OpKind;
-use pixelflow::pipeline::schema::{fnv1a64_hex, unix_now_s};
-use pixelflow::pipeline::training::guide_bilinear::{BilinearGuideCheckpoint, BilinearSample};
-use pixelflow::pipeline::training::guide_linear::{
+use crate::ir::OpKind;
+use crate::pipeline::schema::{fnv1a64_hex, unix_now_s};
+use crate::pipeline::training::guide_bilinear::{BilinearGuideCheckpoint, BilinearSample};
+use crate::pipeline::training::guide_linear::{
     Record, auc_roc, auc_roc_within_groups, average_precision,
 };
-use pixelflow::pipeline::training::stats::{
+use crate::pipeline::training::stats::{
     shuffled_indices, sigmoid, weighted_bce_grad, weighted_bce_loss,
 };
-use pixelflow::search::egraph::native::{RuleId, RuleSet};
-use pixelflow::search::nnue::guide::bilinear::{
+use crate::search::egraph::native::{RuleId, RuleSet};
+use crate::search::nnue::guide::bilinear::{
     BilinearCandidateGuide, BilinearTrainer, BilinearWeights, SgdStep,
 };
-use pixelflow::search::nnue::guide::{CandidateSummary, SaturationGuide};
+use crate::search::nnue::guide::{CandidateSummary, SaturationGuide};
 
 /// DEV records the write-side skew check replays. The registration's bar is
 /// >= 1000; this is the same population `skew_test_bilinear_guide` uses.
@@ -255,7 +255,7 @@ fn load_jsonl(path: &Path) -> LoadedSplit {
     }
 }
 
-// ── Loss & shuffle (shared in `pixelflow::pipeline::training::stats`) ─────────
+// ── Loss & shuffle (shared in `crate::pipeline::training::stats`) ─────────
 
 // ── Training ─────────────────────────────────────────────────────────────────
 
@@ -646,8 +646,8 @@ fn trained_second_difference(guide: &BilinearCandidateGuide, rules: &RuleSet) ->
 
 // ── main ─────────────────────────────────────────────────────────────────────
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     let rules = RuleSet::production();
 
     eprintln!("train_guide_bilinear: loading TRAIN from {}", args.train);

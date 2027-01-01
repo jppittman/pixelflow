@@ -63,7 +63,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin gen_r2g_trajectories -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- gen_r2g_trajectories \
 //!     --corpus-dir pixelflow-pipeline/data \
 //!     --manifest pixelflow-pipeline/corpus_split.toml \
 //!     --strict-checkpoint pixelflow-pipeline/data/guide_checkpoint_strict_v1.json \
@@ -81,26 +81,24 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use pixelflow::ir::{ExprArena, ExprId, Term};
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::pipeline::training::guide_linear::{
-    load_linear_guide, per_rule_rate_guide_from_report,
-};
-use pixelflow::pipeline::training::r2g::{
+use crate::ir::{ExprArena, ExprId, Term};
+use crate::pipeline::training::corpus::read_corpus;
+use crate::pipeline::training::guide_linear::{load_linear_guide, per_rule_rate_guide_from_report};
+use crate::pipeline::training::r2g::{
     BUDGET_LADDER, CheckpointRow, OrderingPolicy, TrajectoryRow, log_regret, spread_report,
 };
-use pixelflow::pipeline::training::split::{
+use crate::pipeline::training::split::{
     SplitManifest, Tier, assert_train_fence, parse_family, train_fence_keys,
 };
-use pixelflow::pipeline::training::stats::stride_sample;
-use pixelflow::search::egraph::native::{
+use crate::pipeline::training::stats::stride_sample;
+use crate::search::egraph::native::{
     ApplicationId, Budget, CandidateFeatures, CostModel, EGraph, EpisodeLabels, Firing,
     KeepJournal, Label, Optimizer, Origin, REGISTERED_PRIMARY_BUDGET_APPLICATIONS, RuleSet,
     Saturation, SaturationStop, config_for_node_count, extract_dag,
 };
-use pixelflow::search::nnue::guide::diversity::{UniformRandomGuide, uniform_unit_score};
-use pixelflow::search::nnue::guide::linear::{LinearCandidateGuide, PerRuleRateGuide};
-use pixelflow::search::nnue::guide::{CandidateSummary, SaturationGuide};
+use crate::search::nnue::guide::diversity::{UniformRandomGuide, uniform_unit_score};
+use crate::search::nnue::guide::linear::{LinearCandidateGuide, PerRuleRateGuide};
+use crate::search::nnue::guide::{CandidateSummary, SaturationGuide};
 
 /// Registered primary tier, `B` — `BUDGET_LADDER[0]` MUST equal this (a test
 /// below pins the equality) since [`unguided_trajectory_reproduces_run_
@@ -200,7 +198,7 @@ struct Args {
 
     /// Per-expression e-class cap passed to every saturation call. Unset
     /// (the default) resolves to production's OWN classical-tier cap, read
-    /// from `pixelflow::search::egraph::native::config_for_node_count` rather than
+    /// from `crate::search::egraph::native::config_for_node_count` rather than
     /// hardcoded — round 3's instruction is explicit that the cap must
     /// track that function, not restate its current value (5,000) as a
     /// literal that could silently drift out of step. Pass a value
@@ -552,17 +550,17 @@ fn run_trajectory(guide: Option<BuiltGuide>, term: Term<'_>, ladder: Ladder<'_>)
     let guide = guide.map(|g| Box::new(g) as Box<dyn SaturationGuide>);
     let mut optimizer = Optimizer::production()
         .cost(costs.clone())
-        .guide(guide.map(pixelflow::search::nnue::guide::into_policy))
+        .guide(guide.map(crate::search::nnue::guide::into_policy))
         // The trajectory's labels are read off the journal after the run, so
         // recording has to be asked for: `Optimizer` records only for an
         // observer (#1118), and production sets none.
         .observe(Some(Box::new(KeepJournal)))
         .hard_ceiling(SATURATE_TIMEOUT);
     let mut egraph = optimizer.egraph();
-    let root_class = pixelflow::search::egraph::native::insert(
+    let root_class = crate::search::egraph::native::insert(
         term,
         &mut egraph,
-        pixelflow::search::egraph::Vocabulary::Templates,
+        crate::search::egraph::Vocabulary::Templates,
     )
     .expect("insert into e-graph");
     let mut checkpoints = Vec::with_capacity(budgets.len());
@@ -828,9 +826,8 @@ fn mint_expression(
         // stays measurable and every consumer decides explicitly — the two
         // datasets share one schema, or `R2gRecord`'s flattened `Record`
         // stops being the same record.
-        let mut seen_keys: std::collections::HashSet<
-            pixelflow::search::egraph::native::CandidateKey,
-        > = std::collections::HashSet::new();
+        let mut seen_keys: std::collections::HashSet<crate::search::egraph::native::CandidateKey> =
+            std::collections::HashSet::new();
         for (app_id, record) in traj.egraph.journal().applications() {
             let rule = record.rule;
             let firing = Firing {
@@ -1267,8 +1264,8 @@ fn write_report(args: &Args, run: &MintRun<'_>) {
 // main
 // ============================================================================
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     let start = std::time::Instant::now();
 
     let budgets = parse_budgets(&args.budgets);
@@ -1509,9 +1506,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pixelflow::search::egraph::RuleId;
-    use pixelflow::search::egraph::native::{APP_CHECKPOINT_GRID, run_anytime_curve};
-    use pixelflow::search::nnue::factored::EMBED_DIM;
+    use crate::search::egraph::RuleId;
+    use crate::search::egraph::native::{APP_CHECKPOINT_GRID, run_anytime_curve};
+    use crate::search::nnue::factored::EMBED_DIM;
 
     impl GuideCache {
         /// For policies that need no checkpoint-backed guide.
@@ -1529,11 +1526,11 @@ mod tests {
         let mut a = ExprArena::new();
         let x = a.push_var(0);
         let y = a.push_var(1);
-        let s = a.push_binary(pixelflow::ir::OpKind::Add, x, y);
-        let s2 = a.push_binary(pixelflow::ir::OpKind::Mul, s, s);
+        let s = a.push_binary(crate::ir::OpKind::Add, x, y);
+        let s2 = a.push_binary(crate::ir::OpKind::Mul, s, s);
         let two = a.push_const(2.0);
-        let ts = a.push_binary(pixelflow::ir::OpKind::Mul, two, s);
-        let out = a.push_binary(pixelflow::ir::OpKind::Add, s2, ts);
+        let ts = a.push_binary(crate::ir::OpKind::Mul, two, s);
+        let out = a.push_binary(crate::ir::OpKind::Add, s2, ts);
         (a, out)
     }
 
@@ -1585,7 +1582,7 @@ mod tests {
             .dag;
 
         assert_eq!(
-            traj.checkpoints[0].cost, cost_at_b as u64,
+            traj.checkpoints[0].cost, cost_at_b,
             "the minter's Unguided trajectory must extract to the same cost at B=100 as \
              run_anytime_curve's own sample at the same target"
         );
@@ -1672,13 +1669,13 @@ mod tests {
     }
 
     /// Schema round-trip: every line this binary writes to `r2g_*.jsonl`
-    /// must deserialize as `pixelflow::pipeline::training::r2g::R2gRecord`
+    /// must deserialize as `crate::pipeline::training::r2g::R2gRecord`
     /// (the schema `train_guide_r2g` already consumes) and every line
     /// written to `r2g_trajectories_*.jsonl` as `TrajectoryRow` — caught
     /// here rather than only at the first real trainer run against a mint.
     #[test]
     fn minted_records_deserialize_as_r2g_record_and_trajectory_row() {
-        use pixelflow::pipeline::training::r2g::R2gRecord;
+        use crate::pipeline::training::r2g::R2gRecord;
 
         let (arena, root) = small_expr();
         let policies = vec![

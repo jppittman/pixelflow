@@ -31,20 +31,18 @@ use clap::Parser;
 use serde::Serialize;
 use serde_json::Value;
 
-use pixelflow::ir::{ExprArena, ExprId};
-use pixelflow::pipeline::schema::fnv1a64_hex;
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::pipeline::training::eval::stop_name;
-use pixelflow::pipeline::training::guide_linear::{
-    load_linear_guide, per_rule_rate_guide_from_report,
-};
-use pixelflow::pipeline::training::split::{assert_train_fence, train_fence_keys};
-use pixelflow::search::egraph::native::{
+use crate::ir::{ExprArena, ExprId};
+use crate::pipeline::schema::fnv1a64_hex;
+use crate::pipeline::training::corpus::read_corpus;
+use crate::pipeline::training::eval::stop_name;
+use crate::pipeline::training::guide_linear::{load_linear_guide, per_rule_rate_guide_from_report};
+use crate::pipeline::training::split::{assert_train_fence, train_fence_keys};
+use crate::search::egraph::native::{
     AnytimeCurveOutput, Budget, CostModel, KeepJournal, Optimizer, RuleSet, config_for_node_count,
     run_anytime_curve,
 };
-use pixelflow::search::nnue::guide::SaturationGuide;
-use pixelflow::search::nnue::guide::linear::PerRuleRateGuide;
+use crate::search::nnue::guide::SaturationGuide;
+use crate::search::nnue::guide::linear::PerRuleRateGuide;
 
 /// The registered guided grid (docs/archive/plans/2026-09-01-phase3-registration.md).
 const GRID: &[usize] = &[25, 50, 100, 200, 400, 800];
@@ -123,7 +121,7 @@ fn arm_optimizer(
 ) -> Optimizer {
     Optimizer::production()
         .cost(costs.clone())
-        .guide(guide.map(pixelflow::search::nnue::guide::into_policy))
+        .guide(guide.map(crate::search::nnue::guide::into_policy))
         .observe(Some(Box::new(KeepJournal)))
         .budget(Budget::Explicit {
             iterations: SWEEP_SAFETY_CEILING,
@@ -223,8 +221,8 @@ fn existing_names(path: &Path) -> HashSet<String> {
         .collect()
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     let corpus_path = PathBuf::from(&args.corpus);
     let corpus_bytes = std::fs::read(&corpus_path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", corpus_path.display()));

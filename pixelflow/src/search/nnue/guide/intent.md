@@ -28,8 +28,8 @@
   [guided order](../../egraph/decision.rs) takes higher scores first with stable ties. A custom
   row can also weigh priority, matches and class size. Every candidate is rechecked before use.
 - Learned weights must match the ordered [rule vocabulary](../../egraph/rules.rs) by fingerprint.
-  A same-length reorder fails validation. [Training](../../../../../pixelflow/src/bin/train_guide_bilinear.rs)
-  and [evaluation](../../../../../pixelflow/src/bin/phase3_bilinear_eval.rs) construct policies explicitly.
+  A same-length reorder fails validation. [Training](../../../../../pixelflow/src/pipeline/tools/train_guide_bilinear.rs)
+  and [evaluation](../../../../../pixelflow/src/pipeline/tools/phase3_bilinear_eval.rs) construct policies explicitly.
 
 ## Enforced by
 - [Runner tests](../../egraph/guided.rs) exercise deduplication and application budgets.

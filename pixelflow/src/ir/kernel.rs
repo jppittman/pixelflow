@@ -486,13 +486,13 @@ impl Kernel {
 
     /// The DAG structure.
     #[must_use]
-    pub fn dag(&self) -> &Dag<ExprData> {
+    pub(crate) fn dag(&self) -> &Dag<ExprData> {
         self.layout()
     }
 
     /// The rooted DAG.
     #[must_use]
-    pub fn rooted(&self) -> &Rooted<ExprData> {
+    pub(crate) fn rooted(&self) -> &Rooted<ExprData> {
         self.layout()
     }
 

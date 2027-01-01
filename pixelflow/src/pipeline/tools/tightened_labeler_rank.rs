@@ -51,8 +51,8 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training \
-//!     --bin tightened_labeler_rank -- \
+//! cargo run --release -p pixelflow --features pipeline \
+//!     --bin pipeline -- tightened_labeler_rank \
 //!     --corpus-dir pixelflow-pipeline/data --limit 300 \
 //!     --out docs/results/2026-09-01-tightened-labeler-rank.json
 //! ```
@@ -63,14 +63,14 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use pixelflow::ir::ExprArena;
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::pipeline::training::stats::spearman;
-use pixelflow::search::egraph::native::{
+use crate::ir::ExprArena;
+use crate::pipeline::training::corpus::read_corpus;
+use crate::pipeline::training::stats::spearman;
+use crate::search::egraph::native::{
     ApplicationId, CostModel, EpisodeLabels, Limits, RuleId, RuleSet, Saturation, SaturationStop,
     extract_dag,
 };
-use pixelflow::search::math::all_rules;
+use crate::search::math::all_rules;
 
 /// The canonical label of `id` within `rules` — see
 /// docs/archive/plans/2026-09-02-phase3-forward-port.md §2.2 for why every rule-keyed
@@ -243,14 +243,14 @@ struct ExprRow {
     strict_lb: u64,
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
 
     let corpus_dir = PathBuf::from(&args.corpus_dir);
     let train_path = corpus_dir.join("corpus_train.bin");
     let dev_path = corpus_dir.join("corpus_dev.bin");
 
-    let mut entries: Vec<(String, ExprArena, pixelflow::ir::ExprId)> = read_corpus(&train_path)
+    let mut entries: Vec<(String, ExprArena, crate::ir::ExprId)> = read_corpus(&train_path)
         .unwrap_or_else(|e| {
             panic!(
                 "tightened_labeler_rank: failed to read {}: {e}",
@@ -313,10 +313,10 @@ fn main() {
 
     for (i, (name, arena, root)) in entries.iter().enumerate() {
         let mut egraph = Saturation::over(RuleSet::new(all_rules()));
-        let root_class = pixelflow::search::egraph::native::insert(
+        let root_class = crate::search::egraph::native::insert(
             arena.term(*root),
             &mut egraph,
-            pixelflow::search::egraph::Vocabulary::Templates,
+            crate::search::egraph::Vocabulary::Templates,
         )
         .expect("insert into e-graph");
         // No clock: the run is bounded by its iteration and minted-id limits,

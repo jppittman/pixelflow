@@ -11,7 +11,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --bin phase3_round2_unguided_curves -- \
+//! cargo run --release -p pixelflow --bin pipeline -- phase3_round2_unguided_curves \
 //!     --corpus-dir pixelflow-pipeline/data --samples 400 \
 //!     --out-csv docs/results/2026-09-01-round2-unguided-vs-rulecount-modes-i-ii.csv \
 //!     --out-json docs/results/2026-09-01-round2-unguided-vs-rulecount-modes-i-ii.json
@@ -23,15 +23,15 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use pixelflow::ir::{ExprArena, ExprId};
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::pipeline::training::eval::{loss_pct, stop_name, tier_name};
-use pixelflow::pipeline::training::stats::percentile_sorted;
-use pixelflow::search::egraph::native::{
+use crate::ir::{ExprArena, ExprId};
+use crate::pipeline::training::corpus::read_corpus;
+use crate::pipeline::training::eval::{loss_pct, stop_name, tier_name};
+use crate::pipeline::training::stats::percentile_sorted;
+use crate::search::egraph::native::{
     APP_CHECKPOINT_GRID, AnytimeCurveOutput, Budget, CostModel, Limits, Optimizer, Rewrite,
     RuleSet, Saturation, SaturationStop, config_for_node_count, run_anytime_curve,
 };
-use pixelflow::search::math::inflate::{RuleSetSpec, build_rule_set, rule_set_fingerprint};
+use crate::search::math::inflate::{RuleSetSpec, build_rule_set, rule_set_fingerprint};
 
 /// Applications recorded by exactly one full rule sweep, on a fresh e-graph
 /// for `(arena, root)` under `rules` — a throwaway probe, discarded
@@ -47,10 +47,10 @@ fn apps_per_sweep_probe(
     max_minted: usize,
 ) -> usize {
     let mut egraph = Saturation::over(RuleSet::new(rules));
-    pixelflow::search::egraph::native::insert(
+    crate::search::egraph::native::insert(
         arena.term(root),
         &mut egraph,
-        pixelflow::search::egraph::Vocabulary::Templates,
+        crate::search::egraph::Vocabulary::Templates,
     )
     .expect("insert into e-graph");
     let _ = egraph.saturate_budgeted(Limits {
@@ -142,8 +142,8 @@ struct ExprCurve {
     ended_at_apps: usize,
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     assert!(
         args.samples >= MIN_SAMPLES,
         "phase3_round2_unguided_curves: --samples {} < the {MIN_SAMPLES} floor — fail loud, \
