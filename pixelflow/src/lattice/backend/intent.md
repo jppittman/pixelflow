@@ -7,8 +7,7 @@ and extent to an execution target.
 - [Target adapters](mod.rs) map a requested extent to a program, table and
   failure type. `Lattice::on` can change placement without rewriting the field.
 - [CPU](cpu.rs) prepares `Manifold` on native and WASI. A collapse can allocate
-  a table or borrow an exact rectangular buffer with an absolute index origin.
-  [Raster](../../raster/intent.md) distributes the writes.
+  a table or borrow an exact dense buffer.
 - [Metal](metal.rs) and [WebGPU](webgpu.rs) request fallible device programs.
   On each GPU a one-shot bake handles empty extents, then considers staged
   execution before a direct launch. Compilation errors propagate to the caller.
