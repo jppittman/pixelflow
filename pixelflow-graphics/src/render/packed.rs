@@ -140,7 +140,7 @@ impl<P: Pixel> PackedManifold<P> {
     /// Apply discrete snapshots to a program with fixed geometry.
     #[must_use]
     pub fn frame_for(&self, inputs: &[pixelflow_core::DiscreteArgument]) -> PackedFrame<P> {
-        let user_uniforms = self.program.user_uniform_count();
+        let user_uniforms = self.program.uniforms().len();
         assert!(
             user_uniforms == 0,
             "this program has {user_uniforms} argument(s); supply a uniform block",

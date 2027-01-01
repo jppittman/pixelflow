@@ -731,7 +731,7 @@ mod tests {
                 assert_eq!(tables.size().1, 8 * (64 + 32));
             }
             let residual_centered = residual.at(Kernel::x().add(&half), Kernel::y().add(&half));
-            let code = Manifold::compile_regions(&residual_centered, shape, []);
+            let code = Manifold::compile(&residual_centered, shape);
             for value in [0., 0.25] {
                 let inputs = tables.bind(&[value]);
                 let actual = code.with_inputs(&inputs);
@@ -959,7 +959,7 @@ fn updated_cells_keep_in_flight_frames_and_reuse_unchanged_growth() {
     let (field, d) = choices.bake(field);
     let mut tables = Tables::compile_with_search(&field, &d, &params);
     let mut program = tables.attach(
-        Manifold::compile_regions(&field, shape, []),
+        Manifold::compile(&field, shape),
         &d.prepare_shared_with_search(),
     );
     let mut bind = |motion_value: f32, g: f32| {

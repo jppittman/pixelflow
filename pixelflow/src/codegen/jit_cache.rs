@@ -78,13 +78,9 @@ impl<T: Clone> Slot<T> {
     }
 }
 
-pub(crate) use crate::codegen::program::{DensePlan, Linearize, TailPadding, dense_plan};
-
 struct CpuEntry {
     rows: Slot<Arc<CompiledKernel>>,
     extracted: Slot<Arc<CompiledKernel>>,
-    dense_exact: Slot<Arc<CompiledKernel>>,
-    dense_padded: Slot<Arc<CompiledKernel>>,
 }
 
 /// Key lookups include requests for any of the three lazy slots. A hit can
@@ -177,8 +173,6 @@ impl Cache {
         let entry = Arc::new(CpuEntry {
             rows: Slot(linked.map_or_else(OnceLock::new, OnceLock::from)),
             extracted: Slot(OnceLock::new()),
-            dense_exact: Slot(OnceLock::new()),
-            dense_padded: Slot(OnceLock::new()),
         });
         let resident = Resident {
             last_use: self.clock,

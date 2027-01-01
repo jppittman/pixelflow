@@ -310,6 +310,37 @@ impl StripPlan {
         }
     }
 
+    /// Wrap one pre-compiled `[STRIP_W, 1]` 1D row kernel (with optional
+    /// X-offset uniform `origin_x`) into a [`StripPlan`].
+    pub(crate) fn from_row(linked: jit_cache::Linked, origin_x: Uniform, abi: &Canonical) -> Self {
+        let mut comb_x0 = None;
+        let mut comb_uniform_map = Vec::new();
+        for (slot, decl) in linked.uniforms.iter().enumerate() {
+            if decl.id == origin_x.identity() {
+                comb_x0 = Some(slot);
+            } else {
+                let outer_slot = abi
+                    .uniforms
+                    .iter()
+                    .position(|d| d.id == decl.id)
+                    .expect("row uniform missing from outer link");
+                comb_uniform_map.push((slot, outer_slot));
+            }
+        }
+        let comb_buffers = map_combiner_buffers(&linked.buffers, &abi.buffers, &[]);
+        Self {
+            combiner: linked.kernel,
+            comb_uniform_len: linked.uniforms.len(),
+            comb_x0,
+            comb_y0: None,
+            comb_uniform_map,
+            comb_y_slots: Vec::new(),
+            comb_buffers,
+            x_factors: Vec::new(),
+            y_factors: Vec::new(),
+        }
+    }
+
     /// Every compiled entry in this plan (combiner + X-factors + Y-factors),
     /// for resident inspection and Wasm worker module linking.
     pub(crate) fn entries(&self) -> Vec<(LatticeShape, Arc<CompiledKernel>)> {
