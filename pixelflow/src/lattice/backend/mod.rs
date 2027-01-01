@@ -195,7 +195,7 @@ impl<B: LatticeBackend> LatticeKernel<B> for Kernel {
 
 /// Exclusive CPU storage for a dense rectangular restriction of the index domain.
 pub struct Borrowed<'a, T = f32> {
-    origin: [usize; 2],
+    origin_x: usize,
     words: &'a mut [T],
 }
 
@@ -247,6 +247,14 @@ pub(super) fn sample_centers(field: &Kernel) -> Kernel {
 }
 
 mod cpu;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod cpu_native;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use cpu_native::PRODUCT_RATES;
+#[cfg(target_arch = "wasm32")]
+mod cpu_wasi;
+#[cfg(target_arch = "wasm32")]
+use cpu_wasi::PRODUCT_RATES;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
 #[cfg(all(feature = "metal", target_os = "macos"))]
