@@ -204,7 +204,6 @@ pixelflow/src/ir/passes.rs push_deriv_children arguments
 pixelflow/src/ir/passes.rs try_rebuild_roots arguments
 pixelflow/src/ir/passes.rs walk arguments
 pixelflow/src/lattice/manifold.rs from_entries arguments
-pixelflow/src/lattice/manifold.rs regions_with arguments
 pixelflow/src/lattice/manifold/cache/resident.rs matches arguments
 pixelflow/src/lattice/manifold/cache/resident.rs obtain arguments
 pixelflow/src/lattice/materialize.rs repeated arguments

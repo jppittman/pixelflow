@@ -4,6 +4,7 @@
 use super::super::materialize::domain::{Reader, readers};
 use super::*;
 use crate::IndexRange;
+use crate::search::egraph::decision::SearchModel;
 use crate::search::runtime::tiles::resident_step;
 
 mod resident;
@@ -28,6 +29,7 @@ pub(super) struct Plane {
     extent: [u32; 2],
     source: Manifold,
     body: Option<Kernel>,
+    schedule: core::panic::AssertUnwindSafe<Option<Arc<SearchModel>>>,
     tile_origin: [Option<crate::Uniform>; 2],
     tiles: Tiles,
 }
@@ -56,8 +58,20 @@ struct Producer<'a> {
 }
 
 impl Plane {
+    /// Fixed cacheline-aligned tile shape: width is always `SIDE` (16 floats =
+    /// 1 cache line, a multiple of every SIMD width), and height is capped at
+    /// `SIDE`. Edge and narrow tiles render into stack scratch and publish only
+    /// in-bounds cells.
     pub(super) fn step(grid: [u32; 2]) -> [u32; 2] {
-        grid.map(|n| resident_step(n, SIDE as u32))
+        [SIDE as u32, resident_step(grid[1], SIDE as u32)]
+    }
+
+    pub(super) fn same_policy(&self, model: Option<&Arc<SearchModel>>) -> bool {
+        match (&self.schedule.0, model) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     #[cfg(test)]
@@ -99,7 +113,7 @@ impl Plane {
             Source::Rows => None,
         };
         let step = padded.as_ref().map_or(step_grid, |(tile, _)| *tile);
-        let mut program = Manifold::regions_with(&shifted, step, [], |kernel, shape| {
+        let program = Manifold::compile_tile_with(&shifted, step, |kernel, shape| {
             if let Some((tile, entry)) = &padded {
                 assert_eq!(*tile, shape.extent(), "padded image extent");
                 Ok(jit_cache::Linked {
@@ -111,11 +125,9 @@ impl Plane {
                 images.rows(kernel, shape)
             }
         });
-        Arc::get_mut(&mut program.codes)
-            .expect("fresh plane entries")
-            .retain_policy(schedule.cloned());
         let mut plane = Self::reserved(program, grid);
         plane.body = Some(body.clone());
+        plane.schedule = core::panic::AssertUnwindSafe(schedule.cloned());
         plane.tile_origin = [tx, ty];
         plane
     }
@@ -125,6 +137,7 @@ impl Plane {
             extent: grid,
             source: program,
             body: None,
+            schedule: core::panic::AssertUnwindSafe(None),
             tile_origin: [None, None],
             tiles: Tiles::cold(grid.map(|n| n as usize), tile),
         }
