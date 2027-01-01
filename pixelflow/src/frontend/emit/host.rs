@@ -243,9 +243,17 @@ pub(super) fn parameter_list(of: &Ident, scalars: &[Scalar]) -> Option<TokenStre
             }
         }
     });
+    let stages = scalars.iter().map(|scalar| match scalar {
+        Scalar::Count(_) => {
+            emitted!(::pixelflow_core::__macro::ir::arena::BindingStage::Schedule)
+        }
+        Scalar::Param(_, _) | Scalar::Field(_, _, _) => {
+            emitted!(::pixelflow_core::__macro::ir::arena::BindingStage::Frame)
+        }
+    });
     Some(emitted! {{
         static PARAMETERS: [::pixelflow_core::__macro::ir::arena::Parameter; #count] = [
-            #(::pixelflow_core::__macro::ir::arena::Parameter { of: #of, name: #names, admits: #admits, stage: ::pixelflow_core::__macro::ir::arena::BindingStage::Frame }),*
+            #(::pixelflow_core::__macro::ir::arena::Parameter { of: #of, name: #names, admits: #admits, stage: #stages }),*
         ];
         &PARAMETERS
     }})

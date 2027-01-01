@@ -1,6 +1,8 @@
 //! When a sound began, as an application sets it and as a kernel reads it.
 use super::slot::{self, State};
-use pixelflow_core::{Admits, Int, Kernel, Parameter, Uniform, UniformBlock, WrongArguments};
+use pixelflow_core::{
+    Admits, BindingStage, Int, Kernel, Parameter, Uniform, UniformBlock, WrongArguments,
+};
 use std::num::NonZeroU32;
 use std::ops::Rem;
 use std::sync::LazyLock;
@@ -11,6 +13,7 @@ const fn parameter(name: &'static str) -> Parameter {
         of: "audio",
         name,
         admits: Admits::Finite,
+        stage: BindingStage::Frame,
     }
 }
 static STEP_SECONDS: Parameter = parameter("seconds per sample");
