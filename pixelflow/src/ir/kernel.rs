@@ -1771,6 +1771,14 @@ impl Kernel {
             let identity =
                 matches!(*cx.root(), ExprData::Var(0)) && matches!(*cy.root(), ExprData::Var(1));
             if identity
+                && cx.uniforms().is_empty()
+                && cy.uniforms().is_empty()
+                && cx.buffers().is_empty()
+                && cy.buffers().is_empty()
+            {
+                return self.clone();
+            }
+            if identity
                 || matches!(
                     *root,
                     ExprData::Ref(_) | ExprData::Const(_) | ExprData::Var(_) | ExprData::Uniform(_)
