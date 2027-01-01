@@ -9,7 +9,7 @@
 //!
 //! **A collision never resolves to the wrong kernel.** [`KernelKey`] is a
 //! 64-bit digest (see its docs for why it cannot be wider), so the store keeps
-//! the full [`Canonical`](crate::ir::key::Canonical) form beside each entry — shape bytes and link — and
+//! the full [`crate::ir::key::Canonical`] form beside each entry — shape bytes and link — and
 //! compares it on every intern. Two different kernels landing on one key is a
 //! programming-error-class event with no recovery worth writing — the two
 //! kernels are both correct and one of them would silently become the other —
@@ -18,7 +18,7 @@
 //! **Ownership is liveness.** [`KernelStore::intern`] returns an owning
 //! [`KernelRef`], and [`ExprData::Ref`] /
 //! [`ExprData::Apply`] carry [`KernelRef`]
-//! directly. The global index stores only [`Weak`](std::sync::Weak) pointers: holding a name
+//! directly. The global index stores only [`std::sync::Weak`] pointers: holding a name
 //! *is* holding the referent alive, so a dangling reference is unrepresentable
 //! and dropping the last [`KernelRef`] reclaims the store entry automatically
 //! with no side tables and no manual pin tracking.

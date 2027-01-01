@@ -1,4 +1,4 @@
-//! Equality saturation as an [`Optimize`](crate::ir::optimize::Optimize) pass. Exploration supplies the
+//! Equality saturation as an [`crate::ir::optimize::Optimize`] pass. Exploration supplies the
 //! alternatives. Extraction selects an expression under one cost function.
 
 use crate::ir::arena::{ExprArena, ExprId};

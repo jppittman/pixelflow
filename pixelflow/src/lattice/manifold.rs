@@ -32,7 +32,7 @@
 //!
 //! The store is a raw vector store, type-blind bit movement, so a kernel
 //! whose root is int-domain (a packed pixel, a mask) collapses through
-//! [`Manifold::collapse_int_rows`] into a `u32` plane exactly: no float
+//! `Manifold::collapse_int_rows` into a `u32` plane exactly: no float
 //! operation touches the value between the root and memory.
 
 // The compiled code is executable memory, which is `std`'s business already;

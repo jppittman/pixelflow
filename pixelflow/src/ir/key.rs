@@ -16,7 +16,7 @@
 //! (docs/language/2026-09-09-composition-is-linking.md §2), so it belongs at the
 //! bottom of the dependency graph where every crate can see it.
 //!
-//! The identity is the whole [`Canonical`](crate::ir::key::Canonical), not its `key` field. The bytes
+//! The identity is the whole [`crate::ir::key::Canonical`], not its `key` field. The bytes
 //! answer *what code to emit*, which is deliberately blind to which memory a
 //! slot binds; the two tables beside them answer *which memory*, and a
 //! reference has to carry both. The compile cache keys on the bytes alone
