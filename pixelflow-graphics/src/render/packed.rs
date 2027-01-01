@@ -23,8 +23,8 @@
 use core::marker::PhantomData;
 use pixelflow::Kernel;
 #[cfg(test)]
-use pixelflow_core::{IndexRange, Lattice};
-use pixelflow_core::{Manifold, UniformBlock};
+use pixelflow_core::IndexRange;
+use pixelflow_core::{Lattice, Manifold, UniformBlock};
 
 use crate::colors::Rgba;
 use crate::render::Pixel;
@@ -81,7 +81,6 @@ pub(crate) fn pack_scalar(rgba: [f32; 4], shifts: [u32; 4]) -> u32 {
 /// Compile once per field, pixel format and extent. Capture inputs per frame.
 pub struct PackedManifold<P: Pixel = PlatformPixel> {
     pub(super) program: Manifold,
-    pub(super) band_y: Option<pixelflow_core::Uniform>,
     _pixel: PhantomData<fn() -> P>,
 }
 
@@ -107,24 +106,8 @@ impl<P: Pixel> PackedManifold<P> {
     #[must_use]
     pub fn compile_field(field: &Kernel, extent: [u32; 2]) -> Self {
         let _ = packed_shifts_of::<P>("PackedManifold::compile_field");
-        let band_y = pixelflow_core::Uniform::new(0.0);
-        let half = Kernel::constant(0.5);
-        let shifted = field.at(
-            Kernel::x().add(&half),
-            Kernel::y().add(&band_y.kernel()).add(&half),
-        );
-        let [w, h] = extent;
-        let band = Manifold::DEFAULT_BAND_ROWS;
-        let mut shapes = Vec::new();
-        if h >= band {
-            shapes.push([w, band]);
-        }
-        if h % band != 0 {
-            shapes.push([w, h % band]);
-        }
         Self {
-            program: Manifold::compile_regions(&shifted, extent, shapes),
-            band_y: Some(band_y),
+            program: Lattice::new(extent).compile_pixels(field),
             _pixel: PhantomData,
         }
     }
@@ -137,7 +120,6 @@ impl<P: Pixel> PackedManifold<P> {
     ) -> Self {
         Self {
             program: self.program.clone().with_tiles(param, table),
-            band_y: self.band_y,
             _pixel: PhantomData,
         }
     }
@@ -158,19 +140,13 @@ impl<P: Pixel> PackedManifold<P> {
     /// Apply discrete snapshots to a program with fixed geometry.
     #[must_use]
     pub fn frame_for(&self, inputs: &[pixelflow_core::DiscreteArgument]) -> PackedFrame<P> {
-        let user_uniforms = self
-            .program
-            .uniforms()
-            .iter()
-            .filter(|d| Some(d.id) != self.band_y.map(pixelflow_core::Uniform::identity))
-            .count();
+        let user_uniforms = self.program.user_uniform_count();
         assert!(
             user_uniforms == 0,
             "this program has {user_uniforms} argument(s); supply a uniform block",
         );
         PackedFrame {
             frame: self.program.with_inputs(inputs),
-            band_y: self.band_y,
             _pixel: PhantomData,
         }
     }
@@ -190,7 +166,6 @@ impl<P: Pixel> PackedManifold<P> {
     ) -> PackedFrame<P> {
         PackedFrame {
             frame: self.program.with_inputs(inputs).with_uniforms(block),
-            band_y: self.band_y,
             _pixel: PhantomData,
         }
     }
@@ -200,7 +175,6 @@ impl<P: Pixel> PackedManifold<P> {
 /// and the values of the arguments it was bound with. Cheap to clone.
 pub struct PackedFrame<P: Pixel = PlatformPixel> {
     pub(crate) frame: Manifold,
-    band_y: Option<pixelflow_core::Uniform>,
     _pixel: PhantomData<fn() -> P>,
 }
 
@@ -208,7 +182,6 @@ impl<P: Pixel> Clone for PackedFrame<P> {
     fn clone(&self) -> Self {
         Self {
             frame: self.frame.clone(),
-            band_y: self.band_y,
             _pixel: PhantomData,
         }
     }
@@ -219,7 +192,6 @@ impl<P: Pixel> PackedFrame<P> {
     pub(super) fn from_bound(frame: Manifold) -> Self {
         Self {
             frame,
-            band_y: None,
             _pixel: PhantomData,
         }
     }
@@ -227,24 +199,6 @@ impl<P: Pixel> PackedFrame<P> {
     #[must_use]
     pub fn manifold(&self) -> &Manifold {
         &self.frame
-    }
-
-    /// The row-offset uniform for multi-band rendering, if any.
-    pub(crate) fn band_y(&self) -> Option<pixelflow_core::Uniform> {
-        self.band_y
-    }
-
-    /// The bound pixel program shifted to start at row `y0`.
-    #[must_use]
-    pub fn manifold_at(&self, y0: usize) -> Manifold {
-        if let Some(band_y) = self.band_y {
-            let mut block = self.frame.block();
-            block.set(band_y, y0 as f32).ok();
-            self.frame.with_uniforms(&block)
-        } else {
-            assert_eq!(y0, 0, "PackedFrame without band_y requires y0 == 0");
-            self.frame.clone()
-        }
     }
 }
 

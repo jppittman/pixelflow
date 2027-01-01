@@ -459,15 +459,32 @@ impl Manifold {
 
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
         assert!(!extent.contains(&0), "empty pixel lattice");
+        let band_y = crate::ir::Uniform::new(0.0);
+        let half = Kernel::constant(0.5);
         let shifted = kernel.at(
-            Kernel::x().add(&Kernel::constant(0.5)),
-            Kernel::y().add(&Kernel::constant(0.5)),
+            Kernel::x().add(&half),
+            Kernel::y().add(&band_y.kernel()).add(&half),
         );
-        Self::compile(&shifted, extent)
+        let [w, h] = extent;
+        let band = jit_cache::DEFAULT_BAND_ROWS;
+        let mut shapes = Vec::new();
+        if h >= band {
+            shapes.push([w, band]);
+        }
+        if h % band != 0 {
+            shapes.push([w, h % band]);
+        }
+        let mut program = Self::compile_regions(&shifted, extent, shapes);
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel manifold");
+        if codes.link.offset(band_y.identity()).is_ok() {
+            codes.band_y = Some(band_y);
+        }
+        codes.band_rows = band;
+        program
     }
 
-    /// Default height of a worker claim.
-    pub const DEFAULT_BAND_ROWS: u32 = jit_cache::DEFAULT_BAND_ROWS;
+    /// Default height of a CPU worker claim.
+    pub(crate) const DEFAULT_BAND_ROWS: u32 = jit_cache::DEFAULT_BAND_ROWS;
 
     fn from_link(kernel: &Kernel, shape: LatticeShape, linked: jit_cache::Linked) -> Self {
         let link = jit_cache::Linked {
@@ -553,6 +570,8 @@ impl SourceProgram {
                 parameters,
                 link,
                 row_x: None,
+                band_y: None,
+                band_rows: extent[1],
                 resident: Vec::new(),
                 compiled: RwLock::new(ShapeCache {
                     schedule: None,
@@ -579,6 +598,23 @@ impl Manifold {
     #[cfg(test)]
     pub(crate) fn cut_counts(&self) -> Option<(usize, usize, usize)> {
         self.codes.cuts.as_ref().map(|c| c.cut_counts())
+    }
+    /// Rows per parallel claim chosen by the CPU backend's schedule.
+    #[must_use]
+    pub fn band_rows(&self) -> usize {
+        self.codes.band_rows as usize
+    }
+
+    /// Number of caller-declared uniform arguments (excluding internal band/row offsets).
+    #[must_use]
+    pub fn user_uniform_count(&self) -> usize {
+        let internal = [self.codes.row_x, self.codes.band_y];
+        self.codes
+            .link
+            .decls
+            .iter()
+            .filter(|d| !internal.iter().flatten().any(|u| u.identity() == d.id))
+            .count()
     }
 
     /// The kernel's arguments, in the order the block holds them.
@@ -731,6 +767,8 @@ struct Codes {
     slots: Arc<[BufferDecl]>,
     link: Arc<Link>,
     row_x: Option<crate::ir::Uniform>,
+    band_y: Option<crate::ir::Uniform>,
+    band_rows: u32,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     compiled: RwLock<ShapeCache>,
     cuts: Option<crate::codegen::linker::factored::CutStages>,
@@ -867,6 +905,11 @@ impl Manifold {
     /// The row-start uniform injected by `Lattice::compile_row`, if any.
     pub(crate) fn row_x(&self) -> Option<crate::ir::Uniform> {
         self.codes.row_x
+    }
+
+    /// The band-start uniform injected by [`Lattice::compile_pixels`], if any.
+    pub(crate) fn band_y(&self) -> Option<crate::ir::Uniform> {
+        self.codes.band_y
     }
 
     /// Take a snapshot of the scalar arguments for this frame.
