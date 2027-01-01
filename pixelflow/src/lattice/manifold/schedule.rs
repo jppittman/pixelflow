@@ -111,9 +111,7 @@ impl Manifold {
     }
 
     fn prepared_indices(&self, kernel: &Kernel) -> Option<Arc<Indexed>> {
-        // A caller that explicitly names resident shapes owns that exact set.
-        // Do not let a previous full-grid plan remove its edge programs.
-        if !self.codes.resident.is_empty() || !kernel.link_signature().expanded.buffers.is_empty() {
+        if self.codes.strip.is_none() || !kernel.link_signature().expanded.buffers.is_empty() {
             return self.index_plan(kernel).map(Arc::new);
         }
         let extent = self.extent;
@@ -167,18 +165,7 @@ impl Manifold {
         if tables.size().0 == 0 {
             return None;
         }
-        let residual = if self.codes.resident.is_empty() {
-            Self::compile_output(&field, self.extent, "index residual")
-        } else {
-            // Compile the selected residual at the resident shapes only, without
-            // recursively planning another one.
-            let mut shapes = self.codes.resident.iter().map(|(shape, _)| shape.extent());
-            let primary = shapes.next().expect("non-empty resident shapes");
-            let mut residual =
-                Self::regions_with(&field, primary, shapes, crate::codegen::jit_cache::compile);
-            residual.extent = self.extent;
-            residual
-        };
+        let residual = Self::compile_output(&field, self.extent, "index residual");
         Some(Indexed::new(tables, residual, &params))
     }
 
