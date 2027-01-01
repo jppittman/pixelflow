@@ -93,8 +93,8 @@ pub use pixelflow::{
 pub use pixelflow::BilinearSampler;
 pub use pixelflow::lattice::exports::*;
 pub use pixelflow::{
-    Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, LatticeKernel, Record, RecordField,
-    RecordKernel, RecordTable,
+    Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, LatticeKernel, Pixels, Record,
+    RecordField, RecordKernel, RecordTable,
 };
 
 // Macro plumbing, serde-`__private`-style: a `kernel!` expansion runs in the
