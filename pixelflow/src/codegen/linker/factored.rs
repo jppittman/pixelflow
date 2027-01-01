@@ -13,7 +13,7 @@
 //! - **`XY` residual** compiles on demand per `[W, H]` and reads the
 //!   precomputed wire uniforms and strips via `Uniform` / `Gather` indexed by
 //!   `Var(axis) - Uniform(strip_origin_axis)`, so one compiled residual serves
-//!   arbitrary [`PlaneRegion`] origins with zero
+//!   arbitrary `PlaneRegion` origins with zero
 //!   recompilation.
 //!
 //! [`CutStages`] is `Send + Sync` and `&self`-callable across parallel worker
@@ -173,7 +173,7 @@ std::thread_local! {
 
 /// Hoisted AC-factorization cut stages owned directly by [`Manifold`](crate::Manifold).
 ///
-/// Always `Send + Sync` and `&self`-callable for any [`PlaneRegion`]
+/// Always `Send + Sync` and `&self`-callable for any `PlaneRegion`
 /// origin and `[width, rows]` extent.
 pub struct CutStages {
     strip_origin_x: UniformIdentity,
