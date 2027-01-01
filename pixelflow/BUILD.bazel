@@ -69,6 +69,13 @@ rust_layer(
         "//conditions:default": ["dag-policy"],
     }),
     edition = "2024",
+    extra_items = [
+        "#[doc(hidden)] pub mod __private {",
+        "    pub use crate::codegen::__private_emit as emit;",
+        "    pub use crate::codegen::aot;",
+        "    pub use crate::codegen::linker;",
+        "}",
+    ],
     layer_deps = {
         "ir": "pixelflow_ir",
         "search": "pixelflow_search",

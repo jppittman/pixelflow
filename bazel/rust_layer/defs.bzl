@@ -61,6 +61,9 @@ def _layer_root_impl(ctx):
         "pub use {}::*;".format(ctx.attr.mod_name),
         "",
     ])
+    lines.extend(ctx.attr.extra_items)
+    if ctx.attr.extra_items:
+        lines.append("")
     ctx.actions.write(output = out, content = "\n".join(lines))
     return [DefaultInfo(files = depset([out]))]
 
@@ -70,6 +73,7 @@ _layer_root = rule(
         "mod_name": attr.string(mandatory = True),
         "mod_root": attr.label(allow_single_file = [".rs"], mandatory = True),
         "layer_deps": attr.string_dict(default = {}),
+        "extra_items": attr.string_list(default = []),
     },
 )
 
@@ -113,6 +117,7 @@ def rust_layer(
         mod_root,
         srcs,
         layer_deps = {},
+        extra_items = [],
         deps = [],
         **kwargs):
     """Define a private Bazel rust_library for a submodule of a Rust crate."""
@@ -127,6 +132,7 @@ def rust_layer(
         mod_name = mod_name,
         mod_root = mod_root,
         layer_deps = layer_deps,
+        extra_items = extra_items,
     )
     filtered_srcs = [s for s in srcs if s != mod_root]
     rust_library(
