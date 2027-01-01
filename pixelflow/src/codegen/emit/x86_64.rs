@@ -16,9 +16,9 @@ use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameSlot, In, InOut, Out};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
-    Bound, Cell, Class, ClassId, Edges, EncodedInst, Entry, Flags, FrameSize, Integer, IsaBackend,
-    Label, LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Store, Target,
-    Test, Value, ValueName, Vector, frame_bytes, slot_disp,
+    Bound, Cell, Class, ClassId, Edges, EncodedInst, Flags, FrameSize, Integer, IsaBackend, Label,
+    LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Store, Target, Test,
+    Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::codegen::error::CompileError;
 use crate::codegen::program::{

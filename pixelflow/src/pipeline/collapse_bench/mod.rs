@@ -144,7 +144,6 @@ pub struct CollapseSession {
 struct Sentinel {
     code: CompiledKernel,
     buffer: Vec<f32>,
-    extent: [u32; 2],
     bytes: u64,
     /// Kept so [`Sentinel::measure`] can bind its context the same way
     /// [`CollapseSession::measure`] binds any other kernel's — empty for
@@ -174,7 +173,6 @@ impl CollapseSession {
             bytes: result.code.as_bytes().len() as u64,
             code: result.code,
             buffer: output_buffer(SENTINEL_EXTENT),
-            extent: SENTINEL_EXTENT,
             arena,
         };
         // Burn in before calibrating: the first milliseconds of a process run
@@ -237,12 +235,7 @@ impl CollapseSession {
         let mut buffer = output_buffer(kernel.extent);
         let (buffers, uniforms) = dummy_context(&kernel.name, &kernel.arena, &kernel.buffer_data);
         let slots = context_slots(&buffers, &uniforms, &ORIGIN);
-        let timing = time_kernel(
-            &result.code,
-            &mut buffer,
-            kernel.extent[0] as usize,
-            slots.as_ptr(),
-        );
+        let timing = time_kernel(&result.code, &mut buffer, slots.as_ptr());
         let drift = self.context().normalization();
         Row {
             schema: row::SCHEMA.to_string(),
@@ -474,12 +467,7 @@ struct Timing {
     calls: usize,
 }
 
-fn time_kernel(
-    code: &CompiledKernel,
-    buffer: &mut [f32],
-    pitch: usize,
-    ctx: *const *const f32,
-) -> Timing {
+fn time_kernel(code: &CompiledKernel, buffer: &mut [f32], ctx: *const *const f32) -> Timing {
     let mut calls = 1usize;
     loop {
         let elapsed = run_calls(code, buffer, WARMUP_CALLS.max(calls), ctx);
@@ -528,13 +516,7 @@ impl Sentinel {
         // `buffer_data` to carry.
         let (buffers, uniforms) = dummy_context("sentinel", &self.arena, &[]);
         let slots = context_slots(&buffers, &uniforms, &ORIGIN);
-        time_kernel(
-            &self.code,
-            &mut self.buffer,
-            self.extent[0] as usize,
-            slots.as_ptr(),
-        )
-        .median
+        time_kernel(&self.code, &mut self.buffer, slots.as_ptr()).median
     }
 }
 
