@@ -55,6 +55,10 @@ struct FacadeSpec {
 fn run_facade(input: &str, output: &str, spec: &FacadeSpec) -> Result<(), String> {
     let src = fs::read_to_string(input).map_err(|e| format!("read {input}: {e}"))?;
     let mut file = syn::parse_file(&src).map_err(|e| format!("parse {input}: {e}"))?;
+    // When internal layers are split out, crate-level `#[expect(...)]` on the
+    // monolith `lib.rs` may no longer have a matching warning in the facade.
+    file.attrs
+        .push(parse_quote!(#![allow(unfulfilled_lint_expectations)]));
     for item in &mut file.items {
         let Item::Mod(m) = item else {
             continue;
