@@ -958,10 +958,7 @@ impl Manifold {
                         buffer_decls: &self.codes.slots,
                         table_bases: tables,
                     },
-                    crate::codegen::linker::factored::OutputPlane {
-                        ptr: out,
-                        stride: region.width,
-                    },
+                    crate::codegen::linker::factored::OutputPlane { ptr: out },
                 );
             }
             return;

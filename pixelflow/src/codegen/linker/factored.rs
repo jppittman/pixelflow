@@ -55,11 +55,10 @@ pub(crate) struct CallerBindings<'a> {
     pub(crate) table_bases: *const *const f32,
 }
 
-/// Strided output plane written by a cut stage or final residual.
+/// Dense output plane written by a cut stage or final residual.
 #[derive(Clone, Copy)]
 pub(crate) struct OutputPlane {
     pub(crate) ptr: *mut f32,
-    pub(crate) stride: usize,
 }
 
 struct StageRunner<'a> {
@@ -139,7 +138,7 @@ impl StageRunner<'_> {
         // SAFETY: `table_ptrs`, `uniform_values`, and `out` are live
         // for the synchronous call and match `stage`'s linked slot schema.
         unsafe {
-            stage.kernel.call_tables(ctx, out.ptr, out.stride);
+            stage.kernel.call_tables(ctx, out.ptr);
         }
     }
 }
@@ -431,7 +430,6 @@ impl CutStages {
                         stage,
                         OutputPlane {
                             ptr: scalar.as_mut_ptr(),
-                            stride: 1,
                         },
                     );
                 }
@@ -449,13 +447,7 @@ impl CutStages {
                     // SAFETY: `strip_ptr` points to `width` disjoint floats;
                     // X cuts never read X strips so there is no aliasing.
                     unsafe {
-                        runner.run(
-                            stage,
-                            OutputPlane {
-                                ptr: strip_ptr,
-                                stride: width,
-                            },
-                        );
+                        runner.run(stage, OutputPlane { ptr: strip_ptr });
                     }
                 }
             }
@@ -471,13 +463,7 @@ impl CutStages {
                     // SAFETY: `strip_ptr` points to `rows` disjoint floats;
                     // Y cuts never read Y strips so there is no aliasing.
                     unsafe {
-                        runner.run(
-                            stage,
-                            OutputPlane {
-                                ptr: strip_ptr,
-                                stride: 1,
-                            },
-                        );
+                        runner.run(stage, OutputPlane { ptr: strip_ptr });
                     }
                 }
             }
@@ -1052,7 +1038,7 @@ mod tests {
         let mut out = vec![0.0_f32; w * h];
         // SAFETY: `uniforms` and `out` are valid for `w * h` elements.
         unsafe {
-            linked.kernel.call_tables(ctx, out.as_mut_ptr(), w);
+            linked.kernel.call_tables(ctx, out.as_mut_ptr());
         }
         out
     }
@@ -1281,7 +1267,7 @@ mod tests {
         let mut expected = vec![0.0_f32; w * h];
         // SAFETY: buffers match extent.
         unsafe {
-            reference.kernel.call_tables(ctx, expected.as_mut_ptr(), w);
+            reference.kernel.call_tables(ctx, expected.as_mut_ptr());
         }
 
         let max_err = out
