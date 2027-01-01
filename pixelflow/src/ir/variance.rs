@@ -625,13 +625,31 @@ fn inputs(term: Term<'_>) -> InputFactors {
                         result.schedule.extend(axes.into_iter().flatten());
                     }
                 }
-                let captured = k.captures();
-                result.value.extend(&captured.value);
-                result.schedule.extend(if scheduled {
-                    &captured.value
+                if k.import().is_some() {
+                    // Imported symbols have no body. Their argument identities
+                    // belong to this instance, never to the shared symbol.
+                    let env = term.env();
+                    for &u in env.uniforms.iter() {
+                        result.value.insert(KernelInput::Uniform(u));
+                        if scheduled || u.id.stage() == crate::ir::arena::BindingStage::Schedule {
+                            result.schedule.insert(KernelInput::Uniform(u));
+                        }
+                    }
+                    for &b in env.buffers.iter() {
+                        result.value.insert(KernelInput::Buffer(b));
+                        if scheduled {
+                            result.schedule.insert(KernelInput::Buffer(b));
+                        }
+                    }
                 } else {
-                    &captured.schedule
-                });
+                    let captured = k.captures();
+                    result.value.extend(&captured.value);
+                    result.schedule.extend(if scheduled {
+                        &captured.value
+                    } else {
+                        &captured.schedule
+                    });
+                }
             }
             ExprData::Param(_) | ExprData::Placeholder(_) => {
                 panic!("unresolved input in closed kernel: {:?}", n.get())
@@ -693,7 +711,14 @@ pub(crate) fn binding_changes(
                 ExprData::Uniform(u) => uniform(term.uniform_decl(*u)),
                 ExprData::Buffer(b) => buffer(term.buffer_decl(*b)),
                 ExprData::Param(_) | ExprData::Placeholder(_) => true,
-                ExprData::Ref(k) | ExprData::Apply(k) => k.captures().changes(&uniform, &buffer),
+                ExprData::Ref(k) | ExprData::Apply(k) => {
+                    if k.import().is_some() {
+                        term.env().uniforms.iter().any(&uniform)
+                            || term.env().buffers.iter().any(&buffer)
+                    } else {
+                        k.captures().changes(&uniform, &buffer)
+                    }
+                }
                 _ => false,
             };
     }

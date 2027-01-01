@@ -460,7 +460,7 @@ impl<'a> Plan<'a> {
             let motion = crate::ir::variance::binding_changes(a.term(root), moving, |_| false);
             let mut offer = |callee: &KernelRef, args: [ExprId; 2]| {
                 let key = callee.key();
-                if words.contains(&key) {
+                if callee.import().is_some() || words.contains(&key) {
                     return None;
                 }
                 // Tabulation legality belongs to a definition. The projection and

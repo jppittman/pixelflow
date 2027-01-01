@@ -194,6 +194,7 @@ impl KernelRef {
         self.0.factors.get_or_init(|| match &self.0.definition {
             Definition::Local(kernel) => Factors::of(kernel),
             Definition::Import { variance, .. } => Factors {
+                captures: OnceLock::new(),
                 result: *variance,
                 roots: Box::default(),
             },

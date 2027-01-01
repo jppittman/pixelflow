@@ -71,7 +71,7 @@ impl Contract {
     pub(super) fn import(&self) -> KernelRef {
         KernelStore::import(
             self.portable_key.bits(),
-            self.dependencies.variance,
+            self.dependencies,
             self.signature.range.clone(),
         )
     }
