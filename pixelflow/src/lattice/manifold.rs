@@ -391,12 +391,13 @@ impl Manifold {
                 extent,
                 crate::codegen::internal::TailPadding::Exact,
             )
-            && let Ok(dense_linked) = crate::codegen::internal::linearized(
-                &jit_cache::FrameImages::new(None),
-                kernel,
-                shape,
-                lin,
-            )
+            && let Ok(dense_linked) =
+                crate::codegen::internal::FrameImagesInternal::compile_linearized(
+                    &jit_cache::FrameImages::new(None),
+                    kernel,
+                    shape,
+                    lin,
+                )
         {
             program.codes.check_link(&dense_linked);
             let mut table = program
@@ -806,7 +807,7 @@ impl Codes {
             }
             table.schedule.clone()
         };
-        let linked = crate::codegen::internal::linearized(
+        let linked = crate::codegen::internal::FrameImagesInternal::compile_linearized(
             &jit_cache::FrameImages::new(policy.as_deref()),
             self.source.kernel(),
             shape,

@@ -34,7 +34,7 @@ use crate::codegen::jit_cache;
 use crate::codegen::linker::v1alpha1::{Factorization, strict_bound_index};
 use crate::ir::LatticeShape;
 use crate::ir::arena::{
-    Axis, BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId, UniformDecl, UniformId,
+    BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId, UniformDecl, UniformId,
     UniformIdentity,
 };
 use crate::ir::dag::{Node, SideTable};

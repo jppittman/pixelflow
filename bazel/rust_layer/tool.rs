@@ -47,12 +47,12 @@ fn run_promote_mod(input: &str, output: &str) -> Result<(), String> {
     fs::write(output, rendered).map_err(|e| format!("write {output}: {e}"))
 }
 
-fn run_facade(
-    input: &str,
-    output: &str,
-    layer_deps: &BTreeMap<String, String>,
-    reexports: &[String],
-) -> Result<(), String> {
+struct FacadeSpec {
+    layer_deps: BTreeMap<String, String>,
+    reexports: Vec<String>,
+}
+
+fn run_facade(input: &str, output: &str, spec: &FacadeSpec) -> Result<(), String> {
     let src = fs::read_to_string(input).map_err(|e| format!("read {input}: {e}"))?;
     let mut file = syn::parse_file(&src).map_err(|e| format!("parse {input}: {e}"))?;
     for item in &mut file.items {
@@ -63,7 +63,7 @@ fn run_facade(
             continue;
         }
         let mod_name = m.ident.to_string();
-        let Some(crate_name) = layer_deps.get(&mod_name) else {
+        let Some(crate_name) = spec.layer_deps.get(&mod_name) else {
             continue;
         };
         let attrs = &m.attrs;
@@ -75,7 +75,7 @@ fn run_facade(
             #vis use #crate_ident as #mod_ident;
         };
     }
-    for raw in reexports {
+    for raw in &spec.reexports {
         let parsed: Item =
             syn::parse_str(raw).map_err(|e| format!("parse reexport `{raw}`: {e}"))?;
         file.items.push(parsed);
@@ -99,8 +99,10 @@ fn main() {
     let result = match mode {
         "promote-mod" => run_promote_mod(input, output),
         "facade" => {
-            let mut layer_deps = BTreeMap::new();
-            let mut reexports = Vec::new();
+            let mut spec = FacadeSpec {
+                layer_deps: BTreeMap::new(),
+                reexports: Vec::new(),
+            };
             let mut i = 3;
             while i < args.len() {
                 match args[i].as_str() {
@@ -109,11 +111,11 @@ fn main() {
                             eprintln!("invalid --map argument: {}", args[i + 1]);
                             process::exit(2);
                         };
-                        layer_deps.insert(m.to_owned(), c.to_owned());
+                        spec.layer_deps.insert(m.to_owned(), c.to_owned());
                         i += 2;
                     }
                     "--reexport" if i + 1 < args.len() => {
-                        reexports.push(args[i + 1].clone());
+                        spec.reexports.push(args[i + 1].clone());
                         i += 2;
                     }
                     other => {
@@ -122,7 +124,7 @@ fn main() {
                     }
                 }
             }
-            run_facade(input, output, &layer_deps, &reexports)
+            run_facade(input, output, &spec)
         }
         other => Err(format!("unknown mode: {other}")),
     };

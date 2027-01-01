@@ -24,7 +24,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 
-use crate::ir::arena::{Axis, BufferDecl, ExprArena, UniformDecl};
+use crate::ir::arena::{BufferDecl, ExprArena, UniformDecl};
 use crate::ir::dag::{Node, SideTable};
 use crate::ir::expr::ExprData;
 use crate::ir::fold::FoldHeader;
