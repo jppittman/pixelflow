@@ -299,7 +299,7 @@
 - **Follows:** shared geometry is emitted once. One guard can skip a whole
   reflected world. `Pixel::packed_shifts` is the single home of byte order.
 - **Lives:** pixelflow-graphics `PackedManifold`, `PackedFrame`
-  (`src/render/packed.rs`), `Scene::Packed`, `compile_packed_for`
+  (`src/render/packed.rs`), `Scene`, `compile_packed_for`
   (`src/render/scene.rs`), `Pixel::packed_shifts` (`src/render/pixel.rs`);
   there is no `PackedProgram` type. Decided in kernel-with-a-lattice S2, S3b,
   S4a. Today `src/render/frame.rs`'s module doc still calls `Frame` "a

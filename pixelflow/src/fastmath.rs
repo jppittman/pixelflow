@@ -16,20 +16,6 @@
 /// - **x86_64**: Sets both FTZ (bit 15) and DAZ (bit 6) in MXCSR
 /// - **aarch64**: Sets FZ (bit 24) in FPCR
 /// - **Other**: No-op (denormals handled normally)
-///
-/// # Example
-///
-/// ```
-/// use pixelflow::FastMathGuard;
-///
-/// {
-///     let _guard = unsafe { FastMathGuard::new() };
-///     // Fast-math mode active: denormals treated as zero
-///     // Rendering code here runs 2-100x faster on denormal-heavy workloads
-///     let tiny = std::hint::black_box(f32::MIN_POSITIVE);
-///     assert_eq!(std::hint::black_box(tiny * 0.5), 0.0);
-/// } // _guard dropped, original FP mode restored
-/// ```
 pub struct FastMathGuard {
     #[cfg(target_arch = "x86_64")]
     old_mxcsr: u32,

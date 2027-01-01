@@ -35,8 +35,7 @@ per-channel programs, and packed frame views over cell and coverage-atlas tables
   across widths/formats and zero steady-state allocations.
 
 ## Behind
-- `CellGridPackedFrame` still wraps `PackedFrame` as a distinct `Scene::CellGrid`
-  variant solely for `prepare_rows` and `band_rows`.
+None.
 
 ## Decided in
 [Language boundaries](../../../../docs/language/2026-09-25-the-language-is-kernel.md) ·

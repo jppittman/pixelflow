@@ -62,7 +62,7 @@ fn check<P: Pixel>(first: [u8; 4], second: [u8; 4]) {
     );
     let mut frame = Frame::<P>::new(24, 24);
     let program = compile_packed_for::<P>(menu.color(), [24, 24]);
-    Scene::Packed(program.frame_with(&program.block())).render(&mut frame);
+    Scene::from(program.frame_with(&program.block())).render(&mut frame);
     let pixel = |x: usize, y: usize| {
         let i = 4 * (frame.pitch() * y + x);
         &frame.as_bytes()[i..i + 4]

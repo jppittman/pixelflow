@@ -36,7 +36,7 @@ const LEVELS: [u8; 8] = [0, 1, 64, 127, 128, 191, 254, 255];
 
 /// The first pixel `scene` draws, as its packed word (RGBA byte order:
 /// `0xAABBGGRR`).
-fn first_pixel(scene: &Scene) -> u32 {
+fn first_pixel(scene: &Scene<Rgba8>) -> u32 {
     let mut frame = Frame::<Rgba8>::new(4, 1);
     scene.render(&mut frame);
     frame.data[0].0
@@ -53,7 +53,7 @@ fn channel_values(color: Color) -> [f32; 4] {
 /// one rather than a word the optimizer folded.
 struct FlatColor {
     channels: [Uniform; 4],
-    program: PackedManifold,
+    program: PackedManifold<Rgba8>,
 }
 
 impl FlatColor {
@@ -73,7 +73,7 @@ impl FlatColor {
                 .set(*channel, value)
                 .expect("a channel is an argument");
         }
-        first_pixel(&Scene::Packed(self.program.frame_with(&block)))
+        first_pixel(&Scene::from(self.program.frame_with(&block)))
     }
 }
 

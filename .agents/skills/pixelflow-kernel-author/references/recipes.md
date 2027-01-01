@@ -359,7 +359,7 @@ let color = Map::translate(160.0, 120.0).pull(&tint(0x74e39a, petals_n(12), &bac
 let program = compile_platform_packed(&color, [W, H]);
 let mut block = program.block();
 PetalsNArgs { n: 24 }.write_into(&mut block).expect("the block is this program's own");
-let scene = Scene::Packed(program.frame_with(&block));
+let scene = Scene::from(program.frame_with(&block));
 scene.render(&mut frame);
 ```
 

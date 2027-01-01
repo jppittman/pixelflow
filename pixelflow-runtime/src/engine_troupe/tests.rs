@@ -260,13 +260,56 @@ fn an_application_that_panics_ends_the_run() {
     running.fails();
 }
 
-/// The renderer dies of a scene packed for another pixel format, with its frame in flight.
+/// The renderer dies while computing a lazy tile for a frame in flight.
 #[test]
 fn a_renderer_that_dies_ends_the_run() {
+    use pixelflow_core::TileTable;
+    use pixelflow_graphics::render::cell_grid::{
+        CELL_STRIDE, CellGridMetrics, CellGridShape, CellGridSnapshot, CellGridView, GridCell,
+    };
+    let table = Arc::new(TileTable::new(4, [2, 1]));
+    let origin = table
+        .insert(|| panic!("a bug in a lazy tile recipe"))
+        .expect("free slot");
+    let [aw, ah] = table.extent();
+    let shape = CellGridShape {
+        cols: 1,
+        rows: 1,
+        atlas_width: aw as u32,
+        atlas_height: ah as u32,
+        frame_w: SIDE,
+        frame_h: SIDE,
+    };
+    let metrics = CellGridMetrics {
+        cell_w: SIDE as f32,
+        cell_h: SIDE as f32,
+        density: 1.0,
+        tile_w: 4,
+        tile_h: 4,
+        scale: 1.0,
+    };
+    let mut cells = vec![0.0f32; CELL_STRIDE];
+    GridCell::write_row(
+        &mut cells,
+        std::iter::once(GridCell {
+            origin,
+            foreground: [1.0; 4],
+            background: [0.0, 0.0, 0.0, 1.0],
+        }),
+    );
+    let scene: Scene = CellGridView::default()
+        .frame(
+            shape,
+            metrics,
+            CellGridSnapshot {
+                cells: Arc::new(cells),
+                atlas: table.into(),
+                border: [0.0; 4],
+            },
+        )
+        .into();
     let (running, _handle, _gone) = run_inline(NEVER, move |event| {
-        wants_a_frame(event).then(|| {
-            constant_scene_for::<pixelflow_graphics::render::color::Rgba8>([0.0; 4], [SIDE; 2])
-        })
+        wants_a_frame(event).then(|| scene.clone())
     });
     running.fails();
 }
