@@ -2,12 +2,12 @@
 //!
 //! Loads PixelFlow shared libraries via POSIX `dlopen(..., RTLD_NOW |
 //! RTLD_LOCAL | RTLD_NODELETE)` and resolves [`MANIFEST_SYMBOL`]
-//! (`pixelflow_manifest_v1alpha4`) via `dlsym`.
+//! (`pixelflow_manifest_v1alpha5`) via `dlsym`.
 //!
 //! ## Residency Invariant (`Pages::Linked`)
 //!
 //! Loaded native entrypoints are wrapped as zero-copy
-//! [`crate::codegen::emit::CompiledKernel`] handles (`Pages::Linked`, never `munmap`ped). Opening libraries with
+//! `CompiledKernel` handles (`Pages::Linked`, never `munmap`ped). Opening libraries with
 //! `RTLD_NODELETE` and never calling `dlclose` guarantees that mapped text
 //! pages remain valid for the process lifetime, matching ABI §4.3.
 
@@ -27,13 +27,13 @@ use crate::codegen::linker::dynamic_link::{
 use crate::codegen::linker::object::{UnitMetadata, decode_metadata};
 use crate::codegen::linker::v1alpha1::{
     ABI_VERSION, AbiKind, CManifest, Contract, ExportBinding, ExtentSpec, ExternalKernelDesc,
-    FLAG_HAS_COST_MATRIX, FLAG_HAS_IR_BODY, IsaTag, LinkerError, MANIFEST_SYMBOL, NativeImpl,
-    PARAM_SLOT_DROPPED, PortableKey, UniformSort,
+    FLAG_HAS_COST_MATRIX, FLAG_HAS_FACTORIZATION, FLAG_HAS_IR_BODY, IsaTag, LinkerError,
+    MANIFEST_SYMBOL, NativeImpl, PARAM_SLOT_DROPPED, PortableKey, UniformSort,
 };
 use crate::codegen::linker::wire::decode_term;
 
 /// Load a PixelFlow shared object (`.dylib` or `.so`) at `path`, validate its
-/// `v1alpha4` [`CManifest`] and all [`ExternalKernelDesc`] /
+/// `v1alpha5` [`CManifest`] and all [`ExternalKernelDesc`] /
 /// [`crate::codegen::linker::CEntryPoint`] / [`crate::codegen::linker::CParamDesc`] records,
 /// decode `.pixelflow` metadata, and atomically register every unit and its
 /// host-ISA compiled realizations into `registry`.
@@ -262,6 +262,11 @@ impl<'a> StagedManifest<'a> {
         if (desc.flags & FLAG_HAS_COST_MATRIX != 0) != contract.cost_matrix.is_some() {
             return Err(LinkerError::InvalidNativeImpl(
                 "ExternalKernelDesc FLAG_HAS_COST_MATRIX disagrees with .pixelflow payload",
+            ));
+        }
+        if (desc.flags & FLAG_HAS_FACTORIZATION != 0) != !contract.factorization.is_empty() {
+            return Err(LinkerError::InvalidNativeImpl(
+                "ExternalKernelDesc FLAG_HAS_FACTORIZATION disagrees with .pixelflow payload",
             ));
         }
 

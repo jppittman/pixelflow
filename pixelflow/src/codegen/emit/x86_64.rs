@@ -630,6 +630,15 @@ impl<B: X86> IsaBackend for B {
         }
     }
 
+    fn call_symbol(inst: &Op<Bound<'_, Self>, Self>) -> Option<u64> {
+        match inst {
+            Op::Vector(Inst::Call { symbol, .. }) => Some(*symbol),
+            _ => None,
+        }
+    }
+
+    const CALL_CLOBBERS: super::RegisterMask = [0xFFFF, (1 << 7) | (1 << 6) | (1 << 2), 0, 0];
+
     fn encode_caller(
         inst: &Op<Bound<'_, Self>, Self>,
         out: &mut Encoding<'_>,

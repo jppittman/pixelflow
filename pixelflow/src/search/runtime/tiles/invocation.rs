@@ -3,7 +3,8 @@
 //! so charging it a second copy of the operation inventory would be wrong.
 use super::work::Frequencies;
 use crate::ir::{
-    Kernel, KernelKey, Variance,
+    Kernel, KernelKey, LatticeShape, Variance,
+    kind::OpMap,
     operations::{OperationMatrix, OperationSummary, ROWS},
 };
 use crate::search::decision::features;
@@ -47,6 +48,142 @@ impl Protocol {
         inputs.body = body;
         inputs
     }
+
+    pub(in crate::search::runtime) fn price_body(
+        self,
+        scope: Variance,
+        body: u128,
+        model: &SearchModel,
+    ) -> u64 {
+        let inputs = self.inputs(scope, body);
+        let score = model.evaluator().price(
+            Site::Call("invoke"),
+            COLUMNS,
+            inputs.row(),
+            model.boundary.invoke.row(),
+        );
+        u64::try_from(score).unwrap_or(u64::MAX)
+    }
+}
+
+/// One hoisted spatial cut on a [`RefContract`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefCut {
+    /// Strict spatial bound set (`CONST`, `X`, or `Y`).
+    pub bound_set: Variance,
+    /// Number of scalar wire fields crossing this cut's seam (`>= 1`).
+    pub wire_width: u64,
+    /// Operations lifted into this cut.
+    pub ops: OpMap<u128>,
+}
+
+/// Spatial factorization carried on a [`RefContract`] for O(1) hoisted call pricing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RefFactorization {
+    /// Canonical cuts in `CONST < X < Y` order.
+    pub cuts: Vec<RefCut>,
+}
+
+impl RefFactorization {
+    /// Empty factorization (zero hoisted cuts; all work lives in the residual).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { cuts: Vec::new() }
+    }
+
+    /// True when no hoistable cuts are exposed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cuts.is_empty()
+    }
+
+    /// Look up the cut for a specific strict spatial `bound_set`.
+    #[must_use]
+    pub fn cut(&self, bound_set: Variance) -> Option<&RefCut> {
+        self.cuts.iter().find(|c| c.bound_set == bound_set)
+    }
+
+    /// Pull back all cuts through a coordinate warp `actual` into a call whose
+    /// output scope is `scope`.
+    ///
+    /// Each cut `c` maps to `b' = c.bound_set.pullback(actual)`. Cuts whose
+    /// `b'` remains a strict spatial subset of `scope` (`CONST`, `X`, or `Y`,
+    /// strictly narrower than `scope`) are retained and merged by `b'` in
+    /// canonical `CONST < X < Y` order. All others collapse into the residual.
+    #[must_use]
+    pub fn pullback(&self, actual: [Variance; 2], scope: Variance) -> Self {
+        if self.cuts.is_empty() {
+            return Self::empty();
+        }
+        const STRICT_BOUNDS: [Variance; 3] = [Variance::CONST, Variance::X, Variance::Y];
+        let mut merged: [Option<RefCut>; 3] = [None, None, None];
+        for cut in &self.cuts {
+            let pulled = cut.bound_set.pullback(actual);
+            if pulled.depends_on_binder()
+                || !pulled.without(Variance::COORDS).is_const()
+                || pulled == Variance::COORDS
+                || pulled == scope
+                || !pulled.without(scope).is_const()
+            {
+                continue;
+            }
+            let slot = match pulled {
+                Variance::CONST => 0,
+                Variance::X => 1,
+                Variance::Y => 2,
+                _ => continue,
+            };
+            match &mut merged[slot] {
+                Some(existing) => {
+                    existing.wire_width = existing.wire_width.saturating_add(cut.wire_width);
+                    for (op, &count) in cut.ops.iter() {
+                        if count != 0 {
+                            existing.ops[op] = existing.ops[op].saturating_add(count);
+                        }
+                    }
+                }
+                slot_entry @ None => {
+                    *slot_entry = Some(RefCut {
+                        bound_set: pulled,
+                        wire_width: cut.wire_width,
+                        ops: cut.ops,
+                    });
+                }
+            }
+        }
+        let mut cuts = Vec::with_capacity(3);
+        for (i, entry) in merged.into_iter().enumerate() {
+            if let Some(cut) = entry {
+                debug_assert_eq!(cut.bound_set, STRICT_BOUNDS[i]);
+                cuts.push(cut);
+            }
+        }
+        Self { cuts }
+    }
+}
+
+/// Spatial visit count of a bound set on `shape`:
+/// `CONST -> 1`, `X -> W`, `Y -> H`, `COORDS` (or binder) `-> W * H`.
+#[must_use]
+const fn spatial_evals(shape: LatticeShape, bound: Variance) -> u64 {
+    if bound.depends_on_binder() {
+        return shape.evals(bound);
+    }
+    let [w, h] = shape.extent();
+    match (bound.depends_on(0), bound.depends_on(1)) {
+        (false, false) => 1,
+        (true, false) => w as u64,
+        (false, true) => h as u64,
+        (true, true) => (w as u64) * (h as u64),
+    }
+}
+
+/// Weighted operation cost of an [`OpMap`] under `costs`.
+#[must_use]
+fn weighted_ops(ops: &OpMap<u128>, costs: &CostModel) -> u128 {
+    ops.iter().fold(0u128, |acc, (op, &count)| {
+        acc.saturating_add(count.saturating_mul(costs.cost(op) as u128))
+    })
 }
 
 /// Semantic and cost contract for a linked kernel reference.
@@ -67,6 +204,8 @@ pub struct RefContract {
     pub call_overhead: u32,
     /// Whether an IR body is available for static inlining (`false` for opaque `.o`/`.so` units).
     pub inlineable: bool,
+    /// Canonical spatial factorization cuts for O(1) hoisted call pricing.
+    pub factorization: RefFactorization,
 }
 
 impl RefContract {
@@ -91,6 +230,51 @@ impl RefContract {
             operations: self.operations.pullback(actual),
             scope: self.pullback_variance(actual),
         }
+    }
+
+    /// Price calling this contracted reference at coordinate warp `actual` over
+    /// `shape`, charging surviving pulled-back cuts at their bound set's spatial
+    /// visit count plus wire-transfer cost, and all residual/unfactored ops at
+    /// the call's output scope visit count.
+    ///
+    /// When `self.factorization` is empty (an unfactored opaque unit), every
+    /// operation in `self.operations` is charged at `spatial_evals(shape, scope)`.
+    #[must_use]
+    pub fn factored_work(
+        &self,
+        actual: [Variance; 2],
+        shape: LatticeShape,
+        costs: &CostModel,
+    ) -> u128 {
+        let scope = self.pullback_variance(actual);
+        let pulled = self.factorization.pullback(actual, scope);
+
+        let mut residual_ops = OpMap::<u128>::default();
+        for axis in ROWS {
+            for (op, &count) in self.operations.row(axis).iter() {
+                if count != 0 {
+                    residual_ops[op] = residual_ops[op].saturating_add(count);
+                }
+            }
+        }
+        for cut in &pulled.cuts {
+            for (op, &count) in cut.ops.iter() {
+                if count != 0 {
+                    residual_ops[op] = residual_ops[op].saturating_sub(count);
+                }
+            }
+        }
+
+        let scope_evals = u128::from(spatial_evals(shape, scope));
+        let mut total = scope_evals.saturating_mul(weighted_ops(&residual_ops, costs));
+        for cut in &pulled.cuts {
+            let cut_evals = u128::from(spatial_evals(shape, cut.bound_set));
+            let cut_work = cut_evals.saturating_mul(weighted_ops(&cut.ops, costs));
+            let wire_transfer =
+                u128::from(cut.wire_width).saturating_mul(cut_evals.saturating_add(scope_evals));
+            total = total.saturating_add(cut_work).saturating_add(wire_transfer);
+        }
+        total
     }
 
     /// Price one evaluation of this contracted reference under `costs` plus
@@ -364,6 +548,7 @@ mod tests {
             operations: ops,
             call_overhead: 17,
             inlineable: false,
+            factorization: RefFactorization::default(),
         };
         assert_eq!(
             contract.pullback_variance([Variance::Y, Variance::COORDS]),
@@ -386,5 +571,159 @@ mod tests {
         let none_oracle: Option<&dyn LinkOracle> = None;
         assert!(none_oracle.contract(key).is_none());
         assert!(none_oracle.protocol(key).is_none());
+    }
+
+    fn op_map(entries: &[(crate::ir::OpKind, u128)]) -> OpMap<u128> {
+        let mut map = OpMap::default();
+        for &(op, count) in entries {
+            map[op] = count;
+        }
+        map
+    }
+
+    #[test]
+    fn ref_factorization_pullback_satisfies_functoriality_and_collapse_laws() {
+        use crate::ir::OpKind;
+
+        let fact = RefFactorization {
+            cuts: vec![
+                RefCut {
+                    bound_set: Variance::CONST,
+                    wire_width: 1,
+                    ops: op_map(&[(OpKind::Exp, 1)]),
+                },
+                RefCut {
+                    bound_set: Variance::X,
+                    wire_width: 2,
+                    ops: op_map(&[(OpKind::Sin, 3)]),
+                },
+                RefCut {
+                    bound_set: Variance::Y,
+                    wire_width: 1,
+                    ops: op_map(&[(OpKind::Cos, 2)]),
+                },
+            ],
+        };
+
+        // Identity warp preserves all cuts in canonical CONST < X < Y order.
+        let id = fact.pullback([Variance::X, Variance::Y], Variance::COORDS);
+        assert_eq!(id, fact);
+
+        // Transpose warp swaps X <-> Y and is an involution.
+        let swapped = fact.pullback([Variance::Y, Variance::X], Variance::COORDS);
+        assert_eq!(
+            swapped.cuts.iter().map(|c| c.bound_set).collect::<Vec<_>>(),
+            vec![Variance::CONST, Variance::X, Variance::Y]
+        );
+        assert_eq!(swapped.cut(Variance::X).unwrap().ops[OpKind::Cos], 2);
+        assert_eq!(swapped.cut(Variance::Y).unwrap().ops[OpKind::Sin], 3);
+        assert_eq!(swapped.cut(Variance::Y).unwrap().wire_width, 2);
+        assert_eq!(
+            swapped.pullback([Variance::Y, Variance::X], Variance::COORDS),
+            fact
+        );
+
+        // Constant-X projection merges X into CONST when scope is Y, and drops Y (== scope).
+        let proj = fact.pullback([Variance::CONST, Variance::Y], Variance::Y);
+        assert_eq!(proj.cuts.len(), 1);
+        let const_cut = proj.cut(Variance::CONST).expect("merged CONST cut");
+        assert_eq!(const_cut.wire_width, 3);
+        assert_eq!(const_cut.ops[OpKind::Exp], 1);
+        assert_eq!(const_cut.ops[OpKind::Sin], 3);
+
+        // Coupled warp [COORDS, Y] collapses the X cut into residual while CONST and Y survive.
+        let coupled = fact.pullback([Variance::COORDS, Variance::Y], Variance::COORDS);
+        assert_eq!(
+            coupled.cuts.iter().map(|c| c.bound_set).collect::<Vec<_>>(),
+            vec![Variance::CONST, Variance::Y]
+        );
+
+        // Constant output scope has no strict spatial subsets: every cut collapses.
+        let const_scope = fact.pullback([Variance::CONST, Variance::CONST], Variance::CONST);
+        assert!(const_scope.is_empty());
+    }
+
+    #[test]
+    fn ref_contract_factored_work_perturbation_tests() {
+        use crate::ir::OpKind;
+
+        let costs = CostModel::latency_prior();
+        let sin_cost = costs.cost(OpKind::Sin) as u128;
+        let add_cost = costs.cost(OpKind::Add) as u128;
+        assert!(sin_cost > 1, "Sin must have nontrivial cost");
+
+        let shape = LatticeShape::new([64, 16]);
+        let (w, h, wh) = (64u128, 16u128, 64u128 * 16u128);
+
+        let mut ops = OperationMatrix::default();
+        ops.record(Variance::X, OpKind::Sin, 4).unwrap();
+        ops.record(Variance::COORDS, OpKind::Add, 1).unwrap();
+
+        let base_cut = RefCut {
+            bound_set: Variance::X,
+            wire_width: 1,
+            ops: op_map(&[(OpKind::Sin, 4)]),
+        };
+        let factored = RefContract {
+            variance: Variance::COORDS,
+            cofactors: [Variance::X, Variance::Y],
+            operations: ops.clone(),
+            call_overhead: 0,
+            inlineable: false,
+            factorization: RefFactorization {
+                cuts: vec![base_cut.clone()],
+            },
+        };
+        let unfactored = RefContract {
+            factorization: RefFactorization::empty(),
+            ..factored.clone()
+        };
+
+        // Exact Law L6 check for factored vs unfactored on multi-row lattice.
+        let work_factored = factored.factored_work([Variance::X, Variance::Y], shape, &costs);
+        let expected_factored = wh * add_cost + w * (4 * sin_cost) + (w + wh);
+        assert_eq!(work_factored, expected_factored);
+
+        let work_unfactored = unfactored.factored_work([Variance::X, Variance::Y], shape, &costs);
+        let expected_unfactored = wh * (4 * sin_cost + add_cost);
+        assert_eq!(work_unfactored, expected_unfactored);
+        assert!(
+            work_factored < work_unfactored,
+            "factored (x, y) child with x-only work must be strictly cheaper than opaque unfactored child"
+        );
+
+        // 1. Perturb bound_set: X -> Y on non-square [64, 16] shifts cut work from W to H.
+        let mut y_cut = factored.clone();
+        y_cut.factorization.cuts[0].bound_set = Variance::Y;
+        let work_y = y_cut.factored_work([Variance::X, Variance::Y], shape, &costs);
+        let expected_y = wh * add_cost + h * (4 * sin_cost) + (h + wh);
+        assert_eq!(work_y, expected_y);
+        assert_eq!(work_factored - work_y, (w - h) * (4 * sin_cost + 1));
+
+        // 1b. Coupled warp [COORDS, Y] collapses X cut to COORDS residual.
+        let work_coupled = factored.factored_work([Variance::COORDS, Variance::Y], shape, &costs);
+        assert_eq!(work_coupled, expected_unfactored);
+
+        // 2. Perturb wire_width: 1 -> 8 increases factored_work by 7 * (W + W*H).
+        let mut wide_wire = factored.clone();
+        wide_wire.factorization.cuts[0].wire_width = 8;
+        let work_wide = wide_wire.factored_work([Variance::X, Variance::Y], shape, &costs);
+        assert_eq!(work_wide - work_factored, 7 * (w + wh));
+
+        // 3a. Perturb ops: lifting only 1 of 4 Sin ops leaves 3 in the residual.
+        let mut partial_ops = factored.clone();
+        partial_ops.factorization.cuts[0].ops = op_map(&[(OpKind::Sin, 1)]);
+        let work_partial = partial_ops.factored_work([Variance::X, Variance::Y], shape, &costs);
+        assert_eq!(work_partial - work_factored, 3 * (wh - w) * sin_cost);
+
+        // 3b. Perturb ops: increasing cut Sin count from 4 to 10 (with matching matrix) adds 6 * W * cost(Sin).
+        let mut heavier = factored.clone();
+        heavier
+            .operations
+            .record(Variance::X, OpKind::Sin, 6)
+            .unwrap();
+        heavier.factorization.cuts[0].ops = op_map(&[(OpKind::Sin, 10)]);
+        let work_heavier = heavier.factored_work([Variance::X, Variance::Y], shape, &costs);
+        assert_eq!(work_heavier - work_factored, 6 * w * sin_cost);
     }
 }

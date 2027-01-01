@@ -11,10 +11,10 @@ use crate::codegen::jit_cache;
 use crate::codegen::linker::{
     ABI_MAGIC, ABI_VERSION, ABI_VERSION_TAG, AbiKind, AbiStage, AbiVersion, CEntryPoint, CManifest,
     DynamicLinker, ExportBinding, ExtentSpec, ExternalKernelDesc, FLAG_HAS_COST_MATRIX,
-    FLAG_HAS_IR_BODY, InliningLinker, IsaTag, KERNEL_CODE_ALIGN, KernelFn, LinkRegistry,
-    LinkerError, ObjectArch, ObjectCodeEntry, ObjectFormat, ObjectTarget, ObjectUnit, PortableKey,
-    StaticLinkScope, StaticLinker, UnitMetadata, emit_object, encode_metadata, link_shared_object,
-    load_shared_object, register_manifest, write_object,
+    FLAG_HAS_FACTORIZATION, FLAG_HAS_IR_BODY, InliningLinker, IsaTag, KERNEL_CODE_ALIGN, KernelFn,
+    LinkRegistry, LinkerError, ObjectArch, ObjectCodeEntry, ObjectFormat, ObjectTarget, ObjectUnit,
+    PortableKey, StaticLinkScope, StaticLinker, UnitMetadata, emit_object, encode_metadata,
+    link_shared_object, load_shared_object, register_manifest, write_object,
 };
 use crate::ir::arena::{ExprArena, UniformDecl, UniformIdentity};
 use crate::ir::kind::OpKind;
@@ -498,6 +498,11 @@ fn failed_loads_reject_foreign_tier_bad_digest_and_tampered_key_atomically() {
             FLAG_HAS_COST_MATRIX
         } else {
             0
+        }
+        | if !static_artifact.contract.factorization.is_empty() {
+            FLAG_HAS_FACTORIZATION
+        } else {
+            0
         };
     let desc = ExternalKernelDesc {
         magic: ABI_MAGIC,
@@ -531,4 +536,97 @@ fn failed_loads_reject_foreign_tier_bad_digest_and_tampered_key_atomically() {
         registry.lookup(key).is_none(),
         "rejected foreign-tier manifest must leave registry empty"
     );
+}
+
+#[test]
+fn object_and_dylib_round_trip_preserves_factorization_and_rejects_flag_mismatch() {
+    use crate::codegen::linker::{CutOpCount, FieldSort};
+    use crate::ir::Variance;
+
+    let target = host_target();
+    let extent = [16u32, 4u32];
+    let kernel = Kernel::x().sin().add(&Kernel::y().cos());
+    let aot_artifact = aot::compile(&kernel, extent).expect("aot::compile factored kernel");
+    let static_artifact = aot_artifact.to_static_artifact(&kernel);
+    assert_eq!(static_artifact.contract.factorization.cuts.len(), 2);
+    assert_eq!(
+        static_artifact
+            .contract
+            .factorization
+            .cut(Variance::X)
+            .expect("X cut")
+            .wire_fields,
+        vec![FieldSort::Real]
+    );
+    assert_eq!(
+        static_artifact
+            .contract
+            .factorization
+            .cut(Variance::X)
+            .expect("X cut")
+            .ops,
+        vec![CutOpCount {
+            op: OpKind::Sin,
+            count: 1,
+        }]
+    );
+
+    let unit_spec = ObjectUnit::from_static_artifact(
+        static_artifact.clone(),
+        aot_artifact.digest,
+        aot_artifact.code_entries(target.arch),
+    );
+    let dir = TempDir::new("factorization_roundtrip");
+    let obj_path = dir.path.join("factored.o");
+    let dylib_path = dir
+        .path
+        .join(format!("libfactored.{}", shared_ext(target.format)));
+    write_object(&obj_path, target, &[unit_spec]).expect("write factored .o");
+    link_shared_object(target, &obj_path, &dylib_path).expect("link factored shared object");
+
+    let registry = LinkRegistry::new();
+    // SAFETY: `dylib_path` was just emitted and linked by this test from trusted AOT code.
+    let loaded =
+        unsafe { load_shared_object(&dylib_path, &registry) }.expect("dlopen factored dylib");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(
+        loaded[0].unit.contract.factorization, static_artifact.contract.factorization,
+        "Factorization must round-trip identically across .o -> .dylib/.so -> dlopen"
+    );
+
+    // A manifest whose ExternalKernelDesc clears FLAG_HAS_FACTORIZATION while
+    // `.pixelflow` carries a non-empty Factorization must be rejected cleanly.
+    let meta = encode_metadata(&UnitMetadata {
+        contract: static_artifact.contract.clone(),
+        export: ExportBinding::anonymous(),
+        body: Some(static_artifact.body),
+    });
+    let desc = ExternalKernelDesc {
+        magic: ABI_MAGIC,
+        abi_version: ABI_VERSION_TAG,
+        flags: FLAG_HAS_IR_BODY | FLAG_HAS_COST_MATRIX, // deliberately missing FLAG_HAS_FACTORIZATION
+        tables: 0,
+        uniforms: 0,
+        _reserved: 0,
+        portable_key: static_artifact.contract.portable_key.bits(),
+        cache_digest: aot_artifact.digest,
+        name_ptr: core::ptr::null(),
+        name_len: 0,
+        params_ptr: core::ptr::null(),
+        params_len: 0,
+        entries_ptr: core::ptr::null(),
+        entries_len: 0,
+        meta_ptr: meta.as_ptr(),
+        meta_len: meta.len(),
+    };
+    let desc_ptrs = [&raw const desc];
+    let manifest = CManifest {
+        ptr: desc_ptrs.as_ptr(),
+        len: 1,
+    };
+    let reg2 = LinkRegistry::new();
+    // SAFETY: `manifest`, `desc`, and `meta` are valid for the duration of this call.
+    let err = unsafe { register_manifest(&manifest, &reg2) }
+        .expect_err("missing FLAG_HAS_FACTORIZATION must be rejected");
+    assert!(matches!(err, LinkerError::InvalidNativeImpl(_)), "{err}");
 }

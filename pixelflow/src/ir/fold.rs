@@ -513,7 +513,7 @@ impl core::fmt::Display for BoundRefusal {
     }
 }
 
-/// The fold a [`Reduce`] performs: a monoid, the index it binds, and the step
+/// The fold a `Reduce` performs: a monoid, the index it binds, and the step
 /// that index takes. Its bounds are the node's (the `lo` and `hi` its
 /// [`FoldHeader`] holds or its children compute), not the fold's: a bound is a term, which a known one is stored as
 /// (docs/language/2026-10-20-a-bound-is-a-value.md §3.1).
@@ -534,8 +534,6 @@ impl core::fmt::Display for BoundRefusal {
 /// [`KnownRange::of`]. Nothing else that reasons about a range reads a bound
 /// (serializing and naming a fold do), so when a bound becomes a value, those
 /// readers change and their callers do not.
-///
-/// [`Reduce`]: crate::ir::expr::ExprData::Fold
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct Fold {
     binder: Binder,

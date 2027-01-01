@@ -1206,7 +1206,7 @@ mod tests {
         )
         .run(a.term(root))
         .expect("schedule");
-        let compiled = super::super::Link::Entry(Default::default())
+        let compiled = super::super::Link::Entry(&Default::default())
             .machine(target, schedule, target.search_model())
             .expect("avx512 compile");
 

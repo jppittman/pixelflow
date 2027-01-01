@@ -1,4 +1,4 @@
-//! Pre-release `v1alpha4` KernelRef ABI and host discovery types.
+//! Pre-release `v1alpha5` KernelRef ABI and host discovery types.
 //!
 //! This module defines the explicit, versioned binary and semantic interface
 //! between PixelFlow's IR, static/dynamic linkers, AOT `.o`/`.a`/`.so`/`.dylib`
@@ -6,8 +6,8 @@
 //!
 //! ## Release-switch versioning
 //!
-//! [`ABI_VERSION`] is currently `AbiVersion { major: 1, stage: AbiStage::Alpha(4) }`
-//! (`v1alpha4`). Exact version equality is enforced at every wire and C-ABI
+//! [`ABI_VERSION`] is currently `AbiVersion { major: 1, stage: AbiStage::Alpha(5) }`
+//! (`v1alpha5`). Exact version equality is enforced at every wire and C-ABI
 //! boundary:
 //! - During `Alpha(n)`, breaking schema changes bump `n` and reject older alpha
 //!   artifacts loudly with [`LinkerError::VersionMismatch`].
@@ -17,23 +17,24 @@
 //!
 //! Pure data: zero `target_arch`/`target_os` checks.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 
-use crate::ir::arena::{BufferDecl, ExprArena, UniformDecl};
+use crate::ir::arena::{Axis, BufferDecl, ExprArena, UniformDecl};
 use crate::ir::dag::{Node, SideTable};
 use crate::ir::expr::ExprData;
 use crate::ir::fold::FoldHeader;
 use crate::ir::kernel::Kernel;
-use crate::ir::key::fnv1a64;
-use crate::ir::kind::OpKind;
+use crate::ir::key::{KernelKey, fnv1a64};
+use crate::ir::kind::{OpKind, OpMap};
 use crate::ir::lit::Lit;
 use crate::ir::operations::{OperationMatrix, OperationSummary, ROWS};
 use crate::ir::term::Term;
-use crate::ir::variance::Variance;
+use crate::ir::variance::{self, Variance};
 
 /// 4-byte magic prefix for PixelFlow linker wire envelopes (`"PFLK"`).
 pub const ABI_MAGIC: [u8; 4] = *b"PFLK";
@@ -42,7 +43,7 @@ pub const ABI_MAGIC: [u8; 4] = *b"PFLK";
 ///
 /// On Mach-O, object writers prepend `_` automatically so `dlsym(handle, MANIFEST_SYMBOL)`
 /// resolves directly to this symbol.
-pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha4";
+pub const MANIFEST_SYMBOL: &str = "pixelflow_manifest_v1alpha5";
 
 /// Required byte alignment for every emitted native [`KernelFn`] code blob
 /// (4 KiB, required by AArch64 `AdrpAdd` constant-pool page-delta patching).
@@ -55,6 +56,10 @@ pub const FLAG_HAS_IR_BODY: u32 = 1 << 0;
 /// Bit 1 of [`ExternalKernelDesc::flags`]: `.pixelflow` payload carries a
 /// sparse [`CostMatrix`].
 pub const FLAG_HAS_COST_MATRIX: u32 = 1 << 1;
+
+/// Bit 2 of [`ExternalKernelDesc::flags`]: `.pixelflow` payload carries a
+/// non-empty spatial [`Factorization`].
+pub const FLAG_HAS_FACTORIZATION: u32 = 1 << 2;
 
 /// Bit distinguishing pre-release alpha tags from stable tags in the compact
 /// `u32` ABI version encoding.
@@ -181,7 +186,7 @@ impl fmt::Display for AbiVersion {
     }
 }
 
-/// Active ABI version: `v1alpha4`. `v1alpha2` came when
+/// Active ABI version: `v1alpha5`. `v1alpha2` came when
 /// `CostMatrixEntry::count` widened from `u32` to `u128` to match
 /// `OperationMatrix`; `v1alpha3` when a uniform's schema, its canonical node
 /// and the object metadata gained the set of values it admits. Bytes written
@@ -196,11 +201,14 @@ impl fmt::Display for AbiVersion {
 /// kernel has a different key on each side of the change and the two are
 /// kept apart by version.
 ///
+/// `v1alpha5` adds spatial Ashenhurst–Curtis [`Factorization`] to [`Contract`]
+/// and the `.pixelflow` metadata layout (`FLAG_HAS_FACTORIZATION`).
+///
 /// Flipping `stage` to [`AbiStage::Stable`] is the single release switch that
 /// promotes the ABI to frozen `v1` and rejects all pre-release artifacts.
 pub const ABI_VERSION: AbiVersion = AbiVersion {
     major: 1,
-    stage: AbiStage::Alpha(4),
+    stage: AbiStage::Alpha(5),
 };
 
 /// Compact `u32` representation of [`ABI_VERSION`] for `#[repr(C)]` descriptors.
@@ -656,18 +664,18 @@ impl DependencySummary {
 /// One non-zero entry `M[projection, op] = count` in a sparse [`CostMatrix`].
 ///
 /// Strictly the sparse `v1alpha4` wire representation of one cell of
-/// [`crate::ir::operations::OperationMatrix`].
+/// `OperationMatrix`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CostMatrixEntry {
     /// Spatial variance projection `S` (`CONST`, `X`, `Y`, or `COORDS`).
     pub projection: Variance,
     /// Operation kind counted at `projection`.
     pub op: OpKind,
-    /// Exact multiplicity of `op` at `projection` (matching [`OperationMatrix`]'s `u128` cells).
+    /// Exact multiplicity of `op` at `projection` (matching `OperationMatrix`'s `u128` cells).
     pub count: u128,
 }
 
-/// Sparse `v1alpha4` wire representation of [`OperationMatrix`] plus native call overhead.
+/// Sparse `v1alpha4` wire representation of `OperationMatrix` plus native call overhead.
 ///
 /// Mirrors `docs/compiler/2026-12-22-expression-cost-is-a-matrix.md`: lets
 /// extraction price a `Ref` as `vᵀ M w` (plus call overhead) for any lattice
@@ -682,7 +690,7 @@ pub struct CostMatrix {
 }
 
 impl CostMatrix {
-    /// Losslessly convert a dense [`OperationMatrix`] plus `call_overhead` into
+    /// Losslessly convert a dense `OperationMatrix` plus `call_overhead` into
     /// its canonical sparse `v1alpha4` [`CostMatrix`] representation.
     #[must_use]
     pub fn from_operation_matrix(matrix: &OperationMatrix, call_overhead: u32) -> Self {
@@ -704,7 +712,7 @@ impl CostMatrix {
         }
     }
 
-    /// Losslessly reconstruct the dense [`OperationMatrix`] represented by this
+    /// Losslessly reconstruct the dense `OperationMatrix` represented by this
     /// sparse [`CostMatrix`].
     ///
     /// # Panics
@@ -750,6 +758,699 @@ impl CostMatrix {
         let matrix = OperationSummary::from_linked(&arena, root).matrix(trips);
         Self::from_operation_matrix(&matrix, 0)
     }
+}
+
+/// One non-zero `(op, count)` entry inside a [`FactorCut`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CutOpCount {
+    /// Operation kind lifted into this cut.
+    pub op: OpKind,
+    /// Exact multiplicity of `op` in this cut (matching `OperationMatrix`).
+    pub count: u128,
+}
+
+/// One canonical Ashenhurst–Curtis cut in a kernel's [`Factorization`].
+///
+/// Represents all hoistable work at a strict spatial `bound_set`
+/// (`CONST`, `X`, or `Y`), crossing into broader scopes through a non-empty
+/// intermediate wire record (`wire_fields`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FactorCut {
+    /// Strict spatial bound set (`CONST`, `X`, or `Y`).
+    pub bound_set: Variance,
+    /// Non-empty tuple of scalar sorts carried across the cut seam.
+    pub wire_fields: Vec<FieldSort>,
+    /// Non-zero operations owned by this cut, in canonical `OpKind` order.
+    pub ops: Vec<CutOpCount>,
+}
+
+/// Canonical order of strict spatial bound sets (`CONST < X < Y`).
+pub(crate) const STRICT_SPATIAL_BOUNDS: [Variance; 3] = [Variance::CONST, Variance::X, Variance::Y];
+
+/// Map a strict spatial [`Variance`] (`CONST`, `X`, or `Y`) to its canonical
+/// bucket index (`0`, `1`, or `2`).
+#[must_use]
+pub(crate) const fn strict_bound_index(bound_set: Variance) -> Option<usize> {
+    match bound_set {
+        Variance::CONST => Some(0),
+        Variance::X => Some(1),
+        Variance::Y => Some(2),
+        _ => None,
+    }
+}
+
+/// Whether `op` is a bare leaf kind (not an arithmetic/computational op).
+const fn is_leaf_op(op: OpKind) -> bool {
+    matches!(
+        op,
+        OpKind::Var | OpKind::Const | OpKind::Param | OpKind::Uniform | OpKind::Buffer
+    )
+}
+
+/// Canonical Ashenhurst–Curtis spatial factorization carried on a [`Contract`].
+///
+/// Holds at most one [`FactorCut`] per strict spatial bound set in canonical
+/// order (`CONST < X < Y`). Empty for constant kernels, pure single-axis
+/// kernels with no uniform subexpressions, and kernels with no hoistable cuts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Factorization {
+    /// Canonical cuts sorted by `bound_set` (`CONST`, then `X`, then `Y`).
+    pub cuts: Vec<FactorCut>,
+}
+
+impl Factorization {
+    /// Empty factorization (zero cuts; all work lives in the residual).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { cuts: Vec::new() }
+    }
+
+    /// True when no hoistable cuts are exposed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cuts.is_empty()
+    }
+
+    /// Look up the cut for a specific strict spatial `bound_set`.
+    #[must_use]
+    pub fn cut(&self, bound_set: Variance) -> Option<&FactorCut> {
+        self.cuts.iter().find(|c| c.bound_set == bound_set)
+    }
+
+    /// Pull back all cuts through a coordinate warp `[wx, wy]` into a caller
+    /// whose output scope is `caller_scope`.
+    ///
+    /// Each cut `c` maps to `b' = c.bound_set.pullback(warp)`. Cuts where `b'`
+    /// is still a strict spatial subset of `caller_scope` (`b' != caller_scope`,
+    /// `b' != Variance::COORDS`, `!b'.depends_on_binder()`, and
+    /// `b'.without(caller_scope).is_const()`) are retained and merged by `b'`;
+    /// all others collapse into the caller's residual.
+    #[must_use]
+    pub fn pullback(&self, warp: [Variance; 2], caller_scope: Variance) -> Self {
+        if caller_scope.depends_on_binder()
+            || !caller_scope.without(Variance::COORDS).is_const()
+            || caller_scope == Variance::CONST
+        {
+            return Self::empty();
+        }
+        let mut wire_fields: [Vec<FieldSort>; 3] = Default::default();
+        let mut ops: [OpMap<u128>; 3] = [OpMap::splat(0); 3];
+        for cut in &self.cuts {
+            let pulled = cut.bound_set.pullback(warp);
+            if pulled.depends_on_binder()
+                || !pulled.without(Variance::COORDS).is_const()
+                || pulled == Variance::COORDS
+                || pulled == caller_scope
+                || !pulled.without(caller_scope).is_const()
+            {
+                continue;
+            }
+            let Some(idx) = strict_bound_index(pulled) else {
+                continue;
+            };
+            wire_fields[idx].extend_from_slice(&cut.wire_fields);
+            for entry in &cut.ops {
+                ops[idx][entry.op] = ops[idx][entry.op]
+                    .checked_add(entry.count)
+                    .expect("FactorCut operation count overflowed u128");
+            }
+        }
+        Self::from_buckets(wire_fields, ops)
+    }
+
+    /// Merge two factorizations pointwise by `bound_set` (concatenating wire
+    /// records and summing operation counts), preserving canonical order.
+    #[must_use]
+    pub fn compose(&self, other: &Self) -> Self {
+        let mut wire_fields: [Vec<FieldSort>; 3] = Default::default();
+        let mut ops: [OpMap<u128>; 3] = [OpMap::splat(0); 3];
+        for cut in self.cuts.iter().chain(other.cuts.iter()) {
+            let Some(idx) = strict_bound_index(cut.bound_set) else {
+                continue;
+            };
+            wire_fields[idx].extend_from_slice(&cut.wire_fields);
+            for entry in &cut.ops {
+                ops[idx][entry.op] = ops[idx][entry.op]
+                    .checked_add(entry.count)
+                    .expect("FactorCut operation count overflowed u128");
+            }
+        }
+        Self::from_buckets(wire_fields, ops)
+    }
+
+    /// Extract the AC factorization of `term`, recursively deriving child
+    /// contracts for nested `Ref`/`Apply` nodes.
+    #[must_use]
+    pub fn from_term(term: Term<'_>) -> Self {
+        Self::from_term_with_contracts(
+            term,
+            |r| Some(Contract::from_kernel(r.kernel())),
+            default_fold_trips,
+        )
+    }
+
+    /// Extract the AC factorization of `term` using `child_contract` to supply
+    /// each callee's [`Contract`] across `Ref`/`Apply` **without inlining**.
+    ///
+    /// `trips` assigns fold trip counts (defaulting to the unknown-trips
+    /// estimate in [`Self::from_term`]).
+    #[must_use]
+    pub fn from_term_with_contracts(
+        term: Term<'_>,
+        mut child_contract: impl FnMut(&crate::ir::KernelRef) -> Option<Contract>,
+        mut trips: impl FnMut(FoldHeader) -> u64,
+    ) -> Self {
+        let root = term.node();
+        let dag = root.dag();
+        let scopes = variance::table(dag);
+        let out = scopes[root];
+        if term.has_precision()
+            || root.free_index().is_some()
+            || !out.without(Variance::COORDS).is_const()
+            || out == Variance::CONST
+        {
+            return Self::empty();
+        }
+
+        // Cache child contracts by KernelKey so each distinct callee is queried once.
+        let mut contracts: BTreeMap<KernelKey, Option<Contract>> = BTreeMap::new();
+        for n in dag.iter() {
+            if let ExprData::Ref(k) | ExprData::Apply(k) = n.get() {
+                contracts
+                    .entry(k.key())
+                    .or_insert_with(|| child_contract(k));
+            }
+        }
+
+        // Pass 1: Top-down liveness and spatial cut boundary discovery.
+        let mut live = dag.side_table(false);
+        let mut boundary = dag.side_table(false);
+        live[root] = true;
+        for n in dag.iter().rev() {
+            if !live[n] {
+                continue;
+            }
+            if matches!(
+                n.get(),
+                ExprData::Fold(h)
+                    if h.known_range()
+                        .is_some_and(crate::ir::fold::KnownRange::is_empty)
+            ) {
+                continue;
+            }
+            let apply_used = match n.get() {
+                ExprData::Apply(k) => {
+                    if let Some(Some(c)) = contracts.get(&k.key()) {
+                        Some([
+                            !c.dependencies.cofactors[0].is_const(),
+                            !c.dependencies.cofactors[1].is_const(),
+                        ])
+                    } else {
+                        let v = k.variance();
+                        Some([
+                            v.depends_on(Axis::ALL[0].var()),
+                            v.depends_on(Axis::ALL[1].var()),
+                        ])
+                    }
+                }
+                _ => None,
+            };
+            let parent_spatial = scopes[n].without(Variance::BINDERS);
+            for (i, c) in n.children().enumerate() {
+                if apply_used.is_some_and(|used| i < 2 && !used[i]) {
+                    continue;
+                }
+                live[c] = true;
+                let v = scopes[c];
+                if v != parent_spatial
+                    && v != out
+                    && !v.depends_on_binder()
+                    && v.without(Variance::COORDS).is_const()
+                    && v.without(out).is_const()
+                    && c.free_index().is_none()
+                    && (!c.is_leaf() || matches!(c.get(), ExprData::Ref(_)))
+                {
+                    boundary[c] = true;
+                }
+            }
+        }
+
+        // Pass 2: Mark all nodes that feed a boundary at the same spatial scope.
+        let mut in_cut = dag.side_table(false);
+        for n in dag.iter() {
+            if boundary[n] {
+                in_cut[n] = true;
+            }
+        }
+        for n in dag.iter().rev() {
+            if !in_cut[n] {
+                continue;
+            }
+            if matches!(
+                n.get(),
+                ExprData::Fold(h)
+                    if h.known_range()
+                        .is_some_and(crate::ir::fold::KnownRange::is_empty)
+            ) {
+                continue;
+            }
+            let apply_used = match n.get() {
+                ExprData::Apply(k) => {
+                    if let Some(Some(c)) = contracts.get(&k.key()) {
+                        Some([
+                            !c.dependencies.cofactors[0].is_const(),
+                            !c.dependencies.cofactors[1].is_const(),
+                        ])
+                    } else {
+                        let v = k.variance();
+                        Some([
+                            v.depends_on(Axis::ALL[0].var()),
+                            v.depends_on(Axis::ALL[1].var()),
+                        ])
+                    }
+                }
+                _ => None,
+            };
+            let target_spatial = scopes[n].without(Variance::BINDERS);
+            for (i, c) in n.children().enumerate() {
+                if apply_used.is_some_and(|used| i < 2 && !used[i]) {
+                    continue;
+                }
+                if live[c] && scopes[c].without(Variance::BINDERS) == target_spatial {
+                    in_cut[c] = true;
+                }
+            }
+        }
+
+        // Pass 3: Compute fold body operation counts for live Reduce nodes.
+        let fold_ops = FoldAnalysis {
+            dag,
+            scopes: &scopes,
+            live: &live,
+            contracts: &contracts,
+        }
+        .compute_fold_ops(&mut trips, LeafOps::Exclude);
+
+        // Pass 4: Accumulate wire fields and ops into canonical buckets.
+        let mut wire_fields: [Vec<FieldSort>; 3] = Default::default();
+        let mut ops: [OpMap<u128>; 3] = [OpMap::splat(0); 3];
+        let mut sorts = Sorts {
+            known: dag.side_table(None),
+            acc_sorts: BTreeMap::new(),
+        };
+
+        for n in dag.iter() {
+            if !live[n] {
+                continue;
+            }
+            let v = scopes[n];
+            if boundary[n]
+                && let Some(idx) = strict_bound_index(v)
+            {
+                let range = match n.get() {
+                    ExprData::Ref(k) | ExprData::Apply(k) => contracts
+                        .get(&k.key())
+                        .and_then(|c| c.as_ref())
+                        .map_or_else(|| sorts.range(n), |c| c.signature.range.clone()),
+                    _ => sorts.range(n),
+                };
+                match range {
+                    RangeSort::Real => wire_fields[idx].push(FieldSort::Real),
+                    RangeSort::Int => wire_fields[idx].push(FieldSort::Int),
+                    RangeSort::Mask => wire_fields[idx].push(FieldSort::Mask),
+                    RangeSort::Record(fields) => wire_fields[idx].extend(fields),
+                }
+            }
+
+            if v.depends_on_binder() {
+                continue;
+            }
+
+            match n.get() {
+                ExprData::Ref(k) | ExprData::Apply(k) => {
+                    let warp = match n.get() {
+                        ExprData::Ref(_) => [Variance::X, Variance::Y],
+                        ExprData::Apply(_) => {
+                            let mut children = n.children();
+                            let wx = children.next().map_or(Variance::CONST, |c| scopes[c]);
+                            let wy = children.next().map_or(Variance::CONST, |c| scopes[c]);
+                            [wx, wy]
+                        }
+                        _ => unreachable!(),
+                    };
+                    if let Some(Some(child)) = contracts.get(&k.key()) {
+                        let pulled = child.factorization.pullback(warp, v);
+                        for cut in &pulled.cuts {
+                            if let Some(idx) = strict_bound_index(cut.bound_set) {
+                                wire_fields[idx].extend_from_slice(&cut.wire_fields);
+                                for entry in &cut.ops {
+                                    ops[idx][entry.op] = ops[idx][entry.op]
+                                        .checked_add(entry.count)
+                                        .expect("FactorCut operation count overflowed u128");
+                                }
+                            }
+                        }
+                        if in_cut[n]
+                            && let Some(idx) = strict_bound_index(v)
+                            && let Some(cm) = &child.cost_matrix
+                        {
+                            let pulled_matrix = cm.to_operation_matrix().pullback(warp);
+                            let mut residual = OpMap::<u128>::splat(0);
+                            for row_v in ROWS {
+                                for (op, &count) in pulled_matrix.row(row_v).iter() {
+                                    if count != 0 && !is_leaf_op(op) {
+                                        residual[op] = residual[op]
+                                            .checked_add(count)
+                                            .expect("residual op count overflowed u128");
+                                    }
+                                }
+                            }
+                            for cut in &pulled.cuts {
+                                for entry in &cut.ops {
+                                    residual[entry.op] =
+                                        residual[entry.op].saturating_sub(entry.count);
+                                }
+                            }
+                            for (op, &count) in residual.iter() {
+                                if count != 0 {
+                                    ops[idx][op] = ops[idx][op]
+                                        .checked_add(count)
+                                        .expect("FactorCut operation count overflowed u128");
+                                }
+                            }
+                        }
+                    }
+                }
+                ExprData::Fold(_) => {
+                    if in_cut[n]
+                        && let Some(idx) = strict_bound_index(v)
+                        && let Some(ref fops) = fold_ops[n]
+                    {
+                        for (op, &count) in fops.iter() {
+                            if count != 0 {
+                                ops[idx][op] = ops[idx][op]
+                                    .checked_add(count)
+                                    .expect("FactorCut operation count overflowed u128");
+                            }
+                        }
+                    }
+                }
+                ExprData::Op(op) => {
+                    if in_cut[n]
+                        && !is_leaf_op(*op)
+                        && let Some(idx) = strict_bound_index(v)
+                    {
+                        ops[idx][*op] = ops[idx][*op]
+                            .checked_add(1)
+                            .expect("FactorCut operation count overflowed u128");
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Self::from_buckets(wire_fields, ops)
+    }
+
+    fn from_buckets(wire_fields: [Vec<FieldSort>; 3], ops: [OpMap<u128>; 3]) -> Self {
+        let mut cuts = Vec::new();
+        for (idx, bound_set) in STRICT_SPATIAL_BOUNDS.into_iter().enumerate() {
+            if wire_fields[idx].is_empty() {
+                continue;
+            }
+            let cut_ops: Vec<CutOpCount> = ops[idx]
+                .iter()
+                .filter_map(|(op, &count)| (count != 0).then_some(CutOpCount { op, count }))
+                .collect();
+            cuts.push(FactorCut {
+                bound_set,
+                wire_fields: wire_fields[idx].clone(),
+                ops: cut_ops,
+            });
+        }
+        Self { cuts }
+    }
+}
+
+/// Default trip count estimator for [`Factorization::from_term`] and [`CostMatrix::from_term`].
+fn default_fold_trips(header: FoldHeader) -> u64 {
+    header
+        .known_range()
+        .map_or(crate::search::egraph::DEFAULT_UNKNOWN_TRIPS, |r| r.len())
+}
+
+/// Whether fold operation accounting includes leaf ops (`Var`, `Const`, etc.).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeafOps {
+    Exclude,
+    Include,
+}
+
+/// Immutable DAG analysis context for computing per-fold owned operation counts.
+struct FoldAnalysis<'a> {
+    dag: &'a crate::ir::dag::Dag<ExprData>,
+    scopes: &'a SideTable<Variance>,
+    live: &'a SideTable<bool>,
+    contracts: &'a BTreeMap<KernelKey, Option<Contract>>,
+}
+
+impl FoldAnalysis<'_> {
+    /// Compute per-fold owned operation counts in post-order for all live `Reduce`
+    /// nodes in `self.dag`, matching `OperationSummary`'s `FoldSchedule::Inline`
+    /// semantics without inlining `Ref`/`Apply` callees.
+    fn compute_fold_ops(
+        &self,
+        trips: &mut impl FnMut(FoldHeader) -> u64,
+        leaves: LeafOps,
+    ) -> SideTable<Option<OpMap<u128>>> {
+        let include_leaves = leaves == LeafOps::Include;
+        let mut fold_ops: SideTable<Option<OpMap<u128>>> = self.dag.side_table(None);
+        for n in self.dag.iter() {
+            if !self.live[n] {
+                continue;
+            }
+            let ExprData::Fold(header) = *n.get() else {
+                continue;
+            };
+            let trip_count = trips(header);
+            let mut total = OpMap::<u128>::splat(0);
+            if trip_count == 0 {
+                fold_ops[n] = Some(total);
+                continue;
+            }
+            let binder_var = header.fold().binder().var();
+            let acc_var = header.fold().acc().var();
+            let Some(step_root) = n.children().nth(1) else {
+                fold_ops[n] = Some(total);
+                continue;
+            };
+            // Collect unique step nodes that depend on `binder_var` or `acc_var`,
+            // stopping at inner `Fold` nodes (whose already-computed `fold_ops`
+            // include their own bodies).
+            let mut visited = self.dag.side_table(false);
+            let mut stack = Vec::new();
+            if self.scopes[step_root].depends_on(binder_var)
+                || self.scopes[step_root].depends_on(acc_var)
+            {
+                visited[step_root] = true;
+                stack.push(step_root);
+            }
+            let mut body_ops = OpMap::<u128>::splat(0);
+            while let Some(m) = stack.pop() {
+                match m.get() {
+                    ExprData::Fold(_) => {
+                        if let Some(ref inner) = fold_ops[m] {
+                            for (op, &count) in inner.iter() {
+                                if count != 0 {
+                                    body_ops[op] = body_ops[op]
+                                        .checked_add(count)
+                                        .expect("fold op count overflowed u128");
+                                }
+                            }
+                        }
+                        // Do not descend into inner fold's body (already aggregated).
+                        continue;
+                    }
+                    ExprData::Ref(k) | ExprData::Apply(k) => {
+                        if let Some(Some(child)) = self.contracts.get(&k.key())
+                            && let Some(cm) = &child.cost_matrix
+                        {
+                            for entry in &cm.entries {
+                                if entry.count != 0 && (include_leaves || !is_leaf_op(entry.op)) {
+                                    body_ops[entry.op] = body_ops[entry.op]
+                                        .checked_add(entry.count)
+                                        .expect("fold op count overflowed u128");
+                                }
+                            }
+                        }
+                    }
+                    ExprData::Op(op) => {
+                        if include_leaves || !is_leaf_op(*op) {
+                            body_ops[*op] = body_ops[*op]
+                                .checked_add(1)
+                                .expect("fold op count overflowed u128");
+                        }
+                    }
+                    _ => {
+                        if include_leaves {
+                            let op = m.kind();
+                            body_ops[op] = body_ops[op]
+                                .checked_add(1)
+                                .expect("fold op count overflowed u128");
+                        }
+                    }
+                }
+                for c in m.children() {
+                    if !visited[c]
+                        && (self.scopes[c].depends_on(binder_var)
+                            || self.scopes[c].depends_on(acc_var))
+                    {
+                        visited[c] = true;
+                        stack.push(c);
+                    }
+                }
+            }
+            let steps = u128::from(trip_count);
+            for (op, &count) in body_ops.iter() {
+                if count != 0 {
+                    let scaled = count
+                        .checked_mul(steps)
+                        .expect("fold op count overflowed u128");
+                    total[op] = total[op]
+                        .checked_add(scaled)
+                        .expect("fold op count overflowed u128");
+                }
+            }
+            fold_ops[n] = Some(total);
+        }
+        fold_ops
+    }
+}
+
+/// Compose a [`CostMatrix`] for `term` from local operations and callee
+/// contracts **without inlining** `Ref`/`Apply` bodies. Returns `None` if any
+/// live callee lacks a [`Contract`] or [`CostMatrix`].
+fn cost_matrix_with_contracts(
+    term: Term<'_>,
+    contracts: &BTreeMap<KernelKey, Option<Contract>>,
+    mut trips: impl FnMut(FoldHeader) -> u64,
+) -> Option<CostMatrix> {
+    if !term.node().names_a_kernel() {
+        return Some(CostMatrix::from_term_with_trips(term, trips));
+    }
+    let root = term.node();
+    let dag = root.dag();
+    let scopes = variance::table(dag);
+    let mut live = dag.side_table(false);
+    live[root] = true;
+    for n in dag.iter().rev() {
+        if !live[n] {
+            continue;
+        }
+        if matches!(
+            n.get(),
+            ExprData::Fold(h)
+                if h.known_range()
+                    .is_some_and(crate::ir::fold::KnownRange::is_empty)
+        ) {
+            continue;
+        }
+        let apply_used = match n.get() {
+            ExprData::Apply(k) => {
+                if let Some(Some(c)) = contracts.get(&k.key()) {
+                    Some([
+                        !c.dependencies.cofactors[0].is_const(),
+                        !c.dependencies.cofactors[1].is_const(),
+                    ])
+                } else {
+                    let v = k.variance();
+                    Some([
+                        v.depends_on(Axis::ALL[0].var()),
+                        v.depends_on(Axis::ALL[1].var()),
+                    ])
+                }
+            }
+            _ => None,
+        };
+        for (i, c) in n.children().enumerate() {
+            if apply_used.is_some_and(|used| i < 2 && !used[i]) {
+                continue;
+            }
+            live[c] = true;
+        }
+    }
+
+    // Verify every live callee has a contract with a cost_matrix.
+    for n in dag.iter() {
+        if !live[n] {
+            continue;
+        }
+        if let ExprData::Ref(k) | ExprData::Apply(k) = n.get() {
+            let child = contracts.get(&k.key())?.as_ref()?;
+            child.cost_matrix.as_ref()?;
+        }
+    }
+
+    let fold_ops = FoldAnalysis {
+        dag,
+        scopes: &scopes,
+        live: &live,
+        contracts,
+    }
+    .compute_fold_ops(&mut trips, LeafOps::Include);
+    let mut matrix = OperationMatrix::default();
+    for n in dag.iter() {
+        if !live[n] {
+            continue;
+        }
+        let v = scopes[n];
+        if v.depends_on_binder() {
+            continue;
+        }
+        match n.get() {
+            ExprData::Ref(k) | ExprData::Apply(k) => {
+                let warp = match n.get() {
+                    ExprData::Ref(_) => [Variance::X, Variance::Y],
+                    ExprData::Apply(_) => {
+                        let mut children = n.children();
+                        let wx = children.next().map_or(Variance::CONST, |c| scopes[c]);
+                        let wy = children.next().map_or(Variance::CONST, |c| scopes[c]);
+                        [wx, wy]
+                    }
+                    _ => unreachable!(),
+                };
+                let child = contracts.get(&k.key())?.as_ref()?;
+                let cm = child.cost_matrix.as_ref()?;
+                let pulled = cm.to_operation_matrix().pullback(warp);
+                for row_v in ROWS {
+                    for (op, &count) in pulled.row(row_v).iter() {
+                        if count != 0 {
+                            matrix
+                                .record(row_v, op, count)
+                                .expect("composed CostMatrix overflowed u128");
+                        }
+                    }
+                }
+            }
+            ExprData::Fold(_) => {
+                if let Some(ref fops) = fold_ops[n] {
+                    for (op, &count) in fops.iter() {
+                        if count != 0 {
+                            matrix
+                                .record(v, op, count)
+                                .expect("composed CostMatrix overflowed u128");
+                        }
+                    }
+                }
+            }
+            _ => {
+                matrix
+                    .record(v, n.kind(), 1)
+                    .expect("composed CostMatrix overflowed u128");
+            }
+        }
+    }
+    Some(CostMatrix::from_operation_matrix(&matrix, 0))
 }
 
 /// Reconstruct a [`Variance`] from raw bitmask bits without exposing an
@@ -949,6 +1650,8 @@ pub struct Contract {
     pub dependencies: DependencySummary,
     /// Optional sparse cost matrix `M[S, op]` for extraction pricing.
     pub cost_matrix: Option<CostMatrix>,
+    /// Canonical Ashenhurst–Curtis spatial factorization.
+    pub factorization: Factorization,
     /// Algebraic and domain assumptions promised by this kernel.
     pub assumptions: AlgebraicAssumptions,
 }
@@ -961,10 +1664,75 @@ impl Contract {
     }
 
     /// Derive a complete [`Contract`] from a [`Term`], computing each nested
-    /// `Ref`/`Apply` callee's [`PortableKey`] recursively from its kernel body.
+    /// `Ref`/`Apply` callee's [`Contract`] recursively from its kernel body.
     #[must_use]
     pub fn from_term(term: Term<'_>) -> Self {
-        Self::from_term_with_ref_key(term, |r| Self::from_kernel(r.kernel()).portable_key)
+        Self::from_term_with_contracts(term, |r| Some(Self::from_kernel(r.kernel())))
+    }
+
+    /// Derive a complete [`Contract`] from `term`, resolving nested `Ref`/`Apply`
+    /// callees through `child_contract` without inlining their bodies.
+    #[must_use]
+    pub fn from_term_with_contracts(
+        term: Term<'_>,
+        mut child_contract: impl FnMut(&crate::ir::KernelRef) -> Option<Self>,
+    ) -> Self {
+        let mut cache: BTreeMap<KernelKey, Option<Self>> = BTreeMap::new();
+        for n in term.node().dag().iter() {
+            if let ExprData::Ref(r) | ExprData::Apply(r) = n.get() {
+                cache.entry(r.key()).or_insert_with(|| child_contract(r));
+            }
+        }
+        let canonical = term.canonical_with_ref_ids(|r| {
+            cache
+                .get(&r.key())
+                .and_then(|c| c.as_ref())
+                .map_or_else(
+                    || Self::from_kernel(r.kernel()).portable_key,
+                    |c| c.portable_key,
+                )
+                .bits()
+        });
+        let range = infer_range_sort(term);
+        let signature = KernelSignature {
+            domain: DomainSort::R2,
+            range,
+            uniforms: canonical
+                .uniforms
+                .iter()
+                .copied()
+                .map(UniformSchema::from_decl)
+                .collect(),
+            buffers: canonical
+                .buffers
+                .iter()
+                .copied()
+                .map(BufferSchema::from_decl)
+                .collect(),
+        };
+        let portable_key = PortableKey::derive(ABI_VERSION, &signature, &canonical.key);
+        let dependencies = DependencySummary::from_variance(term.node().variance());
+        let spatial_closed = !term.has_precision()
+            && term.node().free_index().is_none()
+            && term.node().variance().without(Variance::COORDS).is_const();
+        let cost_matrix = if spatial_closed {
+            cost_matrix_with_contracts(term, &cache, default_fold_trips)
+        } else {
+            None
+        };
+        let factorization = Factorization::from_term_with_contracts(
+            term,
+            |r| cache.get(&r.key()).and_then(Clone::clone),
+            default_fold_trips,
+        );
+        Self {
+            portable_key,
+            signature,
+            dependencies,
+            cost_matrix,
+            factorization,
+            assumptions: AlgebraicAssumptions::STANDARD,
+        }
     }
 
     /// Derive a complete [`Contract`] from a [`Term`] using `ref_key` to map
@@ -994,15 +1762,33 @@ impl Contract {
         };
         let portable_key = PortableKey::derive(ABI_VERSION, &signature, &canonical.key);
         let dependencies = DependencySummary::from_variance(term.node().variance());
-        let cost_matrix = (!term.has_precision()
+        let mut cache: BTreeMap<KernelKey, Option<Self>> = BTreeMap::new();
+        for n in term.node().dag().iter() {
+            if let ExprData::Ref(r) | ExprData::Apply(r) = n.get() {
+                cache
+                    .entry(r.key())
+                    .or_insert_with(|| Some(Self::from_kernel(r.kernel())));
+            }
+        }
+        let spatial_closed = !term.has_precision()
             && term.node().free_index().is_none()
-            && term.node().variance().without(Variance::COORDS).is_const())
-        .then(|| CostMatrix::from_term(term));
+            && term.node().variance().without(Variance::COORDS).is_const();
+        let cost_matrix = if spatial_closed {
+            cost_matrix_with_contracts(term, &cache, default_fold_trips)
+        } else {
+            None
+        };
+        let factorization = Factorization::from_term_with_contracts(
+            term,
+            |r| cache.get(&r.key()).and_then(Clone::clone),
+            default_fold_trips,
+        );
         Self {
             portable_key,
             signature,
             dependencies,
             cost_matrix,
+            factorization,
             assumptions: AlgebraicAssumptions::STANDARD,
         }
     }
@@ -1413,9 +2199,9 @@ unsafe impl Sync for CParamDesc {}
 pub struct ExternalKernelDesc {
     /// Must equal [`ABI_MAGIC`] (`*b"PFLK"`).
     pub magic: [u8; 4],
-    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8004` for `v1alpha4`).
+    /// Must equal [`ABI_VERSION_TAG`] (`0x0001_8005` for `v1alpha5`).
     pub abi_version: u32,
-    /// Feature bits ([`FLAG_HAS_IR_BODY`], [`FLAG_HAS_COST_MATRIX`]).
+    /// Feature bits ([`FLAG_HAS_IR_BODY`], [`FLAG_HAS_COST_MATRIX`], [`FLAG_HAS_FACTORIZATION`]).
     pub flags: u32,
     /// Declared buffer/table slot count (`ctx[2]` length).
     pub tables: u32,
@@ -1450,7 +2236,7 @@ pub struct ExternalKernelDesc {
 unsafe impl Sync for ExternalKernelDesc {}
 
 /// `#[repr(C)]` bulk manifest exported as the static data symbol
-/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha4`).
+/// [`MANIFEST_SYMBOL`] (`pixelflow_manifest_v1alpha5`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CManifest {
@@ -1518,6 +2304,8 @@ pub enum WireErrorKind {
     InvalidUtf8,
     /// Accumulated `CostMatrix` / `OperationMatrix` operation count overflowed `u128`.
     Overflow,
+    /// Encoded [`Factorization`] violated structural, ordering, strictness, or L5 invariants.
+    InvalidFactorization,
 }
 
 impl fmt::Display for WireErrorKind {
@@ -1559,6 +2347,9 @@ impl fmt::Display for WireErrorKind {
             Self::InvalidPrecision => f.write_str("invalid Precision proof or certificate"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 or interior NUL in metadata string"),
             Self::Overflow => f.write_str("operation count overflowed u128"),
+            Self::InvalidFactorization => {
+                f.write_str("malformed or non-canonical Factorization metadata")
+            }
         }
     }
 }
@@ -1902,8 +2693,8 @@ mod tests {
     #[test]
     fn abi_version_release_switch_enforces_exact_match() {
         assert_eq!(ABI_VERSION.major, 1);
-        assert_eq!(ABI_VERSION.stage, AbiStage::Alpha(4));
-        assert_eq!(ABI_VERSION.to_u32(), 0x0001_8004);
+        assert_eq!(ABI_VERSION.stage, AbiStage::Alpha(5));
+        assert_eq!(ABI_VERSION.to_u32(), 0x0001_8005);
         assert_eq!(AbiVersion::from_u32(ABI_VERSION_TAG), Some(ABI_VERSION));
         assert!(ABI_VERSION.check(ABI_VERSION).is_ok());
 
@@ -1935,7 +2726,7 @@ mod tests {
 
         let previous = AbiVersion {
             major: 1,
-            stage: AbiStage::Alpha(3),
+            stage: AbiStage::Alpha(4),
         };
         assert_eq!(
             ABI_VERSION.check(previous),
@@ -2082,5 +2873,555 @@ mod tests {
         let with_overhead = CostMatrix::from_operation_matrix(&expected, 42);
         assert_eq!(with_overhead.call_overhead, 42);
         assert_eq!(with_overhead.to_operation_matrix(), expected);
+    }
+
+    /// Law L2 — Pullback Homomorphism (Functoriality):
+    /// identity, transpose involution, constant projection, coupled collapse,
+    /// and contravariant warp composition.
+    #[test]
+    fn factorization_pullback_satisfies_functoriality_laws() {
+        let phi = Factorization {
+            cuts: alloc::vec![
+                FactorCut {
+                    bound_set: Variance::CONST,
+                    wire_fields: alloc::vec![FieldSort::Real],
+                    ops: alloc::vec![CutOpCount {
+                        op: OpKind::Exp,
+                        count: 1,
+                    }],
+                },
+                FactorCut {
+                    bound_set: Variance::X,
+                    wire_fields: alloc::vec![FieldSort::Real, FieldSort::Mask],
+                    ops: alloc::vec![CutOpCount {
+                        op: OpKind::Sin,
+                        count: 2,
+                    }],
+                },
+                FactorCut {
+                    bound_set: Variance::Y,
+                    wire_fields: alloc::vec![FieldSort::Int],
+                    ops: alloc::vec![CutOpCount {
+                        op: OpKind::Cos,
+                        count: 3,
+                    }],
+                },
+            ],
+        };
+
+        // Identity warp preserves factorization identically.
+        let id = [Variance::X, Variance::Y];
+        assert_eq!(phi.pullback(id, Variance::COORDS), phi);
+
+        // Transpose warp swaps X and Y cuts while keeping CONST fixed.
+        let swap = [Variance::Y, Variance::X];
+        let swapped = phi.pullback(swap, Variance::COORDS);
+        assert_eq!(
+            swapped.cut(Variance::CONST),
+            phi.cut(Variance::CONST),
+            "CONST stays CONST under transpose"
+        );
+        assert_eq!(
+            swapped.cut(Variance::X).unwrap().ops,
+            phi.cut(Variance::Y).unwrap().ops,
+            "Y cut becomes X cut under transpose"
+        );
+        assert_eq!(
+            swapped.cut(Variance::Y).unwrap().ops,
+            phi.cut(Variance::X).unwrap().ops,
+            "X cut becomes Y cut under transpose"
+        );
+        // Transpose involution: swap*(swap*(phi)) == phi.
+        assert_eq!(swapped.pullback(swap, Variance::COORDS), phi);
+
+        // Constant projection (CONST, Y): X cut hoists into CONST and merges with CONST.
+        let proj = [Variance::CONST, Variance::Y];
+        let projected = phi.pullback(proj, Variance::COORDS);
+        assert!(projected.cut(Variance::X).is_none());
+        let const_cut = projected.cut(Variance::CONST).expect("CONST cut");
+        assert_eq!(const_cut.wire_fields.len(), 3);
+        assert!(const_cut.ops.contains(&CutOpCount {
+            op: OpKind::Exp,
+            count: 1,
+        }));
+        assert!(const_cut.ops.contains(&CutOpCount {
+            op: OpKind::Sin,
+            count: 2,
+        }));
+        assert_eq!(projected.cut(Variance::Y), phi.cut(Variance::Y));
+
+        // Coupled warp (COORDS, Y): X cut pulls back to COORDS and collapses into residual.
+        let coupled = [Variance::COORDS, Variance::Y];
+        let collapsed = phi.pullback(coupled, Variance::COORDS);
+        assert!(
+            collapsed.cut(Variance::X).is_none(),
+            "X cut collapses to residual under (x + y, y)"
+        );
+        assert_eq!(collapsed.cut(Variance::CONST), phi.cut(Variance::CONST));
+        assert_eq!(collapsed.cut(Variance::Y), phi.cut(Variance::Y));
+
+        // Contravariant warp composition: (w2 o w1)*(phi) == w2*(w1*(phi)).
+        let w1 = [Variance::Y, Variance::X];
+        let w2 = [Variance::CONST, Variance::Y];
+        let composed_warp = [w1[0].pullback(w2), w1[1].pullback(w2)];
+        assert_eq!(
+            phi.pullback(composed_warp, Variance::COORDS),
+            phi.pullback(w1, Variance::COORDS)
+                .pullback(w2, Variance::COORDS)
+        );
+    }
+
+    /// Law L3 — Associativity & Commutativity of `Factorization::compose`.
+    #[test]
+    fn factorization_compose_is_associative_and_commutative_monoid() {
+        let a = Factorization {
+            cuts: alloc::vec![FactorCut {
+                bound_set: Variance::X,
+                wire_fields: alloc::vec![FieldSort::Real],
+                ops: alloc::vec![CutOpCount {
+                    op: OpKind::Sin,
+                    count: 1,
+                }],
+            }],
+        };
+        let b = Factorization {
+            cuts: alloc::vec![
+                FactorCut {
+                    bound_set: Variance::CONST,
+                    wire_fields: alloc::vec![FieldSort::Real],
+                    ops: alloc::vec![CutOpCount {
+                        op: OpKind::Exp,
+                        count: 2,
+                    }],
+                },
+                FactorCut {
+                    bound_set: Variance::X,
+                    wire_fields: alloc::vec![FieldSort::Int],
+                    ops: alloc::vec![CutOpCount {
+                        op: OpKind::Sin,
+                        count: 3,
+                    }],
+                },
+            ],
+        };
+        let c = Factorization {
+            cuts: alloc::vec![FactorCut {
+                bound_set: Variance::Y,
+                wire_fields: alloc::vec![FieldSort::Mask],
+                ops: alloc::vec![CutOpCount {
+                    op: OpKind::Cos,
+                    count: 4,
+                }],
+            }],
+        };
+
+        // Identity
+        assert_eq!(a.compose(&Factorization::empty()), a);
+        assert_eq!(Factorization::empty().compose(&a), a);
+
+        // Associativity
+        assert_eq!(a.compose(&b).compose(&c), a.compose(&b.compose(&c)));
+
+        // Commutativity of bound sets, total wire widths, and op multisets.
+        let ab = a.compose(&b);
+        let ba = b.compose(&a);
+        assert_eq!(ab.cuts.len(), ba.cuts.len());
+        for (ca, cb) in ab.cuts.iter().zip(&ba.cuts) {
+            assert_eq!(ca.bound_set, cb.bound_set);
+            assert_eq!(ca.wire_fields.len(), cb.wire_fields.len());
+            assert_eq!(ca.ops, cb.ops);
+        }
+    }
+
+    /// Law L3 — Transitive 3-level nesting (`grandparent -> parent -> child`)
+    /// preserves lifts across `Ref` and `Apply` without inlining.
+    #[test]
+    fn factorization_preserves_lifts_across_three_level_nested_calls_without_inlining() {
+        use crate::ir::KernelStore;
+
+        // Level 1 (child): sin(x) + cos(y) + x * y
+        let child = Kernel::x()
+            .sin()
+            .add(&Kernel::y().cos())
+            .add(&Kernel::x().mul(&Kernel::y()));
+        let child_contract = Contract::from_kernel(&child);
+        assert_eq!(
+            child_contract
+                .factorization
+                .cut(Variance::X)
+                .expect("child X cut")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Sin,
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            child_contract
+                .factorization
+                .cut(Variance::Y)
+                .expect("child Y cut")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Cos,
+                count: 1,
+            }]
+        );
+        let child_ref = KernelStore::intern(&child);
+
+        // Level 2 (parent): Ref(child) + exp(u)
+        let mut p_arena = ExprArena::new();
+        let u = p_arena.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: Some(1.0),
+        });
+        let u_node = p_arena.push_uniform(u);
+        let exp_u = p_arena.push_unary(OpKind::Exp, u_node);
+        let call_c = p_arena.push_ref(child_ref);
+        let p_root = p_arena.push_binary(OpKind::Add, call_c, exp_u);
+        let parent = Kernel::from_parts(p_arena, p_root);
+        let parent_contract = Contract::from_kernel(&parent);
+        assert_eq!(
+            parent_contract
+                .factorization
+                .cut(Variance::CONST)
+                .expect("parent CONST cut")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Exp,
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            parent_contract
+                .factorization
+                .cut(Variance::X)
+                .expect("parent preserves child X cut")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Sin,
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            parent_contract
+                .factorization
+                .cut(Variance::Y)
+                .expect("parent preserves child Y cut")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Cos,
+                count: 1,
+            }]
+        );
+        let parent_ref = KernelStore::intern(&parent);
+
+        // Level 3a (grandparent, identity warp): Ref(parent) + abs(y)
+        let mut g_id_arena = ExprArena::new();
+        let call_p = g_id_arena.push_ref(parent_ref.clone());
+        let y = g_id_arena.push_var(1);
+        let abs_y = g_id_arena.push_unary(OpKind::Abs, y);
+        let g_id_root = g_id_arena.push_binary(OpKind::Add, call_p, abs_y);
+        let g_id_contract = Contract::from_term(g_id_arena.term(g_id_root));
+        assert_eq!(
+            g_id_contract
+                .factorization
+                .cut(Variance::CONST)
+                .expect("grandparent CONST cut")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Exp,
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            g_id_contract
+                .factorization
+                .cut(Variance::X)
+                .expect("grandparent preserves grandchild X cut")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Sin,
+                count: 1,
+            }]
+        );
+        let g_id_y_ops = &g_id_contract
+            .factorization
+            .cut(Variance::Y)
+            .expect("grandparent Y cut")
+            .ops;
+        assert!(g_id_y_ops.contains(&CutOpCount {
+            op: OpKind::Cos,
+            count: 1,
+        }));
+        assert!(g_id_y_ops.contains(&CutOpCount {
+            op: OpKind::Abs,
+            count: 1,
+        }));
+
+        // Level 3b (grandparent, transpose warp (y, x)): Apply(parent, y, x)
+        let mut g_swap_arena = ExprArena::new();
+        let x = g_swap_arena.push_var(0);
+        let y = g_swap_arena.push_var(1);
+        let g_swap_root = g_swap_arena.push_apply(parent_ref.clone(), y, x);
+        let g_swap_contract = Contract::from_term(g_swap_arena.term(g_swap_root));
+        assert_eq!(
+            g_swap_contract
+                .factorization
+                .cut(Variance::CONST)
+                .expect("CONST stays CONST under transpose")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Exp,
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            g_swap_contract
+                .factorization
+                .cut(Variance::Y)
+                .expect("grandchild X cut transposes to Y")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Sin,
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            g_swap_contract
+                .factorization
+                .cut(Variance::X)
+                .expect("grandchild Y cut transposes to X")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Cos,
+                count: 1,
+            }]
+        );
+
+        // Level 3c (grandparent, constant warp (u2, y)): Apply(parent, u2, y) + x
+        let mut g_const_arena = ExprArena::new();
+        let u2 = g_const_arena.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: Some(2.0),
+        });
+        let u2_node = g_const_arena.push_uniform(u2);
+        let x = g_const_arena.push_var(0);
+        let y = g_const_arena.push_var(1);
+        let call_const = g_const_arena.push_apply(parent_ref.clone(), u2_node, y);
+        let g_const_root = g_const_arena.push_binary(OpKind::Add, call_const, x);
+        let g_const_contract = Contract::from_term(g_const_arena.term(g_const_root));
+        let g_const_ops = &g_const_contract
+            .factorization
+            .cut(Variance::CONST)
+            .expect("grandchild X cut hoists to CONST")
+            .ops;
+        assert!(g_const_ops.contains(&CutOpCount {
+            op: OpKind::Exp,
+            count: 1,
+        }));
+        assert!(g_const_ops.contains(&CutOpCount {
+            op: OpKind::Sin,
+            count: 1,
+        }));
+
+        // Level 3d (grandparent, coupled warp (x + y, y)): Apply(parent, x + y, y)
+        let mut g_coupled_arena = ExprArena::new();
+        let x = g_coupled_arena.push_var(0);
+        let y = g_coupled_arena.push_var(1);
+        let xy = g_coupled_arena.push_binary(OpKind::Add, x, y);
+        let g_coupled_root = g_coupled_arena.push_apply(parent_ref, xy, y);
+        let g_coupled_contract = Contract::from_term(g_coupled_arena.term(g_coupled_root));
+        assert!(
+            g_coupled_contract.factorization.cut(Variance::X).is_none(),
+            "grandchild X cut must collapse into residual under coupled warp (x + y, y)"
+        );
+        assert_eq!(
+            g_coupled_contract
+                .factorization
+                .cut(Variance::CONST)
+                .expect("CONST survives coupled warp")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Exp,
+                count: 1,
+            }]
+        );
+        assert_eq!(
+            g_coupled_contract
+                .factorization
+                .cut(Variance::Y)
+                .expect("Y survives coupled warp")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Cos,
+                count: 1,
+            }]
+        );
+
+        // Explicit no-inlining proof: dummy child body is `x + y` (empty factorization),
+        // while `child_contract` supplies a synthetic X cut. `from_term_with_contracts`
+        // must pull back the supplied contract without opening the child's body.
+        let dummy_child = Kernel::x().add(&Kernel::y());
+        assert!(Contract::from_kernel(&dummy_child).factorization.is_empty());
+        let dummy_ref = KernelStore::intern(&dummy_child);
+        let mut synthetic = Contract::from_kernel(&dummy_child);
+        synthetic.factorization = Factorization {
+            cuts: alloc::vec![FactorCut {
+                bound_set: Variance::X,
+                wire_fields: alloc::vec![FieldSort::Real],
+                ops: alloc::vec![CutOpCount {
+                    op: OpKind::Tan,
+                    count: 5,
+                }],
+            }],
+        };
+        let mut caller_arena = ExprArena::new();
+        let caller_root = caller_arena.push_ref(dummy_ref);
+        let caller_contract =
+            Contract::from_term_with_contracts(caller_arena.term(caller_root), |_| {
+                Some(synthetic.clone())
+            });
+        assert_eq!(
+            caller_contract
+                .factorization
+                .cut(Variance::X)
+                .expect("synthetic X cut preserved without inlining")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Tan,
+                count: 5,
+            }]
+        );
+    }
+
+    /// Law L4 — Empty & Degenerate Cases.
+    #[test]
+    fn factorization_empty_and_degenerate_cases() {
+        // Constant kernel -> empty.
+        assert!(
+            Contract::from_kernel(&Kernel::constant(42.0))
+                .factorization
+                .is_empty()
+        );
+
+        // Pure X-only kernel with no uniform subexpressions -> empty.
+        assert!(
+            Contract::from_kernel(&Kernel::x().sin())
+                .factorization
+                .is_empty()
+        );
+
+        // Pure X-only kernel WITH a uniform subexpression -> single CONST cut.
+        let mut a = ExprArena::new();
+        let u = a.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint(),
+            default: Some(1.5),
+        });
+        let u_node = a.push_uniform(u);
+        let exp_u = a.push_unary(OpKind::Exp, u_node);
+        let x = a.push_var(0);
+        let sin_x = a.push_unary(OpKind::Sin, x);
+        let root = a.push_binary(OpKind::Add, sin_x, exp_u);
+        let x_with_u = Contract::from_term(a.term(root));
+        assert_eq!(x_with_u.factorization.cuts.len(), 1);
+        assert_eq!(
+            x_with_u
+                .factorization
+                .cut(Variance::CONST)
+                .expect("CONST cut in X-only kernel")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Exp,
+                count: 1,
+            }]
+        );
+
+        // Coupled XY kernel with no hoistable subexpressions -> empty.
+        assert!(
+            Contract::from_kernel(&Kernel::x().add(&Kernel::y()).sin())
+                .factorization
+                .is_empty()
+        );
+
+        // Leaf-only XY kernel (x + y) -> empty.
+        assert!(
+            Contract::from_kernel(&Kernel::x().add(&Kernel::y()))
+                .factorization
+                .is_empty()
+        );
+    }
+
+    /// Law L5 — Operation Conservation (`cut.ops[op] <= M[cut.bound_set, op]`),
+    /// including folds, nested `Ref`/`Apply`, shared subexpressions, and double calls.
+    #[test]
+    fn factorization_conserves_operations_against_cost_matrix() {
+        use crate::ir::KernelStore;
+
+        let check_l5 = |contract: &Contract, label: &str| {
+            let matrix = contract
+                .cost_matrix
+                .as_ref()
+                .expect("cost_matrix present")
+                .to_operation_matrix();
+            for cut in &contract.factorization.cuts {
+                let row = matrix.row(cut.bound_set);
+                for entry in &cut.ops {
+                    assert!(
+                        entry.count <= row[entry.op],
+                        "{label}: cut {:?} op {:?} count {} exceeds CostMatrix row count {}",
+                        cut.bound_set,
+                        entry.op,
+                        entry.count,
+                        row[entry.op]
+                    );
+                }
+            }
+        };
+
+        // 1. Single kernel with X and Y cuts.
+        let single = Kernel::x().sin().add(&Kernel::y().cos());
+        check_l5(&Contract::from_kernel(&single), "single");
+
+        // 2. Fold kernel with hoisted Y-only work and X-only fold.
+        let folded = Kernel::sum_over(6, |i| Kernel::x().mul(i).sin()).add(&Kernel::y().cos());
+        let folded_contract = Contract::from_kernel(&folded);
+        assert!(folded_contract.factorization.cut(Variance::X).is_some());
+        assert!(folded_contract.factorization.cut(Variance::Y).is_some());
+        check_l5(&folded_contract, "folded");
+
+        // 3. Shared subexpression across Ref(child) + sin(x) (no-inlining conservation).
+        let child = Kernel::x().sin().add(&Kernel::y());
+        let child_ref = KernelStore::intern(&child);
+        let mut shared_arena = ExprArena::new();
+        let x = shared_arena.push_var(0);
+        let sin_x = shared_arena.push_unary(OpKind::Sin, x);
+        let call = shared_arena.push_ref(child_ref.clone());
+        let shared_root = shared_arena.push_binary(OpKind::Add, call, sin_x);
+        let shared_contract = Contract::from_term(shared_arena.term(shared_root));
+        assert_eq!(
+            shared_contract
+                .factorization
+                .cut(Variance::X)
+                .expect("shared X cut")
+                .ops,
+            alloc::vec![CutOpCount {
+                op: OpKind::Sin,
+                count: 2,
+            }]
+        );
+        check_l5(&shared_contract, "shared_ref_and_local");
+
+        // 4. Double Apply of same child.
+        let mut dbl_arena = ExprArena::new();
+        let x = dbl_arena.push_var(0);
+        let y = dbl_arena.push_var(1);
+        let one = dbl_arena.push_const(1.0);
+        let y1 = dbl_arena.push_binary(OpKind::Add, y, one);
+        let c1 = dbl_arena.push_apply(child_ref.clone(), x, y);
+        let c2 = dbl_arena.push_apply(child_ref, x, y1);
+        let dbl_root = dbl_arena.push_binary(OpKind::Add, c1, c2);
+        let dbl_contract = Contract::from_term(dbl_arena.term(dbl_root));
+        check_l5(&dbl_contract, "double_apply");
     }
 }

@@ -15,7 +15,7 @@
 //! all `K` sharing the budget of the one term that inlined them
 //! (docs/language/2026-09-09-composition-is-linking.md §9.2).
 //!
-//! What is not lifted is left an `Apply` for [`expand_applies`](super::expand_applies):
+//! What is not lifted is left an `Apply` for [`expand_applies`]:
 //! a warp that reads a binder, a uniform, a buffer or a name, or a referent
 //! that declares a uniform or buffer, whose slots a bare composite kernel could
 //! not carry.

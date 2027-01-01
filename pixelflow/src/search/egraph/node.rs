@@ -88,7 +88,7 @@ pub(crate) const MAX_OPERANDS: usize = 3;
 /// is the live prefix's. The fields are private and there are two
 /// constructors: `Operands::new` takes the operation it is for and checks the
 /// length against that operation's arity, and `Operands::fold` takes a body
-/// and the value bounds and is reached only through [`ENode::reduce`]. Neither
+/// and the value bounds and is reached only through [`ENode::fold`]. Neither
 /// lets the tail be written. The slice view, and `Debug`, are the live prefix
 /// only.
 ///
@@ -96,7 +96,7 @@ pub(crate) const MAX_OPERANDS: usize = 3;
 /// checked when the operands are built and not afterwards: a variant's fields
 /// are public, and `ENode::Op` can be written with another node's operands
 /// under a different `op`, as `ENode::Reduce` can with a header that counts
-/// other children. [`ENode::apply`] and [`ENode::reduce`] are the
+/// other children. [`ENode::apply`] and [`ENode::fold`] are the
 /// constructors that keep them together.
 ///
 /// A shift has no operands in this sense: its count is a parameter, held by
@@ -268,7 +268,7 @@ pub enum ENode {
     Op { op: OpKind, children: Operands },
     /// A shift of one operand by a static count.
     ///
-    /// The count is a parameter of the operator, as a [`ENode::Reduce`]'s
+    /// The count is a parameter of the operator, as a [`ENode::Fold`]'s
     /// fold is, and for the same reason: as a child class it would be an
     /// e-class like any other, and the `Const(8.0)` naming a count would be
     /// the same class as every literal `8.0` in the kernel. Every arithmetic
@@ -331,9 +331,9 @@ pub enum ENode {
     /// `0..i` into `0..k` is how a range becomes known (L8 of
     /// docs/language/2026-10-20-a-bound-is-a-value.md, `KnownBound`).
     ///
-    /// The fields are public, as `Op`'s are; [`ENode::reduce`] is the
+    /// The fields are public, as `Op`'s are; [`ENode::fold`] is the
     /// constructor that keeps the header and the children together, and
-    /// [`ENode::as_reduce`] the reader that gives them back as the parts
+    /// [`ENode::as_fold`] the reader that gives them back as the parts
     /// they are.
     /// A bounded total left fold: `foldl (λacc i. step(i, acc)) init [lo..hi)`.
     /// Operands are `[init, step, lo?, hi?]` with unused tail slots zeroed;
@@ -554,7 +554,7 @@ impl ENode {
     ///
     /// # Panics
     ///
-    /// Panics if this is not a [`ENode::Reduce`]: only a fold has a range.
+    /// Panics if this is not a [`ENode::Fold`]: only a fold has a range.
     #[must_use]
     pub fn known_range(&self) -> Option<KnownRange> {
         match self {

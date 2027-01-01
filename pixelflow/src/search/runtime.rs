@@ -197,6 +197,8 @@ pub enum OptimizationError {
 /// - A `Dwrt` whose axis is not a `Const` naming a coordinate
 ///   (`Declined::DerivativeAxis`). The axis is a parameter of the
 ///   derivative's node, for the same reason.
+/// - A term whose inserted e-class count already exceeds the saturation
+///   run's class cap (`Declined::OverCap`), so no rewrite could fire.
 ///
 /// `Reduce` itself *is* modelled (`ENode::Reduce`) — the graph reasons about
 /// the monoidal form directly (`egraph::fold_rules`: peeling, halving), and
@@ -2066,7 +2068,7 @@ impl Job<'_> {
         let inserted_classes = egraph.num_classes();
         #[cfg(feature = "saturation-telemetry")]
         let started = std::time::Instant::now();
-        let stats = optimizer.saturate_root(&mut egraph, root_class);
+        let stats = optimizer.saturate_root(&mut egraph, root_class)?;
 
         let walk = optimizer.rule_set().product_rule().and_then(|rule| {
             crate::search::egraph::traversal::derive(&mut egraph, root_class, rule)
