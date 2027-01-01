@@ -297,7 +297,11 @@ impl AudioTarget {
             // Dropping the bound signal before the next block is what lets
             // the arguments be set in place.
             let bound = self.signal.with_uniforms(&self.arguments);
-            Lattice::collapse_row(&bound, 0, samples);
+            Lattice::from_buffer(
+                pixelflow_core::IndexRange::new(0, 0, samples.len(), 1),
+                samples,
+            )
+            .collapse(&bound);
             for (&mut sample, frame) in samples.iter_mut().zip(&mut frames) {
                 if sample.is_nan() {
                     drawn = Err(NotANumber);

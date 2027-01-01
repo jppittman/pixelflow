@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use pixelflow_core::DiscreteParam;
-use pixelflow_core::{DiscreteManifold, Kernel, Manifold, PlaneRegion, Uniform};
+use pixelflow_core::{DiscreteManifold, IndexRange, Kernel, Lattice, Manifold, Uniform};
 
 #[path = "support/allocations.rs"]
 mod allocations;
@@ -31,15 +31,15 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
         let mut out = vec![0.0f32; 8];
         let block = program.block();
         // Warm anything lazy (nothing is expected to be), then count.
-        program
+        let bound = program
             .with_inputs(&[buffer.snapshot(Arc::clone(&data))])
-            .with_uniforms(&block)
-            .collapse_rows(PlaneRegion::new(4, 2), &mut out, 4);
+            .with_uniforms(&block);
+        Lattice::from_buffer(IndexRange::new(0, 0, 4, 2), &mut out).collapse(&bound);
         let allocations = allocations_during(|| {
             let bound = program
                 .with_inputs(&[buffer.snapshot(Arc::clone(&data))])
                 .with_uniforms(&block);
-            bound.collapse_rows(PlaneRegion::new(4, 2), &mut out, 4);
+            Lattice::from_buffer(IndexRange::new(0, 0, 4, 2), &mut out).collapse(&bound);
         });
         assert_eq!(
             allocations, 0,
@@ -58,9 +58,9 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
     ub.set(ox, 17.0).unwrap();
     let bound = program.with_uniforms(&ub);
     let mut block = [0.; 257];
-    let region = PlaneRegion::new(257, 1);
+    let region = IndexRange::new(0, 0, 257, 1);
     assert_eq!(
-        allocations_during(|| bound.collapse_rows(region, &mut block, 257)),
+        allocations_during(|| Lattice::from_buffer(region, &mut block).collapse(&bound)),
         0
     );
     assert_eq!(block[256], 273.);
@@ -88,10 +88,10 @@ fn setting_a_sole_holders_block_allocates_nothing() {
     for frame in 0..3 {
         let allocations = allocations_during(|| {
             block.set(cx, frame as f32).expect("argument");
-            program
+            let bound = program
                 .with_inputs(&[buffer.snapshot(Arc::clone(&data))])
-                .with_uniforms(&block)
-                .collapse_rows(PlaneRegion::new(4, 1), &mut out, 4);
+                .with_uniforms(&block);
+            Lattice::from_buffer(IndexRange::new(0, 0, 4, 1), &mut out).collapse(&bound);
         });
         assert_eq!(allocations, 0, "frame {frame} allocated");
         assert_eq!(out, [1.0 + frame as f32; 4]);
@@ -121,10 +121,10 @@ fn rebinding_a_sole_holders_block_by_position_allocates_nothing() {
             block
                 .set_declared([2.0, call as f32])
                 .expect("scale and offset");
-            program
+            let bound = program
                 .with_inputs(&[buffer.snapshot(Arc::clone(&data))])
-                .with_uniforms(&block)
-                .collapse_rows(PlaneRegion::new(4, 1), &mut out, 4);
+                .with_uniforms(&block);
+            Lattice::from_buffer(IndexRange::new(0, 0, 4, 1), &mut out).collapse(&bound);
         });
         assert_eq!(allocations, 0, "call {call} allocated");
         assert_eq!(out, [2.0 + call as f32; 4]);
@@ -151,9 +151,8 @@ fn closed_tables_allocate_nothing() {
         assert_eq!(
             allocations_during(|| {
                 block.set(gain, n as f32).unwrap();
-                program
-                    .with_uniforms(&block)
-                    .collapse_rows(PlaneRegion::new(17, 3), &mut out, 17);
+                let bound = program.with_uniforms(&block);
+                Lattice::from_buffer(IndexRange::new(0, 0, 17, 3), &mut out).collapse(&bound);
             }),
             0
         );
@@ -173,15 +172,14 @@ fn mixed_tables_reuse_their_directory() {
     let old = program.clone();
     program.set_inputs(&second);
     let mut out = [0.; 4];
-    old.collapse_rows(PlaneRegion::new(4, 1), &mut out, 4);
+    Lattice::from_buffer(IndexRange::new(0, 0, 4, 1), &mut out).collapse(&old);
     assert_eq!(out, [16.; 4]);
     for (args, expected) in [(&second, 22.), (&first, 16.)] {
         assert_eq!(
             allocations_during(|| {
                 program.set_inputs(args);
-                program
-                    .clone()
-                    .collapse_rows(PlaneRegion::new(4, 1), &mut out, 4);
+                Lattice::from_buffer(IndexRange::new(0, 0, 4, 1), &mut out)
+                    .collapse(&program.clone());
             }),
             0
         );

@@ -155,11 +155,11 @@ fn draw_glyph(font: &Font, ch: char, size: u32) -> Vec<f32> {
     );
     let bound = pixelflow_core::Manifold::compile(&centered, [side, side]);
     let mut out = vec![0.0f32; (side * side) as usize];
-    bound.collapse_rows(
-        pixelflow_core::PlaneRegion::new(side as usize, side as usize),
+    pixelflow_core::Lattice::from_buffer(
+        pixelflow_core::IndexRange::new(0, 0, side as usize, side as usize),
         &mut out,
-        side as usize,
-    );
+    )
+    .collapse(&bound);
     out
 }
 

@@ -9,7 +9,7 @@
 //!
 //! `cargo run -p pixelflow-core --example byte_tables`
 
-use pixelflow_core::{Bits, Kernel, Manifold, PlaneRegion, WordParam, WordValues};
+use pixelflow_core::{Bits, IndexRange, Kernel, Lattice, Manifold, WordParam, WordValues};
 
 /// `a·b` in GF(2⁸) under the AES polynomial, by shift and add.
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
@@ -77,7 +77,8 @@ fn main() {
         let collapse = |manifold: &Manifold| {
             let bound = manifold.with_inputs(&[tables.snapshot(&values)]);
             let mut out = [0u32; WORDS * COEFFICIENTS];
-            bound.collapse_int_rows(PlaneRegion::new(WORDS, COEFFICIENTS), &mut out, WORDS);
+            Lattice::from_buffer(IndexRange::new(0, 0, WORDS, COEFFICIENTS), &mut out)
+                .collapse(&bound);
             out
         };
         let (got, counted) = (collapse(&products), collapse(&counts));

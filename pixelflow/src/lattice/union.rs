@@ -16,9 +16,7 @@
 //! `[x0, x0+width) × [y0, y0+rows)`, used to say *which* samples of an
 //! ambient lattice a caller means without ever naming a coordinate.
 //! [`Lattice::scanline`] compiles and bakes a kernel over exactly one row's
-//! range; the cell-grid renderers meet a caller's requested band against
-//! their own grid extent ([`IndexRange::intersect`]) and paint whatever the
-//! grid does not cover ([`IndexRange::paint_complement`]).
+//! range; rectangular restrictions compose via [`IndexRange::intersect`].
 //!
 //! [`Lattice`]: crate::Lattice
 //! [`Lattice::scanline`]: crate::Lattice::scanline
@@ -99,58 +97,11 @@ impl IndexRange {
             rows: y1.saturating_sub(y0),
         }
     }
-
-    /// **Paint `value` over every index of this band that `claim` does not
-    /// cover** — the constant half of a band split in two, where one kernel
-    /// answers for `claim` and a constant answers for the rest (a cell
-    /// grid's own extent against a caller's wider band, painted with the
-    /// default background).
-    ///
-    /// `out` is this band's own plane: its first element is the band's first
-    /// index and its rows are `stride` elements apart. `claim` must be a
-    /// *leading* sub-rectangle — it starts where the band does — which is
-    /// what an origin-anchored restriction of a frame band always is.
-    ///
-    /// Generic in the element because the two consumers differ only there: a
-    /// per-channel form writes `f32` coverage and a packed form writes `u32`
-    /// pixels. `(out, stride)` is one question asked in two arguments, exactly
-    /// as every `collapse_*` in this crate asks it.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `claim` is not a leading sub-rectangle of this band, or if
-    /// `out` cannot hold the band at `stride`.
-    pub fn paint_complement<T: Copy>(&self, claim: Self, out: &mut [T], stride: usize, value: T) {
-        assert!(
-            stride >= self.width,
-            "IndexRange::paint_complement: stride {stride} is narrower than the {} samples a row holds",
-            self.width
-        );
-        let (claim_w, claim_rows) = if claim.is_empty() {
-            (0, 0)
-        } else {
-            assert!(
-                claim.x0 == self.x0
-                    && claim.y0 == self.y0
-                    && claim.width <= self.width
-                    && claim.rows <= self.rows,
-                "IndexRange::paint_complement: {claim:?} is not a leading sub-rectangle of {self:?}"
-            );
-            (claim.width, claim.rows)
-        };
-        for j in 0..self.rows {
-            let start = j * stride;
-            let row = &mut out[start..start + self.width];
-            let from = if j < claim_rows { claim_w } else { 0 };
-            row[from..].fill(value);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     /// `intersect` is the domain-side meet, and it is total: an empty answer
     /// is a perfectly good one. Exercised directly and away from the origin,
@@ -194,49 +145,5 @@ mod tests {
                 "{b:?} ∩ {a:?} disagrees on emptiness"
             );
         }
-    }
-
-    /// `paint_complement` fills exactly the complement of the claim and
-    /// touches nothing else in the plane — including the stride's spare
-    /// columns, which for a caller sharing the destination plane are a
-    /// neighbour's.
-    #[test]
-    fn paint_complement_fills_the_complement_and_only_it() {
-        let (w, rows, stride) = (5usize, 3usize, 7usize);
-        for (claim_w, claim_rows) in [(3usize, 2usize), (0, 0), (5, 3), (5, 1), (1, 3)] {
-            let mut plane = vec![-1.0f32; rows * stride];
-            let band = IndexRange::new(0, 2, w, rows);
-            let claim = if claim_w == 0 {
-                IndexRange::new(9, 9, 0, 0)
-            } else {
-                IndexRange::new(0, 2, claim_w, claim_rows)
-            };
-            band.paint_complement(claim, &mut plane, stride, 9.0);
-            for j in 0..rows {
-                for i in 0..stride {
-                    let inside_claim = j < claim_rows && i < claim_w;
-                    let want = if i >= w || inside_claim { -1.0 } else { 9.0 };
-                    assert_eq!(
-                        plane[j * stride + i],
-                        want,
-                        "plane[{j}][{i}] (claim {claim_w}x{claim_rows}, band {w} wide, stride {stride})"
-                    );
-                }
-            }
-        }
-    }
-
-    /// A claim that does not start where the band does is a caller mistake,
-    /// not a shape to paint around.
-    #[test]
-    #[should_panic(expected = "leading sub-rectangle")]
-    fn paint_complement_refuses_a_claim_that_is_not_leading() {
-        let mut plane = vec![0.0f32; 12];
-        IndexRange::new(0, 0, 4, 3).paint_complement(
-            IndexRange::new(1, 0, 2, 2),
-            &mut plane,
-            4,
-            1.0,
-        );
     }
 }

@@ -73,7 +73,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use super::manifold::{Manifold, PlaneRegion, UniformBlock, UnknownUniform};
+use super::manifold::{Manifold, UniformBlock, UnknownUniform};
 use super::union::IndexRange;
 
 use crate::DiscreteParam;
@@ -312,6 +312,31 @@ impl CellGridShape {
         ]
     }
 
+    /// Mask selecting pixels inside the cell grid (and within the frame).
+    #[must_use]
+    pub fn in_grid_mask(&self, slots: &CellGridSlots) -> Kernel {
+        let k = Kernel::constant;
+        let grid_w = k(self.cols as f32)
+            .mul(&slots.cell_w.kernel())
+            .mul(&slots.scale.kernel())
+            .min(&k(self.frame_w as f32));
+        let grid_h = k(self.rows as f32)
+            .mul(&slots.cell_h.kernel())
+            .mul(&slots.scale.kernel())
+            .min(&k(self.frame_h as f32));
+        Kernel::x().lt(&grid_w).and(&Kernel::y().lt(&grid_h))
+    }
+
+    /// Mask selecting pixels inside the cell grid for fixed metrics.
+    #[must_use]
+    pub fn specialized_in_grid_mask(&self, metrics: &CellGridMetrics) -> Kernel {
+        metrics.assert_writable();
+        let k = Kernel::constant;
+        let grid_w = (self.cols as f32 * metrics.cell_w * metrics.scale).min(self.frame_w as f32);
+        let grid_h = (self.rows as f32 * metrics.cell_h * metrics.scale).min(self.frame_h as f32);
+        Kernel::x().lt(&k(grid_w)).and(&Kernel::y().lt(&k(grid_h)))
+    }
+
     /// The four channel kernels this shape denotes — everything from a point
     /// coordinate to a blended channel value — over freshly minted identities
     /// for the two inputs they read and freshly minted slots for the metric
@@ -548,6 +573,9 @@ pub fn fill_tiles(frame: &Manifold, rows: IndexRange, cell_px: f32) {
     // The kernel's own rounding can move a sample this close to a boundary,
     // relative to its position, into the cell on the other side.
     const ROUNDING: f32 = 8.0 * f32::EPSILON;
+    if rows.rows() == 0 {
+        return;
+    }
     let Some(table) = frame.tiles() else {
         return;
     };
@@ -558,8 +586,12 @@ pub fn fill_tiles(frame: &Manifold, rows: IndexRange, cell_px: f32) {
     let cell = |row: usize| (row as f32 + PIXEL_CENTER) / cell_px;
     let first = (cell(rows.y0()) * (1.0 - ROUNDING)) as usize;
     let last = (cell(rows.y0() + rows.rows() - 1) * (1.0 + ROUNDING)) as usize;
+    let start = first.saturating_mul(width);
     let end = cells.len().min((last + 1) * width);
-    let (cells, _) = cells[first * width..end].as_chunks::<CELL_STRIDE>();
+    if start >= end {
+        return;
+    }
+    let (cells, _) = cells[start..end].as_chunks::<CELL_STRIDE>();
     table.fill(cells.iter().map(|cell| (cell[0], cell[1])));
 }
 
@@ -641,7 +673,6 @@ pub struct CellGridProgram {
     inputs: CellGridInputs,
     slots: CellGridSlots,
     band_y: crate::Uniform,
-    default_bg: [f32; 4],
     channels: [Manifold; 4],
 }
 
@@ -689,19 +720,22 @@ impl CellGridProgram {
             inputs,
             slots,
         } = shape.channel_kernels();
+        let in_grid = shape.in_grid_mask(&slots);
         let extent = [shape.frame_w, shape.frame_h];
         let band_y = crate::Uniform::new(0.0);
         let half = Kernel::constant(0.5);
         let sx = Kernel::x().add(&half);
         let sy = Kernel::y().add(&band_y.kernel()).add(&half);
+        let channels = core::array::from_fn(|c| {
+            let masked = in_grid.select(&channels[c], Kernel::constant(default_bg[c]));
+            Manifold::compile(&masked.at(sx.clone(), sy.clone()), extent)
+        });
         Self {
             shape,
             inputs,
             slots,
             band_y,
-            default_bg,
-            channels: channels
-                .map(|kernel| Manifold::compile(&kernel.at(sx.clone(), sy.clone()), extent)),
+            channels,
         }
     }
 
@@ -763,14 +797,12 @@ impl CellGridProgram {
             }),
             band_y: self.band_y,
             grid: params.grid,
-            default_bg: self.default_bg,
         }
     }
 }
 
 /// One frame of a cell grid: the compiled channels, the data and metric they
-/// read, the index range the grid covers, and the background outside it.
-/// Cheap to clone.
+/// read, and the index range the grid covers. Cheap to clone.
 #[derive(Clone)]
 pub struct CellGridFrame {
     channels: [Manifold; 4],
@@ -778,7 +810,6 @@ pub struct CellGridFrame {
     /// The grid's device-pixel extent — see [`CellGridShape::grid_extent`]
     /// for why a frame holds an extent rather than the range itself.
     grid: [u32; crate::lattice::AXES],
-    default_bg: [f32; 4],
 }
 
 impl CellGridFrame {
@@ -788,43 +819,12 @@ impl CellGridFrame {
         grid_range_of(self.grid)
     }
 
-    /// Collapse one color channel (0 = R, 1 = G, 2 = B, 3 = A) over the pixel
-    /// index band `band` into a plane whose rows are `stride` samples apart.
-    ///
-    /// The band is an [`IndexRange`] and not a coordinate: what the samples
-    /// of a frame are is the frame's business (pixel centers), and what a
-    /// caller chooses is *which* samples. The grid's kernel is collapsed over
-    /// `band ∩ grid_range` and the rest of the band is painted with the
-    /// default background — two disjoint ranges, no mask.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `channel >= 4`, the band starts at a column other than 0,
-    /// its width is zero, `stride` is less than it, or `out` cannot hold the
-    /// band.
-    pub fn collapse_channel_rows(
-        &self,
-        channel: usize,
-        band: IndexRange,
-        out: &mut [f32],
-        stride: usize,
-    ) {
-        assert_eq!(
-            band.x0(),
-            0,
-            "CellGridFrame::collapse_channel_rows: a frame band starts at column 0"
-        );
-        let claim = self.grid_range().intersect(&band);
-        if !claim.is_empty() {
-            let mut block = self.channels[channel].block();
-            block.set(self.band_y, claim.y0() as f32).ok();
-            self.channels[channel].with_uniforms(&block).collapse_rows(
-                PlaneRegion::new(claim.width(), claim.rows()),
-                out,
-                stride,
-            );
-        }
-        band.paint_complement(claim, out, stride, self.default_bg[channel]);
+    /// One color channel (0 = R, 1 = G, 2 = B, 3 = A) bound at row offset `y0`.
+    #[must_use]
+    pub fn channel_at(&self, channel: usize, y0: usize) -> Manifold {
+        let mut block = self.channels[channel].block();
+        block.set(self.band_y, y0 as f32).ok();
+        self.channels[channel].with_uniforms(&block)
     }
 }
 
@@ -963,7 +963,8 @@ mod tests {
     /// Bake one channel over a w×h frame into a dense plane.
     fn plane(frame: &CellGridFrame, channel: usize, w: usize, h: usize) -> alloc::vec::Vec<f32> {
         let mut dense = vec![0.0f32; h * w];
-        frame.collapse_channel_rows(channel, whole(w, h), &mut dense, w);
+        crate::Lattice::from_buffer(whole(w, h), &mut dense)
+            .collapse(&frame.channel_at(channel, 0));
         dense
     }
 
@@ -1284,7 +1285,8 @@ mod tests {
         );
 
         let mut dense = vec![0.0f32; 4 * 4];
-        frame.collapse_channel_rows(0, IndexRange::new(0, 4, 4, 4), &mut dense, 4);
+        crate::Lattice::from_buffer(IndexRange::new(0, 0, 4, 4), &mut dense)
+            .collapse(&frame.channel_at(0, 4));
         // y0 = 4 → the first collapsed row samples absolute y = 4.5, inside
         // row 1's cell (coverage 0.5, R: bg 1.0 -> fg 0.0 blends to 0.5). An
         // off-by-one-pixel-center bug would instead sample y = 3.5, still
@@ -1647,10 +1649,8 @@ mod tests {
                 let mut block = manifold.block();
                 slots.write(&mut block, &metrics).expect("same slots");
                 let mut want = vec![0.0f32; w * h];
-                manifold
-                    .with_inputs(&bound)
-                    .with_uniforms(&block)
-                    .collapse_rows(PlaneRegion::new(w, h), &mut want, w);
+                crate::Lattice::from_buffer(IndexRange::new(0, 0, w, h), &mut want)
+                    .collapse(&manifold.with_inputs(&bound).with_uniforms(&block));
 
                 let got = plane(&ranged, c, w, h);
                 assert_eq!(
