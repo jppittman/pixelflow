@@ -42,6 +42,57 @@ rust_library(
     ],
 )
 
+rust_library(
+    name = "pixelflow_pipeline",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = [
+            "src/bin/**",
+        ],
+    ),
+    compile_data = [
+        "Cargo.toml",
+        "src/corpus_split.toml",
+        "src/search/egraph/graph/clock.rules",
+        "src/search/egraph/graph/clock.weights",
+    ],
+    crate_features = [
+        "hash-memo",
+        "schedule-model",
+        "dag-policy",
+        "provenance-journal",
+        "native-api",
+        "pipeline",
+        "training",
+    ],
+    crate_name = "pixelflow",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//actor-scheduler:actor_scheduler",
+        "@crates//:hashbrown",
+        "@crates//:libc",
+        "@crates//:libm",
+        "@crates//:object",
+        "@crates//:once_cell",
+        "@crates//:proc-macro2",
+        "@crates//:quote",
+        "@crates//:rustc-hash",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:syn",
+        "@crates//:wasm-encoder",
+    ],
+)
+
+rust_binary(
+    name = "measure_latency_prior",
+    srcs = ["src/bin/measure_latency_prior.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_pipeline"],
+)
+
 rust_binary(
     name = "pfc",
     srcs = ["src/bin/pfc.rs"],

@@ -83,7 +83,7 @@ jobs:
       # and this job builds the workspace anyway.
       - name: Run Clippy (aarch64 coverage)
         shell: bash
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --keep-going -- -D warnings
 
       - name: Build tests
         run: cargo nextest run --workspace --all-features --no-run

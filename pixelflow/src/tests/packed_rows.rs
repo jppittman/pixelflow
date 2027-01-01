@@ -92,7 +92,7 @@ fn portable_kernel_matches_row_storage() {
     // SAFETY: Both tables have their declared sizes, the two origins are
     // live and the output holds three complete rows with pitch three.
     unsafe {
-        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr().cast(), 3);
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr().cast());
     }
     assert_eq!(out, expected);
 }

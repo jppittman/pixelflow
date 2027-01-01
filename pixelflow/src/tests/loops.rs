@@ -12,7 +12,7 @@ fn eval_point(result: &CompileResult, x: f32, y: f32) -> f32 {
     let block = [x, y];
     let ctx: [*const f32; 1] = [block.as_ptr()];
     unsafe {
-        result.code.call(ctx.as_ptr(), out.as_mut_ptr(), 1);
+        result.code.call(ctx.as_ptr(), out.as_mut_ptr());
     }
     out[0]
 }

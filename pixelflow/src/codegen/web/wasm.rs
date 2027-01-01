@@ -936,10 +936,7 @@ impl Selection for Simd<'_> {
         let c = &mut self.code;
         c.push(LocalGet(OUT));
         c.push(LocalGet(row.0));
-        c.push(match self.abi {
-            Abi::Linear { .. } => I32Const(self.width as i32),
-            Abi::Directory => LocalGet(END),
-        });
+        c.push(I32Const(self.width as i32));
         c.push(I32Mul);
         c.push(LocalGet(seed.0));
         c.push(I32Add);

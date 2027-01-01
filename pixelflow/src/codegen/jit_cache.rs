@@ -425,7 +425,7 @@ pub mod grid {
             // SAFETY: the selected field has no captures. The same bound
             // origin is live here and the emitted producer writes count
             // words in a single row, including any partial final vector.
-            unsafe { producer.call_tables(ctx, words.as_mut_ptr().cast(), count) }
+            unsafe { producer.call_tables(ctx, words.as_mut_ptr().cast()) }
             Self { key, words }
         }
     }
@@ -438,14 +438,13 @@ pub mod grid {
             self.strip.as_ref().map(|s| &s.key)
         }
 
-        /// Run on the bound region.
+        /// Run densely on the bound region.
         ///
         /// # Safety
         /// The table and uniform requirements of [CompiledKernel::call_tables]
-        /// apply. The entry supplies its bound origin. For the original W by H
-        /// grid, `out` must be writable for (H − 1) × pitch + W aligned words.
-        /// Pitch is in f32 elements, including any row padding.
-        pub unsafe fn call(&self, inputs: GridInputs, out: *mut f32, pitch: usize) {
+        /// apply. For the original W by H grid, `out` must be writable for
+        /// W × H aligned words.
+        pub unsafe fn call(&self, inputs: GridInputs, out: *mut f32) {
             if let Some(strip) = &self.strip {
                 let [width, height] = self.grid.shape.extent().map(|n| n as usize);
                 for y in 0..height {
@@ -455,7 +454,7 @@ pub mod grid {
                     // source belongs to this grid and cannot alias that
                     // output. Only the active words are copied.
                     unsafe {
-                        out.add(y * pitch)
+                        out.add(y * width)
                             .cast::<u32>()
                             .copy_from_nonoverlapping(row.as_ptr(), width);
                     }
@@ -466,9 +465,8 @@ pub mod grid {
                 tables: inputs.tables,
                 uniforms: inputs.uniforms,
             };
-            // SAFETY: the origin lives through the synchronous call. The
-            // remaining pointers are covered by the caller's contract.
-            unsafe { self.code.call_tables(ctx, out, pitch) }
+            // SAFETY: the pointers are covered by the caller's contract.
+            unsafe { self.code.call_tables(ctx, out) }
         }
     }
 

@@ -278,6 +278,9 @@ fn linked_unit(
     if contract.cost_matrix.is_some() {
         flags |= linker::FLAG_HAS_COST_MATRIX;
     }
+    if !contract.factorization.is_empty() {
+        flags |= linker::FLAG_HAS_FACTORIZATION;
+    }
     let portable_key = contract.portable_key.bits();
     let cache_digest = artifact.digest;
     let tables = u32::try_from(contract.signature.buffers.len())

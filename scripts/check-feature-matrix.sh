@@ -12,10 +12,10 @@
 # exists so any single-feature break gets caught automatically instead of
 # requiring another one-off manual audit like the one that found the
 # pixelflow-graphics bug in the first place.
-# (pixelflow-ir's no_std build went green on 2026-08-02 and its `oracle`
-# feature on 2026-08-08; pixelflow-search's std-off build joined them on
-# 2026-08-30. All three are enforced by the `no-std` job now, so they are
-# deliberately NOT listed below -- a regression must fail this script.)
+# (pixelflow-ir's no_std build and pixelflow-search's std-off build were
+# enforced by their own job until #1760 merged both crates into `pixelflow`,
+# which is not no_std. That job is now `no-default-features` and checks only
+# that `pixelflow` builds with `hash-memo` off, as this script also does.)
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

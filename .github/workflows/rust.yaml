@@ -472,8 +472,12 @@ jobs:
       SCCACHE_SKIP_CACHE_CHECK: "1"
       SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
     steps:
-      - name: Checkout code
+      # Full history: the doc-link step holds a baseline to "only shrinks" against
+      # the merge base (scripts/baseline_ratchet.py).
+      - name: Checkout code and CL history
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -507,16 +511,25 @@ jobs:
           restore-keys: |
             cargo-registry-
 
+      # --keep-going: without it the first crate to fail hides the lints of
+      # every crate that depends on it.
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --keep-going -- -D warnings
 
       # Narrowing an item leaves any doc that links to it pointing at something
       # private or gone, and nothing else in CI renders the docs. Private items
-      # too: most of pixelflow-codegen is private, and its links are its map.
-      - name: Check pixelflow's doc links resolve
+      # too: the compiler (`ir`, `search`, `codegen`, `frontend`) is private to
+      # the `pixelflow` crate, and its links are its map. Every rustdoc
+      # diagnostic fails; the one exception is a public item's doc linking to a
+      # private item, which #1760 left 84 of and which is held to a list that
+      # only shrinks (scripts/rustdoc_private_links_baseline.txt). #1760 had
+      # dropped `--document-private-items` and `-D warnings` from this step in
+      # the change that made the compiler private, so it rendered almost none
+      # of what it was written to check.
+      - name: Check pixelflow's doc links resolve, private items included
         env:
-          RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links -A rustdoc::private_intra_doc_links -A rustdoc::redundant_explicit_links
-        run: cargo doc -p pixelflow --no-deps
+          CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/check-rustdoc-links.sh
 
   cross-target-abi:
     name: Cross-target ABI (aarch64)
@@ -939,31 +952,28 @@ jobs:
           cargo check --locked --target wasm32-wasip1-threads -p pixelflow-core -p pixelflow-graphics -p pixelflow-runtime --features webgpu
           node --test pixelflow-runtime/src/platform/web/*.test.mjs
 
-  # `pixelflow-ir` compiles with `std` off. That is a real guarantee now, not
-  # an aspiration, so it is enforced rather than reported: the crate is the
-  # bootloader target's floor, and it regresses silently otherwise (a stray
-  # `format!` compiles fine in every other job, because workspace-wide
-  # `--all-features`/`--workspace` runs unify features across crates instead of
-  # checking each in isolation).
+  # `pixelflow` builds with its default features off, warnings denied. That is
+  # all this job proves, and it is not a no_std guarantee.
   #
-  # It got there on 2026-08-02 from 220 errors. Most were two missing
-  # `use alloc::vec::Vec;` lines; the rest were `format!`/`String`/`vec!`
-  # imports and seven `f32` inherent methods routed through the `libm`
-  # dependency the crate already carried.
+  # Until #1760 this job was "pixelflow-ir no_std + pixelflow-search
+  # std-feature-off builds": it ran `cargo check -p pixelflow-ir
+  # --no-default-features` and that crate's lib tests against a crate whose
+  # `lib.rs` applied `#![cfg_attr(not(feature = "std"), no_std)]`, so the IR
+  # was held to `core` + `alloc` as the bootloader target's floor. #1760 merged
+  # the IR into the `pixelflow` crate, which has no `std` feature and no
+  # `#![no_std]`, and whose IR now names `std` unconditionally
+  # (`ir/store.rs`, `ir/kernel.rs`, `ir/arena.rs`). The guarantee was dropped
+  # there, the two IR steps went with it, and this job kept its old name and
+  # comment while checking only that the crate builds without `hash-memo`
+  # (its one default feature, the `hashbrown` memo table).
   #
-  # `pixelflow-search --no-default-features` is checked here too. It used to
-  # gate the NNUE weights opt-in behind a `std` feature (2026-08-30); that
-  # opt-in and the feature were deleted with the extraction-head program on
-  # 2026-09-01, so the crate now has no Cargo features and this step proves
-  # only that it builds with none requested.
-  #
-  # Unlike the pixelflow-ir check above, this is not a no_std guarantee:
-  # pixelflow-search's `lib.rs` never applies `#![no_std]`, `egraph/graph.rs`
-  # and `egraph/cost.rs` use `std::` unconditionally, and this crate's own
-  # Cargo.toml hard-forces its `pixelflow-ir` dependency's `std` feature on.
-  # Making pixelflow-search genuinely no_std is separate, larger work.
-  no-std:
-    name: pixelflow-ir no_std + pixelflow-search std-feature-off builds
+  # Whether the IR should be no_std again is a decision for the owner, not for
+  # this job: restoring it means a `std` feature on `pixelflow` and gating
+  # every unconditional `std` use behind it. Until then nothing in CI holds any
+  # part of the compiler to `core` + `alloc`, and `pixelflow-core`'s own
+  # `#![no_std]` is nominal, because its one dependency is this crate.
+  no-default-features:
+    name: pixelflow default-features-off build
     needs: change-scope
     if: needs.change-scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
@@ -997,8 +1007,8 @@ jobs:
           restore-keys: |
             cargo-registry-
 
-      # `-D warnings` because an unused `alloc` import is exactly the shape of
-      # the regression this job exists to catch.
+      # `-D warnings` because an import only the `hash-memo` path uses is the
+      # shape of regression a feature-off build exists to catch.
       - name: cargo check -p pixelflow --no-default-features
         run: cargo check -p pixelflow --no-default-features
         env:
@@ -1079,7 +1089,7 @@ jobs:
       - feature-matrix
       - x11-display
       - isa-matrix
-      - no-std
+      - no-default-features
       - bazel-test
     runs-on: ubuntu-latest
     steps:

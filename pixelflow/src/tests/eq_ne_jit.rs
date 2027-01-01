@@ -137,7 +137,7 @@ fn run(path: Path, cmp: Cmp, arms: Arms, pairs: &[(f32, f32)]) -> Vec<f32> {
             // SAFETY: each buffer holds `rows * WIDTH` samples, the uniform
             // block is never read (the arena declares none), the origin is
             // two floats, and `out` holds `rows * WIDTH` with pitch `WIDTH`.
-            unsafe { code.code.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+            unsafe { code.code.call(ctx.as_ptr(), out.as_mut_ptr()) };
         }
         Path::Optimized => {
             let linked = jit_cache::compile(&Kernel::from_parts(arena, root), shape)
@@ -159,7 +159,7 @@ fn run(path: Path, cmp: Cmp, arms: Arms, pairs: &[(f32, f32)]) -> Vec<f32> {
             ctx.push(origin.as_ptr());
             // SAFETY: as above; the context carries one pointer per buffer the
             // link names, then the uniform block, then the origin.
-            unsafe { linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr(), WIDTH) };
+            unsafe { linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr()) };
         }
     }
     out

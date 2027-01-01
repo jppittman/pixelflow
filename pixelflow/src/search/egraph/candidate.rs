@@ -48,7 +48,7 @@
 //! [`CandidateFeatures::budget_fraction`] is NOT subject to that
 //! approximation: it is a pure function of [`Firing::application_ordinal`]
 //! and [`Firing::registered_budget`], both supplied by the caller from
-//! [`super::provenance::ApplicationId`] and its `ApplicationRecord`
+//! `super::provenance::ApplicationId` and its `ApplicationRecord`
 //! — exact regardless of when `observe` is called. Per the design's binding
 //! budget-only framing (`docs/compiler/2026-07-07-guided-saturation-redesign.md`
 //! §0): denominated in rule-application ordinal only, never an

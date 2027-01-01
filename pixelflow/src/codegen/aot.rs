@@ -291,7 +291,7 @@ mod tests {
         // SAFETY: the kernel reads no table and declares no uniform, the
         // origin is two floats, and `out` holds the extent at a pitch of its
         // width.
-        unsafe { code.call(ctx.as_ptr(), out.as_mut_ptr(), EXTENT[0] as usize) };
+        unsafe { code.call(ctx.as_ptr(), out.as_mut_ptr()) };
         out.into_iter().map(f32::to_bits).collect()
     }
 

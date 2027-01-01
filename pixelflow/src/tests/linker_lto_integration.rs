@@ -244,6 +244,7 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
         operations: cm.to_operation_matrix(),
         call_overhead: cm.call_overhead,
         inlineable: false,
+        factorization: Default::default(),
     };
     assert_eq!(oracle_contract.operations, expected_matrix);
     assert_eq!(oracle_contract.call_overhead, call_overhead);
@@ -455,9 +456,7 @@ fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
         let mut out = vec![0.0f32; (extent[0] * extent[1]) as usize];
         // SAFETY: `compiled` was compiled for `shape` with 0 tables.
         unsafe {
-            compiled
-                .kernel
-                .call(ctx.as_ptr(), out.as_mut_ptr(), extent[0] as usize);
+            compiled.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
         }
         out
     };

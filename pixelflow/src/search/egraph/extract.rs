@@ -365,7 +365,7 @@ fn choices_have_cycle_through(
 ///
 /// Denotation: a well-founded choice of one e-node per class, restricted to
 /// the classes the root reaches through the nodes chosen. Everything a caller
-/// asks of it is one fold over [`Self::picks`] in order: [`Self::price`] and
+/// asks of it is one fold over [`Self::picks`] in order: `Self::price` and
 /// [`Self::to_arena`] each read an operand's value at a position that was
 /// filled earlier in the same pass. Neither walks the e-graph to find order or
 /// reachability, and neither can meet a missing choice or a cycle, because
@@ -379,7 +379,7 @@ fn choices_have_cycle_through(
 /// and different bytes. The one place an unwell-founded choice can be refused
 /// is the constructor that takes a hand-built map, [`Selection::of_map`].
 ///
-/// Graph-free on purpose — an [`Optimized`](super::Optimized) owns one and is
+/// Graph-free on purpose — an [`Optimized`](crate::search::egraph::native::optimizer::Optimized) owns one and is
 /// cloned and stored beside graphs it does not borrow — so the folds that
 /// need a node's payload take the e-graph, and check the entry they read still
 /// has the shape it was selected with.
@@ -995,7 +995,7 @@ impl Selection {
 /// The term itself is a `Selection`, not readable outside the crate. The
 /// settlement that chose it made it once, and pricing and materializing are
 /// folds over it. In the crate, `ExtractedDAG::to_arena` materializes it;
-/// outside, the only materializer is [`extract`], pending a decision on a
+/// outside, the only materializer is `extract`, pending a decision on a
 /// public `ExtractedDAG::to_arena`. [`Self::choices`] is the settlement's
 /// record, kept for the callers that read it.
 #[derive(Clone, Debug)]
@@ -1095,7 +1095,7 @@ pub struct SharedPassStats {
 
 /// The objective behind an [`ExtractedDAG`], with the sharing-aware pass's
 /// accounting beside it. Carried by [`ExtractedDAG::report`] and
-/// [`Optimized::extraction`](super::Optimized::extraction), and emitted by
+/// [`Optimized::extraction`](crate::search::egraph::native::optimizer::Optimized::extraction), and emitted by
 /// the `saturation-telemetry` record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtractionReport {

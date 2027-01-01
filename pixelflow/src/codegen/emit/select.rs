@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 pub(super) struct Native<'m, B: IsaBackend, M> {
     b: Builder<B>,
     entry: Entry,
+    width: u32,
     induction: Option<B::Lane>,
     loops: Vec<(usize, Trips)>,
     prices: &'m M,
@@ -38,12 +39,13 @@ impl Loop {
 }
 
 impl<'m, B: IsaBackend, M: Prices> Native<'m, B, M> {
-    pub(super) fn new(prices: &'m M) -> Self {
+    pub(super) fn new(prices: &'m M, width: u32) -> Self {
         let (mut b, entry) = Builder::new();
         B::enter(&mut b);
         Self {
             b,
             entry,
+            width,
             induction: None,
             loops: Vec::new(),
             prices,
@@ -184,7 +186,15 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         Ok((head, i.typed()))
     }
     fn output(&mut self, row: Self::Index, col: Self::Index) -> Self::Pointer {
-        B::address(&mut self.b, self.entry, Cell { row, col })
+        B::address(
+            &mut self.b,
+            self.entry.out,
+            Cell {
+                row,
+                col,
+                width: self.width,
+            },
+        )
     }
     fn begin_columns(
         &mut self,

@@ -239,7 +239,7 @@ Workspace with 16 member crates:
 
 | Crate | Purpose |
 |-------|---------|
-| `pixelflow-core` | Lattices, the compiled `Manifold`, `collapse`, and the cell grid. No portable/scalar fallback, and no vector code of its own: the ISA tier is the JIT's, decided at startup. `no_std`. Edition 2024. |
+| `pixelflow-core` | Lattices, the compiled `Manifold`, `collapse`, and the cell grid. No portable/scalar fallback, and no vector code of its own: the ISA tier is the JIT's, decided at startup. Its `#![no_std]` is nominal since #1760: its one dependency, `pixelflow`, is not `no_std`, and no CI job holds either to `core` + `alloc`. Edition 2024. |
 | `pixelflow-frontend` | Standalone PixelFlow (`.pf`) language front end: parser, sema, arena lowering, macro-tier optimization, Rust token emission, and direct `.pf` AOT compilation (`compile_pf_source`). Edition 2024. |
 | `pixelflow-compiler` | Thin `proc-macro = true` crate exposing `kernel!` and `kernel_raw!` by delegating to `pixelflow-frontend`. Edition 2024. |
 | `pfc` | Standalone ahead-of-time compiler CLI wiring `pixelflow-frontend` into `pixelflow-codegen::linker` to emit `.o`, `.dylib`, and `.so` artifacts. Edition 2024. |
@@ -448,18 +448,18 @@ terminal output when the UI or runtime behavior changed.
 
 ### Build Commands
 
-Use Bazel for building and testing. Share a local cache as described in
-[BAZEL.md](BAZEL.md).
+Use Bazel for building and testing. `.bazelrc` sets `--disk_cache` and
+`--repo_contents_cache` under `/tmp/pixelflow-bazel-cache` by default, so
+worktrees share action and repository caches automatically and macOS prunes
+unused data from `/tmp` (see [BAZEL.md](BAZEL.md)).
 
 ```bash
-cache="$HOME/.cache/pixelflow"
-shared=(--disk_cache="$cache/actions" --repo_contents_cache="$cache/repos")
-bazel test "${shared[@]}" //... --config=unit     # Default while iterating
-bazel test "${shared[@]}" //...                   # Once, before pushing
-bazel build "${shared[@]}" //:pixelflow_codegen
-bazel test "${shared[@]}" //:jit_cache_sharing
-bazel build "${shared[@]}" --config=clippy //...  # Clippy lints
-bazel build "${shared[@]}" --config=rustfmt //... # Formatting checks
+bazel test //... --config=unit     # Default while iterating
+bazel test //...                   # Once, before pushing
+bazel build //:pixelflow_codegen
+bazel test //:jit_cache_sharing
+bazel build --config=clippy //...  # Clippy lints
+bazel build --config=rustfmt //... # Formatting checks
 bash scripts/setup-git-hooks.sh                   # Once per clone: activate .githooks/
 bash scripts/check-pre-commit.sh                  # Fast checks on the index; --all for the whole tree
 ```
@@ -612,7 +612,7 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 ## Cost Model and the Guide (offline, supervised)
 
 - The static latency prior (`CostModel::latency_prior()`) is the extraction cost model.
-  `pixelflow-pipeline`'s `measure_latency_prior` example and `jit_bench` (`BenchSession`,
+  `pixelflow`'s `measure_latency_prior` binary (`--features pipeline`) and `jit_bench` (`BenchSession`,
   median-of-samples, sentinel drift normalization) are how the table is re-derived.
 - There is no corpus generator for the Guide's research bins. One needs an
   acceptance criterion that does not depend on a scalar interpreter.
