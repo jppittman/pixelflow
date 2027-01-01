@@ -39,6 +39,7 @@
 // the table of shapes it is kept in needs a lock, which is `std`'s too.
 extern crate std;
 
+mod ac;
 mod cache;
 pub use cache::producer_shapes;
 mod record;
@@ -306,32 +307,29 @@ use super::PIXEL_CENTER;
 
 /// Fixed cacheline-aligned sequential chunk width for 1D row streaming
 /// (64 elements = 256 bytes = 4 cache lines, a multiple of every SIMD width).
-pub(crate) const ROW_CHUNK: u32 = 64;
+pub(crate) const ROW_CHUNK: u32 = ac::STRIP_W;
 
 /// Fixed sequential chunk shape a compiled manifold collapses in.
 ///
 /// Full chunks write directly into the caller's slice; any uneven remainder
-/// renders one more chunk into scratch storage and copies the live prefix.
-#[derive(Clone, Copy)]
+/// renders one more chunk into stack scratch storage and copies the live prefix.
+#[derive(Clone)]
 pub(crate) enum Chunk {
     /// 1D sequential strip `[width, 1]` translated along X by `offset_x`.
     Row {
         width: u32,
         offset_x: Option<crate::ir::Uniform>,
     },
-    /// 2D row-major band `[width, rows]` translated along Y by `offset_y`.
-    Band {
-        width: u32,
-        rows: u32,
-        offset_y: Option<crate::ir::Uniform>,
-    },
+    /// AC-factored 2D execution plan built from fixed cacheline-aligned
+    /// `[STRIP_W, 1]` / `[Y_CHUNK, 1]` kernels.
+    Strip(Arc<ac::StripPlan>),
 }
 
 impl Chunk {
-    pub(crate) fn offset_uniform(self) -> Option<crate::ir::Uniform> {
+    pub(crate) fn offset_uniform(&self) -> Option<crate::ir::Uniform> {
         match self {
-            Self::Row { offset_x, .. } => offset_x,
-            Self::Band { offset_y, .. } => offset_y,
+            Self::Row { offset_x, .. } => *offset_x,
+            Self::Strip(_) => None,
         }
     }
 }
@@ -446,28 +444,19 @@ impl Manifold {
 
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
         assert!(!extent.contains(&0), "empty pixel lattice");
-        let band_y = crate::ir::Uniform::new(0.0);
         let half = Kernel::constant(0.5);
-        let shifted = kernel.at(
-            Kernel::x().add(&half),
-            Kernel::y().add(&band_y.kernel()).add(&half),
-        );
-        let [w, h] = extent;
-        let band = jit_cache::DEFAULT_BAND_ROWS.min(h);
-        let mut program = Self::regions_with(&shifted, [w, band], [], jit_cache::compile);
-        program.extent = extent;
-        let mut program = program.scheduled(&shifted);
+        let shifted = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
+        let plan = Arc::new(ac::StripPlan::build(&shifted, extent));
+        let expanded = &shifted.link_signature().expanded;
+        let linked = jit_cache::Linked {
+            kernel: (),
+            buffers: expanded.buffers.clone(),
+            uniforms: expanded.uniforms.clone(),
+        };
+        let mut program = Self::from_entries(&shifted, extent, linked, Vec::new());
         let codes = Arc::get_mut(&mut program.codes).expect("fresh pixel manifold");
-        let offset_y = codes
-            .link
-            .offset(band_y.identity())
-            .is_ok()
-            .then_some(band_y);
-        codes.chunk = Some(Chunk::Band {
-            width: w,
-            rows: band,
-            offset_y,
-        });
+        codes.resident = plan.entries();
+        codes.chunk = Some(Chunk::Strip(plan));
         program
     }
 
@@ -579,16 +568,16 @@ impl Manifold {
     /// Rows per parallel claim chosen by the CPU backend's schedule.
     #[must_use]
     pub fn band_rows(&self) -> usize {
-        match self.codes.chunk {
-            Some(Chunk::Band { rows, .. }) => rows as usize,
+        match &self.codes.chunk {
+            Some(Chunk::Strip(_)) => jit_cache::DEFAULT_BAND_ROWS.min(self.extent[1]) as usize,
             _ => self.extent[1] as usize,
         }
     }
 
-    /// Number of caller-declared uniform arguments (excluding internal band/row offsets).
+    /// Number of caller-declared uniform arguments (excluding internal row offsets).
     #[must_use]
     pub fn user_uniform_count(&self) -> usize {
-        let internal = self.codes.chunk.and_then(Chunk::offset_uniform);
+        let internal = self.codes.chunk.as_ref().and_then(Chunk::offset_uniform);
         self.codes
             .link
             .decls
@@ -834,8 +823,30 @@ impl Manifold {
     }
 
     /// The fixed sequential chunk shape this manifold collapses in, if any.
-    pub(crate) fn chunk(&self) -> Option<Chunk> {
-        self.codes.chunk
+    pub(crate) fn chunk(&self) -> Option<&Chunk> {
+        self.codes.chunk.as_ref()
+    }
+
+    /// Execute an AC-factored strip plan directly into `out` (4-byte words).
+    ///
+    /// # Safety
+    /// `out` must be writable for `range.rows() * range.width()` 4-byte words.
+    pub(crate) unsafe fn collapse_strip(&self, range: crate::IndexRange, out: *mut f32) {
+        let Some(Chunk::Strip(plan)) = &self.codes.chunk else {
+            unreachable!("collapse_strip called on non-strip manifold");
+        };
+        let uniforms = self
+            .uniforms
+            .values()
+            .unwrap_or_else(|open| panic!("Manifold: {open}"));
+        let tables = self.directory.bases();
+        if let Some(cache) = &self.cache {
+            cache.prepare(uniforms, range);
+        }
+        // SAFETY: caller upholds `out` capacity; `self` outlives this call.
+        unsafe {
+            plan.execute(ac::StripArgs { uniforms, tables }, range, out);
+        }
     }
 
     /// Take a snapshot of the scalar arguments for this frame.
@@ -913,6 +924,13 @@ impl Manifold {
     /// `out` must be writable for `rows * width` 4-byte elements — which
     /// [`Manifold::check`] asserted for the slice it came from.
     unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32) {
+        if matches!(self.codes.chunk, Some(Chunk::Strip(_))) {
+            // SAFETY: caller verified `out` capacity for `region.rows * region.width`.
+            unsafe {
+                self.collapse_strip(crate::IndexRange::new(0, 0, region.width, region.rows), out);
+            }
+            return;
+        }
         if let Some(bound) = self.projected_on(region) {
             // SAFETY: the prepared residual fills this same checked region.
             unsafe { bound.collapse(region, out) };
@@ -924,7 +942,10 @@ impl Manifold {
             .unwrap_or_else(|open| panic!("Manifold: {open}"));
         let tables = self.directory.bases();
         if let Some(cache) = &self.cache {
-            cache.prepare(uniforms, region);
+            cache.prepare(
+                uniforms,
+                crate::IndexRange::new(0, 0, region.width, region.rows),
+            );
         }
         let shape = LatticeShape::new([region.width as u32, region.rows as u32]);
         let context = CallContext {
@@ -963,7 +984,7 @@ impl Manifold {
         let (Ok(w), Ok(h)) = (u32::try_from(region.width), u32::try_from(region.rows)) else {
             return None;
         };
-        if w == 0 || h == 0 || self.projected_on(region).is_some() {
+        if w == 0 || h == 0 || self.codes.chunk.is_some() || self.projected_on(region).is_some() {
             return None;
         }
         let shape = LatticeShape::new([w, h]);
@@ -980,7 +1001,10 @@ impl Manifold {
             .unwrap_or_else(|open| panic!("Manifold: {open}"));
         let tables = self.directory.bases();
         if let Some(cache) = &self.cache {
-            cache.prepare(uniforms, region);
+            cache.prepare(
+                uniforms,
+                crate::IndexRange::new(0, 0, region.width, region.rows),
+            );
         }
         let context = CallContext {
             tables,
@@ -1585,6 +1609,51 @@ mod tests {
                 }
             }
             assert!(pixels.codes.compiled.read().unwrap().entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn ac_strip_plan_factors_axes_by_cost_matmul_and_reuses_code_across_resizes() {
+        // Resize reuse: different widths and heights share one [64, 1] combiner kernel.
+        let linear = coordinate_kernel();
+        let small = crate::Lattice::frame(13, 3).compile_pixels(&linear);
+        let wide = crate::Lattice::frame(197, 41).compile_pixels(&linear);
+        assert!(Arc::ptr_eq(
+            &small.codes.resident[0].1,
+            &wide.codes.resident[0].1,
+        ));
+
+        // AC factorization: sin(X)*cos(Y) + cos(X)*sin(Y) factors both X and Y
+        // when the lattice has multiple strips and multiple rows.
+        let sx = Kernel::x().mul(&Kernel::constant(0.05)).sin();
+        let cx = Kernel::x().mul(&Kernel::constant(0.05)).cos();
+        let sy = Kernel::y().mul(&Kernel::constant(0.07)).sin();
+        let cy = Kernel::y().mul(&Kernel::constant(0.07)).cos();
+        let field = sx.mul(&cy).add(&cx.mul(&sy));
+
+        let (w, h) = (137usize, 21usize);
+        let program = crate::Lattice::frame(w, h).compile_pixels(&field);
+        let Some(Chunk::Strip(plan)) = program.chunk() else {
+            panic!("expected AC StripPlan");
+        };
+        let (nx, ny) = plan.factor_counts();
+        assert!(nx >= 2, "expected X-only sin/cos factored, got {nx}");
+        assert!(ny >= 2, "expected Y-only sin/cos factored, got {ny}");
+
+        let mut out = vec![f32::NAN; w * h];
+        crate::Lattice::from_buffer(crate::IndexRange::new(0, 0, w, h), &mut out)
+            .collapse(&program);
+        for r in 0..h {
+            for c in 0..w {
+                let x = (c as f32 + 0.5) * 0.05;
+                let y = (r as f32 + 0.5) * 0.07;
+                let want = x.sin() * y.cos() + x.cos() * y.sin();
+                let got = out[r * w + c];
+                assert!(
+                    (got - want).abs() < 1e-4,
+                    "({c},{r}): got {got}, want {want}"
+                );
+            }
         }
     }
 }
