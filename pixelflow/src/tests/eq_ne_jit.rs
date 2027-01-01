@@ -26,9 +26,8 @@ use crate::codegen::jit_cache::FrameImages;
 use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
 use crate::ir::{Kernel, LatticeShape, OpKind};
 
-/// Lanes per row: deliberately not a multiple of any tier's batch, so every
-/// row ends in a remainder.
-const WIDTH: usize = 37;
+/// Lanes per row: a multiple of 4-, 8-, and 16-lane vector widths.
+const WIDTH: usize = 32;
 
 const NAN: f32 = f32::NAN;
 const INF: f32 = f32::INFINITY;

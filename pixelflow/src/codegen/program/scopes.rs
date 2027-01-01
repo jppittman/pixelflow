@@ -153,7 +153,7 @@ fn write_traversal(schedule: &mut Vec<Def>, traversal: &Traversal, value: ValueI
     // A store reads its three binders for the address, so it sits inside all
     // three loops; the lane fold it is closes the lane binder.
     let stored = kernel.union(traversal.variance());
-    let columns = traversal.pieces();
+    let col = traversal.columns();
     let row = (
         Looping::Sweep {
             binder: traversal.row,
@@ -161,60 +161,38 @@ fn write_traversal(schedule: &mut Vec<Def>, traversal: &Traversal, value: ValueI
         },
         [0, u64::from(traversal.extent[1])],
     );
-    let outer = match traversal.order {
-        SweepOrder::Rows => row,
-        SweepOrder::Columns => {
-            let [column] = columns.as_slice() else {
-                panic!("column sweep requires uniform batches")
-            };
-            (column.col, column.range)
-        }
+    let (outer, inner) = match traversal.order {
+        SweepOrder::Rows => (row, col),
+        SweepOrder::Columns => (col, row),
     };
-    let mut pieces = Vec::new();
-    for piece in columns {
-        let inner = match traversal.order {
-            SweepOrder::Rows => (piece.col, piece.range),
-            SweepOrder::Columns => row,
-        };
-        let (write, in_lane) = push(
-            ScheduledOp::Write {
-                row: traversal.row,
-                col: traversal.col,
-                lane: traversal.lane,
-                lanes: piece.lanes,
-                value,
-            },
-            stored.without(bit(traversal.lane)),
-        );
-        let (looping, [lo, hi]) = inner;
-        pieces.push(push(
-            ScheduledOp::Reduce {
-                looping,
-                lo: Bound::Lit(lo),
-                hi: Bound::Lit(hi),
-                body: write,
-            },
-            in_lane.without(bit(looping.binder())),
-        ));
-    }
-    let (walk, variance) = pieces
-        .into_iter()
-        .reduce(|(main, main_variance), (tail, tail_variance)| {
-            push(
-                ScheduledOp::Seq(main, tail),
-                main_variance.union(tail_variance),
-            )
-        })
-        .expect("a traversal has a piece");
-    let (looping, [lo, hi]) = outer;
+    let (write, in_lane) = push(
+        ScheduledOp::Write {
+            row: traversal.row,
+            col: traversal.col,
+            lane: traversal.lane,
+            value,
+        },
+        stored.without(bit(traversal.lane)),
+    );
+    let (inner_loop, [lo, hi]) = inner;
+    let (walk, variance) = push(
+        ScheduledOp::Reduce {
+            looping: inner_loop,
+            lo: Bound::Lit(lo),
+            hi: Bound::Lit(hi),
+            body: write,
+        },
+        in_lane.without(bit(inner_loop.binder())),
+    );
+    let (outer_loop, [lo, hi]) = outer;
     push(
         ScheduledOp::Reduce {
-            looping,
+            looping: outer_loop,
             lo: Bound::Lit(lo),
             hi: Bound::Lit(hi),
             body: walk,
         },
-        variance.without(bit(looping.binder())),
+        variance.without(bit(outer_loop.binder())),
     );
 }
 
@@ -850,16 +828,13 @@ fn remap_op(
             row,
             col,
             lane,
-            lanes,
             value,
         } => ScheduledOp::Write {
             row,
             col,
             lane,
-            lanes,
             value: r(value),
         },
-        ScheduledOp::Seq(a, b) => ScheduledOp::Seq(r(a), r(b)),
         ScheduledOp::Reduce {
             looping,
             lo,

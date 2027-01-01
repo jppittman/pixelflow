@@ -53,10 +53,12 @@ fn reference(x: f32, y: f32, freq: f32, amp: f32, bias: f32) -> f32 {
 
 use crate::codegen::emit::CompiledKernel;
 
-/// One point of a kernel compiled at [`LatticeShape::POINT`]: the sample at
-/// `(x, y)`, passed via two uniforms.
+const POINT: LatticeShape = LatticeShape::new([16, 1]);
+
+/// One point of a kernel compiled at [`POINT`]: the sample at `(x, y)`,
+/// passed via two uniforms.
 fn eval_at(code: &CompiledKernel, x: f32, y: f32) -> f32 {
-    let mut out = [0.0f32; 1];
+    let mut out = [0.0f32; 16];
     let block = [x, y];
     let ctx: [*const f32; 1] = [block.as_ptr()];
     unsafe {
@@ -80,17 +82,17 @@ fn egraph_extraction_preserves_the_swirl_kernels_values_on_the_jit() {
     });
     let (ex, ey) = (orig.push_uniform(ux), orig.push_uniform(uy));
     let orig_root = orig.substitute_vars_with(orig_root, &[(0, ex), (1, ey)]);
-    let optimized = optimize_runtime(orig.term(orig_root), LatticeShape::POINT)
+    let optimized = optimize_runtime(orig.term(orig_root), POINT)
         .expect("the e-graph models every op in the swirl");
     let (opt, opt_root) = &*optimized;
 
     // JIT both the original and the e-graph-optimized DAG. Both paths run the
     // shared transcendental-lowering + regalloc + codegen pipeline.
     let orig_jit = FrameImages::new(None)
-        .profile_extracted(orig.term(orig_root), LatticeShape::POINT)
+        .profile_extracted(orig.term(orig_root), POINT)
         .expect("JIT original");
     let opt_jit = FrameImages::new(None)
-        .profile_extracted(opt.term(*opt_root), LatticeShape::POINT)
+        .profile_extracted(opt.term(*opt_root), POINT)
         .expect("JIT optimized");
 
     // A grid of coordinates spanning the unit-ish disc the shader samples.

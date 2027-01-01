@@ -895,21 +895,12 @@ mod tests {
         assert_eq!(linked.minimum_pages().unwrap(), 257);
     }
 
-    #[test]
-    fn partial_batches_compile_on_both_targets() {
-        let k = Kernel::x().trunc_to_int().into_kernel();
-        let linked = pixels(&k, [7, 2], &[]).unwrap();
-        linked.wasm().unwrap();
-        linked.wgsl().unwrap();
-        assert!(pixels(&k, [0, 2], &[]).is_err());
-    }
-
     fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
     }
 
     #[test]
-    fn baseline_upgrades_emit_lane_loads_lane_stores_and_all_true_false_guards() {
+    fn baseline_upgrades_emit_lane_loads_and_all_true_false_guards() {
         use crate::ir::{
             OpKind,
             arena::{BufferDecl, BufferIdentity},
@@ -928,19 +919,17 @@ mod tests {
         let four = a.push_const(4.);
         let cond = a.push_binary(OpKind::Lt, x, four);
         // Put the gather exclusively in the false arm so `open_arm(_, _, IfArm::False)`
-        // runs, and use partial width 7 so `store()` emits a 3-lane tail.
+        // runs on a lane-aligned width.
         let root = a.push_ternary(OpKind::If, cond, y, gather);
-        let module = executable(&a, root, LatticeShape::new([7, 1])).unwrap();
+        let module = executable(&a, root, LatticeShape::new([8, 1])).unwrap();
 
         const V128_LOAD32_LANE: [u8; 2] = [0xFD, 0x56];
         const I32X4_REPLACE_LANE: [u8; 2] = [0xFD, 0x1C];
-        const V128_STORE32_LANE: [u8; 2] = [0xFD, 0x5A];
         const I32X4_ALL_TRUE_EQZ: [u8; 4] = [0xFD, 0xA3, 0x01, 0x45];
         const V128_NOT: [u8; 2] = [0xFD, 0x4D];
 
         assert!(contains_bytes(&module, &V128_LOAD32_LANE));
         assert!(!contains_bytes(&module, &I32X4_REPLACE_LANE));
-        assert!(contains_bytes(&module, &V128_STORE32_LANE));
         assert!(contains_bytes(&module, &I32X4_ALL_TRUE_EQZ));
         assert!(!contains_bytes(&module, &V128_NOT));
     }
@@ -973,7 +962,7 @@ mod tests {
     #[test]
     fn relaxed_profile_emits_relaxed_opcodes_and_baseline_emits_none() {
         let (a, root) = relaxed_feature_arena();
-        let shape = LatticeShape::new([7, 1]);
+        let shape = LatticeShape::new([8, 1]);
         let baseline = SimdProfile::Baseline.executable(&a, root, shape).unwrap();
         let relaxed = SimdProfile::Relaxed.executable(&a, root, shape).unwrap();
 
@@ -1032,7 +1021,7 @@ mod tests {
         const RELAXED_MAX: [u8; 3] = [0xFD, 0x8E, 0x02];
         const RELAXED_TRUNC_S: [u8; 3] = [0xFD, 0x81, 0x02];
 
-        let base_linked = pixels(&k, [7, 2], &[u]).unwrap();
+        let base_linked = pixels(&k, [8, 2], &[u]).unwrap();
         let base_default = base_linked.wasm().unwrap();
         let base_as_relaxed = base_linked.wasm_for(SimdProfile::Relaxed).unwrap();
         assert!(!contains_bytes(&base_default, &RELAXED_MIN));
@@ -1044,7 +1033,7 @@ mod tests {
 
         // Optimizing under `SimdProfile::Relaxed` prices `MulAdd` as a single
         // instruction, so `x * y + u` fuses into `f32x4.relaxed_madd`.
-        let relaxed_linked = SimdProfile::Relaxed.pixels(&k, [7, 2], &[u]).unwrap();
+        let relaxed_linked = SimdProfile::Relaxed.pixels(&k, [8, 2], &[u]).unwrap();
         let relaxed_default = relaxed_linked.wasm().unwrap();
         let relaxed_as_base = relaxed_linked.wasm_for(SimdProfile::Baseline).unwrap();
         assert!(contains_bytes(&relaxed_default, &RELAXED_MADD));
@@ -1059,7 +1048,7 @@ mod tests {
     fn host_profile_defaults_to_baseline_on_native_and_probe_flag_switches_emission() {
         assert_eq!(host_profile(), SimdProfile::Baseline);
         let (a, root) = relaxed_feature_arena();
-        let shape = LatticeShape::new([7, 1]);
+        let shape = LatticeShape::new([8, 1]);
         const RELAXED_MADD: [u8; 3] = [0xFD, 0x85, 0x02];
         let from_zero = SimdProfile::from_probe_flag(0)
             .executable(&a, root, shape)

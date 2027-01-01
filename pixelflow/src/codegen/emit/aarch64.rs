@@ -299,13 +299,6 @@ pub(super) enum Inst<S: Stage> {
         second: S::Read<Vector>,
         addr: Mem<S>,
     },
-    /// `st1 {src.s}[lane], [base], #4`: one lane stored, the address moving
-    /// past it.
-    St1Lane {
-        base: S::Tie<Pointer>,
-        src: S::Read<Vector>,
-        lane: u8,
-    },
     /// `fcvtzs dst.x, src.s`: lane 0, truncated to a 64-bit integer. How a
     /// broadcast load's index becomes an address.
     FcvtzsX {
@@ -640,11 +633,6 @@ impl Inst<Selected> {
                 second: f.read(*second),
                 addr: addr.walk(f),
             },
-            Inst::St1Lane { base, src, lane } => Inst::St1Lane {
-                base: f.tie(base),
-                src: f.read(*src),
-                lane: *lane,
-            },
             Inst::Index { dst, value } => Inst::Index {
                 dst: f.write(dst),
                 value: *value,
@@ -907,14 +895,6 @@ impl<'m, B: IsaBackend> Inst<Bound<'m, B>> {
             } => {
                 let imm7 = StpImm7::new(addr.scaled(Q_BYTES));
                 STP_Q_OFFSET | imm7.field() | ra(second) | rn(&addr.base) | rd(first)
-            }
-            Inst::St1Lane { base, src, lane } => {
-                assert!(
-                    *lane < 4,
-                    "ST1 {{Vt.S}}[{lane}]: a 128-bit register has four 32-bit lanes"
-                );
-                let (q, s) = (u32::from(lane >> 1), u32::from(lane & 1));
-                0x0D9F_8000 | (q << 30) | (s << 12) | rn(base) | rd(src)
             }
             Inst::Index { dst, value } => 0x5280_0000 | ((value & 0xffff) << 5) | rd(dst),
             Inst::Advance { dst, src, stride } => {
@@ -2007,7 +1987,6 @@ impl IsaBackend for Neon {
             Inst::Madd { .. } => 0x116_0000_0000,
             Inst::AddLsl2 { .. } => 0x117_0000_0000,
             Inst::StoreBatch { .. } => 0x118_0000_0000,
-            Inst::St1Lane { .. } => 0x119_0000_0000,
             Inst::FcvtzsX { .. } => 0x11a_0000_0000,
             Inst::FmovToGp { .. } => 0x11b_0000_0000,
             Inst::MovX { .. } => 0x11c_0000_0000,
@@ -2509,7 +2488,6 @@ impl IsaBackend for Neon {
         b: &mut Builder<Self>,
         base: Value<Pointer>,
         values: &[Self::Lane],
-        lanes: u32,
     ) -> Result<Value<Pointer>, CompileError> {
         let materialized: Vec<Value<Vector>> = values
             .iter()
@@ -2518,60 +2496,46 @@ impl IsaBackend for Neon {
         let (&first, rest) = materialized
             .split_first()
             .expect("a column writes at least one vector");
-        if u64::from(lanes) == Self::FILE.vector_bytes() / u64::from(S_BYTES) {
-            let Some((&second, tail)) = rest.split_first() else {
-                let base = b.tie(base);
-                let next = base.write();
-                b.push(Inst::StoreBatch {
-                    base,
-                    src: first,
-                    bytes: Q_BYTES as u8,
-                });
-                return Ok(next);
-            };
-            let advance =
-                StpImm7::new(u32::try_from(materialized.len()).expect("batch count fits u32"));
-            // All stores are disjoint. Address later vectors by displacement,
-            // pairing adjacent ones into `stp`, so only one instruction reads
-            // and updates the loop cursor. Since `advance` fits `StpImm7`
-            // (<= 63 vectors), every pair offset fits `StpImm7` as well.
-            let (pairs, remainder) = tail.as_chunks::<2>();
-            let mut offset = 2 * Q_BYTES;
-            for &[a, c] in pairs {
-                b.push(Inst::StpQ {
-                    first: a,
-                    second: c,
-                    addr: Mem { base, offset },
-                });
-                offset += 2 * Q_BYTES;
-            }
-            if let &[last] = remainder {
-                b.push(Inst::StrQ {
-                    src: last,
-                    addr: Mem { base, offset },
-                });
-            }
+        let Some((&second, tail)) = rest.split_first() else {
             let base = b.tie(base);
             let next = base.write();
-            b.push(Inst::StorePairBatch {
-                base,
-                first,
-                second,
-                advance,
-            });
-            return Ok(next);
-        }
-        assert!(rest.is_empty(), "a partial vector must be the only store");
-        let mut next = base;
-        for lane in 0..lanes as u8 {
-            let base = b.tie(next);
-            next = base.write();
-            b.push(Inst::St1Lane {
+            b.push(Inst::StoreBatch {
                 base,
                 src: first,
-                lane,
+                bytes: Q_BYTES as u8,
+            });
+            return Ok(next);
+        };
+        let advance =
+            StpImm7::new(u32::try_from(materialized.len()).expect("batch count fits u32"));
+        // All stores are disjoint. Address later vectors by displacement,
+        // pairing adjacent ones into `stp`, so only one instruction reads
+        // and updates the loop cursor. Since `advance` fits `StpImm7`
+        // (<= 63 vectors), every pair offset fits `StpImm7` as well.
+        let (pairs, remainder) = tail.as_chunks::<2>();
+        let mut offset = 2 * Q_BYTES;
+        for &[a, c] in pairs {
+            b.push(Inst::StpQ {
+                first: a,
+                second: c,
+                addr: Mem { base, offset },
+            });
+            offset += 2 * Q_BYTES;
+        }
+        if let &[last] = remainder {
+            b.push(Inst::StrQ {
+                src: last,
+                addr: Mem { base, offset },
             });
         }
+        let base = b.tie(base);
+        let next = base.write();
+        b.push(Inst::StorePairBatch {
+            base,
+            first,
+            second,
+            advance,
+        });
         Ok(next)
     }
 
@@ -3105,7 +3069,7 @@ mod tests {
             for i in 0..count {
                 vals.push(NeonLane::Reg(splat(&mut b, i as u32).expect("const")));
             }
-            let _ = Neon::store(&mut b, entry.out, &vals, 4).expect("store");
+            let _ = Neon::store(&mut b, entry.out, &vals).expect("store");
             Neon::ret(&mut b);
             b.finish()
         };
@@ -3330,7 +3294,7 @@ mod tests {
         .expect("gather");
         let sum = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, u0, bcast)).expect("sum");
         // Store 4 vectors so both `StpQ` (+32) and `StorePairBatch` (+64) emit.
-        let _ = Neon::store(&mut b, entry.out, &[u0, bcast, gath, sum], 4).expect("store");
+        let _ = Neon::store(&mut b, entry.out, &[u0, bcast, gath, sum]).expect("store");
         Neon::ret(&mut b);
 
         let mut function = b.finish();
@@ -3462,7 +3426,7 @@ mod tests {
         let fmls = Neon::lane(&mut b, LaneOp::NegMulAdd(a, x, acc)).expect("fmls");
         let bic = Neon::lane(&mut b, LaneOp::BitAndNot(fmls, a)).expect("bic");
         let orn = Neon::lane(&mut b, LaneOp::BitOrNot(bic, x)).expect("orn");
-        let _ = Neon::store(&mut b, entry.out, &[orn], 4).expect("store");
+        let _ = Neon::store(&mut b, entry.out, &[orn]).expect("store");
         Neon::ret(&mut b);
 
         let mut function = b.finish();
@@ -3642,7 +3606,7 @@ mod tests {
         let gt0 = Neon::lane(&mut b, LaneOp::Compare(CompareOp::Gt, abd, zero)).expect("gt0");
         let combined = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::BitOr, acgt, acge)).expect("or");
         let out = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::BitOr, combined, gt0)).expect("out");
-        let _ = Neon::store(&mut b, entry.out, &[out], 4).expect("store");
+        let _ = Neon::store(&mut b, entry.out, &[out]).expect("store");
         Neon::ret(&mut b);
 
         let mut function = b.finish();

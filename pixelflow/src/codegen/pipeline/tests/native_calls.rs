@@ -220,7 +220,7 @@ fn repeated_bindings_keep_both_choices_in_the_template() {
 fn batch_calls_preserve_inputs_lanes_and_the_caller() {
     let x = Kernel::x();
     let y = Kernel::y();
-    let width = 13usize;
+    let width = 16usize;
     let height = 3usize;
     let shape = LatticeShape::new([width as u32, height as u32]);
     let u = Uniform::new(3.0);

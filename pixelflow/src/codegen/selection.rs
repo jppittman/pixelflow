@@ -278,7 +278,6 @@ pub(crate) trait Selection: Sized {
         &mut self,
         pointer: Self::Pointer,
         values: &[Self::Lane],
-        lanes: u32,
     ) -> Result<Self::Pointer, CompileError>;
     fn repeat(
         &mut self,
@@ -890,8 +889,8 @@ impl<B: Selection> Selector<'_, B> {
                     let depends_on_tile_acc = tile.first().is_some_and(|pt| {
                         pt.accs.iter().any(|(b, _)| d.variance.depends_on(b.var()))
                     });
-                    let shareable = !depends_on_tile_acc
-                        && !matches!(d.op, ScheduledOp::Seq(..) | ScheduledOp::Write { .. });
+                    let shareable =
+                        !depends_on_tile_acc && !matches!(d.op, ScheduledOp::Write { .. });
                     let key_of = |pt: &TilePoint<B>| -> Vec<u32> {
                         pt.coords
                             .iter()
@@ -963,21 +962,17 @@ impl<B: Selection> Selector<'_, B> {
             return Ok(());
         }
         let scoped = self.scoped;
-        // A sequence and a binder's alias select nothing; a `Reduce`
-        // counts once it is known to open a loop; a constant counts only
-        // when its instruction is not one the allocator places at each
-        // read, where it is counted as a remat.
+        // A binder's alias selects nothing; a `Reduce` counts once it is known
+        // to open a loop; a constant counts only when its instruction is not
+        // one the allocator places at each read, where it is counted as a
+        // remat.
         if !matches!(
             def.op,
-            ScheduledOp::Const(_)
-                | ScheduledOp::Seq(..)
-                | ScheduledOp::Var(_)
-                | ScheduledOp::Reduce { .. }
+            ScheduledOp::Const(_) | ScheduledOp::Var(_) | ScheduledOp::Reduce { .. }
         ) {
             self.scheduled[scope_ix(scope)] += 1;
         }
         let value = match &def.op {
-            ScheduledOp::Seq(..) => return Ok(()),
             // The column loop consumes this value and carries the advanced
             // output pointer on its back edge.
             ScheduledOp::Write { value, .. } => self.lookup(*value),
@@ -1239,11 +1234,9 @@ impl<B: Selection> Selector<'_, B> {
                     .schedule
                     .iter()
                     .find_map(|def| match def.op {
-                        ScheduledOp::Write {
-                            row, col, lanes, ..
-                        } => {
+                        ScheduledOp::Write { row, col, .. } => {
                             assert_eq!(def.value, body);
-                            Some((row, col, lanes))
+                            Some((row, col))
                         }
                         _ => None,
                     });
@@ -1253,7 +1246,7 @@ impl<B: Selection> Selector<'_, B> {
                         .carry_lane(outer.unwrap_or_else(|| self.indices[&s.seed]));
                 }
                 let (head, step, args) =
-                    if let Some((row, _, lanes)) = store.filter(|(_, col, _)| *col == binder) {
+                    if let Some((row, _)) = store.filter(|(_, col)| *col == binder) {
                         let row_idx = self
                             .row_tile
                             .as_ref()
@@ -1313,15 +1306,15 @@ impl<B: Selection> Selector<'_, B> {
                             for (dy, (r_idx, _)) in row_tile.rows.iter().enumerate() {
                                 let slice = &values[dy * cols..(dy + 1) * cols];
                                 if dy == 0 {
-                                    cursor = self.b.store(cursor, slice, lanes)?;
+                                    cursor = self.b.store(cursor, slice)?;
                                 } else {
                                     let row_cursor = self.b.output(*r_idx, index);
-                                    self.b.store(row_cursor, slice, lanes)?;
+                                    self.b.store(row_cursor, slice)?;
                                 }
                             }
                             self.row_tile = Some(row_tile);
                         } else {
-                            cursor = self.b.store(cursor, &values, lanes)?;
+                            cursor = self.b.store(cursor, &values)?;
                         }
                         let step = self.b.advance(index, stride * factor);
                         (head, step, Some(cursor))
@@ -1375,10 +1368,7 @@ impl<B: Selection> Selector<'_, B> {
                                 row_entries = self.row_tile.take().expect("row tile").rows;
                             } else {
                                 let shared = d.variance.is_invariant_in(binder.var())
-                                    && !matches!(
-                                        d.op,
-                                        ScheduledOp::Seq(..) | ScheduledOp::Write { .. }
-                                    );
+                                    && !matches!(d.op, ScheduledOp::Write { .. });
                                 let use_kind = if shared {
                                     UseKind::Shared
                                 } else {
@@ -1419,11 +1409,11 @@ impl<B: Selection> Selector<'_, B> {
                         let root = store.map(|_| body);
                         let values = self.scope(Scope::Fold(j), root.as_slice())?;
                         self.binders.pop();
-                        if let Some((row, col, lanes)) = store {
+                        if let Some((row, col)) = store {
                             assert_eq!(row, binder);
                             assert_eq!(values.len(), 1, "inner row must produce a batch");
                             let cursor = self.b.output(index, self.binder(col).index());
-                            self.b.store(cursor, &values, lanes)?;
+                            self.b.store(cursor, &values)?;
                         }
                         let step = self.b.advance(index, stride);
                         (head, step, None)

@@ -13,9 +13,8 @@ use crate::codegen::jit_cache::FrameImages;
 use crate::ir::arena::{BufferDecl, BufferIdentity};
 use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, OpKind};
 
-/// Lanes per row: deliberately not a multiple of any tier's batch, so every
-/// row ends in a remainder.
-const WIDTH: usize = 37;
+/// Lanes per row: a multiple of 4-, 8-, and 16-lane vector widths.
+const WIDTH: usize = 32;
 
 /// Both routes a kernel is compiled by: the emitter alone, and the optimizing
 /// entry that runs the e-graph first.
