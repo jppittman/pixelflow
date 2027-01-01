@@ -1,6 +1,7 @@
 module(name = "pixelflow")
 
 bazel_dep(name = "rules_rust", version = "0.76.2")
+bazel_dep(name = "apple_support", version = "1.24.1")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "rules_cc", version = "0.2.14")
 bazel_dep(name = "gazelle", version = "0.54.0", dev_dependency = True)
@@ -42,20 +43,13 @@ use_repo(rust, "rust_toolchains")
 register_toolchains("@rust_toolchains//:all")
 
 crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate")
-crate.spec(
-    package = "cc",
-    version = "1.6.0",
-)
-crate.spec(
-    package = "pprof",
-    version = "0.15.0",
-)
 crate.from_cargo(
     name = "crates",
     cargo_lockfile = "//:Cargo.lock",
     manifests = [
         "//:Cargo.toml",
     ],
+    skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = [
         "aarch64-apple-darwin",
         "aarch64-unknown-linux-gnu",
