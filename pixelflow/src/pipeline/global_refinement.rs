@@ -3274,8 +3274,8 @@ mod tests {
         let mut buf_opt = vec![0.0f32; 256];
         let ctx = [std::ptr::null::<f32>(), origin.as_ptr()];
         unsafe {
-            ck_src.code.call(ctx.as_ptr(), buf_src.as_mut_ptr(), 16);
-            ck_opt.code.call(ctx.as_ptr(), buf_opt.as_mut_ptr(), 16);
+            ck_src.code.call(ctx.as_ptr(), buf_src.as_mut_ptr());
+            ck_opt.code.call(ctx.as_ptr(), buf_opt.as_mut_ptr());
         }
         for (&s, &o) in buf_src.iter().zip(buf_opt.iter()) {
             assert!((s - o).abs() < 1e-5, "numeric mismatch: src={s} opt={o}");

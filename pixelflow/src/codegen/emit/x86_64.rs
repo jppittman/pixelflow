@@ -16,9 +16,9 @@ use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameSlot, In, InOut, Out};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
-    Bound, Cell, Class, ClassId, Edges, EncodedInst, Entry, Flags, FrameSize, Integer, IsaBackend,
-    Label, LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Store, Target,
-    Test, Value, ValueName, Vector, frame_bytes, slot_disp,
+    Bound, Cell, Class, ClassId, Edges, EncodedInst, Flags, FrameSize, Integer, IsaBackend, Label,
+    LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Store, Target, Test,
+    Value, ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::codegen::error::CompileError;
 use crate::codegen::program::{
@@ -567,7 +567,7 @@ impl<B: X86> IsaBackend for B {
 
     // SysV has no callee-saved vector registers and the collapse ABI passes
     // no vector, so every vector register is the allocator's. The arguments
-    // arrive in `rdi`, `rsi` and `rdx`.
+    // arrive in `rdi` and `rsi`.
     const FILE: RegisterFile = RegisterFile::new(
         Members {
             vector: B::VECTORS,
@@ -575,11 +575,7 @@ impl<B: X86> IsaBackend for B {
             opmask: B::OPMASKS,
             flags: &[0],
         },
-        EntryRegisters {
-            ctx: 7,
-            out: 6,
-            pitch: 2,
-        },
+        EntryRegisters { ctx: 7, out: 6 },
         B::VECTOR_BYTES,
     );
     const POOL_REACH: u64 = i32::MAX as u64 / 4;
@@ -709,8 +705,8 @@ impl<B: X86> IsaBackend for B {
         branch(b, Cond::B, condition, edges);
     }
 
-    fn address(b: &mut Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer> {
-        element_address(b, entry, cell)
+    fn address(b: &mut Builder<Self>, out: Value<Pointer>, cell: Cell) -> Value<Pointer> {
+        element_address(b, out, cell)
     }
 
     fn store(
@@ -936,17 +932,18 @@ pub(super) fn define<B: X86, C: Class>(
     value
 }
 
-/// `entry.out + 4·(row·pitch + col)`: where the lattice's store writes.
+/// `out + 4·(row·width + col)`: where the lattice's store writes.
 pub(super) fn element_address<B: X86>(
     b: &mut Builder<B>,
-    entry: Entry,
+    out: Value<Pointer>,
     cell: Cell,
 ) -> Value<Pointer> {
+    let stride = B::index(b, cell.width);
     let (scaled, flags) = (b.tie(cell.row), b.def());
     let row_pitch = scaled.write();
     b.push(Op::General(Gp::Imul {
         dst: scaled,
-        src: entry.pitch,
+        src: stride,
         flags,
     }));
     let (summed, flags) = (b.tie(row_pitch), b.def());
@@ -958,7 +955,7 @@ pub(super) fn element_address<B: X86>(
     }));
     define(b, |dst| Gp::Lea4 {
         dst,
-        base: entry.out,
+        base: out,
         index,
     })
 }

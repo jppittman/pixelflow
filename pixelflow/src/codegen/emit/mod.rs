@@ -542,20 +542,20 @@ struct Block<I> {
     scope: Scope,
 }
 
-/// The ABI's three arguments: the entry block's parameters, with their
+/// The ABI's two arguments: the entry block's parameters, with their
 /// classes.
 #[derive(Copy, Clone, Debug)]
 struct Entry {
     ctx: Value<Pointer>,
     out: Value<Pointer>,
-    pitch: Value<Integer>,
 }
 
-/// One sample's place in the lattice, as exact indices.
+/// One sample's place in a dense `width`-column lattice, as exact indices.
 #[derive(Copy, Clone, Debug)]
 struct Cell {
     row: Value<Integer>,
     col: Value<Integer>,
+    width: u32,
 }
 
 /// One surviving fold's loop: a contiguous run of blocks from `head` to the
@@ -764,8 +764,8 @@ trait IsaBackend: Sized + 'static {
         end: Value<Integer>,
         edges: Edges,
     );
-    /// Starting output address of a column sweep within a pitched row.
-    fn address(b: &mut build::Builder<Self>, entry: Entry, cell: Cell) -> Value<Pointer>;
+    /// Starting output address of a column sweep within a dense row.
+    fn address(b: &mut build::Builder<Self>, out: Value<Pointer>, cell: Cell) -> Value<Pointer>;
     /// Write the live lanes and return the address after them.
     fn store(
         b: &mut build::Builder<Self>,
@@ -1033,7 +1033,8 @@ fn compile_on<B: IsaBackend, M: Prices + ColumnPrices>(
     };
     let mut frame = regalloc::resource::Frame::empty(B::FILE.vector_bytes());
     let frame_bytes = FrameBytes::pending();
-    crate::codegen::selection::Select(select::Native::<B, M>::new(prices))
+    let width = schedule.width();
+    crate::codegen::selection::Select(select::Native::<B, M>::new(prices, width))
         .then(regalloc::LinearScan {
             pool: &pool,
             frame: &mut frame,
@@ -1301,7 +1302,7 @@ mod tests {
         // each live for the call; `out` is the whole plane the kernel was
         // compiled at.
         unsafe {
-            code.call(ctx.as_ptr(), out.as_mut_ptr(), width);
+            code.call(ctx.as_ptr(), out.as_mut_ptr());
         }
         out
     }
@@ -4230,7 +4231,7 @@ mod tests {
                 model,
             )
             .then(crate::codegen::selection::Select(
-                select::Native::<B, _>::new(model),
+                select::Native::<B, _>::new(model, width),
             ))
             .run(a.term(root))
             .expect("select a pixel-center grid read")
@@ -4390,7 +4391,6 @@ mod tests {
                     uniforms: core::ptr::null(),
                 },
                 out.as_mut_ptr(),
-                16,
             );
         }
         for i in 0..32 {
@@ -4548,18 +4548,19 @@ mod tests {
         fn check_tier<B: x86_64::X86>() {
             use x86_64::{Gp, Op};
 
-            // 1. `Imul(row, pitch)` where `row` stays live and `pitch` dies,
+            // 1. `Imul(row, stride)` where `row` stays live and `stride` dies,
             //    followed by `Add(row, prod)` where `row` stays live and `prod`
             //    dies -> both re-tie to their dying `src`, 0 `Gp::MovInt` copies!
             {
                 let (mut b, entry) = build::Builder::<B>::new();
                 B::enter(&mut b);
                 let row = B::index(&mut b, 7);
+                let stride = B::index(&mut b, 13);
                 let (t_imul, f1) = (b.tie(row), b.def());
                 let prod = t_imul.write();
                 b.push(Op::General(Gp::Imul {
                     dst: t_imul,
-                    src: entry.pitch,
+                    src: stride,
                     flags: f1,
                 }));
                 let (t_add, f2) = (b.tie(row), b.def());
@@ -4605,16 +4606,17 @@ mod tests {
                 });
             }
 
-            // 2. Both operands live after `Imul(row, pitch)` -> 1 copy.
+            // 2. Both operands live after `Imul(row, stride)` -> 1 copy.
             {
                 let (mut b, entry) = build::Builder::<B>::new();
                 B::enter(&mut b);
                 let row = B::index(&mut b, 7);
+                let stride = B::index(&mut b, 13);
                 let (t_imul, f1) = (b.tie(row), b.def());
                 let prod = t_imul.write();
                 b.push(Op::General(Gp::Imul {
                     dst: t_imul,
-                    src: entry.pitch,
+                    src: stride,
                     flags: f1,
                 }));
                 let (t_a1, f2) = (b.tie(prod), b.def());
@@ -4628,7 +4630,7 @@ mod tests {
                 let s2 = t_a2.write();
                 b.push(Op::General(Gp::Add {
                     dst: t_a2,
-                    src: entry.pitch,
+                    src: stride,
                     flags: f3,
                 }));
                 let coord = B::coordinate(&mut b, s2);
@@ -4950,7 +4952,7 @@ mod tests {
                 model_for::<B>(),
             )
             .then(crate::codegen::selection::Select(
-                select::Native::<B, _>::new(model_for::<B>()),
+                select::Native::<B, _>::new(model_for::<B>(), shape.extent()[0]),
             ))
             .run(kernel.term())
             .expect("select");

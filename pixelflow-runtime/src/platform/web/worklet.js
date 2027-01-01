@@ -10,10 +10,10 @@ class PixelFlowAudio extends AudioWorkletProcessor {
             kernels.set(id,exports.collapse);
         }
         imports.jit={
-            invoke(id,ptr,len,origin,pitch,tables,args,out) {
+            invoke(id,ptr,len,tables,args,out) {
                 const run=kernels.get(id);
                 if (!run) throw Error("Unprepared worklet entry "+id);
-                run(origin,pitch,tables,args,out);
+                run(0,0,tables,args,out);
             },
         };
         for (const {module:ns,name,kind} of WebAssembly.Module.imports(module)) {

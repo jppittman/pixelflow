@@ -59,26 +59,20 @@ fn interleave_reprices_real_machine_code_only_at_supported_widths() {
         }
         assert_eq!(images.len(), 3);
     }
-    // Run only code for the process target. The extra pitch must survive.
+    // Run only code for the process target.
     for vectors in [1, 2, 4] {
         let trial = favor(isa::target().search_model(), vectors);
         let kernel = compile_term_with_schedule(field.term(), shape, &trial).unwrap();
         let origin = [0.0_f32, 0.0];
         let ctx = [core::ptr::null()];
-        let mut output = [-999_f32; 71 * 5];
-        // SAFETY: this field writes 67 of 71 samples per row.
-        unsafe { kernel.code.call(ctx.as_ptr(), output.as_mut_ptr(), 71) };
-        for (j, row) in output.as_chunks::<71>().0.iter().enumerate() {
+        let mut output = [-999_f32; 67 * 5];
+        // SAFETY: this field writes 67 * 5 dense samples.
+        unsafe { kernel.code.call(ctx.as_ptr(), output.as_mut_ptr()) };
+        for (j, row) in output.as_chunks::<67>().0.iter().enumerate() {
             for (i, &actual) in row.iter().enumerate() {
                 let x = origin[0] + i as f32;
                 let y = origin[1] + j as f32;
-                let want = if i >= 67 {
-                    -999.0
-                } else if x < y {
-                    x + y
-                } else {
-                    x * y
-                };
+                let want = if x < y { x + y } else { x * y };
                 assert_eq!(
                     actual.to_bits(),
                     want.to_bits(),
