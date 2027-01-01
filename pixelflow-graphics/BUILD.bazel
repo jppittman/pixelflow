@@ -344,6 +344,18 @@ rust_test(
 )
 
 rust_test(
+    name = "resizable_packed_scene",
+    srcs = ["tests/resizable_packed_scene.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
     name = "rgba_refinement",
     srcs = ["tests/rgba_refinement.rs"],
     compile_data = ["Cargo.toml"],

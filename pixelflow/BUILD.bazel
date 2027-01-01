@@ -144,3 +144,17 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [":pixelflow"],
 )
+
+rust_test(
+    name = "resize_is_a_reschedule",
+    srcs = ["tests/resize_is_a_reschedule.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "src/corpus_split.toml",
+        "src/search/egraph/graph/clock.rules",
+        "src/search/egraph/graph/clock.weights",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [":pixelflow_pipeline"],
+)

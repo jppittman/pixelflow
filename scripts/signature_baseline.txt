@@ -48,8 +48,6 @@ pixelflow-graphics/src/render/pixel.rs from_rgba arguments
 pixelflow-graphics/src/render/pixel.rs from_rgba like
 pixelflow-graphics/src/render/pixel.rs from_rgba like
 pixelflow-graphics/src/render/pixel.rs from_rgba like
-pixelflow-graphics/src/render/psychedelic.rs channel arguments
-pixelflow-graphics/src/render/psychedelic.rs channel like
 pixelflow-graphics/src/scene3d.rs checker like
 pixelflow-graphics/src/scene3d.rs height_normal_vec3 arguments
 pixelflow-graphics/src/scene3d.rs height_normal_vec3 like
