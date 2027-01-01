@@ -104,10 +104,10 @@ impl Collapse for Manifold {
     }
 }
 
-impl Collapse<Borrowed<'_>> for Manifold {
+impl<T: crate::raster::Sample> Collapse<Borrowed<'_, T>> for Manifold {
     type Table = ();
 
-    fn collapse_on(&self, grid: Lattice<Borrowed<'_>>) {
+    fn collapse_on(&self, grid: Lattice<Borrowed<'_, T>>) {
         let [width, rows] = grid.extent.map(|e| e as usize);
         let Borrowed {
             origin: [x, y],
@@ -119,7 +119,9 @@ impl Collapse<Borrowed<'_>> for Manifold {
             "invalid dense raster length"
         );
         if !words.is_empty() {
-            crate::raster::rasterize(self, IndexRange::new(x, y, width, rows), words);
+            crate::raster::Raster::at(self, [width, rows], [x, y])
+                .with_origin(self.row_x(), None)
+                .fill_all(words);
         }
     }
 }
@@ -132,15 +134,9 @@ impl<B> Lattice<B> {
 }
 
 impl Lattice {
-    /// Collapse a row from X = `start` into borrowed storage, on the calling
-    /// thread. Resident shapes cover any length without compiling.
-    pub fn collapse_row(row: &Manifold, start: usize, out: &mut [f32]) {
-        crate::raster::row(row, start, out);
-    }
-
     /// Borrow dense storage for a range of global integer indices.
     #[must_use]
-    pub fn from_buffer(range: IndexRange, words: &mut [f32]) -> Lattice<Borrowed<'_>> {
+    pub fn from_buffer<T>(range: IndexRange, words: &mut [T]) -> Lattice<Borrowed<'_, T>> {
         assert_eq!(
             range.width().checked_mul(range.rows()),
             Some(words.len()),

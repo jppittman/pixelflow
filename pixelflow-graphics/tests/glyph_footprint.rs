@@ -2,7 +2,7 @@
 #[path = "common/exact_area.rs"]
 #[expect(dead_code, reason = "this test uses a subset of the shared reference")]
 mod exact_area;
-use pixelflow_core::{Kernel, Lattice, Manifold, PlaneRegion, Uniform};
+use pixelflow_core::{IndexRange, Kernel, Lattice, Manifold, Uniform};
 use pixelflow_graphics::fonts::{Affine, Contour, Font, Outline, Segment, loop_blinn};
 use pixelflow_graphics::space::Space;
 use std::time::Instant;
@@ -46,7 +46,7 @@ fn placed(path: &Outline, [a, b, c, d]: [f32; 4]) -> Outline {
     path.transformed(Affine([d / det, -b / det, -c / det, a / det, 32., 32.]))
 }
 fn render(m: &Manifold, out: &mut [f32]) {
-    m.collapse_rows(PlaneRegion::new(N, N), out, N);
+    Lattice::from_buffer(IndexRange::new(0, 0, N, N), out).collapse(m);
 }
 fn compile(k: &Kernel) -> Manifold {
     let half = Kernel::constant(0.5);

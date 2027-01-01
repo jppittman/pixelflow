@@ -22,14 +22,14 @@ use std::sync::{Arc, Mutex};
 use pixelflow_core::lattice::cell_grid::fill_tiles;
 use pixelflow_core::{
     CellGridInputs, CellGridKernels, CellGridMetrics, CellGridShape, CellGridSlots, IndexRange,
-    TileTable, UniformBlock,
+    Kernel, Manifold, TileTable, Uniform, UniformBlock,
 };
 
 use crate::render::packed::{PackedFrame, PackedManifold, pack_scalar};
 use crate::scene3d::Rgba;
 
 /// The current specialization of a grid for the platform frame.
-/// Shape and metric changes recompile. Cell or atlas edits only bind a new snapshot.
+/// Shape and metric changes recompile. Cell, atlas, or border edits only bind a new snapshot.
 #[derive(Default)]
 pub struct CellGridView {
     current: Option<Specialization>,
@@ -42,6 +42,8 @@ struct Specialization {
     packed: PackedManifold,
     tiled: Tiled,
     inputs: CellGridInputs,
+    border_slots: [Uniform; 4],
+    border_block: UniformBlock,
     border: u32,
 }
 
@@ -126,42 +128,63 @@ impl CellGridView {
         tables: CellGridTables,
     ) -> CellGridPackedFrame {
         let shifts = super::pixel::packed_shifts_of::<super::color::PlatformPixel>("CellGridView");
-        let border = pack_scalar(border, shifts);
+        let packed_border = pack_scalar(border, shifts);
         let view = match self.current.as_mut() {
             Some(view) if view.shape == shape && view.metrics == metrics => view,
             _ => {
                 let kernels = shape.specialized_channels(metrics);
                 let grid = shape.grid_extent(&metrics);
-                // Border pixels are painted separately. Compile for the domain
-                // that actually samples the field, even on a padded window.
-                let packed = compile_channels(grid.map(|n| n.max(1)), &kernels, shifts);
+                let border_slots = [(); 4].map(|()| Uniform::new(0.0));
+                let border_kernels = border_slots.map(|u| u.kernel());
+                let in_grid = shape.specialized_in_grid_mask(&metrics);
+                let color =
+                    Rgba::from(&kernels.channels).select(&in_grid, &Rgba::from(&border_kernels));
+                let extent = [shape.frame_w.max(1), shape.frame_h.max(1)];
+                let packed = PackedManifold::compile(&color, shifts, extent);
+                let mut border_block = packed.block();
+                for (slot, value) in border_slots.iter().zip(border) {
+                    border_block
+                        .set(*slot, value)
+                        .expect("border slot declared by CellGridView kernel");
+                }
                 self.current.insert(Specialization {
                     shape,
                     metrics,
                     packed,
                     tiled: Tiled::default(),
                     inputs: kernels.inputs,
-                    border,
+                    border_slots,
+                    border_block,
+                    border: packed_border,
                     grid,
                 })
             }
         };
-        view.border = border;
+        if view.border != packed_border {
+            view.border = packed_border;
+            let mut block = view.packed.block();
+            for (slot, value) in view.border_slots.iter().zip(border) {
+                block
+                    .set(*slot, value)
+                    .expect("border slot declared by CellGridView kernel");
+            }
+            view.border_block = block;
+        }
         let cells = view.inputs.cells.snapshot(tables.cells);
         let frame = match tables.atlas {
-            CellAtlas::Texels(texels) => view
-                .packed
-                .frame_for(&[cells, view.inputs.atlas.snapshot(texels)]),
+            CellAtlas::Texels(texels) => view.packed.frame_with_inputs(
+                &[cells, view.inputs.atlas.snapshot(texels)],
+                &view.border_block,
+            ),
             CellAtlas::Tiles(table) => view.tiled.frame(
                 table,
                 |table| view.packed.with_tiles(view.inputs.atlas, table),
-                |program| program.frame_for(&[cells]),
+                |program| program.frame_with_inputs(&[cells], &view.border_block),
             ),
         };
         CellGridPackedFrame {
             frame,
             grid: view.grid,
-            border,
             cell_px: cell_px(&metrics),
         }
     }
@@ -177,10 +200,6 @@ pub struct CellGridPackedManifold {
     shape: CellGridShape,
     inputs: CellGridInputs,
     slots: CellGridSlots,
-    /// The word painted over the frame indices outside the grid, packed for
-    /// this program's shifts. Not in the kernel: a constant on a range is
-    /// data, and a program is not recompiled to change its background.
-    border: u32,
     packed: PackedManifold,
     tiled: Tiled,
 }
@@ -195,14 +214,6 @@ pub struct CellGridPackedParams {
     block: UniformBlock,
     grid: [u32; 2],
     cell_px: f32,
-}
-
-fn compile_channels<S>(
-    extent: [u32; 2],
-    kernels: &CellGridKernels<S>,
-    shifts: [u32; 4],
-) -> PackedManifold {
-    PackedManifold::compile(&Rgba::from(&kernels.channels), shifts, extent)
 }
 
 impl CellGridPackedManifold {
@@ -220,13 +231,15 @@ impl CellGridPackedManifold {
     #[must_use]
     pub fn compile(shape: CellGridShape, default_bg: [f32; 4], shifts: [u32; 4]) -> Self {
         let kernels = shape.channel_kernels();
-        let packed = compile_channels([shape.frame_w, shape.frame_h], &kernels, shifts);
+        let in_grid = shape.in_grid_mask(&kernels.slots);
+        let border = default_bg.map(Kernel::constant);
+        let color = Rgba::from(&kernels.channels).select(&in_grid, &Rgba::from(&border));
+        let packed = PackedManifold::compile(&color, shifts, [shape.frame_w, shape.frame_h]);
         let CellGridKernels { inputs, slots, .. } = kernels;
         Self {
             shape,
             inputs,
             slots,
-            border: pack_scalar(default_bg, shifts),
             packed,
             tiled: Tiled::default(),
         }
@@ -286,29 +299,18 @@ impl CellGridPackedManifold {
         CellGridPackedFrame {
             frame,
             grid: params.grid,
-            border: self.border,
             cell_px: params.cell_px,
         }
     }
 }
 
 /// One frame of a packed cell grid: the compiled program with its memory and
-/// metric bound, the index range the grid covers, and the word outside it.
-/// Cheap to clone.
-///
-/// **The two-summand union, specialized.** The grid's kernel answers for
-/// [`Self::grid_range`] and the constant border answers for the rest; the two
-/// are disjoint by construction, so nothing arbitrates between them and no
-/// mask is multiplied through a program every pixel of the frame runs.
+/// metric bound, and the index range the grid covers. Cheap to clone.
 #[derive(Clone)]
 pub struct CellGridPackedFrame {
     frame: PackedFrame,
-    /// The grid's device-pixel extent, not the range itself: a grid is
-    /// anchored at the frame origin, so two of a range's four numbers are
-    /// structurally zero — and this value travels inside a `Scene`, on the
-    /// stack, once per frame.
+    /// The grid's device-pixel extent.
     grid: [u32; 2],
-    border: u32,
     /// Pixel rows per row of cells.
     cell_px: f32,
 }
@@ -317,6 +319,23 @@ impl CellGridPackedFrame {
     #[must_use]
     pub fn band_rows(&self) -> usize {
         pixelflow_core::Manifold::DEFAULT_BAND_ROWS as usize
+    }
+
+    /// The bound packed pixel program.
+    #[must_use]
+    pub fn manifold(&self) -> &Manifold {
+        self.frame.manifold()
+    }
+
+    /// The bound packed pixel program shifted to start at row `y0`.
+    #[must_use]
+    pub fn manifold_at(&self, y0: usize) -> Manifold {
+        self.frame.manifold_at(y0)
+    }
+
+    /// The row-offset uniform for multi-band rendering, if any.
+    pub(crate) fn band_y(&self) -> Option<Uniform> {
+        self.frame.band_y()
     }
 
     /// The byte lanes these words are packed into.
@@ -331,35 +350,12 @@ impl CellGridPackedFrame {
         IndexRange::new(0, 0, self.grid[0] as usize, self.grid[1] as usize)
     }
 
-    /// Collapse the pixel index band `band` into `out`, a plane of `u32`
-    /// words whose rows are `stride` pixels apart and whose first element is
-    /// the band's first index.
-    ///
-    /// The band is an [`IndexRange`] and not a coordinate: *where* a frame's
-    /// samples are taken is the frame's business (pixel centers), and what a
-    /// caller chooses is *which* samples. The grid's program is collapsed
-    /// over `band ∩ grid_range()`; the rest of the band is painted with the
-    /// border word.
-    ///
-    /// Tiles of the atlas that these rows sample and nobody has computed are
-    /// computed here first, on this thread.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the band starts at a column other than 0, its width is zero,
-    /// `stride` is less than it, or `out` cannot hold the band. Panics if a
-    /// cell names a tile outside a [`TileTable`].
-    pub fn collapse_rows(&self, band: IndexRange, out: &mut [u32], stride: usize) {
-        assert_eq!(
-            band.x0(),
-            0,
-            "CellGridPackedFrame::collapse_rows: a frame band starts at column 0"
+    /// Compute any atlas tiles sampled by pixel rows `y0..y0 + rows` before collapsing.
+    pub fn prepare_rows(&self, y0: usize, rows: usize) {
+        fill_tiles(
+            self.frame.manifold(),
+            IndexRange::new(0, y0, self.grid[0] as usize, rows),
+            self.cell_px,
         );
-        let claim = self.grid_range().intersect(&band);
-        if !claim.is_empty() {
-            fill_tiles(self.frame.manifold(), claim, self.cell_px);
-            self.frame.collapse_band(claim, out, stride);
-        }
-        band.paint_complement(claim, out, stride, self.border);
     }
 }

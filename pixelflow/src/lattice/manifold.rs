@@ -850,94 +850,50 @@ impl Manifold {
     #[must_use]
     pub fn eval(&self) -> f32 {
         let mut out = [0.0f32];
-        self.collapse_rows(PlaneRegion::new(1, 1), &mut out, 1);
+        self.collapse_rows(PlaneRegion::new(1, 1), &mut out);
         out[0]
     }
 
-    /// Collapse the region into `out`, whose rows are `stride` elements apart
-    /// and whose first `region.width` elements each row are the samples. Where
-    /// the samples are taken is the region's — pixel centers for
-    /// [`PlaneRegion::rows`].
-    ///
-    /// The destination is written in place — the code's own stores land in
-    /// it — so `stride` is whatever the caller's plane already is: a frame's
-    /// packed row width, a padded scratch, a sub-rectangle of something
-    /// larger. Exactly `width` samples per row are written and every other
-    /// element of `out` is left as it was, so a caller writing one piece of
-    /// a plane other pieces share writes only its own columns.
-    ///
-    /// The region's `width × rows` is a lattice shape, and the code that
-    /// fills it is compiled the first time this manifold is collapsed at that
-    /// shape (see [`Manifold`]); after that a band of the same shape is a
-    /// cached call. A tiled band uses stack scratch for up to sixteen
-    /// uniform slots including its indices and spills larger blocks once per band.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the region's width or row count is zero, `stride` is less
-    /// than the width, or `out` cannot hold the band. Scheduled pixel
-    /// programs require pixel centers within the scheduled extent.
-    pub fn collapse_rows(&self, region: PlaneRegion, out: &mut [f32], stride: usize) {
-        self.check("collapse_rows", region, stride, out.len());
+    /// Collapse the region densely into `out`.
+    pub(crate) fn collapse_rows(&self, region: PlaneRegion, out: &mut [f32]) {
+        self.check("collapse_rows", region, out.len());
         // SAFETY: see `collapse`. `out` is an `f32` plane, which is what the
         // code writes, and `check` proved it holds the band.
-        unsafe { self.collapse(region, out.as_mut_ptr(), stride) }
+        unsafe { self.collapse(region, out.as_mut_ptr()) }
     }
 
     /// [`Manifold::collapse_rows`] for a kernel whose root is int-domain:
     /// each lane already holds a bit pattern (a packed pixel, a mask), and the
     /// store is a raw vector store — type-blind bit movement — so writing
     /// through the ABI's `*mut f32` into a `u32` plane is exact.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the region's width or row count is zero, `stride` is less
-    /// than the width, or `out` cannot hold the band. Scheduled pixel
-    /// programs require pixel centers within the scheduled extent.
-    pub fn collapse_int_rows(&self, region: PlaneRegion, out: &mut [u32], stride: usize) {
-        self.check("collapse_int_rows", region, stride, out.len());
+    pub(crate) fn collapse_int_rows(&self, region: PlaneRegion, out: &mut [u32]) {
+        self.check("collapse_int_rows", region, out.len());
         // SAFETY: see `collapse`. `u32` and `f32` share size and alignment,
         // and the store moves the root's bit pattern without interpreting it.
-        unsafe { self.collapse(region, out.as_mut_ptr().cast::<f32>(), stride) }
+        unsafe { self.collapse(region, out.as_mut_ptr().cast::<f32>()) }
     }
 
-    /// The guard that a destination of `out_len` elements at `stride` can
-    /// hold the band.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the region's width or row count is zero, `stride` is less
-    /// than the width, or `out_len` cannot hold the band.
-    fn check(&self, what: &str, region: PlaneRegion, stride: usize, out_len: usize) {
+    /// The guard that a destination of `out_len` elements can hold the dense band.
+    fn check(&self, what: &str, region: PlaneRegion, out_len: usize) {
         let (width, rows) = (region.width, region.rows);
         assert!(width > 0 && rows > 0, "{what}: empty region {width}×{rows}");
-        assert!(
-            stride >= width,
-            "{what}: stride {stride} is narrower than the {width} samples a row holds"
-        );
-        // Checked: the span wraps in release for a caller-supplied region
-        // large enough, and a wrapped product would let an undersized `out`
-        // pass this guard while the code still wrote the real (enormous)
-        // band. The documented panic must fire before any unsafe call.
-        let needed = (rows - 1)
-            .checked_mul(stride)
-            .and_then(|before_last| before_last.checked_add(width))
+        let needed = rows
+            .checked_mul(width)
             .expect("collapse: band span overflows usize");
         assert!(
             out_len >= needed,
-            "{what}: plane of {out_len} elements cannot hold {rows} rows at stride {stride}"
+            "{what}: plane of {out_len} elements cannot hold {rows}×{width}"
         );
     }
 
     /// # Safety
     ///
-    /// `out` must be writable for `(rows - 1) * stride + width` 4-byte
-    /// elements — which [`Manifold::check`] asserted for the slice it
-    /// came from.
-    unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32, stride: usize) {
+    /// `out` must be writable for `rows * width` 4-byte elements — which
+    /// [`Manifold::check`] asserted for the slice it came from.
+    unsafe fn collapse(&self, region: PlaneRegion, out: *mut f32) {
         if let Some(bound) = self.projected_on(region) {
             // SAFETY: the prepared residual fills this same checked region.
-            unsafe { bound.collapse(region, out, stride) };
+            unsafe { bound.collapse(region, out) };
             return;
         }
         let uniforms = self
@@ -953,18 +909,16 @@ impl Manifold {
             tables,
             uniforms: uniforms.as_ptr(),
         };
-        // Dense 2D collapse (`stride == width`) with no resident pre-compiled
-        // entry can be contravariantly linearized onto a 1D `[W * H, 1]` sweep
-        // with at most 1 tail store instead of `H` per-row tail stores.
-        if stride == region.width
-            && !self.codes.resident.iter().any(|(s, _)| *s == shape)
+        // Dense 2D collapse with no resident pre-compiled entry can be
+        // contravariantly linearized onto a 1D `[W * H, 1]` sweep with at most
+        // 1 tail store instead of `H` per-row tail stores.
+        if !self.codes.resident.iter().any(|(s, _)| *s == shape)
             && let jit_cache::DensePlan::Linearize(lin) =
                 jit_cache::dense_plan(shape.extent(), jit_cache::TailPadding::Exact)
         {
             self.codes.with_linearized(shape, lin, |code| {
-                // SAFETY: `stride == width`, so `out` is contiguous for
-                // `W * H == lin.len` elements. The directory owners outlive the
-                // call and the link matches.
+                // SAFETY: `out` is contiguous for `W * H == lin.len` elements.
+                // The directory owners outlive the call and the link matches.
                 unsafe { code.call_tables(context, out, lin.len as usize) }
             });
             return;
@@ -972,7 +926,7 @@ impl Manifold {
         self.codes.with(shape, |code| {
             // SAFETY: the directory owners outlive the call. Each extent
             // matches the link and the caller checked output capacity.
-            unsafe { code.call_tables(context, out, stride) }
+            unsafe { code.call_tables(context, out, region.width) }
         });
     }
 
@@ -1122,7 +1076,6 @@ mod tests {
             bound.collapse_rows(
                 PlaneRegion::new(width, rows),
                 &mut samples[1..1 + width * rows],
-                width,
             );
             assert_eq!(samples[0], -1.);
             assert_eq!(samples[1 + width * rows], -1.);
@@ -1149,7 +1102,7 @@ mod tests {
         let mut out = vec![0.0f32; rows * width];
         program
             .with_uniforms(&block)
-            .collapse_rows(PlaneRegion::new(width, rows), &mut out, width);
+            .collapse_rows(PlaneRegion::new(width, rows), &mut out);
         for row in 0..rows {
             for col in 0..width {
                 let want = expected(col, y0 + row);
@@ -1162,47 +1115,8 @@ mod tests {
         }
     }
 
-    /// The destination's rows are `stride` apart because the caller said so,
-    /// not because the batch width worked out that way: every row's samples
-    /// name their own coordinates, so a band placed at the wrong pitch reads
-    /// back the wrong values. The packed frame path is built on this.
-    ///
-    /// Everything but the samples stays pristine: the columns past `width`
-    /// in every row, and the spare row past the band. The collapse writes
-    /// exactly what it was given and no more.
     #[test]
-    fn a_band_lands_at_the_stride_the_caller_asked_for() {
-        let program = Manifold::compile(&coordinate_kernel(), [16, 8]);
-        let frame = &program;
-        let (width, stride, rows) = (9, 61, 4);
-        const UNTOUCHED: f32 = -1.0;
-        let mut out = vec![UNTOUCHED; (rows + 1) * stride];
-        frame.collapse_rows(PlaneRegion::new(width, rows), &mut out, stride);
-        for row in 0..rows {
-            for col in 0..stride {
-                let got = out[row * stride + col];
-                if col < width {
-                    let want = expected(col, row);
-                    assert!(
-                        (got - want).abs() < 1e-3,
-                        "row {row} col {col}: {got} != {want}"
-                    );
-                } else {
-                    assert_eq!(
-                        got, UNTOUCHED,
-                        "row {row} col {col}: past the width was written"
-                    );
-                }
-            }
-        }
-        assert!(
-            out[rows * stride..].iter().all(|&x| x == UNTOUCHED),
-            "the collapse wrote past the {rows} rows it was given"
-        );
-    }
-
-    #[test]
-    fn independent_batches_keep_their_guards_and_never_write_padding() {
+    fn independent_batches_keep_their_guards() {
         const SPLIT: usize = 16;
         let x = Kernel::x();
         let positive = coordinate_kernel();
@@ -1212,16 +1126,13 @@ mod tests {
             .select(&positive, &negative);
         let frame = Manifold::compile(&field, [(SPLIT * 3) as u32, 9]);
         for width in 1..=SPLIT * 3 {
-            let pitch = width + 7;
-            let mut out = vec![-999.; pitch * 3 + 2];
-            frame.collapse_rows(PlaneRegion::new(width, 3), &mut out[1..], pitch);
+            let mut out = vec![-999.; width * 3 + 2];
+            frame.collapse_rows(PlaneRegion::new(width, 3), &mut out[1..1 + width * 3]);
             assert_eq!(out[0], -999.);
-            assert_eq!(out[pitch * 3 + 1], -999.);
-            for (row, line) in out[1..].chunks_exact(pitch).enumerate() {
+            assert_eq!(out[width * 3 + 1], -999.);
+            for (row, line) in out[1..1 + width * 3].chunks_exact(width).enumerate() {
                 for (col, &value) in line.iter().enumerate() {
-                    let want = if col >= width {
-                        -999.
-                    } else if col <= SPLIT {
+                    let want = if col <= SPLIT {
                         row as f32 - col as f32 * 100.
                     } else {
                         expected(col, row)
@@ -1229,27 +1140,6 @@ mod tests {
                     assert_eq!(value, want, "{width} columns, row {row} col {col}");
                 }
             }
-        }
-    }
-
-    /// Whatever the stride, the samples are the same: a row's final partial
-    /// batch is stored lane by lane with the values it would have had from a
-    /// whole-batch store into a padded row.
-    #[test]
-    fn a_partial_last_batch_collapses_the_same_samples_at_any_stride() {
-        let program = Manifold::compile(&coordinate_kernel(), [32, 8]);
-        let frame = &program;
-        let (width, rows) = (31, 3);
-        let padded = 32;
-        let mut packed = vec![0.0f32; rows * width];
-        let mut spread = vec![0.0f32; rows * padded];
-        let region = PlaneRegion::new(width, rows);
-        frame.collapse_rows(region, &mut packed, width);
-        frame.collapse_rows(region, &mut spread, padded);
-        for row in 0..rows {
-            let a = &packed[row * width..(row + 1) * width];
-            let b = &spread[row * padded..row * padded + width];
-            assert_eq!(a, b, "row {row}: the stride changed the samples");
         }
     }
 
@@ -1265,11 +1155,9 @@ mod tests {
         let mut block = program.block();
         for stripe in 0..3 {
             block.set(band_y, (stripe * 8) as f32).unwrap();
-            program.with_uniforms(&block).collapse_rows(
-                PlaneRegion::new(16, 8),
-                &mut out[stripe * 8 * 16..],
-                16,
-            );
+            program
+                .with_uniforms(&block)
+                .collapse_rows(PlaneRegion::new(16, 8), &mut out[stripe * 8 * 16..]);
         }
         for row in 0..24 {
             for col in 0..16 {
@@ -1301,7 +1189,7 @@ mod tests {
         let program = Manifold::compile(&kernel, [width as u32, 4]);
         let frame = &program;
         let mut out = vec![0u32; 2 * width];
-        frame.collapse_int_rows(PlaneRegion::new(width, 2), &mut out, width);
+        frame.collapse_int_rows(PlaneRegion::new(width, 2), &mut out);
         for row in 0..2u32 {
             for col in 0..width as u32 {
                 assert_eq!(
@@ -1311,15 +1199,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "narrower than")]
-    fn a_stride_below_the_sampled_width_is_refused() {
-        let program = Manifold::compile(&coordinate_kernel(), [8, 8]);
-        let frame = &program;
-        let mut out = vec![0.0f32; 32];
-        frame.collapse_rows(PlaneRegion::new(5, 2), &mut out, 4);
     }
 
     /// The parameter's domain and the traversal extent are independent.
@@ -1338,7 +1217,7 @@ mod tests {
         let frame = program.with_inputs(&[buffer.snapshot(Arc::new(data.clone()))]);
         let (width, rows) = (bw as usize, bh as usize);
         let mut out = vec![0.0f32; rows * width];
-        frame.collapse_rows(PlaneRegion::new(width, rows), &mut out, width);
+        frame.collapse_rows(PlaneRegion::new(width, rows), &mut out);
         assert_eq!(out, data, "the collapse did not read the bound buffer");
     }
 
@@ -1601,17 +1480,11 @@ mod tests {
                     program.clone()
                 };
 
-                // 1. Dense exact collapse (`stride == width`, caller-supplied buffer).
+                // 1. Dense exact collapse (caller-supplied buffer).
                 let mut dense = vec![-1.0f32; width * rows];
-                bound.collapse_rows(PlaneRegion::new(width, rows), &mut dense, width);
+                bound.collapse_rows(PlaneRegion::new(width, rows), &mut dense);
 
-                // 2. Pitched collapse (`stride > width`) — padding must never be written.
-                let stride = width + 5;
-                const SENTINEL: f32 = -777.0;
-                let mut pitched = vec![SENTINEL; stride * rows];
-                bound.collapse_rows(PlaneRegion::new(width, rows), &mut pitched, stride);
-
-                // 3. Owned padded `Lattice::collapse` (zero-tail backing allocation).
+                // 2. Owned padded `Lattice::collapse` (zero-tail backing allocation).
                 let baked = crate::Lattice::frame(width, rows).collapse(&bound);
                 assert_eq!(
                     baked.buffer().len(),
@@ -1620,21 +1493,23 @@ mod tests {
                 );
 
                 for r in 0..rows {
-                    let dense_row = &dense[r * width..(r + 1) * width];
-                    let baked_row = &baked.buffer()[r * width..(r + 1) * width];
-                    let (pitched_row, pad) = pitched[r * stride..(r + 1) * stride].split_at(width);
-                    assert_eq!(
-                        dense_row, pitched_row,
-                        "{name} {width}x{rows} row {r}: dense != pitched"
-                    );
-                    assert_eq!(
-                        baked_row, pitched_row,
-                        "{name} {width}x{rows} row {r}: padded bake != pitched"
-                    );
-                    assert!(
-                        pad.iter().all(|&v| v == SENTINEL),
-                        "{name} {width}x{rows} row {r}: padding overwritten"
-                    );
+                    for c in 0..width {
+                        let want = if has_uniform {
+                            4.0 * c as f32 * r as f32 + 0.5
+                        } else {
+                            expected(c, r)
+                        };
+                        let idx = r * width + c;
+                        assert_eq!(
+                            dense[idx], want,
+                            "{name} {width}x{rows} ({c},{r}): dense != oracle"
+                        );
+                        assert_eq!(
+                            baked.buffer()[idx],
+                            want,
+                            "{name} {width}x{rows} ({c},{r}): padded bake != oracle"
+                        );
+                    }
                 }
             }
         }

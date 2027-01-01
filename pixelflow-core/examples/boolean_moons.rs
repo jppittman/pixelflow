@@ -10,7 +10,7 @@
 //! ordered XORs is the sparse model's forward pass on a fresh set of points.
 
 use pixelflow_core::{
-    Bits, Cost, DiscreteArgument, Int, Kernel, Manifold, PlaneRegion, WordParam, WordValues,
+    Bits, Cost, DiscreteArgument, IndexRange, Int, Kernel, Lattice, Manifold, WordParam, WordValues,
 };
 use std::hint::black_box;
 use std::time::Instant;
@@ -35,11 +35,8 @@ fn compile(b: Bits, x: usize, y: usize) -> Manifold {
 fn run<const LEN: usize>(m: &Manifold, inputs: &[DiscreteArgument], width: usize) -> [u32; LEN] {
     assert_eq!(LEN % width, 0);
     let mut result = [0; LEN];
-    m.with_inputs(inputs).collapse_int_rows(
-        PlaneRegion::new(width, LEN / width),
-        &mut result,
-        width,
-    );
+    Lattice::from_buffer(IndexRange::new(0, 0, width, LEN / width), &mut result)
+        .collapse(&m.with_inputs(inputs));
     result
 }
 fn at(p: WordParam, i: usize, j: usize) -> Bits {

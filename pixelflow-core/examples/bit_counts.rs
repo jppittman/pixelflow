@@ -13,7 +13,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use pixelflow_core::{Bits, Int, Kernel, Manifold, PlaneRegion, WordParam};
+use pixelflow_core::{Bits, IndexRange, Int, Kernel, Lattice, Manifold, WordParam};
 
 const WIDTH: usize = 512;
 const HEIGHT: usize = 8;
@@ -88,7 +88,7 @@ fn main() {
         let manifold = Manifold::compile(&kernel, [WIDTH as u32, HEIGHT as u32]);
         let mut out = vec![0u32; WIDTH * HEIGHT];
         let collapse = |out: &mut Vec<u32>| {
-            manifold.collapse_int_rows(PlaneRegion::new(WIDTH, HEIGHT), out, WIDTH);
+            Lattice::from_buffer(IndexRange::new(0, 0, WIDTH, HEIGHT), out).collapse(&manifold);
         };
         collapse(&mut out);
         for (i, &got) in out.iter().enumerate() {

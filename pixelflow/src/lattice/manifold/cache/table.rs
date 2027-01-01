@@ -208,7 +208,7 @@ impl TileTable {
         let program = Manifold::compile(&centered, [self.side as u32; 2]);
         let mut samples = alloc::vec![0.; self.side * self.side];
         let region = PlaneRegion::from(IndexRange::new(0, 0, self.side, self.side));
-        program.collapse_rows(region, &mut samples, self.side);
+        program.collapse_rows(region, &mut samples);
         self.tiles.publish(slot, self.patch(slot, &samples));
         let finished = self.recipes()[slot].take();
         // Freed here, after the lock, since a recipe can own large tables.

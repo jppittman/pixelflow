@@ -148,8 +148,11 @@ impl Drawable {
         let [w, h] = self.extent;
         let mut out = vec![0; w * h];
         for (i, band) in out.chunks_mut(w * rows).enumerate().rev() {
-            let range = IndexRange::new(0, i * rows, w, band.len() / w);
-            self.frame.collapse_rows(range, band, w);
+            let y0 = i * rows;
+            let band_rows = band.len() / w;
+            self.frame.prepare_rows(y0, band_rows);
+            pixelflow_core::Lattice::from_buffer(IndexRange::new(0, 0, w, band_rows), band)
+                .collapse(&self.frame.manifold_at(y0));
         }
         out
     }
@@ -294,8 +297,11 @@ fn a_ready_frame_allocates_nothing(font: &Font) {
     let mut out = vec![0; w * h];
     let counted = allocations_during(|| {
         for (i, band) in out.chunks_mut(w * 16).enumerate() {
-            let range = IndexRange::new(0, i * 16, w, band.len() / w);
-            drawable.frame.collapse_rows(range, band, w);
+            let y0 = i * 16;
+            let band_rows = band.len() / w;
+            drawable.frame.prepare_rows(y0, band_rows);
+            pixelflow_core::Lattice::from_buffer(IndexRange::new(0, 0, w, band_rows), band)
+                .collapse(&drawable.frame.manifold_at(y0));
         }
     });
     assert_eq!(counted, 0);
