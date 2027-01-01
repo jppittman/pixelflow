@@ -218,6 +218,14 @@ impl IndexRange {
             .width()
             .checked_mul(self.rows())
             .expect("dense raster length overflow");
+        if self.x0() == 0
+            && self.y0() == 0
+            && len > 0
+            && let Some(buffer) =
+                program.collapse_padded(crate::PlaneRegion::new(self.width(), self.rows()))
+        {
+            return DiscreteManifold::new(buffer, self.width(), self.rows());
+        }
         let mut buffer = vec![0.0f32; len];
         Lattice::from_buffer(self, &mut buffer).collapse(program);
         DiscreteManifold::new(buffer, self.width(), self.rows())
