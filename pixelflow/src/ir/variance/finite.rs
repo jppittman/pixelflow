@@ -260,13 +260,15 @@ impl super::At<'_> {
                 &[],
             ));
         }
+        // Keep instruction-selection opportunities such as XOR with
+        // an immediate when every producer is still needed.
+        if live == (1 << cut.key.len()) - 1 {
+            return None;
+        }
         let first = live.trailing_zeros() as usize;
         let representative = cut.key[first].expect("a port must precede its reader");
         if bits == COLUMNS[first] {
             return Some(Id::from_index(representative));
-        }
-        if live == (1 << cut.key.len()) - 1 {
-            return None;
         }
         // A dead port may take any value. Reuse a live port of the same
         // sort so neither emission nor costing needs to special-case it.

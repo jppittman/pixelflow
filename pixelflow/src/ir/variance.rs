@@ -614,6 +614,17 @@ fn inputs(term: Term<'_>) -> InputFactors {
         let Some(scheduled) = demand[n] else { continue };
         match n.get() {
             ExprData::Ref(k) | ExprData::Apply(k) => {
+                // A bare name reads its formal coordinates directly. An
+                // application reaches those inputs through its actual ports.
+                if matches!(n.get(), ExprData::Ref(_)) {
+                    let axes = k
+                        .variance()
+                        .project_coordinates([Some(KernelInput::X), Some(KernelInput::Y)], None);
+                    result.value.extend(axes.into_iter().flatten());
+                    if scheduled {
+                        result.schedule.extend(axes.into_iter().flatten());
+                    }
+                }
                 let captured = k.captures();
                 result.value.extend(&captured.value);
                 result.schedule.extend(if scheduled {
