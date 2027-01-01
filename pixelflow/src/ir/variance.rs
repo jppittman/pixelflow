@@ -447,6 +447,7 @@ pub(crate) struct Residual<A, I = ExprId> {
 }
 
 impl<A: core::borrow::Borrow<ExprArena>> Residual<A> {
+    #[cfg(test)]
     pub(crate) fn producers(&self) -> impl ExactSizeIterator<Item = Term<'_>> {
         self.key.iter().map(|&id| self.source.borrow().term(id))
     }
