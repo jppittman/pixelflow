@@ -101,18 +101,6 @@ alias(
     visibility = ["//visibility:public"],
 )
 
-rust_binary(
-    name = "rust_layer_tool",
-    srcs = ["bazel/rust_layer_tool.rs"],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [
-        "@crates//:proc-macro2",
-        "@crates//:quote",
-        "@crates//:syn",
-    ],
-)
-
 rust_test(
     name = "platform_init_test",
     srcs = ["bazel/platform_init_test.rs"],

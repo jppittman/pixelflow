@@ -1,6 +1,6 @@
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
-load("//:bazel/rust_layer.bzl", "rust_layer", "rust_layer_facade")
+load("//bazel/rust_layer:defs.bzl", "rust_layer", "rust_layer_facade")
 
 objc_library(
     name = "pf_metal",

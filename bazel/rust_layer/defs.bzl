@@ -35,7 +35,7 @@ _promote_mod_rs = rule(
     attrs = {
         "mod_root": attr.label(allow_single_file = [".rs"], mandatory = True),
         "_tool": attr.label(
-            default = Label("//:rust_layer_tool"),
+            default = Label("//bazel/rust_layer:rust_layer_tool"),
             executable = True,
             cfg = "exec",
         ),
@@ -100,7 +100,7 @@ _facade_lib_rs = rule(
         "layer_deps": attr.string_dict(mandatory = True),
         "extra_reexports": attr.string_list(default = []),
         "_tool": attr.label(
-            default = Label("//:rust_layer_tool"),
+            default = Label("//bazel/rust_layer:rust_layer_tool"),
             executable = True,
             cfg = "exec",
         ),
