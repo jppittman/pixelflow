@@ -88,7 +88,11 @@
 
 use super::monotone::MonotoneQuad;
 use super::outline::{Outline, Point, Segment};
-use pixelflow_core::{DiscreteManifold, Kernel, Lattice, Monoid, Uniform};
+use pixelflow_core::{
+    DiscreteManifold, DiscreteParam, IndexRange, Kernel, Lattice, Manifold, Monoid, ScheduleParam,
+    ScheduleRange, Uniform,
+};
+use std::sync::Arc;
 
 /// How far coverage can reach past the outline, in the frame the kernel is
 /// built in. The pixel is a unit square about the sample, so half a unit is
@@ -296,13 +300,8 @@ impl Support {
     /// `Manifold` reads its own `defaults` off the link it was compiled
     /// against, and `bind` binds every argument at its default.
     fn contains(self) -> Kernel {
-        let [x0, y0, x1, y1] = self.0;
-        let edge = |v: f32| Uniform::new(v).kernel();
-        Kernel::x()
-            .ge(&edge(x0))
-            .and(&Kernel::x().le(&edge(x1)))
-            .and(&Kernel::y().ge(&edge(y0)))
-            .and(&Kernel::y().le(&edge(y1)))
+        let edges = self.0.map(Uniform::new);
+        box_contains(&edges)
     }
 
     /// The smallest box containing both — the support of two glyphs laid
@@ -327,57 +326,62 @@ impl Support {
 /// outline's own frame, together with its [`Support`].
 ///
 /// Every piece contributes at every sample whose row its band reaches, so
-/// the cost is linear in the outline's piece count. The kernel is cut to its
-/// support by a mask whose false arm is the literal 0, so it composes into a
-/// larger scene as a guardable arm.
+/// the cost is linear in the outline's piece count. The fold's upper bound
+/// is a [`ScheduleParam`] (binding stage `Schedule`, distinct from a
+/// per-frame [`Uniform`]) and every outline up to [`PIECE_TABLE_CAPACITY`]
+/// pieces shares the same table extent, so all font glyphs share ONE compiled
+/// program with zero recompiles and execute only their exact piece count.
+/// The kernel is cut to its support by a mask whose false arm is the literal
+/// 0, so it composes into a larger scene as a guardable arm.
 #[must_use]
 pub fn glyph(outline: &Outline) -> Glyph {
-    run(core::slice::from_ref(outline))
+    let glyph_pieces = pieces(outline);
+    let (Some(bounds), false) = (outline.bounds(), glyph_pieces.is_empty()) else {
+        return Glyph::empty();
+    };
+    let count =
+        u32::try_from(glyph_pieces.len()).expect("an outline has far fewer pieces than u32::MAX");
+    let height = glyph_pieces.len().max(PIECE_TABLE_CAPACITY);
+    let rows = pack_piece_rows(&glyph_pieces, height);
+    let table = DiscreteManifold::new(rows, PIECE_ROW_COLS, height).kernel();
+    let count_bound = ScheduleParam::new(count);
+    let area = SignedArea(Kernel::over_schedule(Monoid::SUM, count_bound, |i| {
+        piece_term(&row_at(&table, i))
+    }));
+    Glyph {
+        area,
+        support: Support::around(bounds),
+    }
 }
 
 /// The coverage of several outlines as ONE [`Glyph`], each keeping its own
 /// bounding box so a sample pays only for the outlines whose box contains it.
 ///
 /// Outlines share one coefficient table. Each fold ranges over its own
-/// rows so repeated glyphs can reuse the same data and expression body.
-///
-/// **One body, not one per outline.** Where an outline's rows start is its
-/// fold's range, not an offset inside the body, so every outline's fold
-/// reads `table[i]` through the same body, and the e-graph holds that body
-/// once however long the run is. With the offset in the body each outline's
-/// term was a body of its own — and while a term was an integral the rules
-/// closed, past about thirty characters the closing phase ran into the
-/// saturation's class cap and left the rest to one-point quadrature:
-/// point-sampled, aliased glyphs.
+/// rows via [`ScheduleParam`] bounds, with no padding rows, so repeated
+/// glyphs reuse the same data and expression body.
 ///
 /// [`glyph`] is this at one outline.
 #[must_use]
 pub fn run(outlines: &[Outline]) -> Glyph {
+    if let [single] = outlines {
+        return glyph(single);
+    }
     // Host side: every outline's rows appended into one table, and the row
     // range plus bounding box each will fold over.
     let mut rows: Vec<f32> = Vec::new();
     let mut spans: Vec<(u32, u32, [f32; 4])> = Vec::new();
     for outline in outlines {
-        let pieces = pieces(outline);
-        let (Some(bounds), false) = (outline.bounds(), pieces.is_empty()) else {
+        let glyph_pieces = pieces(outline);
+        let (Some(bounds), false) = (outline.bounds(), glyph_pieces.is_empty()) else {
             continue;
         };
         let start = u32::try_from(rows.len() / PIECE_ROW_COLS)
             .expect("a run has far fewer pieces than u32::MAX");
-        let count =
-            u32::try_from(pieces.len()).expect("an outline has far fewer pieces than u32::MAX");
-        // The fold's trip count is part of the JIT cache's key
-        // (`docs/graphics/2026-09-09-glyph-as-a-fold-execution.md` §S3), so a
-        // glyph's own piece count is rounded up to a shared bucket *before*
-        // it becomes that trip count — otherwise every distinct piece count
-        // in the font mints its own program. The gap between `count` and
-        // the bucket is filled with `padding_row`s, each an exact identity
-        // of the fold (see its own docs), so this changes which program a
-        // glyph shares, never the glyph.
-        let padded = bucketed_trip_count(count);
-        rows.extend(pieces.iter().flat_map(|p| piece_row(*p)));
-        rows.extend((count..padded).flat_map(|_| padding_row()));
-        spans.push((start, padded, bounds));
+        let count = u32::try_from(glyph_pieces.len())
+            .expect("an outline has far fewer pieces than u32::MAX");
+        rows.extend(glyph_pieces.iter().flat_map(|p| piece_row(*p)));
+        spans.push((start, count, bounds));
     }
     if spans.is_empty() {
         return Glyph::empty();
@@ -394,9 +398,13 @@ pub fn run(outlines: &[Outline]) -> Glyph {
     let placed: Vec<Glyph> = spans
         .iter()
         .map(|&(start, count, bounds)| {
-            let area = SignedArea(Kernel::over(Monoid::SUM, start..start + count, |i| {
-                piece_term(&row_at(&table, i))
-            }));
+            let lo = ScheduleParam::new(start);
+            let hi = ScheduleParam::new(start + count);
+            let area = SignedArea(Kernel::over_schedule(
+                Monoid::SUM,
+                ScheduleRange::new(lo, hi),
+                |i| piece_term(&row_at(&table, i)),
+            ));
             Glyph {
                 area,
                 support: Support::around(bounds),
@@ -404,6 +412,200 @@ pub fn run(outlines: &[Outline]) -> Glyph {
         })
         .collect();
     Glyph::over(&placed)
+}
+
+#[derive(Clone, Copy)]
+enum SampleOrigin {
+    Corner,
+    Center,
+}
+
+/// One compiled glyph coverage program for a fixed `[width, height]` tile
+/// extent, reused across every glyph regardless of its piece count.
+///
+/// The piece loop's upper bound (`count`) is a [`ScheduleParam`] (binding
+/// stage `Schedule`, distinct from per-frame [`Uniform`]s), the glyph's
+/// support box (`[x0, y0, x1, y1]`) travels as [`Uniform`]s, and the oriented
+/// monotone piece rows travel through one [`DiscreteParam`]. Baking different
+/// glyphs rebinds the schedule count, table, and support box and collapses
+/// the exact same compiled [`Manifold`] with zero recompiles.
+pub struct GlyphProgram {
+    manifold: Manifold,
+    pieces: DiscreteParam,
+    count: ScheduleParam,
+    bounds: [Uniform; 4],
+    extent: [usize; 2],
+    rule: FillRule,
+    sample: SampleOrigin,
+}
+
+struct GlyphBindings {
+    count: u32,
+    support: [f32; 4],
+    rows: Vec<f32>,
+}
+
+impl GlyphProgram {
+    /// Compile ONE glyph coverage program for `extent = [width, height]`
+    /// sampled at integer coordinates `(X, Y)` under [`FillRule::NonZero`].
+    #[must_use]
+    pub fn new(extent: [u32; 2]) -> Self {
+        Self::compile(extent, FillRule::NonZero, SampleOrigin::Corner)
+    }
+
+    /// Compile ONE glyph coverage program for `extent = [width, height]`
+    /// sampled at pixel centers `(X + 0.5, Y + 0.5)` under [`FillRule::NonZero`],
+    /// matching [`crate::fonts::GlyphAtlas`] tiles.
+    #[must_use]
+    pub fn centered(extent: [u32; 2]) -> Self {
+        Self::compile(extent, FillRule::NonZero, SampleOrigin::Center)
+    }
+
+    /// Compile ONE glyph coverage program for `extent = [width, height]`
+    /// sampled at integer coordinates `(X, Y)` under `rule`.
+    #[must_use]
+    pub fn with_rule(extent: [u32; 2], rule: FillRule) -> Self {
+        Self::compile(extent, rule, SampleOrigin::Corner)
+    }
+
+    /// Compile ONE glyph coverage program for `extent = [width, height]`
+    /// sampled at pixel centers `(X + 0.5, Y + 0.5)` under `rule`.
+    #[must_use]
+    pub fn centered_with_rule(extent: [u32; 2], rule: FillRule) -> Self {
+        Self::compile(extent, rule, SampleOrigin::Center)
+    }
+
+    fn compile(extent: [u32; 2], rule: FillRule, sample: SampleOrigin) -> Self {
+        assert!(
+            extent[0] > 0 && extent[1] > 0,
+            "empty glyph program extent: {extent:?}"
+        );
+        let pieces = DiscreteParam::new([PIECE_ROW_COLS as u32, PIECE_TABLE_CAPACITY as u32]);
+        let table = pieces.nearest();
+        let count = ScheduleParam::new(0);
+        let bounds = [0.0f32; 4].map(Uniform::new);
+
+        let area = SignedArea(Kernel::over_schedule(Monoid::SUM, count, |i| {
+            piece_term(&row_at(&table, i))
+        }));
+        let mut kernel = box_contains(&bounds).select(rule.coverage(&area), constant(0.0));
+        if matches!(sample, SampleOrigin::Center) {
+            let half = constant(PIXEL_HALF);
+            kernel = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
+        }
+        let manifold = Manifold::compile(&kernel, extent);
+        Self {
+            manifold,
+            pieces,
+            count,
+            bounds,
+            extent: [extent[0] as usize, extent[1] as usize],
+            rule,
+            sample,
+        }
+    }
+
+    /// The single compiled [`Manifold`] reused by every [`Self::bake`] call.
+    #[must_use]
+    pub fn manifold(&self) -> &Manifold {
+        &self.manifold
+    }
+
+    /// Bake `outline`'s coverage into a fresh `width × height` buffer by
+    /// rebinding the piece table, schedule count, and support uniforms — zero
+    /// recompiles for any outline up to [`PIECE_TABLE_CAPACITY`] pieces.
+    #[must_use]
+    pub fn bake(&self, outline: &Outline) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.extent[0] * self.extent[1]];
+        self.bake_into(outline, &mut out);
+        out
+    }
+
+    /// Bake `outline`'s coverage into `out` (row-major, length ≥ `width × height`).
+    pub fn bake_into(&self, outline: &Outline, out: &mut [f32]) {
+        let glyph_pieces = pieces(outline);
+        let (Some(raw_bounds), false) = (outline.bounds(), glyph_pieces.is_empty()) else {
+            // Empty outline (e.g. space): execute the exact same compiled
+            // manifold with schedule count = 0 and an empty support box.
+            let rows = vec![0.0f32; PIECE_TABLE_CAPACITY * PIECE_ROW_COLS];
+            self.collapse_bound(
+                GlyphBindings {
+                    count: 0,
+                    support: [0.0, 0.0, -1.0, -1.0],
+                    rows,
+                },
+                out,
+            );
+            return;
+        };
+        if glyph_pieces.len() > PIECE_TABLE_CAPACITY {
+            let mut kernel = glyph(outline).kernel_for(self.rule);
+            if matches!(self.sample, SampleOrigin::Center) {
+                let half = constant(PIXEL_HALF);
+                kernel = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
+            }
+            let compiled =
+                Manifold::compile(&kernel, [self.extent[0] as u32, self.extent[1] as u32]);
+            let [width, height] = self.extent;
+            Lattice::from_buffer(
+                IndexRange::new(0, 0, width, height),
+                &mut out[..width * height],
+            )
+            .collapse(&compiled);
+            return;
+        }
+        let rows = pack_piece_rows(&glyph_pieces, PIECE_TABLE_CAPACITY);
+        let support = Support::around(raw_bounds).bounds();
+        let count = u32::try_from(glyph_pieces.len())
+            .expect("an outline has far fewer pieces than u32::MAX");
+        self.collapse_bound(
+            GlyphBindings {
+                count,
+                support,
+                rows,
+            },
+            out,
+        );
+    }
+
+    fn collapse_bound(&self, bindings: GlyphBindings, out: &mut [f32]) {
+        let scheduled = self
+            .manifold
+            .with_schedule_params(&[(self.count, bindings.count)]);
+        let mut block = scheduled.block();
+        for (uniform, edge) in self.bounds.into_iter().zip(bindings.support) {
+            block
+                .set(uniform, edge)
+                .expect("glyph support bound uniform is finite");
+        }
+        let bound = scheduled
+            .with_uniforms(&block)
+            .with_inputs(&[self.pieces.snapshot(Arc::new(bindings.rows))]);
+        let [width, height] = self.extent;
+        Lattice::from_buffer(
+            IndexRange::new(0, 0, width, height),
+            &mut out[..width * height],
+        )
+        .collapse(&bound);
+    }
+}
+
+fn box_contains(edges: &[Uniform; 4]) -> Kernel {
+    let [x0, y0, x1, y1] = edges;
+    Kernel::x()
+        .ge(&x0.kernel())
+        .and(&Kernel::x().le(&x1.kernel()))
+        .and(&Kernel::y().ge(&y0.kernel()))
+        .and(&Kernel::y().le(&y1.kernel()))
+}
+
+fn pack_piece_rows(glyph_pieces: &[Piece], height: usize) -> Vec<f32> {
+    let mut rows = vec![0.0f32; height * PIECE_ROW_COLS];
+    for (idx, piece) in glyph_pieces.iter().enumerate() {
+        let start = idx * PIECE_ROW_COLS;
+        rows[start..start + PIECE_ROW_COLS].copy_from_slice(&piece_row(*piece));
+    }
+    rows
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -595,15 +797,13 @@ fn snapped(c: Kernel) -> Kernel {
 //
 // Every term below reads a piece's numbers **by column**, from a bound table
 // at the fold's binder, so a glyph is one fold with a fixed body rather than
-// one arena fragment per piece: [`glyph`]'s `Kernel::over` is the signed
-// area, and row `i` of the table is piece `i` — or, past the outline's own
-// piece count and up to its bucketed trip count ([`bucketed_trip_count`]), a
-// [`padding_row`]. The [`Coeff`] indirection is what keeps the read one
-// definition regardless of which kind of row is asking.
+// one arena fragment per piece: [`glyph`]'s `Kernel::over_values` is the
+// signed area, and row `i` of the table is piece `i`, bounded at runtime by
+// a `Uniform` piece count. The [`Coeff`] indirection is what keeps the read
+// one definition regardless of which kind of row is asking.
 //
 // **A row always evaluates**, and every distinction a piece could carry is a
-// number: a line is the arc whose two steps are equal (bend `0`), and a
-// padding row is the arc of no rows at all.
+// number: a line is the arc whose two steps are equal (bend `0`).
 
 /// `x₀`, the oriented arc's start.
 const COL_X0: usize = 0;
@@ -704,50 +904,16 @@ fn piece_row(piece: Piece) -> [f32; PIECE_ROW_COLS] {
     row
 }
 
-/// The number of rows [`run`] folds over for a piece count of `pieces`: the
-/// count itself, rounded up to a shared bucket.
+/// Shared row capacity of the single glyph program's piece table.
 ///
-/// The JIT cache keys a compiled program by canonical arena *and shape*
-/// (`docs/graphics/2026-09-09-glyph-as-a-fold-execution.md` §S3), and a fold's
-/// shape is its trip count, so two glyphs otherwise alike but for their
-/// piece count compile to two programs. Bucketing collapses the font-wide
-/// *set* of trip counts a piece count can land on, so unrelated glyphs whose
-/// counts round to the same bucket share one program; [`padding_row`] is
-/// what fills the gap between a glyph's own count and its bucket without
-/// changing what the glyph draws.
-///
-/// Powers of two, per
-/// `docs/graphics/2026-09-09-glyph-as-a-fold-execution.md` §S3's own framing,
-/// floored at [`MIN_TRIP_BUCKET`]. Measured in
-/// `docs/results/2026-10-26-font-reuse-policy.md`: the floor puts every ASCII
-/// glyph of a monospace face in one program, and a cold warm costs ~35% less
-/// than bare powers of two (six saturations become one) at no measurable bake
-/// cost, since a padding row's term is a literal `0.0`.
-fn bucketed_trip_count(pieces: u32) -> u32 {
-    pieces.next_power_of_two().max(MIN_TRIP_BUCKET)
-}
-
-/// The smallest trip count a glyph's fold is compiled at. Covers every ASCII
-/// glyph in the faces measured (at most 64 pieces), so they share one program.
-const MIN_TRIP_BUCKET: u32 = 64;
-
-/// A row that folds to the identity of [`glyph`]'s sum at every sample:
-/// **all zeros**.
-///
-/// Its band is the empty interval `(0, 0)`, so [`piece_term`]'s cut —
-/// `Y > 0 ∧ Y < 0` — holds nowhere, and the term selects its literal `0.0`
-/// outright; not a mask folded against a coefficient, so summing this row
-/// changes no bit of a real glyph's area. (Read uncut it would be an arc of
-/// no rise at all — every step zero — whose band has measure zero.)
-///
-/// The one producer of a padding row. [`piece_row`] takes a [`Piece`], and
-/// [`Piece::oriented`] never builds a horizontal one, so there is no way to
-/// reach this row's shape by constructing a "fake" piece. [`run`] calls this
-/// function directly wherever [`bucketed_trip_count`] asks for more rows than
-/// the outline has pieces.
-fn padding_row() -> [f32; PIECE_ROW_COLS] {
-    [0.0f32; PIECE_ROW_COLS]
-}
+/// Every glyph with up to this many oriented monotone pieces (every glyph in
+/// a monospace face — `'I'` has 2, `'@'` has ~55, `'⌨'` has 262) shares the
+/// same buffer extent and therefore the same compiled [`Manifold`] and JIT
+/// cache key. Only the first `count` rows are ever read: the fold's upper
+/// bound is a runtime [`Uniform`], so unused rows cost zero loop iterations.
+/// Outlines with more pieces than this fall back to an exact-fit table of
+/// their own length, still using the same runtime-bounded fold.
+const PIECE_TABLE_CAPACITY: usize = 1024;
 
 mod footprint;
 mod formula;
@@ -827,52 +993,46 @@ mod tests {
         }
     }
 
+    /// A schedule-bounded fold (`Kernel::over_schedule`) with a
+    /// [`ScheduleParam`] count stops at the bound and ignores any trailing
+    /// rows in the piece table — no padding rows are evaluated and the baked
+    /// area matches the exact piece count bit-for-bit.
     #[test]
-    fn bucketed_trip_count_rounds_up_to_a_floored_power_of_two() {
-        assert_eq!(bucketed_trip_count(1), MIN_TRIP_BUCKET);
-        assert_eq!(bucketed_trip_count(MIN_TRIP_BUCKET), MIN_TRIP_BUCKET);
-        assert_eq!(
-            bucketed_trip_count(MIN_TRIP_BUCKET + 1),
-            2 * MIN_TRIP_BUCKET
-        );
-        assert_eq!(bucketed_trip_count(262), 512);
-    }
-
-    /// A [`padding_row`] changes no bit of the fold. Baking the signed area
-    /// with extra padding rows appended — over a lattice wide enough to
-    /// sample both sides of a real piece — must reproduce exactly the same
-    /// buffer as baking with the real row alone, at every padding count a
-    /// glyph's own pieces ever land between (`bucketed_trip_count` never pads
-    /// past the next power of two, so 1–7 extra rows covers every case up to
-    /// an 8-piece bucket).
-    #[test]
-    fn a_padding_row_is_an_exact_identity_of_the_fold() {
+    fn runtime_count_bound_stops_at_exact_piece_count() {
         let arc = MonotoneQuad::split([0.0, 0.0], [2.0, 2.0], [4.0, 4.0])[0];
         let piece = Piece::oriented(arc).expect("a diagonal is not horizontal");
         let real = piece_row(piece);
+        // A second, distinct piece row placed after the count bound that
+        // would change the coverage if the loop ever ran past `count`.
+        let extra = piece_row(
+            Piece::oriented(MonotoneQuad::split([0.5, 0.0], [1.5, 2.0], [2.5, 4.0])[0])
+                .expect("diagonal"),
+        );
 
-        let bake = |rows: &[[f32; PIECE_ROW_COLS]]| -> Vec<f32> {
-            let flat: Vec<f32> = rows.iter().flatten().copied().collect();
-            let table = DiscreteManifold::new(flat, PIECE_ROW_COLS, rows.len()).kernel();
-            let count = u32::try_from(rows.len()).expect("test row counts fit u32");
-            let area = Kernel::sum_over(count, |i| piece_term(&row_at(&table, i)));
-            let bound = pixelflow_core::Manifold::compile(&area, [4, 4]);
+        let reference = {
+            let table = DiscreteManifold::new(real.to_vec(), PIECE_ROW_COLS, 1).kernel();
+            let area = Kernel::sum_over(1, |i| piece_term(&row_at(&table, i)));
+            let bound = Manifold::compile(&area, [4, 4]);
             Lattice::frame(4, 4).collapse(&bound).into_buffer()
         };
-
-        let alone = bake(&[real]);
         assert!(
-            alone.iter().any(|&v| v != 0.0),
+            reference.iter().any(|&v| v != 0.0),
             "the real row draws nothing"
         );
-        for padding in 1..=7 {
-            let mut rows = vec![real];
-            rows.extend(core::iter::repeat_with(padding_row).take(padding));
-            assert_eq!(
-                alone,
-                bake(&rows),
-                "the area changed with {padding} padding row(s) appended"
-            );
-        }
+
+        let mut rows = Vec::with_capacity(PIECE_ROW_COLS * 4);
+        rows.extend_from_slice(&real);
+        rows.extend_from_slice(&extra);
+        rows.extend_from_slice(&extra);
+        rows.extend_from_slice(&extra);
+        let table = DiscreteManifold::new(rows, PIECE_ROW_COLS, 4).kernel();
+        let count = ScheduleParam::new(1);
+        let area = Kernel::over_schedule(Monoid::SUM, count, |i| piece_term(&row_at(&table, i)));
+        let bound = Manifold::compile(&area, [4, 4]);
+        let actual = Lattice::frame(4, 4).collapse(&bound).into_buffer();
+        assert_eq!(
+            reference, actual,
+            "runtime-bounded fold must stop at count=1 and never read trailing rows"
+        );
     }
 }

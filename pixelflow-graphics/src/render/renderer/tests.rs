@@ -597,6 +597,7 @@ fn unbound(extent: [u32; 2]) -> Scene<Rgba8> {
         of: "hero",
         name: "pose",
         admits: pixelflow::Admits::Finite,
+        stage: pixelflow::BindingStage::Frame,
     };
     let open = Uniform::open(&ABSENT).kernel();
     let color = Rgba::from(&[(); 4].map(|()| open.clone()));
