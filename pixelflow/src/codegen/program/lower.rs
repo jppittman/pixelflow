@@ -1158,15 +1158,6 @@ mod tests {
         Some(message)
     }
 
-    /// Whether lowering refuses a fold bounded at `at` by `end(count)` by
-    /// name, as a mask, and not for some other reason.
-    fn is_refused_as_a_mask(
-        at: BoundEnd,
-        end: impl FnOnce(&mut ExprArena, ExprId) -> ExprId,
-    ) -> bool {
-        refusal_of_the_end(at, end).is_some_and(|message| message.contains("BoundSort"))
-    }
-
     /// A mask names no count, so a bound the emitter holds as one is refused
     /// at either end and on every tier alike, by `ScheduledOp::is_mask`, which
     /// AVX-512's selector is held to: a comparison, a bitwise op on two masks, a
@@ -1183,46 +1174,45 @@ mod tests {
             a.push_binary(OpKind::Gt, c, one)
         };
         for at in [BoundEnd::Lo, BoundEnd::Hi] {
-            assert!(is_refused_as_a_mask(at, lt), "{at}: a comparison is a mask");
-            assert!(
-                is_refused_as_a_mask(at, |a, c| {
+            // Mask bounds are now refused at `push_fold` construction time.
+            type MaskBuilder<'a> = &'a dyn Fn(&mut ExprArena, ExprId) -> ExprId;
+            let builders: [MaskBuilder<'_>; 4] = [
+                &lt,
+                &|a, c| {
                     let (x, y) = (lt(a, c), gt(a, c));
                     a.push_binary(OpKind::BitAnd, x, y)
-                }),
-                "{at}: a bitwise and of two masks is a mask"
-            );
-            assert!(
-                is_refused_as_a_mask(at, |a, c| {
+                },
+                &|a, c| {
                     let (x, y) = (lt(a, c), gt(a, c));
                     a.push_binary(OpKind::BitXor, x, y)
-                }),
-                "{at}: a bitwise xor of two masks is a mask"
-            );
-            assert!(
-                is_refused_as_a_mask(at, |a, c| {
+                },
+                &|a, c| {
                     let (x, y) = (lt(a, c), gt(a, c));
                     let both = a.push_binary(OpKind::BitOr, x, y);
                     let wider = a.push_binary(OpKind::BitAnd, both, y);
                     a.push_binary(OpKind::BitOr, wider, x)
-                }),
-                "{at}: a bitwise op on masks is a mask, however deep"
-            );
-            assert!(
-                is_refused_as_a_mask(at, |a, c| {
-                    let mask = lt(a, c);
-                    a.push_unary(OpKind::Bits, mask)
-                }),
-                "{at}: a reinterpretation defines no value: it is its operand, a mask"
-            );
-            assert_eq!(
-                refusal_of_the_end(at, |a, c| {
-                    let mask = lt(a, c);
-                    let three = a.push_const(3.0);
-                    a.push_binary(OpKind::BitAnd, mask, three)
-                }),
-                None,
-                "{at}: a mask and a number is a number: 3 where it holds, 0 where it does not"
-            );
+                },
+            ];
+            for build_mask in builders {
+                let mut a = ExprArena::new();
+                let slot = a.declare_uniform(crate::ir::Uniform::new(2.0).decl());
+                let c = a.push_uniform(slot);
+                let bound = build_mask(&mut a, c);
+                let init = a.push_const(0.0);
+                let body = a.push_var(0);
+                let fold = crate::ir::Fold::new(
+                    Binder::from_slot(0).unwrap(),
+                    Binder::from_slot(1).unwrap(),
+                );
+                let bounds = match at {
+                    BoundEnd::Lo => [Bound::Value(bound), Bound::Lit(3)],
+                    BoundEnd::Hi => [Bound::Lit(0), Bound::Value(bound)],
+                };
+                assert!(
+                    a.try_push_fold(fold, bounds, [init, body]).is_err(),
+                    "{at}: a mask bound is refused at construction"
+                );
+            }
             assert_eq!(
                 refusal_of_the_end(at, |a, c| {
                     let one = a.push_const(1.0);
@@ -1239,9 +1229,9 @@ mod tests {
         }
     }
 
-    /// The refusal names the law: a mask names no count.
+    /// A mask bound is refused at construction time by `push_fold`.
     #[test]
-    #[should_panic(expected = "BoundSort")]
+    #[should_panic(expected = "type error in Reduce")]
     fn a_bound_that_is_a_mask_fails_by_name() {
         let (a, _, _, root) = a_guarded_fold(BoundEnd::Hi, |a, count| {
             let zero = a.push_const(0.0);

@@ -75,17 +75,7 @@ fn continuous(a: &ExprArena, r: ExprId) -> bool {
     if a.dag().iter().any(begins_a_word) {
         return false;
     }
-    let mut values = a.dag().side_table(false);
-    for n in a.dag().iter() {
-        let value = match (n.get(), &*n.kids()) {
-            (ExprData::Op(OpKind::If), &[_, l, r]) => values[l] && values[r],
-            (ExprData::Const(crate::ir::Lit::Mask(_)), _) => false,
-            (ExprData::Fold(_), &[init, step, ..]) => values[init] && values[step],
-            _ => !n.kind().is_bitwise_domain(),
-        };
-        values[n] = value;
-    }
-    values[a.at(r)]
+    a.sort(r) == crate::ir::Sort::Real
 }
 
 /// The kernels whose result reaches the bits of a word somewhere in `field`,
@@ -1680,10 +1670,9 @@ mod tests {
         let argument = reals.capture(argument, vec![0.5; 16].into());
         assert_eq!(planes(argument), 0, "an argument read as a word");
 
-        // A byte table's result, whose root is a real again. It leaves by
-        // `into_kernel`, which spells no conversion to catch.
+        // A byte table's result, converted back to a real.
         let looked = words.lookup(&Kernel::constant(0.0), &Kernel::x().trunc_to_int());
-        let looked = expensive(looked.into_kernel()).at(&x, &y);
+        let looked = expensive(looked.int().to_real()).at(&x, &y);
         let looked = words.capture(looked, &[0x0302_0100; 16]);
         assert_eq!(planes(looked), 0, "a body reading a byte table");
 
@@ -1735,7 +1724,7 @@ mod tests {
             ("a table's word", word.clone()),
             ("a choice of two constants", chosen),
         ] {
-            let read = expensive(word.into_kernel()).at(&x, &y);
+            let read = expensive(word.int().to_real()).at(&x, &y);
             let read = words.capture(read, &[0x0302_0100; 16]);
             assert_eq!(planes(read), 0, "a real of {name}");
         }

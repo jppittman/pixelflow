@@ -1288,13 +1288,15 @@ mod tests {
                 let (x, i) = (a.push_var(0), a.push_var(binder(0).var()));
                 let count = a.push_const(COUNT as f32);
                 let sum = a.push_binary(OpKind::Add, x, i);
-                let shifted = a.push_binary(direction.op(), sum, count);
+                let bits = a.push_unary(OpKind::Bits, sum);
+                let shifted = a.push_binary(direction.op(), bits, count);
+                let shifted_f = a.push_unary(OpKind::Float, shifted);
                 let root = push_sum_fold(
                     &mut a,
                     fold_on(0),
                     Bound::Lit(range.start),
                     Bound::Lit(range.end),
-                    shifted,
+                    shifted_f,
                 );
 
                 let mut eg = Saturation::over(RuleSet::new(fold_rules()));
@@ -1371,7 +1373,16 @@ mod tests {
         ] {
             for (range, rule) in [(0..8, &HalveFold as &dyn Rewrite), (0..7, &PeelFold)] {
                 let folded = folded(Vec::new(), over(monoid, range.clone()), |eg, _i| {
-                    eg.add(ENode::Var(0))
+                    let x = eg.add(ENode::Var(0));
+                    match monoid.identity().sort() {
+                        crate::ir::Sort::Real => x,
+                        crate::ir::Sort::Int => eg.add(ENode::apply(OpKind::Bits, &[x])),
+                        crate::ir::Sort::Mask => {
+                            let z = eg.add(ENode::constant(0.0));
+                            eg.add(ENode::apply(OpKind::Lt, &[x, z]))
+                        }
+                        _ => unreachable!(),
+                    }
                 });
                 let price = CostModel::latency_prior().node_op_cost(&folded.node);
                 assert!(price < u64::MAX / 4, "{monoid:?} has no price");
@@ -2055,9 +2066,9 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "type error in Reduce")]
     fn known_bound_declines_a_mask() {
-        let (eg, node, class) = bounded_by(None, Lit::Mask(true));
-        assert!(KnownBound.apply(&eg, class, &node).is_none());
+        let (_eg, _node, _class) = bounded_by(None, Lit::Mask(true));
     }
 
     #[test]

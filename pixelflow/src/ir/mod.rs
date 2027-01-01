@@ -116,8 +116,7 @@ pub use kernel::{
     BitMatrix, Bits, Cost, Int, Kernel, ScheduleBound, ScheduleParam, ScheduleRange, Uniform,
 };
 
-pub use kind::OpKind;
-pub use kind::known_method_names;
+pub use kind::{ExpectedSort, OpKind, Signature, Sort, TypeError, known_method_names};
 
 mod shift;
 pub use shift::ShiftCount;

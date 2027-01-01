@@ -3852,7 +3852,7 @@ mod tests {
         );
         let whole = costs.node_op_cost(&estimated) + DEFAULT_UNKNOWN_TRIPS * body_cost;
 
-        for bound in [Lit::Real(2.5), Lit::Real(16_777_218.0), Lit::Mask(true)] {
+        for bound in [Lit::Real(2.5), Lit::Real(16_777_218.0)] {
             let mut egraph = EGraph::new();
             let x = egraph.add(ENode::Var(0));
             let j = egraph.add(ENode::Var(binder.var()));
@@ -4668,30 +4668,34 @@ mod tests {
     fn a_shift_materializes_with_its_count_at_its_position_and_shares_the_literal() {
         use crate::ir::{ExprArena, OpKind};
 
-        // root = Add(Shift(x, 3), Mul(y, three)): `three` is an ordinary
+        // root = Add(Float(Shift(Bits(x), 3)), Mul(y, three)): `three` is an ordinary
         // operand later, and a count first.
         let mut eg = EGraph::new();
         let x = eg.add(ENode::Var(0));
+        let w = eg.add(ENode::apply(OpKind::Bits, &[x]));
         let y = eg.add(ENode::Var(1));
         let three = eg.add(ENode::constant(3.0));
         let shifted = eg.add(ENode::Shift {
             direction: ShiftDirection::Left,
             count: ShiftCount::from_literal(3.0).expect("3 is a count"),
-            operand: x,
+            operand: w,
         });
+        let shifted_f = eg.add(ENode::apply(OpKind::Float, &[shifted]));
         let product = eg.add(ENode::apply(OpKind::Mul, &[y, three]));
-        let root = eg.add(ENode::apply(OpKind::Add, &[shifted, product]));
+        let root = eg.add(ENode::apply(OpKind::Add, &[shifted_f, product]));
 
         let extraction = Extraction::from_backfill(&eg, root, alloc::vec![None; eg.num_classes()]);
         let (arena, arena_root) = extraction.to_selection().to_arena(eg.as_frozen());
 
         let mut expected = ExprArena::new();
         let ex = expected.push_var(0);
+        let ew = expected.push_unary(OpKind::Bits, ex);
         let e3 = expected.push_const(3.0);
-        let eshl = expected.push_binary(OpKind::Shl, ex, e3);
+        let eshl = expected.push_binary(OpKind::Shl, ew, e3);
+        let eshl_f = expected.push_unary(OpKind::Float, eshl);
         let ey = expected.push_var(1);
         let emul = expected.push_binary(OpKind::Mul, ey, e3);
-        let eroot = expected.push_binary(OpKind::Add, eshl, emul);
+        let eroot = expected.push_binary(OpKind::Add, eshl_f, emul);
         assert_eq!(arena_root, eroot);
         assert_eq!(
             nodes_of(&arena),
@@ -4746,33 +4750,37 @@ mod tests {
         let acc = Binder::from_slot(1).expect("an acc binder");
         let fold = Fold::new(binder, acc);
 
-        // root = Add(Fold(0.0, Shift(x, 3)), three)
+        // root = Add(Float(Fold(0i, Shift(Bits(x), 3))), three)
         let mut eg = EGraph::new();
         let x = eg.add(ENode::Var(0));
-        let zero = eg.add(ENode::constant(0.0));
+        let w = eg.add(ENode::apply(OpKind::Bits, &[x]));
+        let zero = eg.add(ENode::Const(crate::ir::Lit::Int(0)));
         let three = eg.add(ENode::constant(3.0));
         let shifted = eg.add(ENode::Shift {
             direction: ShiftDirection::Left,
             count: ShiftCount::from_literal(3.0).expect("3 is a count"),
-            operand: x,
+            operand: w,
         });
         let reduce = eg.add(ENode::fold(
             fold,
             [Bound::Lit(0), Bound::Lit(4)],
             [zero, shifted],
         ));
-        let root = eg.add(ENode::apply(OpKind::Add, &[reduce, three]));
+        let reduce_f = eg.add(ENode::apply(OpKind::Float, &[reduce]));
+        let root = eg.add(ENode::apply(OpKind::Add, &[reduce_f, three]));
 
         let extraction = Extraction::from_backfill(&eg, root, alloc::vec![None; eg.num_classes()]);
         let (arena, arena_root) = extraction.to_selection().to_arena(eg.as_frozen());
 
         let mut expected = ExprArena::new();
-        let e0 = expected.push_const(0.0);
+        let e0 = expected.push_lit(crate::ir::Lit::Int(0));
         let ex = expected.push_var(0);
+        let ew = expected.push_unary(OpKind::Bits, ex);
         let e3 = expected.push_const(3.0);
-        let eshl = expected.push_binary(OpKind::Shl, ex, e3);
+        let eshl = expected.push_binary(OpKind::Shl, ew, e3);
         let ereduce = expected.push_fold(fold, [Bound::Lit(0), Bound::Lit(4)], [e0, eshl]);
-        let eroot = expected.push_binary(OpKind::Add, ereduce, e3);
+        let ereduce_f = expected.push_unary(OpKind::Float, ereduce);
+        let eroot = expected.push_binary(OpKind::Add, ereduce_f, e3);
         assert_eq!(arena_root, eroot);
         assert_eq!(
             nodes_of(&arena),
