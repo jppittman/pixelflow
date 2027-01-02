@@ -187,7 +187,7 @@ program.bind([0.75]).render(&mut frame);
 - Byte order lives strictly in `Pixel::packed_shifts` (`Rgba8`, `Bgra8`,
   `PlatformPixel`); never hardcode channel bit shifts in scene code.
 - **Backends:**
-  - Default `Lattice::frame(w, h)` → CPU JIT (`Scene::Packed`).
+  - Default `Lattice::frame(w, h)` → CPU JIT (`Scene`).
   - Web: compiles via `Lattice<Cpu>` (WASI SIMD128) through `pixelflow-runtime`.
 
 ### Rigid 2-D Frames (`pixelflow_graphics::space::Space`) & `KernelFn`

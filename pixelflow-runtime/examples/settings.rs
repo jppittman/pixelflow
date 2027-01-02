@@ -118,7 +118,7 @@ impl Settings {
         let mut block = view.program.block();
         block.set(self.brightness, values[0]).expect("brightness");
         block.set(self.reset.uniform(), values[1]).expect("reset");
-        Some(Scene::Packed(view.program.frame_with(&block)))
+        Some(Scene::from(view.program.frame_with(&block)))
     }
 
     fn pointer(&self, phase: Phase, x: u32, y: u32) -> Option<Input> {

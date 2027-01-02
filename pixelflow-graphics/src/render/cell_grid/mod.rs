@@ -24,6 +24,8 @@ use std::sync::{Arc, Mutex};
 use pixelflow_core::lattice::PIXEL_CENTER;
 use pixelflow_core::{IndexRange, Kernel, Manifold, TileTable, Uniform, UniformBlock};
 
+use crate::render::Pixel;
+use crate::render::color::PlatformPixel;
 use crate::render::packed::{PackedFrame, PackedManifold, pack_scalar};
 use crate::scene3d::Rgba;
 
@@ -79,17 +81,22 @@ impl From<Arc<TileTable>> for CellAtlas {
 
 /// A program reading the tile table that the last frame did, so that binding
 /// the table allocates only when it is another one.
-#[derive(Default)]
-struct Tiled(Mutex<Option<(Arc<TileTable>, PackedManifold)>>);
+struct Tiled<P: Pixel = PlatformPixel>(Mutex<Option<(Arc<TileTable>, PackedManifold<P>)>>);
 
-impl Tiled {
+impl<P: Pixel> Default for Tiled<P> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<P: Pixel> Tiled<P> {
     /// `frame` of the program that `bind` makes for `table`.
     fn frame(
         &self,
         table: Arc<TileTable>,
-        bind: impl FnOnce(Arc<TileTable>) -> PackedManifold,
-        frame: impl FnOnce(&PackedManifold) -> PackedFrame,
-    ) -> PackedFrame {
+        bind: impl FnOnce(Arc<TileTable>) -> PackedManifold<P>,
+        frame: impl FnOnce(&PackedManifold<P>) -> PackedFrame<P>,
+    ) -> PackedFrame<P> {
         let mut last = self.0.lock().expect("tile binding poisoned");
         let current = last.take().filter(|(at, _)| Arc::ptr_eq(at, &table));
         let (_, program) =
@@ -112,10 +119,11 @@ impl CellGridView {
         metrics: CellGridMetrics,
         border: [f32; 4],
     ) -> bool {
+        let shifts = super::pixel::packed_shifts_of::<PlatformPixel>("CellGridView");
         self.current.as_ref().is_some_and(|view| {
             view.shape == shape
                 && view.metrics == metrics
-                && view.border == pack_scalar(border, view.packed.shifts())
+                && view.border == pack_scalar(border, shifts)
         })
     }
 
@@ -127,7 +135,7 @@ impl CellGridView {
         metrics: CellGridMetrics,
         snapshot: CellGridSnapshot,
     ) -> CellGridPackedFrame {
-        let shifts = super::pixel::packed_shifts_of::<super::color::PlatformPixel>("CellGridView");
+        let shifts = super::pixel::packed_shifts_of::<PlatformPixel>("CellGridView");
         let packed_border = pack_scalar(snapshot.border, shifts);
         let view = match self.current.as_mut() {
             Some(view) if view.shape == shape && view.metrics == metrics => view,
@@ -140,7 +148,7 @@ impl CellGridView {
                 let color =
                     Rgba::from(&kernels.channels).select(&in_grid, &Rgba::from(&border_kernels));
                 let extent = [shape.frame_w.max(1), shape.frame_h.max(1)];
-                let packed = PackedManifold::compile(&color, shifts, extent);
+                let packed = PackedManifold::<PlatformPixel>::compile(&color, extent);
                 let mut border_block = packed.block();
                 for (slot, value) in border_slots.iter().zip(snapshot.border) {
                     border_block
@@ -203,18 +211,18 @@ impl CellGridView {
     }
 }
 
-/// A cell grid compiled for one shape and one pixel byte order.
+/// A cell grid compiled for one shape and one pixel format `P`.
 ///
 /// Compile once per shape ([`CellGridPackedManifold::compile`]) — only an
 /// extent recompiles anything — lay out a metric with
 /// [`CellGridPackedManifold::params`], and stamp per-frame data into it with
 /// [`CellGridPackedManifold::frame`].
-pub struct CellGridPackedManifold {
+pub struct CellGridPackedManifold<P: Pixel = PlatformPixel> {
     shape: CellGridShape,
     inputs: CellGridInputs,
     slots: CellGridSlots,
-    packed: PackedManifold,
-    tiled: Tiled,
+    packed: PackedManifold<P>,
+    tiled: Tiled<P>,
 }
 
 /// One metric, laid out for one packed program: the argument values its
@@ -229,25 +237,21 @@ pub struct CellGridPackedParams {
     cell_px: f32,
 }
 
-impl CellGridPackedManifold {
-    /// Compose and JIT-compile the packed program for `shape`, with
-    /// `default_bg` (linear RGBA) painted outside the grid and `shifts[c]`
-    /// giving the bit position of channel `c` in `(r, g, b, a)` order —
-    /// `[0, 8, 16, 24]` for `Rgba8`, `[16, 8, 0, 24]` for `Bgra8`.
+impl<P: Pixel> CellGridPackedManifold<P> {
+    /// Compose and JIT-compile the packed program for `shape` and pixel format `P`,
+    /// with `default_bg` (linear RGBA) painted outside the grid.
     ///
     /// # Panics
     ///
-    /// Panics on a degenerate shape, on shifts that are not a permutation
-    /// of the four byte lanes, if the composed kernel's buffer reads do not
-    /// merge to exactly one cell slot and one atlas slot, or if compilation
-    /// fails.
+    /// Panics on a degenerate shape, if `P` has no packed RGBA form, or if
+    /// compilation fails.
     #[must_use]
-    pub fn compile(shape: CellGridShape, default_bg: [f32; 4], shifts: [u32; 4]) -> Self {
+    pub fn compile(shape: CellGridShape, default_bg: [f32; 4]) -> Self {
         let kernels = shape.channel_kernels();
         let in_grid = shape.in_grid_mask(&kernels.slots);
         let border = default_bg.map(Kernel::constant);
         let color = Rgba::from(&kernels.channels).select(&in_grid, &Rgba::from(&border));
-        let packed = PackedManifold::compile(&color, shifts, [shape.frame_w, shape.frame_h]);
+        let packed = PackedManifold::<P>::compile(&color, [shape.frame_w, shape.frame_h]);
         let CellGridKernels { inputs, slots, .. } = kernels;
         Self {
             shape,
@@ -297,7 +301,7 @@ impl CellGridPackedManifold {
         params: &CellGridPackedParams,
         cells: Arc<Vec<f32>>,
         atlas: impl Into<CellAtlas>,
-    ) -> CellGridPackedFrame {
+    ) -> CellGridPackedFrame<P> {
         let cells_buf = Arc::clone(&cells);
         let cells = self.inputs.cells.snapshot(cells);
         let (frame, tiles) = match atlas.into() {
@@ -331,7 +335,7 @@ impl CellGridPackedManifold {
 
 /// On-demand atlas tile computation for a row band of a cell-grid frame.
 #[derive(Clone)]
-struct TileDemand {
+pub(crate) struct TileDemand {
     table: Arc<TileTable>,
     cells: Arc<Vec<f32>>,
     row_width: u32,
@@ -339,7 +343,7 @@ struct TileDemand {
 }
 
 impl TileDemand {
-    fn fill(&self, y0: usize, rows: usize) {
+    pub(crate) fn fill(&self, y0: usize, rows: usize) {
         // The kernel's own rounding can move a sample this close to a boundary,
         // relative to its position, into the cell on the other side.
         const ROUNDING: f32 = 8.0 * f32::EPSILON;
@@ -362,19 +366,27 @@ impl TileDemand {
 
 /// One frame of a packed cell grid: the compiled program with its memory and
 /// metric bound, and the index range the grid covers. Cheap to clone.
-#[derive(Clone)]
-pub struct CellGridPackedFrame {
-    frame: PackedFrame,
+pub struct CellGridPackedFrame<P: Pixel = PlatformPixel> {
+    frame: PackedFrame<P>,
     /// The grid's device-pixel extent.
     grid: [u32; 2],
     /// Present when the atlas is a lazy [`TileTable`].
     tiles: Option<TileDemand>,
 }
 
-impl CellGridPackedFrame {
-    #[must_use]
-    pub fn band_rows(&self) -> usize {
-        pixelflow_core::Manifold::DEFAULT_BAND_ROWS as usize
+impl<P: Pixel> Clone for CellGridPackedFrame<P> {
+    fn clone(&self) -> Self {
+        Self {
+            frame: self.frame.clone(),
+            grid: self.grid,
+            tiles: self.tiles.clone(),
+        }
+    }
+}
+
+impl<P: Pixel> CellGridPackedFrame<P> {
+    pub(crate) fn into_parts(self) -> (PackedFrame<P>, Option<TileDemand>) {
+        (self.frame, self.tiles)
     }
 
     /// The bound packed pixel program.
@@ -387,17 +399,6 @@ impl CellGridPackedFrame {
     #[must_use]
     pub fn manifold_at(&self, y0: usize) -> Manifold {
         self.frame.manifold_at(y0)
-    }
-
-    /// The row-offset uniform for multi-band rendering, if any.
-    pub(crate) fn band_y(&self) -> Option<Uniform> {
-        self.frame.band_y()
-    }
-
-    /// The byte lanes these words are packed into.
-    #[must_use]
-    pub fn shifts(&self) -> [u32; 4] {
-        self.frame.shifts()
     }
 
     /// The frame indices the grid covers.

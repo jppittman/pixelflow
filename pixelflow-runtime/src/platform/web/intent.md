@@ -15,8 +15,7 @@ callbacks and WASI workers sharing one memory.
   [WASI imports](wasi.js) (including the `jit.supports_relaxed_simd`
   `WebAssembly.validate` capability probe) and [callback instances](callback.js)
   host compiled code. [DOM input](input.js) feeds [event translation](events.rs).
-- [PlatformMemory](mod.rs) carries CPU pixels, a persistent [raster team](../../../../pixelflow/src/raster/intent.md)
-  and a WebGPU surface. The driver uses one frame and returns it after
+- [PlatformMemory](mod.rs) carries CPU pixels and a WebGPU surface. The driver uses one frame and returns it after
   presentation. [The audio worklet](worklet.js) pulls an independent
   [prepared scene](../../audio/backend/intent.md) at the context’s rate.
 

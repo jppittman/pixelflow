@@ -31,7 +31,7 @@
 ## Never
 - No implicit pixel shift on an ordinary bake. `PlaneRegion` keeps its origin private. Index regions check representability, `rows` samples pixel centres, and `eval_at` supplies a point. A pitched output must fit the entire region.
 - Materialization never resamples a body that crosses between words and reals, nor a call whose result is read as a word. Interpolation would produce a word neither sample held.
-- No choice of SIMD width or instruction form. [Raster](../raster/intent.md) partitions the output. [Codegen](../../../pixelflow/src/codegen/intent.md) compiles the traversal inside a region.
+- No choice of SIMD width or instruction form. [Codegen](../../../pixelflow/src/codegen/intent.md) compiles the traversal inside a region.
 
 ## Contract
 - [Domain and table](mod.rs) expose `frame`, `index`, `index2`, `on`, `DiscreteManifold::kernel` and `bilinear`. The table shares immutable samples.
@@ -45,7 +45,6 @@
 [Law and binding tests](tests.rs) cover nonzero origins, tails and uniform identity.
 Record tests retain the shared mask’s owner.
 Word tests compare table lookups, bit counts, costs, bit matrices and word folds with scalar Rust. Rebinding a word table leaves the optimizer and code cache counters unchanged.
-[Raster tests](../raster/tests.rs) carry open arguments through an image.
 Product tests compare a scalar oracle, partial groups, different monoids and changing snapshots. Floating reductions can regroup.
 
 ## Behind

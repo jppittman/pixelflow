@@ -3,9 +3,8 @@
 use super::{RenderRequest, RenderResponse};
 use crate::render::Pixel;
 use crate::render::frame::Frame;
-use crate::render::scene::{Scene, plane_of};
+use crate::render::scene::{Bands, Scene, plane_of};
 use core::ops::DerefMut;
-use pixelflow_core::raster::Bands;
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,7 +27,7 @@ pub(super) struct Pass<P: Pixel, Meta, M> {
 }
 
 struct Job<P: Pixel, Meta, M> {
-    scene: Scene,
+    scene: Scene<P>,
     plane: [usize; 2],
     bands: Bands,
     started: Instant,
@@ -63,7 +62,7 @@ impl<P: Pixel, Meta, M: DerefMut<Target = [P]>> Pass<P, Meta, M> {
     pub(super) fn begin(&mut self, request: RenderRequest<P, Meta, M>) -> usize {
         let RenderRequest { scene, frame, meta } = request;
         let plane = plane_of(&frame);
-        let bands = scene.bands::<P>(plane);
+        let bands = scene.bands(plane);
         self.next = AtomicUsize::new(0);
         self.drawn = AtomicUsize::new(0);
         let job = self.job.insert(Job {

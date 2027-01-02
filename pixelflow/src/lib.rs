@@ -21,7 +21,7 @@ pub(crate) mod codegen;
 #[doc(hidden)]
 pub mod codegen;
 
-pub mod fastmath;
+pub(crate) mod fastmath;
 
 pub(crate) mod frontend;
 
@@ -37,8 +37,6 @@ pub mod lattice;
 #[doc(hidden)]
 pub mod pipeline;
 
-pub mod raster;
-
 #[cfg(not(feature = "pipeline"))]
 pub(crate) mod search;
 #[cfg(feature = "pipeline")]
@@ -48,7 +46,7 @@ pub mod search;
 #[cfg(test)]
 mod tests;
 
-pub use fastmath::FastMathGuard;
+pub(crate) use fastmath::FastMathGuard;
 pub use ir::arena::UniformDecl;
 pub use ir::contraction::{self, Algebra, inner_product};
 pub use ir::{BitMatrix, Bits, Cost, Int, Kernel, Monoid, Uniform};

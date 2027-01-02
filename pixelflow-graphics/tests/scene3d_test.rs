@@ -43,7 +43,7 @@ fn chrome_color(width: usize, height: usize) -> Rgba {
 fn render(color: &Rgba, width: usize, height: usize) -> Frame<Rgba8> {
     let program = compile_packed_for::<Rgba8>(color, [width as u32, height as u32]);
     let mut frame = Frame::<Rgba8>::new(width as u32, height as u32);
-    Scene::Packed(program.frame()).render(&mut frame);
+    Scene::from(program.frame()).render(&mut frame);
     frame
 }
 
@@ -58,7 +58,7 @@ fn color_chrome_sphere() {
 
     let color = chrome_color(W, H);
     let program = compile_packed_for::<Rgba8>(&color, [W as u32, H as u32]);
-    let scene = Scene::Packed(program.frame());
+    let scene = Scene::from(program.frame());
     let mut frame = Frame::<Rgba8>::new(W as u32, H as u32);
     let start = std::time::Instant::now();
     scene.render(&mut frame);
@@ -187,7 +187,7 @@ fn a_shared_frame_matches_the_callers() {
     const H: usize = 64;
 
     let program = compile_packed_for::<Rgba8>(&chrome_color(W, H), [W as u32, H as u32]);
-    let scene = Scene::Packed(program.frame());
+    let scene = Scene::from(program.frame());
     let mut one = Frame::<Rgba8>::new(W as u32, H as u32);
     scene.render(&mut one);
     let (reply, frames) = std::sync::mpsc::channel();

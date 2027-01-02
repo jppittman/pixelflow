@@ -18,7 +18,7 @@ metadata and returns the frame and metadata when the request completes.
   uses it to associate a frame with the window that lent it.
 - Do not inspect a kernel, choose a pixel format or present a frame.
   [`M::render_scene`](../scene.rs) dispatches to the frame’s `RenderTarget`.
-  [CPU workers](../../../../pixelflow/src/raster/intent.md) own band claiming.
+  [Pass bands](pass.rs) own band claiming and dispatch directly to `Scene::draw`.
   [Platform storage](../../../../pixelflow-runtime/src/platform/intent.md)
   can provide a surface implementation.
 
