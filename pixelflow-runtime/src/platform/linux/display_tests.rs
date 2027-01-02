@@ -11,8 +11,7 @@
 //! assert the probe chose its memory, so a test run against the wrong server fails rather than
 //! passing on the wrong path.
 
-use super::LinuxOps;
-use super::waker::X11Waker;
+use super::{LinuxOps, X11Waker};
 use crate::api::public::{WindowDescriptor, WindowId};
 use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt, Surface, Window};
 use crate::display::ops::{DriverOut, PlatformOps, Pump};
