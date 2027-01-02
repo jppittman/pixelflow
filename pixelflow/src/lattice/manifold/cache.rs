@@ -361,11 +361,6 @@ impl Resident {
         self.inputs.len() + usize::from(self.table.is_some())
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
-    pub(super) fn table(&self) -> Option<&TileTable> {
-        self.table.as_deref()
-    }
-
     pub(super) fn prepare(&self, values: &[f32], range: IndexRange) {
         if let Some(first) = self
             .inputs

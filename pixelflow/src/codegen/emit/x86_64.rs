@@ -1468,7 +1468,7 @@ pub(super) fn reload_general<B: X86>(
 
 /// A sign-extended 8-bit immediate.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "used by x86_64 tests"))]
+#[expect(dead_code, reason = "8-bit displacement operand type")]
 pub(super) struct Imm8(pub(super) i8);
 
 /// A 32-bit immediate: a displacement's width in the `mod = 10` form.

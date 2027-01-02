@@ -150,14 +150,14 @@ impl DiscreteParam {
 /// An immutable value of one [`DiscreteParam`].
 #[derive(Clone)]
 pub struct DiscreteArgument {
-    param: DiscreteParam,
-    samples: Arc<Vec<f32>>,
+    pub(crate) param: DiscreteParam,
+    pub(crate) samples: Arc<Vec<f32>>,
 }
 
 impl DiscreteArgument {
     /// Borrow this snapshot together with its full binding identity.
+    #[cfg(test)]
     #[must_use]
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub(crate) fn binding(&self) -> (BufferDecl, &[f32]) {
         (self.param.declaration(), &self.samples)
     }
@@ -260,37 +260,6 @@ impl From<crate::IndexRange> for PlaneRegion {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-mod grid {
-    use super::{Kernel, LatticeShape, PlaneRegion, jit_cache};
-    use jit_cache::grid::{Grid, GridRows, compile_grid};
-
-    impl PlaneRegion {
-        /// Price the kernel on this region's sampling lattice.
-        ///
-        /// # Errors
-        /// Reports native search and emission errors.
-        ///
-        /// # Panics
-        /// A zero or unrepresentable extent is a malformed grid.
-        #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
-        pub fn compile(
-            self,
-            kernel: &Kernel,
-        ) -> Result<jit_cache::Linked<GridRows>, crate::codegen::CompileError> {
-            let extent =
-                [self.width, self.rows].map(|n| u32::try_from(n).expect("grid extent exceeds u32"));
-            compile_grid(
-                kernel,
-                Grid {
-                    shape: LatticeShape::new(extent),
-                    origin: [0.0, 0.0],
-                },
-                crate::codegen::platform_search_model(),
-            )
-        }
-    }
-}
 impl PlaneRegion {
     /// A region of `width × rows` samples on `[0..width, 0..rows]`.
     #[must_use]
@@ -412,10 +381,6 @@ impl Manifold {
         let shifted = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
         Self::compile_output(&shifted, extent, "pixels")
     }
-
-    /// Default height of a CPU worker claim.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
-    pub(crate) const DEFAULT_BAND_ROWS: u32 = jit_cache::DEFAULT_BAND_ROWS;
 
     fn from_link(kernel: &Kernel, shape: LatticeShape, linked: jit_cache::Linked) -> Self {
         let link = jit_cache::Linked {
