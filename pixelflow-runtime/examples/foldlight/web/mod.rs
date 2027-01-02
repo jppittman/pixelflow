@@ -53,8 +53,7 @@ fn compile(extent: [u32; 2]) -> Shader<impl Binder> {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn start() {
+fn main() {
     let [width, height] = SIZE;
     let (audio, playback) = sound::mix();
     let audio = audio.with_image(include_bytes!(concat!(

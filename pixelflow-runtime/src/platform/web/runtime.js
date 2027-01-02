@@ -558,8 +558,14 @@ export function createWebGpuBridge({width, height, getMemory, browserInput, fail
 }
 
 // One page owns one reactor and one outstanding frame loan.
-export async function openRuntime({mount,signal,fail,platformInit,browserInput=false,onRenderer=()=>{},onInstallProgress}) {
+export async function openRuntime({mount,signal,fail,platformInit,browserInput=false,onRenderer=()=>{},onInstallProgress,prepareImports}) {
     const [layout,module] = await loadBundle(path => fetch(path, {signal}), onInstallProgress);
+    // A WASI command tears the session down on return. Only the principal
+    // initializes the reactor and invokes Rust main, once, before dispatch.
+    const names = new Set(WebAssembly.Module.exports(module).map(e => e.name));
+    if (!names.has("_initialize") || !names.has("__main_void") || names.has("_start")) {
+        throw new TypeError("Expected a Rust WASI reactor executable with _initialize and __main_void");
+    }
     const init = new PlatformInitPort();
     if (layout.platformInit !== undefined) init.send(layout.platformInit);
     if (platformInit !== undefined) init.send(platformInit);
@@ -670,16 +676,30 @@ export async function openRuntime({mount,signal,fail,platformInit,browserInput=f
     const runtimePages=256;
     const growthPages=8192;
     const initial=runtimePages+(layout.tablePages??0)+(layout.imagePages??0);
+    const principal = {display, kernel};
+    const bridge = {webgpu: webgpuHost.bridge};
+    if (prepareImports) {
+        const imports = await prepareImports({layout, signal, memory: () => memory, mount});
+        for (const [name, methods] of Object.entries(imports)) {
+            if (name in principal || name in bridge ||
+                ["env", "scheduler", "wasi", "wasi_snapshot_preview1", "jit"].includes(name)) {
+                throw new TypeError("Reserved runtime import " + name);
+            }
+            principal[name] = methods.principal;
+            bridge[name] = methods.worker;
+        }
+    }
     runShared(module,signal,{
         initial,
         growthPages,
         init,
-        principal:{display,kernel},
-        bridge:{webgpu: webgpuHost.bridge},
+        principal,
+        bridge,
         started(exports,heap) {
             app=exports;
             memory=heap;
-            exports.start();
+            const status = exports.__main_void();
+            if (status !== 0) throw new Error("Rust main returned status " + status);
         },
     }).then(()=>fail(Error("Engine exited")), error => {
         online.reject(error);

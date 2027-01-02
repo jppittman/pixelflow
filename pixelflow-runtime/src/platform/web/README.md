@@ -4,16 +4,27 @@ The [browser session](session.rs) drives the same `EngineTroupe` API
 (`EngineTroupe::with_config`, `register_transducer` and `play`) and the same
 messages as Linux and macOS. Keep the application constructor in shared Rust.
 
-## Build with Bazel
+## Application entry
 
-Declare the crate and its programs once in
-[`pixelflow_application`](../../../../BAZEL.md#native-and-web-applications).
-Both native and threaded WASI builds link the same program list for their
-own target. The [example application](../../../../bazel/linked_scene_app.rs)
-links its scene at startup, schedules it for the window, and binds values
-on each frame request. The canvas driver installs the packaged WebGPU
-program on first use when available. It can present the same bound frame
-through Wasm SIMD when no device is available.
+Use an ordinary Rust binary with `fn main()`. Install the
+`wasm32-wasip1-threads` standard library. Source [target.sh](target.sh)
+in Bash to select the target and the reactor startup object shipped with
+the installed Rust compiler.
+
+```bash
+source pixelflow-runtime/src/platform/web/target.sh
+cargo rustc --release --target "$target" --bin my_app -- "${reactor_flags[@]}"
+```
+
+The principal instance runs `_initialize` and then Rust's `__main_void`
+once. A nonzero status fails startup. On the browser thread, `play()`
+installs the session and returns. JavaScript keeps driving `dispatch`
+and `refresh`. Workers enter through `wasi_thread_start`.
+
+To provide application imports, pass `prepareImports` to `openRuntime`.
+It receives `{layout, signal, memory, mount}` and returns a namespace map.
+Each namespace supplies `principal` and `worker` method tables. Call
+`memory()` inside a method to obtain the current shared memory.
 
 Serve `web_dist` with cross-origin isolation for shared memory. The runtime
 supports both a `play.wasm` endpoint with WebAssembly MIME type and the
@@ -23,9 +34,9 @@ bundled `play.wasm.gz` file on a static host.
 
 1. Optional: if your application uses `AudioScene::export()`, generate `audio.pfl`
    in `--web <directory>` (as in [Foldlight](../../../examples/foldlight.rs)).
-2. Add a WASI `cdylib` example named `<example>-web`. In its
+2. Add a WASI binary example named `<example>-web`. In its
    [entry point](../../../examples/foldlight/web/mod.rs), compile the scene through
-   `Lattice` (`Cpu` or `WebGpu`), export `start` with the C ABI, and launch via
+   `Lattice` (`Cpu` or `WebGpu`), and launch from `main` via
    `EngineTroupe::with_config`, `register_transducer` and `play`.
 3. Install `wasm32-wasip1-threads` with rustup. From the workspace root run
    `bash pixelflow-runtime/src/platform/web/build.sh <package> <example>`. The script

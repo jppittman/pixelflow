@@ -1,6 +1,6 @@
 """Build one application with the native and threaded WASI Rust toolchains."""
 
-load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_shared_library")
+load("@rules_rust//rust:defs.bzl", "rust_binary")
 
 _NODE = Label("@rules_nodejs//nodejs:toolchain_type")
 
@@ -57,7 +57,17 @@ _package = rule(
 )
 
 def _wasm_flags(platform_init):
-    flags = ["-Clink-arg=--export=__stack_pointer", "-Cstrip=symbols"]
+    # Rust's threaded WASI binary exports __main_void. Use the reactor
+    # startup object so the page owns the session after main returns.
+    crt = "$(RUST_SYSROOT)/lib/rustlib/wasm32-wasip1-threads/lib/self-contained"
+    flags = [
+        "-Clink-self-contained=no",
+        "-Lnative=" + crt,
+        "-Clink-arg=" + crt + "/crt1-reactor.o",
+        "-Clink-arg=--entry=_initialize",
+        "-Clink-arg=--export=__stack_pointer",
+        "-Cstrip=symbols",
+    ]
     if platform_init == None:
         return flags
     if type(platform_init) != "dict" or platform_init.keys() != ["setMemoryLimit"]:
@@ -72,7 +82,8 @@ def _wasm_flags(platform_init):
 
 def pixelflow_reactor(name, platform_init = None, **kwargs):
     """Build an application for the platform runtime's reactor ABI."""
-    rust_shared_library(
+    rust_binary(
+        toolchains = [Label("@rules_rust//rust/toolchain:current_rust_toolchain")],
         name = name,
         platform = Label("//:wasi_threads"),
         rustc_flags = _wasm_flags(platform_init),

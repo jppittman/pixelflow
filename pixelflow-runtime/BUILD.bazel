@@ -1,3 +1,4 @@
+load("//:bazel/app.bzl", "pixelflow_reactor")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
@@ -16,6 +17,20 @@ filegroup(
 )
 
 _WEB_TESTS = glob(["src/platform/web/*.test.mjs"])
+
+pixelflow_reactor(
+    name = "web_entry",
+    testonly = True,
+    srcs = ["src/platform/web/tests/main.rs"],
+    edition = "2024",
+)
+
+sh_test(
+    name = "web_entry_test",
+    srcs = ["src/platform/web/tests/main.sh"],
+    args = ["$(rootpath //:runtime_node)", "$(rootpath src/platform/web/tests/main.mjs)", "$(rootpath :web_entry)"],
+    data = [":web_entry", ":web_runtime", "//:runtime_node", "src/platform/web/tests/main.mjs"],
+)
 
 sh_test(
     name = "web_runtime_test",
