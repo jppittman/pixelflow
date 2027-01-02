@@ -3,7 +3,8 @@
 //! A worker takes the mailbox at the front, runs one message, and puts the mailbox at the back
 //! if it has more. Every runnable mailbox therefore gets a turn before any gets a second, however
 //! deep one of them is, so mailboxes need no priority among themselves. When nobody else is
-//! waiting the front *is* the back, and the worker carries on with the mailbox it had.
+//! waiting the front *is* the back, and the worker carries on with the mailbox it had, without
+//! going through the queue's lock.
 //!
 //! A mailbox is in one of three places: resting, waiting in the queue, or with one worker. It is
 //! never in two, which is what keeps its messages in order and its state in one pair of hands
@@ -25,6 +26,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, TryLockError};
 
+use crate::cache_padded::CachePadded;
 use crate::host::Bell;
 use crate::mealy::{Inbox, Lane, Lanes, Node, PortTarget, Prioritized, Step, Transducer, Wiring};
 use crate::sharded::{InboxBuilder, ShardedInbox};
@@ -121,7 +123,7 @@ impl RunQueue {
     pub fn place(&self) -> Place {
         Place(Arc::new(Slot {
             queue: Arc::clone(&self.0),
-            at: AtomicU8::new(RESTING),
+            at: CachePadded::new(AtomicU8::new(RESTING)),
             evicted: AtomicBool::new(false),
             node: Mutex::new(None),
         }))
@@ -130,7 +132,10 @@ impl RunQueue {
 
 impl Drop for RunQueue {
     fn drop(&mut self) {
-        self.0.lock().closed = true;
+        let mut state = self.0.lock();
+        state.closed = true;
+        self.0.wanted.store(true, Ordering::Relaxed);
+        drop(state);
         self.0.work.notify_all();
     }
 }
@@ -197,6 +202,10 @@ impl std::fmt::Debug for Seat {
 struct Shared {
     state: Mutex<State>,
     work: Condvar,
+    /// Whether a worker should come back to the queue after the message it is running: another
+    /// mailbox is waiting, or the queue has closed. Written under the lock and read without it.
+    /// A reader that misses a change finds it after one more message.
+    wanted: AtomicBool,
 }
 
 #[derive(Default)]
@@ -219,6 +228,7 @@ impl Shared {
             return;
         }
         state.ready.push_back(slot);
+        self.wanted.store(true, Ordering::Relaxed);
         drop(state);
         self.work.notify_one();
     }
@@ -232,6 +242,8 @@ impl Shared {
                 return None;
             }
             if let Some(slot) = state.ready.pop_front() {
+                self.wanted
+                    .store(!state.ready.is_empty(), Ordering::Relaxed);
                 return Some(slot);
             }
             state = self.work.wait(state).expect("a worker panicked");
@@ -297,7 +309,9 @@ const RUNNING: u8 = 2;
 /// what publishes the message behind a wake to the worker that takes the next turn.
 pub(crate) struct Slot {
     queue: Arc<Shared>,
-    at: AtomicU8,
+    /// On a cache line of its own. Every sender writes it on every message, and the worker reads
+    /// the rest of the slot on every message.
+    at: CachePadded<AtomicU8>,
     /// Set before the wake that brings a worker to drop the mailbox.
     evicted: AtomicBool,
     /// Never contended: only the worker that made `at` `RUNNING` looks inside.
@@ -328,11 +342,17 @@ impl Slot {
         self.wake();
     }
 
+    /// Whether the worker running this mailbox has something to do other than its next message.
+    fn is_wanted_back(&self) -> bool {
+        self.evicted.load(Ordering::Acquire) || self.queue.wanted.load(Ordering::Relaxed)
+    }
+
     fn node(&self) -> MutexGuard<'_, Option<Box<dyn Run>>> {
         lock_briefly(&self.node)
     }
 
-    /// Run one message. Returns the slot if it should go back in the queue.
+    /// Run one message, and the ones after it for as long as no other mailbox is waiting.
+    /// Returns the slot if it should go back in the queue.
     fn turn(self: Arc<Self>) -> Option<Arc<Self>> {
         self.at.swap(RUNNING, Ordering::AcqRel);
         CURRENT.set(Some(Arc::clone(&self)));
@@ -341,7 +361,15 @@ impl Slot {
             None => Step::Idle,
             Some(_) if self.evicted.load(Ordering::Acquire) => Step::Halted,
             // Unwind safe because a mailbox that panicked is dropped and never polled again.
-            Some(node) => catch_unwind(AssertUnwindSafe(|| node.poll())).unwrap_or(Step::Halted),
+            Some(node) => catch_unwind(AssertUnwindSafe(|| {
+                loop {
+                    let step = node.poll();
+                    if step != Step::Ran || self.is_wanted_back() {
+                        return step;
+                    }
+                }
+            }))
+            .unwrap_or(Step::Halted),
         };
         let finished = if step == Step::Halted {
             node.take()

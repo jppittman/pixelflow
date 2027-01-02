@@ -102,7 +102,8 @@ let seat = place.start(Node::new(actor, rx, wiring));
 
 A worker takes the mailbox at the front, runs one message, and puts the mailbox at the back if
 it has more. Mailboxes take turns, so a deep one delays another by a turn rather than by its
-whole backlog. That is why there is no priority between mailboxes. Control, Management and Data
+whole backlog. While no other mailbox waits, the worker keeps the one it has and runs its next
+message without going back to the queue. That is why there is no priority between mailboxes. Control, Management and Data
 still have theirs inside one.
 
 A mailbox is resting, queued or running, never two of them, so its messages run in order and

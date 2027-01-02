@@ -1,14 +1,16 @@
 //! Mailboxes on a shared queue: who runs, in what order, and what wakes them.
 
-use actor_scheduler::mealy::{Flush, Lane, Lanes, Node, PortTarget, Transducer, Wiring, send_port};
-use actor_scheduler::spsc::{SpscReceiver, spsc_channel};
+use actor_scheduler::mealy::{
+    Flush, Inbox, Lane, Lanes, Node, PortTarget, Transducer, Wiring, send_port,
+};
+use actor_scheduler::spsc::{SpscReceiver, TryRecvError, spsc_channel};
 use actor_scheduler::{
     ActorHandle, GreenSender, Handler, HandlerError, MailboxBuilder, Message, RunQueue,
-    SchedulerParams, Stateful, TrySendError, green_channel,
+    SchedulerParams, Stateful, TrySendError, WorkerSpawner, green_channel,
 };
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SOON: Duration = Duration::from_secs(10);
 
@@ -232,6 +234,60 @@ fn closing_the_queue_drops_its_mailboxes() {
         );
         assert!(tx.try_deliver(8).is_err(), "nobody is left to receive");
     });
+}
+
+/// A mailbox that always has another message still gives its worker back, to an eviction and to
+/// a closing queue alike.
+#[test]
+fn a_mailbox_that_never_empties_can_still_be_ended() {
+    struct Endless;
+    impl Inbox for Endless {
+        type Item = ();
+        fn take(&mut self) -> Result<(), TryRecvError> {
+            Ok(())
+        }
+    }
+    /// Says when it has run, and when it is dropped by closing the channel.
+    struct Busy(mpsc::Sender<()>);
+    impl Transducer for Busy {
+        type Input = ();
+        type Output = Option<u64>;
+        fn step(&mut self, (): ()) -> Result<Self::Output, HandlerError> {
+            self.0.send(()).expect("the test is listening");
+            Ok(None)
+        }
+    }
+    /// Not scoped: a worker that never comes back must fail this test and not hang it.
+    struct Detached;
+    impl WorkerSpawner for Detached {
+        fn spawn(&self, worker: impl FnOnce() + Send + 'static) {
+            thread::spawn(worker);
+        }
+    }
+
+    for end in ["evict", "close"] {
+        let queue = RunQueue::new(1, Detached);
+        let (ran_tx, ran) = mpsc::channel();
+        let (sums_tx, _sums) = mpsc::channel();
+        let seat = queue
+            .place()
+            .start(Node::new(Busy(ran_tx), Endless, To(sums_tx)));
+        ran.recv_timeout(SOON).expect("the mailbox runs");
+        let (_queue, _seat) = match end {
+            "evict" => {
+                drop(seat);
+                (Some(queue), None)
+            }
+            _ => {
+                drop(queue);
+                (None, Some(seat))
+            }
+        };
+        let deadline = Instant::now() + SOON;
+        while ran.recv().is_ok() {
+            assert!(Instant::now() < deadline, "{end}: still running");
+        }
+    }
 }
 
 /// A place reserved before the queue closed may be taken after it. The actor never runs.

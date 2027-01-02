@@ -5,8 +5,9 @@
 //! Control → Management → Control → Data, and a place to run: the [`RunQueue`], or a thread that
 //! answers a [`Bell`] between waits on an event loop of its own.
 //!
-//! One turn is one message. An actor never waits in a turn. What it cannot deliver stays in its
-//! outbox and it rests until there is room, and an actor with more to do sends itself a message.
+//! A turn is one message, and more only while no other actor is waiting. An actor never waits in
+//! a turn. What it cannot deliver stays in its outbox and it rests until there is room, and an
+//! actor with more to do sends itself a message.
 //!
 //! ```
 //! use actor_scheduler::mealy::{Flush, Wiring, send_port};
