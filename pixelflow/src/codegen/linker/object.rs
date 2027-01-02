@@ -1642,6 +1642,25 @@ mod tests {
     }
 
     #[test]
+    fn child_without_a_constant_wire_preserves_operation_projections() {
+        let child = Kernel::x().add(&Kernel::input(1.).exp());
+        let mut local = Contract::from_kernel(&child);
+        // A separately linked definition may keep constant work private.
+        local.factorization.cuts.clear();
+        let parent = child.by_ref().add(&Kernel::y());
+        let contract = Contract::from_term_with_contracts(parent.term(), |_| Some(local.clone()));
+        let cut = contract.factorization.cut(Variance::X).expect("x result crosses into xy");
+        assert!(cut.ops.iter().any(|entry| entry.op == OpKind::Add));
+        assert!(!cut.ops.iter().any(|entry| entry.op == OpKind::Exp));
+        let encoded = encode_metadata(&UnitMetadata {
+            contract: contract.clone(),
+            export: ExportBinding::anonymous(),
+            body: None,
+        });
+        assert_eq!(decode_metadata(&encoded).unwrap().contract, contract);
+    }
+
+    #[test]
     fn encode_decode_metadata_round_trips_factorization() {
         let kernel = Kernel::x().sin().add(&Kernel::y().cos());
         let contract = Contract::from_kernel(&kernel);

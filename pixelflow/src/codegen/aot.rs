@@ -87,6 +87,7 @@ pub struct Artifact {
     definitions: Vec<u8>,
     arguments: crate::ir::kernel::ArgumentLayout,
     contract: linker::Contract,
+    metadata: Vec<u8>,
     captures: Vec<(usize, std::sync::Arc<[f32]>)>,
     image: Image,
     sort: Sort,
@@ -218,12 +219,7 @@ impl Artifact {
     /// Embed the target-selected executable and its ABI, without duplicating source IR.
     pub fn static_unit(&self, path: TokenStream) -> TokenStream {
         let contract = &self.contract;
-        let meta_bytes = linker::encode_metadata(&linker::UnitMetadata {
-            contract: contract.clone(),
-            export: linker::ExportBinding::anonymous(),
-            body: None,
-        });
-        let metadata = Literal::byte_string(&meta_bytes);
+        let metadata = Literal::byte_string(&self.metadata);
         let definitions = Literal::byte_string(&self.definitions);
         let mut flags = 0;
         if contract.cost_matrix.is_some() {
@@ -341,6 +337,14 @@ impl<D: Driver> Linker<D> {
         let kernel = &field.expression();
         let slots = &kernel.link_signature().expanded;
         let schedule = bounds::scheduled(slots.uniforms.len());
+        // Validate the exact bytes the loader will consume before asking any
+        // driver to emit code. A malformed contract must fail the build.
+        let metadata = linker::encode_metadata(&linker::UnitMetadata {
+            contract: linker::Contract::for_image(kernel),
+            export: linker::ExportBinding::anonymous(),
+            body: None,
+        });
+        let contract = linker::decode_metadata(&metadata)?.contract;
         let mut image = Image::default();
         let selections = linker::Selections::new(kernel);
         self.0.link(&mut Input { selections, sort }, &mut image)?;
@@ -408,7 +412,8 @@ impl<D: Driver> Linker<D> {
             definitions: linker::Resolver.archive(kernel)?,
             arguments,
             captures,
-            contract: linker::Contract::for_image(kernel),
+            contract,
+            metadata,
             image,
             sort,
             open,

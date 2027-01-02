@@ -1079,24 +1079,12 @@ impl Factorization {
                             && let Some(cm) = &child.cost_matrix
                         {
                             let pulled_matrix = cm.to_operation_matrix().pullback(warp);
-                            let mut residual = OpMap::<u128>::splat(0);
-                            for row_v in ROWS {
-                                for (op, &count) in pulled_matrix.row(row_v).iter() {
-                                    if count != 0 && !is_leaf_op(op) {
-                                        residual[op] = residual[op]
-                                            .checked_add(count)
-                                            .expect("residual op count overflowed u128");
-                                    }
-                                }
-                            }
-                            for cut in &pulled.cuts {
-                                for entry in &cut.ops {
-                                    residual[entry.op] =
-                                        residual[entry.op].saturating_sub(entry.count);
-                                }
-                            }
-                            for (op, &count) in residual.iter() {
-                                if count != 0 {
+                            // The pulled cuts above are strict subsets of v.
+                            // Only the result row belongs to this cut. Work on
+                            // another row without a wire remains local to the
+                            // callee; it cannot change projection here.
+                            for (op, &count) in pulled_matrix.row(v).iter() {
+                                if count != 0 && !is_leaf_op(op) {
                                     ops[idx][op] = ops[idx][op]
                                         .checked_add(count)
                                         .expect("FactorCut operation count overflowed u128");
