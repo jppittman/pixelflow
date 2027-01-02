@@ -755,10 +755,9 @@ fn shared_shading_respects_overlaps_mixed_batches_and_tail() {
 fn resident_row_respects_nonzero_origins_and_partial_tails() {
     use crate::{Kernel, Manifold, PlaneRegion, Uniform};
     let ox = Uniform::new(0.0);
-    let line = Manifold::compile_regions(
+    let line = Manifold::compile(
         &Kernel::x().add(&ox.kernel()).mul(&Kernel::constant(2.)),
         [4, 1],
-        [[1, 1], [2, 1]],
     );
     let mut out = [-1.; 8];
     let mut block = line.block();
