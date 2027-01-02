@@ -5,7 +5,7 @@ All Bazel-specific crate boundaries are generated in bazel-bin/ via the syn-base
 and no visibility macros) and Cargo continues to compile the crate as a single unit.
 """
 
-load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("@rules_rust//rust:defs.bzl", "rust_library")
 
 def _rel_to_pkg(ctx, file):
     pkg = ctx.label.package
@@ -79,10 +79,7 @@ _layer_root = rule(
 
 def _facade_lib_rs_impl(ctx):
     lib_rel = _rel_to_pkg(ctx, ctx.file.lib_root)
-    slash = lib_rel.rfind("/")
-    dir_prefix = lib_rel[:slash + 1] if slash >= 0 else ""
-    out_name = dir_prefix + ctx.attr.name + ".rs" if ctx.attr.strip_mods else lib_rel
-    out = ctx.actions.declare_file(out_name)
+    out = ctx.actions.declare_file(lib_rel)
     args = ctx.actions.args()
     args.add("facade")
     args.add(ctx.file.lib_root)
@@ -91,8 +88,6 @@ def _facade_lib_rs_impl(ctx):
         args.add("--map", "{}={}".format(mod_name, crate_name))
     for item in ctx.attr.extra_reexports:
         args.add("--reexport", item)
-    for mod_name in ctx.attr.strip_mods:
-        args.add("--strip-mod", mod_name)
     ctx.actions.run(
         inputs = [ctx.file.lib_root],
         outputs = [out],
@@ -108,7 +103,6 @@ _facade_lib_rs = rule(
         "lib_root": attr.label(allow_single_file = [".rs"], mandatory = True),
         "layer_deps": attr.string_dict(mandatory = True),
         "extra_reexports": attr.string_list(default = []),
-        "strip_mods": attr.string_list(default = []),
         "_tool": attr.label(
             default = Label("//bazel/rust_layer:rust_layer_tool"),
             executable = True,
@@ -175,33 +169,6 @@ def rust_layer_facade(
     )
     filtered_srcs = [s for s in srcs if s != lib_root]
     rust_library(
-        name = name,
-        srcs = filtered_srcs + [":" + facade_target],
-        crate_root = ":" + facade_target,
-        deps = deps,
-        **kwargs
-    )
-
-def rust_layer_facade_test(
-        name,
-        lib_root,
-        srcs,
-        layer_deps,
-        extra_reexports = [],
-        strip_mods = [],
-        deps = [],
-        **kwargs):
-    """Define a rust_test for the facade layer against prebuilt rust_layer crates."""
-    facade_target = "_" + name + "_lib"
-    _facade_lib_rs(
-        name = facade_target,
-        lib_root = lib_root,
-        layer_deps = layer_deps,
-        extra_reexports = extra_reexports,
-        strip_mods = strip_mods,
-    )
-    filtered_srcs = [s for s in srcs if s != lib_root]
-    rust_test(
         name = name,
         srcs = filtered_srcs + [":" + facade_target],
         crate_root = ":" + facade_target,

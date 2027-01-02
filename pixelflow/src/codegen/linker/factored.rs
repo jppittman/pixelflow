@@ -272,7 +272,8 @@ impl CutStages {
         }))
     }
 
-    pub fn cut_counts(&self) -> (usize, usize, usize) {
+    #[cfg(test)]
+    pub(crate) fn cut_counts(&self) -> (usize, usize, usize) {
         (
             self.const_cuts.len(),
             self.x_cut_kernels.len(),
