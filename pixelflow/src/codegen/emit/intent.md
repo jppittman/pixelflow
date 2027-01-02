@@ -18,7 +18,7 @@
   [counter rows](../../../../pixelflow/src/search/egraph/decision.rs). A counted reduction
   carries the accumulator and index. Only [an unchanged sample](build.rs) can recover
   that index for an address. A transformed sample still undergoes ordinary conversion.
-  [Differential tests](tests/induction.rs) check exact bits for both choices.
+  [Differential tests](tests/induction.rs) compare samples for both choices.
 - [AVX2](avx2.rs) and [AVX-512](avx512.rs) share [x86 encoding](x86_64.rs).
   [AArch64](aarch64.rs) supplies NEON. Its single-pass `Selection` lane representation defers pure constant
   leaves to emit 4-scalar `ConstPack` indexed-element `FMUL`/`FMLA`/`FMLS` and `#0.0` immediate compares
@@ -51,7 +51,7 @@
 ## Enforced by
 - [Builder checks](build.rs) validate definitions. Register-file declarations reject contradictory constraints.
   [Boundary checks](../../../../scripts/check-emit-boundary.sh) restrict emitter and assembler imports.
-- [Large context offsets](../pipeline/tests/context_past_imm12.rs), [stack probing](../../tests/stack_probe.rs),
+- [Large context offsets](../pipeline/tests/context_past_imm12.rs),
   [x86 edge cases](../../tests/edges_x86_64.rs) and the [collapse ABI](../../tests/collapse_abi_smoke.rs)
   exercise emitted instructions through calls.
 - [Word-domain tests](../../tests/word_domain_jit.rs) compare word arithmetic, bit counts and bit matrices with Rust's integer

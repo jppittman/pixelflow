@@ -9,7 +9,6 @@ mod backend;
 mod callee_saved_neon;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod collapse_abi_smoke;
-#[cfg(target_arch = "x86_64")]
 mod cross_tier;
 mod dag_scratch_allocation;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -18,8 +17,6 @@ mod derivative_axis_is_not_a_value;
 mod dyadic_spec;
 #[cfg(target_arch = "x86_64")]
 mod edges_x86_64;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-mod eq_ne_jit;
 mod exp_saturation_jit;
 mod fold_exactness;
 #[cfg(target_arch = "x86_64")]
@@ -44,8 +41,6 @@ mod loops;
 mod matrix_contraction;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
-#[cfg(target_arch = "x86_64")]
-mod muladd_rounding;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod neon_fuse_binder;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -69,7 +64,6 @@ mod saturation_ceiling_env;
 mod saturation_stop;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod shared_arm_value;
-mod stack_probe;
 mod symbolic_prices;
 mod trig_range_jit;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

@@ -156,13 +156,13 @@ pub(super) enum MethodTyping {
 
 /// The typing of an `OpKind` a kernel body may call as a method.
 ///
-/// An op whose result is a bit pattern ([`OpKind::is_bitwise_domain`]) is a
-/// mask or an integer lane, which `f32` arithmetic would read as a number:
-/// the ones the language types are named above it, and a new one the IR
-/// advertises refuses to be typed as arithmetic until it is given a typing
-/// here. `every_advertised_method_compiles` types every advertised op, so the
-/// addition fails there, for whoever makes it.
+/// An op whose signature is `Real^n → Real` is typed as arithmetic; ops over
+/// masks or integer words are named explicitly above it, and a new non-real op
+/// the IR advertises refuses to be typed as arithmetic until it is given a
+/// typing here. `every_advertised_method_compiles` types every advertised op,
+/// so the addition fails there, for whoever makes it.
 pub(super) fn method_typing(op: OpKind) -> MethodTyping {
+    use crate::ir::{Signature, Sort};
     match op {
         OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge | OpKind::Eq | OpKind::Ne => {
             MethodTyping::Comparison
@@ -171,8 +171,17 @@ pub(super) fn method_typing(op: OpKind) -> MethodTyping {
         OpKind::IntToFloat => MethodTyping::SignedValue,
         OpKind::IAdd | OpKind::IMul => MethodTyping::Wrapping,
         OpKind::If => MethodTyping::Choice,
-        op if !op.is_bitwise_domain() => MethodTyping::Arithmetic,
-        op => unreachable!("`{op:?}` yields a bit pattern and has no `MethodTyping`: give it one"),
+        op if matches!(
+            op.signature(),
+            Signature::Fixed {
+                params,
+                ret: Sort::Real,
+            } if params.iter().all(|&s| s == Sort::Real)
+        ) =>
+        {
+            MethodTyping::Arithmetic
+        }
+        op => unreachable!("`{op:?}` is not Real^n -> Real and has no `MethodTyping`: give it one"),
     }
 }
 

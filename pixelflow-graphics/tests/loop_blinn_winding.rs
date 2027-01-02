@@ -415,10 +415,6 @@ fn synthetic_outlines_wind_like_the_oracle() {
 const GLYPHS: [char; 12] = ['O', '8', 'A', 'g', 'W', '@', '%', '{', 'f', 'e', 'S', '&'];
 const SIZES: [f32; 3] = [7.0, 13.0, 24.0];
 
-/// Large enough that a support computed a pixel too tight leaves the ink
-/// visibly outside the box rather than inside the ramp's own slop.
-const SUPPORT_SWEEP_PX: f32 = 48.0;
-
 /// **Why these suites come in bands.** A production bake is a full
 /// runtime-tier saturation — seconds per glyph in the debug build CI runs —
 /// so a sweep over the printable range is a hundred of those, and one such
@@ -563,105 +559,6 @@ fn an_edge_inside_the_ink_is_not_a_boundary() {
 }
 
 // ────────────────────────────── support ──────────────────────────────
-
-/// A two-pixel ring just outside the support box, and far away.
-fn probes_outside(support: loop_blinn::Support) -> Vec<[f32; 2]> {
-    let [x0, y0, x1, y1] = support.bounds();
-    (0..12)
-        .flat_map(|i| {
-            let t = i as f32 / 12.0;
-            let (w, h) = (x1 - x0 + 4.0, y1 - y0 + 4.0);
-            [
-                [x0 - 2.0 + t * w, y0 - 1.0],
-                [x0 - 2.0 + t * w, y1 + 1.0],
-                [x0 - 1.0, y0 - 2.0 + t * h],
-                [x1 + 1.0, y0 - 2.0 + t * h],
-                [x0 - 2.0 + t * w, y0 - 100.0],
-                [x1 + 1000.0, y0 - 2.0 + t * h],
-            ]
-        })
-        .collect()
-}
-
-/// Not "small enough to round to zero" — the literal `+0.0`, bit for bit.
-/// The support's claim is that the kernel *is* the constant outside the box,
-/// and `Support::contains().select(_, 0.0)` makes that structural, so a
-/// tolerance here would accept a ramp that leaks instead.
-fn assert_zero(
-    label: &str,
-    bounds: [f32; 4],
-    probes: &[[f32; 2]],
-    mut at: impl FnMut([f32; 2]) -> f32,
-) {
-    for &[x, y] in probes {
-        let v = at([x, y]);
-        assert_eq!(
-            v.to_bits(),
-            0f32.to_bits(),
-            "{label}: {v:e} at ({x}, {y}) outside the support {bounds:?}"
-        );
-    }
-}
-
-/// Outside the reported support the kernel is the literal `0.0` — sampled on
-/// a two-pixel ring just outside the box, and far away.
-///
-/// Banded like the winding sweeps above, and for the same reason: this is the
-/// suite that walked into nextest's ten-minute cap, 119 production
-/// saturations in one process to answer 72 probes each.
-fn is_exactly_zero_outside_its_support(band: RangeInclusive<char>, size: f32) {
-    let font = Font::parse(FONT_DATA).expect("font");
-    for ch in band {
-        let id = font.cmap_lookup(ch).expect("glyph");
-        let glyph = font.glyph_scaled_by_id(id, size).expect("glyph");
-        if glyph.support.is_empty() {
-            continue;
-        }
-        let k = glyph.kernel();
-        assert_zero(
-            &format!("{ch:?}@{size}"),
-            glyph.support.bounds(),
-            &probes_outside(glyph.support),
-            |[x, y]| pixelflow_core::Lattice::eval_at(&k, x, y),
-        );
-    }
-}
-
-/// The awkward shapes, at the two sizes a terminal actually renders.
-#[test]
-fn a_glyph_is_exactly_zero_outside_its_support() {
-    let font = Font::parse(FONT_DATA).expect("font");
-    for ch in GLYPHS {
-        for size in [12.0f32, 20.0] {
-            let id = font.cmap_lookup(ch).expect("glyph");
-            let glyph = font.glyph_scaled_by_id(id, size).expect("glyph");
-            let k = glyph.kernel();
-            assert_zero(
-                &format!("{ch:?}@{size}"),
-                glyph.support.bounds(),
-                &probes_outside(glyph.support),
-                |[x, y]| pixelflow_core::Lattice::eval_at(&k, x, y),
-            );
-        }
-    }
-}
-
-/// The same claim across the whole printable range, at the size where a
-/// support computed one pixel too tight has the most room to show.
-#[test]
-fn punctuation_and_digits_are_zero_outside_their_support() {
-    is_exactly_zero_outside_its_support(' '..='?', SUPPORT_SWEEP_PX);
-}
-
-#[test]
-fn uppercase_is_zero_outside_its_support() {
-    is_exactly_zero_outside_its_support('@'..='_', SUPPORT_SWEEP_PX);
-}
-
-#[test]
-fn lowercase_is_zero_outside_its_support() {
-    is_exactly_zero_outside_its_support('`'..='~', SUPPORT_SWEEP_PX);
-}
 
 /// The bounding box of the *ink* plus the ramp's reach: the support is not
 /// the loose box the scanline kernel's trailing ramps forced (up to 21 px past

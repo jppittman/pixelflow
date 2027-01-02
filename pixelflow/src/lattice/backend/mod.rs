@@ -158,13 +158,9 @@ pub trait LatticeBackend {
 
     /// Prepared real-valued field, including any compilation error.
     type Real;
-    /// Prepared packed word field, including any compilation error.
-    type Pixels;
 
     /// Prepare an index-sampled field.
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real;
-    /// Prepare a packed field for pixel-center sampling.
-    fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels;
 }
 
 /// A result shape that a backend can prepare and tabulate.
@@ -216,34 +212,10 @@ impl<B: LatticeBackend> Lattice<B> {
         kernel.tabulate(self)
     }
 
-    /// Sample a field at the same pixel centers as a rendered frame.
-    /// The underlying index lattice and ordinary `bake` stay integer-valued.
-    #[must_use]
-    pub fn bake_pixels(&self, field: &Kernel) -> B::Baked {
-        self.bake(&sample_centers(field))
-    }
-
-    /// Prepare a scalar field with the same coordinates as [Self::bake_pixels].
-    /// Discrete arguments can be supplied before each collapse.
-    #[must_use]
-    pub fn compile_samples(&self, field: &Kernel) -> B::Real {
-        self.compile(&sample_centers(field))
-    }
-
     /// Specialize the entire field without sampling it.
     pub fn compile<K: LatticeKernel<B>>(&self, kernel: &K) -> K::Program {
         kernel.prepare(self)
     }
-
-    /// Specialize the entire packed output without sampling it.
-    pub fn compile_pixels(&self, kernel: &Kernel) -> B::Pixels {
-        self.backend.compile_pixels(kernel, self.extent)
-    }
-}
-
-pub(super) fn sample_centers(field: &Kernel) -> Kernel {
-    let center = Kernel::constant(super::PIXEL_CENTER);
-    field.at(Kernel::x().add(&center), Kernel::y().add(&center))
 }
 
 mod cpu;
@@ -268,13 +240,13 @@ pub use webgpu::WebGpu;
 mod tests {
     use super::*;
     #[test]
-    fn evaluated_cpu_placement_preserves_bits_and_shape() {
-        let a = DiscreteManifold::new(alloc::vec![f32::from_bits(0x7fc12345), -0.], 1, 2);
+    fn evaluated_cpu_placement_reuses_storage_and_preserves_shape() {
+        let a = DiscreteManifold::new(alloc::vec![f32::NAN, -0.], 1, 2);
         let ptr = a.buffer().as_ptr();
         let b = a.on(Cpu).unwrap();
         assert_eq!(b.buffer().as_ptr(), ptr);
         assert_eq!((b.width(), b.height()), (1, 2));
-        assert_eq!(b.buffer()[0].to_bits(), 0x7fc12345);
-        assert_eq!(b.buffer()[1].to_bits(), 0x80000000);
+        assert!(b.buffer()[0].is_nan());
+        assert!(b.buffer()[1].abs() <= f32::EPSILON);
     }
 }

@@ -13,7 +13,9 @@ fn painted_glyph_preserves_fractional_coverage() {
     let font =
         Font::parse(include_bytes!("../assets/DejaVuSansMono-Fallback.ttf")).expect("fixture font");
     let glyph = font.glyph_kernel_scaled('A', 32.).expect("glyph A");
-    let coverage = Lattice::frame(40, 40).bake_pixels(&glyph.kernel());
+    let coverage = Lattice::frame(40, 40).bake(&pixelflow_graphics::render::at_pixel_centers(
+        &glyph.kernel(),
+    ));
     let program = compile_packed_for::<Rgba8>(&glyph.paint(0xffffff, 0x000000), [40, 40]);
     let mut frame = Frame::<Rgba8>::new(40, 40);
     Scene::from(program.frame_with(&program.block())).render(&mut frame);

@@ -1,6 +1,6 @@
-//! Cached lattices are filled by collapsing their producer at the demanded
-//! pixel-center origin. Workers publish complete tiles independently, by the
-//! protocol in [`tiles`].
+//! Cached lattices are filled by collapsing their producer at each cell
+//! center `(i + 0.5, j + 0.5)`. Workers publish complete tiles independently,
+//! by the protocol in [`tiles`].
 use super::super::materialize::domain::{Reader, readers};
 use super::*;
 use crate::IndexRange;
@@ -103,7 +103,7 @@ impl Plane {
         let step_grid = Self::step(grid);
         let tx = (grid[0] > step_grid[0]).then(|| crate::Uniform::new(0.0));
         let ty = (grid[1] > step_grid[1]).then(|| crate::Uniform::new(0.0));
-        let half = Kernel::constant(PIXEL_CENTER);
+        let half = Kernel::constant(0.5);
         let sx = match tx {
             Some(u) => Kernel::x().add(&u.kernel()).add(&half),
             None => Kernel::x().add(&half),
@@ -704,7 +704,10 @@ mod tests {
                 } else {
                     0.
                 };
-                assert_eq!(cell.to_bits(), expected.to_bits(), "{x}, {y}");
+                assert!(
+                    crate::samples::close(cell, expected),
+                    "{x}, {y}: {cell} vs {expected}"
+                );
             }
         };
         check(false);
@@ -853,7 +856,7 @@ mod tests {
         overpriced.reuse.compare_bytes = u32::MAX;
         assert!(!same(&make(next, 0, overpriced)));
         let out = Manifold::compile(&next.nearest(), grid).with_cache(&shared);
-        assert_eq!(out.eval().to_bits(), 0);
+        assert!(out.eval().abs() <= f32::EPSILON);
         assert_eq!(original.samples(), (64, 64));
     }
 

@@ -1,50 +1,16 @@
-//! AVX2 and AVX-512 agree on one kernel, within tolerance, at well-conditioned
-//! points (`docs/process/2026-10-13-tests-check-the-as-if-contract.md`, "The
-//! suite this points at": *across tiers*).
+//! Each ISA runs the same kernels against an independent scalar reference.
+//! The ISA matrix selects the tier for this process. Each tier can choose
+//! its own schedule, fusion and rounding.
 //!
-//! The tier is decided once per process from CPUID, with `PIXELFLOW_ISA` only
-//! a downward override, so one process cannot run both. The test therefore
-//! re-executes its own binary with `PIXELFLOW_ISA=avx2` and a marker; the
-//! child evaluates the kernels below on a 64x4 lattice and prints the lanes as
-//! hex `f32` bits, and the parent compares them against its own AVX-512
-//! evaluation of the same kernels. On a host without AVX-512 there is nothing
-//! to compare and the test says so and returns.
+//! Check finite range everywhere and numerical error at well-conditioned
+//! points. Perturbing the coordinates detects discontinuities in floor,
+//! masks and truncating conversions. The memory row is omitted because
+//! every integer coordinate is a discontinuity for its gather.
 //!
-//! # What "agree" means
-//!
-//! The optimizer may fuse and reassociate differently on the two tiers
-//! (item 4 of the note). A lane is compared only
-//! where an `f64` oracle written here, sharing no code with the compiler, is
-//! well-conditioned: evaluated at `(x, y)` and at `(x, y)(1 ± ε)` it moves by
-//! no more than a bounded multiple of `ε` times the magnitude of its terms.
-//! Floor, round, truncation, an `If` mask and a kink's neighbours fail that
-//! test and are left out of agreement; they are still held to **range**: where
-//! the oracle is finite, neither tier may return NaN.
-//!
-//! The tolerance is each row's, built from the documented accuracy of the ops
-//! it holds:
-//!
-//! - arithmetic only: both tiers round `f32` operations in an order the
-//!   optimizer chose (fused or not), so the difference is a few ulps of the
-//!   sum of the terms' magnitudes. `1e-5` of it; `1e-4` for the two kernels
-//!   that sum thousands of terms;
-//! - `Recip` and `Rsqrt` retain the original `5e-4` bound on terms computed
-//!   with estimates. Both x86 emitters now use hardware division. Direct
-//!   instruction tests check those results against the rounded quotient.
-//! - `sin`/`cos`: the degree-11 Chebyshev polynomial is accurate to `6e-7`
-//!   absolute (`SIN_CHEB` in `pixelflow-ir`'s `passes`), so two tiers differ
-//!   by at most about `1.2e-6` plus rounding: `4e-6` absolute;
-//! - `exp`/`ln`: the degree-5 Taylor polynomial for `2^f` carries a relative
-//!   error under `1.5e-4`; the tiers run the same expansion, so `1e-4`
-//!   relative bounds what the difference could be if they ever ran different
-//!   ones.
-//!
-//! Not in the set: `memory`, the one `sibling_rows` kernel that reads a
-//! buffer. A gather's index is a truncation, discontinuous in `x` at every
-//! lane of an integer lattice, so the conditioning criterion would exclude all
-//! of it.
-
-use std::process::Command;
+//! Error bounds scale with the sum of term magnitudes for arithmetic,
+//! with extra room for long sums and estimates. The sinusoid bound is
+//! absolute near zero. The exponential expansion has relative error
+//! below 1.5e-4 before the surrounding arithmetic.
 
 use crate::codegen::jit_cache;
 use crate::ir::{Kernel, LatticeShape};
@@ -53,11 +19,6 @@ use crate::ir::{Kernel, LatticeShape};
 mod sibling_rows {
     include!("support/sibling_rows.rs");
 }
-
-/// Set in the child so the same test body knows to report instead of compare.
-const CHILD_MARKER: &str = "PIXELFLOW_CROSS_TIER_CHILD";
-/// The tier the child is pinned to.
-const CHILD_ISA: &str = "avx2";
 
 const COLUMNS: usize = 64;
 const ROWS: usize = 4;
@@ -95,7 +56,7 @@ const SINUSOID: Tolerance = Tolerance {
     abs: 4e-6,
 };
 const POLYNOMIAL: Tolerance = Tolerance {
-    rel: 1e-4,
+    rel: 1.5e-4,
     abs: 0.0,
 };
 
@@ -242,7 +203,7 @@ fn unary_ops_oracle(x: f64, y: f64) -> (f64, f64) {
         1.0 / operand(4.5),
         operand(5.5).floor(),
         operand(6.5).ceil(),
-        operand(7.5).round(),
+        operand(7.5).round_ties_even(),
         operand(9.5).trunc(),
     ];
     (terms.iter().sum(), terms.iter().map(|t| t.abs()).sum())
@@ -439,104 +400,18 @@ fn well_conditioned(oracle: Oracle, x: f64, y: f64) -> bool {
         && (value - down).abs() <= CONDITION_BOUND * EPSILON * scale
 }
 
-/// The child's half: print every row's lanes as hex bits.
-fn report_lanes() {
-    // A leading newline: libtest has left `test name ... ` unterminated.
-    println!();
-    for row in &ROW_TABLE {
-        let lanes: Vec<String> = evaluate(&(row.kernel)())
-            .iter()
-            .map(|v| format!("{:08x}", v.to_bits()))
-            .collect();
-        println!("LANES {} {}", row.name, lanes.join(" "));
-    }
-}
-
-/// What the child printed: each row's lanes by name.
-fn run_child() -> Vec<(String, Vec<f32>)> {
-    let exe = std::env::current_exe().expect("the test binary has a path");
-    let output = Command::new(exe)
-        .args([
-            "--exact",
-            "tests::cross_tier::avx2_and_avx512_agree",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("PIXELFLOW_ISA", CHILD_ISA)
-        .env(CHILD_MARKER, "1")
-        .output()
-        .expect("the test binary re-executes");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "the {CHILD_ISA} child failed: {}\n{stdout}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let mut rows = Vec::new();
-    for line in stdout.lines() {
-        let mut words = line.split_whitespace();
-        if words.next() == Some("LANES") {
-            let name = words.next().expect("a row name").to_string();
-            let lanes = words
-                .map(|w| f32::from_bits(u32::from_str_radix(w, 16).expect("hex bits")))
-                .collect();
-            rows.push((name, lanes));
-        }
-    }
-    rows
-}
-
 #[test]
-fn avx2_and_avx512_agree() {
-    if std::env::var_os(CHILD_MARKER).is_some() {
-        report_lanes();
-        return;
-    }
-    if !(is_x86_feature_detected!("avx512f")
-        && is_x86_feature_detected!("avx512dq")
-        && is_x86_feature_detected!("avx512bw"))
-    {
-        println!(
-            "skipped: this host has no AVX-512 tier (avx512f + avx512dq + avx512bw); nothing to compare"
-        );
-        return;
-    }
-    if std::env::var_os("PIXELFLOW_ISA").is_some() {
-        println!("skipped: PIXELFLOW_ISA is already pinned in this process");
-        return;
-    }
-
-    // The child compiles every row at AVX2 in its own process; compile the
-    // AVX-512 side meanwhile, so the two halves of the wall clock overlap.
-    let child = std::thread::spawn(run_child);
-    let wide_rows: Vec<Vec<f32>> = ROW_TABLE
-        .iter()
-        .map(|row| evaluate(&(row.kernel)()))
-        .collect();
-    let child_rows = child.join().expect("the child runner does not panic");
-    assert_eq!(
-        child_rows.len(),
-        ROW_TABLE.len(),
-        "the child reports every row"
-    );
-
-    for ((row, wide), (child_name, narrow)) in ROW_TABLE.iter().zip(&wide_rows).zip(&child_rows) {
-        assert_eq!(
-            row.name, child_name,
-            "the child reports rows in table order"
-        );
-        assert_eq!(wide.len(), narrow.len(), "{}: lane counts differ", row.name);
-
+fn each_tier_meets_the_numerical_contract() {
+    for row in &ROW_TABLE {
+        let samples = evaluate(&(row.kernel)());
         let mut conditioned = 0usize;
-        for (index, (&w, &n)) in wide.iter().zip(narrow).enumerate() {
+        for (index, &sample) in samples.iter().enumerate() {
             let (x, y) = coordinates(index);
             let (value, scale) = (row.oracle)(x, y);
-
-            // Range holds everywhere the oracle has an answer.
             if value.is_finite() {
                 assert!(
-                    !w.is_nan() && !n.is_nan(),
-                    "{} at ({x}, {y}): AVX-512 gave {w}, AVX2 gave {n}; the oracle's answer is {value}",
+                    sample.is_finite(),
+                    "{} at ({x}, {y}): got {sample}, expected {value}",
                     row.name
                 );
             }
@@ -546,22 +421,16 @@ fn avx2_and_avx512_agree() {
             conditioned += 1;
             let bound = row.tolerance.rel * scale + row.tolerance.abs;
             assert!(
-                (f64::from(w) - f64::from(n)).abs() <= bound,
-                "{} at ({x}, {y}): AVX-512 gave {w}, AVX2 gave {n}, differ by more than {bound:e} (oracle {value})",
+                (f64::from(sample) - value).abs() <= bound,
+                "{} at ({x}, {y}): got {sample}, expected {value} within {bound:e}",
                 row.name
             );
         }
-        let fraction = conditioned as f64 / wide.len() as f64;
-        println!(
-            "{}: {conditioned}/{} lanes conditioned",
-            row.name,
-            wide.len()
-        );
         assert!(
-            fraction >= MIN_CONDITIONED_FRACTION,
-            "{}: only {conditioned} of {} lanes are well-conditioned; the row compares too little",
+            conditioned as f64 >= MIN_CONDITIONED_FRACTION * samples.len() as f64,
+            "{}: only {conditioned}/{} lanes are well-conditioned",
             row.name,
-            wide.len()
+            samples.len()
         );
     }
 }

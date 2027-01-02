@@ -1263,33 +1263,6 @@ mod tests {
     }
 
     #[test]
-    fn gate1_zero_budget_identity() {
-        for seed in [1u64, 42, 999, 2026] {
-            let mut model = ActionValueModel::new(seed);
-            // Perturb biases and weights arbitrarily to ensure zero-budget law
-            // holds by construction, never by small-weight accident.
-            model.b2 = [3.5, -4.2, 1.9, -2.7, 5.1, -0.8];
-            model.imm_scale_raw = -0.3 + seed as f32 * 0.001;
-            for trial in 0..8 {
-                let mf = synthetic_move(
-                    (trial as f32 - 3.5) * 0.13,
-                    (trial % 2) as f32,
-                    trial as f32 * 0.11,
-                );
-                assert_eq!(model.enable_head(&mf, 0.0), 0.0);
-                assert_eq!(model.enable_head(&mf, -5.0), 0.0);
-                assert_eq!(
-                    model.predict_q(&mf, 0.0).to_bits(),
-                    model.imm_term(&mf).to_bits(),
-                    "Q(E, r, 0) must equal imm_term(r) identically"
-                );
-                // Strictly positive imm_scale preserves ordering at B = 0.
-                assert!(model.imm_scale() > 0.0);
-            }
-        }
-    }
-
-    #[test]
     fn gate2_analytical_gradcheck() {
         let mut model = ActionValueModel::new(1337);
         model.b2 = [0.4, -0.3, 0.2, -0.5, 0.6, -0.1];

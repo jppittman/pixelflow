@@ -47,9 +47,20 @@ See [Foldlight native](examples/foldlight/native/intent.md) and
 [Driver tests](src/display/driver.rs) check demand, loan order and a full engine.
 [Fixtures](src/testing/intent.md) use actual frame types.
 [Platform checks](../scripts/check-cfg-encapsulation.sh) guard target boundaries.
+`scripts/check-pixelflow-exports.sh` guards the crate root and `api` module
+against new leaks; remaining internal exports in
+[pixelflow_exports_exceptions.txt](../scripts/pixelflow_exports_exceptions.txt)
+only shrink.
 
 ## Behind
 As of 2026-12-31 nothing checks that the edges which can wait form a DAG.
+
+`audio` (`AudioScene`, `Start`), `AudioDevice`, `SinkDescriptor`, `api::private`,
+and the internal modules (`display`, `pixel`, `platform`, `render_coordinator`,
+`testing`) remain public as shrink-only exceptions in
+[pixelflow_exports_exceptions.txt](../scripts/pixelflow_exports_exceptions.txt);
+audio controls belong in the message/event protocol rather than a separate public
+module surface.
 
 ## Decided in
 [One run queue](../docs/runtime/2026-12-24-one-run-queue.md) ·

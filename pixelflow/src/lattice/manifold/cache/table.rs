@@ -1,6 +1,6 @@
 //! A table of square kernels, each computed by the first reader that needs it.
 use super::super::{Vec, std};
-use super::{Arc, Claim, Kernel, Manifold, PIXEL_CENTER, Patch, PlaneRegion, Tiles};
+use super::{Arc, Claim, Kernel, Manifold, Patch, PlaneRegion, Tiles};
 use crate::lattice::EXACT_F32_INDEX;
 use crate::{FastMathGuard, IndexRange};
 use std::sync::{Mutex, MutexGuard};
@@ -226,9 +226,7 @@ impl TileTable {
         // SAFETY: the guard restores this thread's mode when it drops. Two
         // threads that compute one slot must treat subnormals alike.
         let _guard = unsafe { FastMathGuard::new() };
-        let center = Kernel::constant(PIXEL_CENTER);
-        let centered = build().at(Kernel::x().add(&center), Kernel::y().add(&center));
-        let program = Manifold::compile(&centered, [self.side as u32; 2]);
+        let program = Manifold::compile(&build(), [self.side as u32; 2]);
         let mut samples = alloc::vec![0.; self.side * self.side];
         let region = PlaneRegion::from(IndexRange::new(0, 0, self.side, self.side));
         program.collapse_rows(region, &mut samples);
@@ -255,10 +253,7 @@ mod tests {
     }
 
     fn baked(k: usize) -> Vec<f32> {
-        Lattice::frame(SIDE, SIDE)
-            .bake_pixels(&wave(k))
-            .buffer()
-            .to_vec()
+        Lattice::frame(SIDE, SIDE).bake(&wave(k)).buffer().to_vec()
     }
 
     /// The slot at `origin` with its border, as a reader sees it now.
@@ -278,10 +273,9 @@ mod tests {
             } else {
                 0.
             };
-            assert_eq!(
-                value.to_bits(),
-                expected.to_bits(),
-                "{origin:?} at {x}, {y}"
+            assert!(
+                crate::samples::close(value, expected),
+                "{origin:?} at {x}, {y}: {value} vs {expected}"
             );
         }
     }

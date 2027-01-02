@@ -147,6 +147,42 @@ impl JointKey {
         out
     }
 
+    /// Exact coordinate witnesses for the current integer demand. The
+    /// same affine proof recognizes identity arguments after composition.
+    pub(crate) fn integer_images(
+        term: Term<'_>,
+        shape: LatticeShape,
+    ) -> SideTable<crate::ir::variance::SpatialImage> {
+        let extent = shape.extent();
+        let origin = [0.; 2];
+        let grid = Grid::new(shape, origin).expect("integer demand must be exactly representable");
+        let (_, facts) = analyze(&[term.node()], [grid, grid]);
+        crate::ir::variance::spatial_images(
+            term,
+            |n| {
+                let fact = facts[n]?;
+                let linear = fact.form?;
+                if fact.sort != Sort::Real || linear.may_negative_zero {
+                    return None;
+                }
+                let ([base, x, y], frac) = linear.forms[0].coefficients();
+                let unit = 1_i64.checked_shl(frac)?;
+                match (base, x, y) {
+                    (0, a, 0) if a == unit => Some((0, extent[0])),
+                    (0, 0, b) if b == unit => Some((1, extent[1])),
+                    _ => None,
+                }
+            },
+            |t| {
+                let [Some(step)] = facts[t.node()]?.key? else {
+                    return None;
+                };
+                let (key, strip) = Self::strip(shape, step, origin)?;
+                (slope(t, [grid, strip])? == step).then_some((step as usize, key.keys() as usize))
+            },
+        )
+    }
+
     /// Original consumer lattice.
     #[must_use]
     pub fn shape(&self) -> LatticeShape {
@@ -652,12 +688,11 @@ mod tests {
         let ix = a.push_unary(O::TruncToInt, x);
         let iy = a.push_unary(O::TruncToInt, y);
         let good = a.push_binary(O::IAdd, ix, iy);
-        let raw = a.push_binary(O::IAdd, x, y);
-        let mixed = a.push_binary(O::Add, x, iy);
-        let cast = a.push_unary(O::IntToFloat, x);
-        let invalid = a.push_binary(O::Add, cast, y);
+        assert!(a.try_push_binary(O::IAdd, x, y).is_err());
+        assert!(a.try_push_binary(O::Add, x, iy).is_err());
+        assert!(a.try_push_unary(O::IntToFloat, x).is_err());
         let int = a.push_lit(Lit::Int(2));
-        let bad_fma = a.push_ternary(O::MulAdd, y, int, x);
+        assert!(a.try_push_ternary(O::MulAdd, [y, int, x]).is_err());
         let rounded = a.push_lit(Lit::Int(16_777_217));
         let offset = a.push_binary(O::IAdd, ix, rounded);
         let shifted = a.push_binary(O::ISub, offset, rounded);
@@ -665,9 +700,7 @@ mod tests {
         let prove = |id| JointKey::prove(a.term(id), SHAPE, [0.; 2]);
         assert_eq!(prove(good).unwrap().step(), 1);
         assert!(JointKey::prove(a.term(good), SHAPE, [0.5; 2]).is_none());
-        for bad in [raw, mixed, invalid, bad_fma, over] {
-            assert!(prove(bad).is_none());
-        }
+        assert!(prove(over).is_none());
     }
 
     #[test]

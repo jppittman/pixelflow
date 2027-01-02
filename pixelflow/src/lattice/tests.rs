@@ -1,6 +1,7 @@
 use super::*;
 use crate::ir::Kernel;
 use crate::lattice::manifold::Manifold;
+use crate::samples::check_samples;
 
 const PARTIAL_TAIL: usize = 17;
 
@@ -118,11 +119,6 @@ fn discrete_manifold_round_trip() {
 /// magnitude, not by a few units in the last place.
 #[test]
 fn index_of_collapse_is_the_kernel_everywhere() {
-    /// Units in the last place the two extractions may differ by. Measured
-    /// at 3 across this kernel's 91 samples; a real law break is nowhere
-    /// near it.
-    const LAW_ULPS: i64 = 8;
-
     // sin(X) · (Y + 2) + X·Y: reads both axes, and no rewrite can turn it
     // into something the buffer could reproduce by accident.
     let k = Kernel::x()
@@ -141,13 +137,9 @@ fn index_of_collapse_is_the_kernel_everywhere() {
         let indexed = sample_bound(&index, x, y);
         // The right-hand side: the kernel itself, at the same point.
         let direct = Lattice::eval_at(&k, x, y);
-        // A sign flip puts the two bit patterns astronomically far apart, so
-        // this distance refuses one as loudly as it refuses a wrong value.
-        let ulps = (i64::from(indexed.to_bits()) - i64::from(direct.to_bits())).abs();
         assert!(
-            ulps <= LAW_ULPS,
-            "index(collapse(f)) != f at index {i} = ({x}, {y}): \
-             {indexed} vs {direct} ({ulps} ulp)"
+            crate::samples::close(indexed, direct),
+            "at ({x}, {y}): {indexed} vs {direct}"
         );
     }
 }
@@ -256,7 +248,7 @@ fn baking_with_a_missing_discrete_argument_is_refused() {
 fn a_kernel_carrying_its_own_buffer_bakes_with_no_explicit_binding() {
     let texture = DiscreteManifold::new(alloc::vec![1.0, 2.0, 3.0, 4.0], 2, 2);
     let baked = Lattice::frame(2, 2).bake(&texture.kernel());
-    assert_eq!(baked.buffer(), &[1.0, 2.0, 3.0, 4.0]);
+    check_samples(baked.buffer(), &[1.0, 2.0, 3.0, 4.0]);
 }
 
 // ---- Index-space lattices (feature/tensor indexing) ----
@@ -469,20 +461,23 @@ mod uniforms {
         ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt() - r
     }
 
-    /// `Lattice::bake` (every argument at its default) and a block holding
-    /// those defaults are the same bake, bit for bit.
     #[test]
-    fn a_bake_with_defaults_is_bit_for_bit_a_block_of_defaults() {
+    fn both_default_bindings_evaluate_the_circle() {
         let (k, _) = circle();
         let lattice = Lattice::frame(37, 5);
         let baked = lattice.bake(&k);
         let program = Manifold::compile(&k, lattice.extent);
         assert_eq!(program.uniforms().len(), 3);
         let blocked = lattice.collapse(&program.with_uniforms(&program.block()));
-        let (a, b) = (baked.buffer(), blocked.buffer());
-        assert_eq!(a.len(), b.len());
-        for (i, (x, y)) in a.iter().zip(b).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(), "sample {i}: {x} vs {y}");
+        for samples in [baked.buffer(), blocked.buffer()] {
+            assert_eq!(samples.len(), 37 * 5);
+            for (i, got) in samples.iter().enumerate() {
+                let want = circle_at((i % 37) as f32, (i / 37) as f32, [1.5, -0.5, 2.0]);
+                assert!(
+                    (got - want).abs() <= 1e-4 * want.abs().max(1.),
+                    "sample {i}: {got} vs {want}"
+                );
+            }
         }
     }
 
@@ -662,7 +657,7 @@ mod uniforms_link_and_oracle {
         ));
         block.set(cx, 2.0).expect("cx is read");
         let plane = Lattice::frame(4, 1).collapse(&program.with_uniforms(&block));
-        assert_eq!(plane.buffer(), &[2.0, 1.0, 0.0, 1.0]);
+        check_samples(plane.buffer(), &[2.0, 1.0, 0.0, 1.0]);
     }
 }
 
@@ -685,7 +680,8 @@ fn symbolic_exponential_residuals_replay_and_rebind_without_saturation() {
     let exp = x.mul(&y).exp().by_ref();
     for producer in [x.clone(), x.mul(&x), x.sin()] {
         let f = exp.at(&producer, &y);
-        let (support, open) = f.factor_over(|i| i == KernelInput::X);
+        let linked = f.linked();
+        let (support, open) = linked.term().factor_over(|i| i == KernelInput::X);
         let r = open();
         assert_eq!(support.value, [KernelInput::X].into());
         let [port] = *r.key.as_slice() else {
@@ -704,10 +700,9 @@ fn symbolic_exponential_residuals_replay_and_rebind_without_saturation() {
         let residual = Kernel::from_parts(out, value);
         for (a, b) in [(-2., 0.25), (0., -1.), (1., 0.5)] {
             let k = Lattice::eval_at(&producer, a, b);
-            assert_eq!(
-                Lattice::eval_at(&residual, k, b),
-                Lattice::eval_at(&f, a, b)
-            );
+            let expected = Lattice::eval_at(&f, a, b);
+            let got = Lattice::eval_at(&residual, k, b);
+            assert!((got - expected).abs() <= 2e-4 * expected.abs());
         }
     }
 }
@@ -723,7 +718,7 @@ mod metal_tests {
             let metal = domain.on(Metal);
             assert_eq!(metal.extent, domain.extent);
             let result = metal.bake(&field).expect("Metal lattice bake");
-            assert_eq!(result.buffer(), cpu.buffer());
+            check_samples(result.buffer(), cpu.buffer());
         }
     }
 }

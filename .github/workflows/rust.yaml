@@ -179,6 +179,13 @@ jobs:
         continue-on-error: true
         run: bash scripts/check-emit-boundary.sh
 
+      - name: PixelFlow public exports
+        id: pixelflow_exports
+        continue-on-error: true
+        env:
+          CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/check-pixelflow-exports.sh
+
       - name: Append-only LFS paths
         id: lfs_append_only
         continue-on-error: true
@@ -211,6 +218,7 @@ jobs:
             "author-docs:${{ steps.author_docs.outcome }}" \
             "intent:${{ steps.intent.outcome }}" \
             "emit-boundary:${{ steps.emit_boundary.outcome }}" \
+            "pixelflow-exports:${{ steps.pixelflow_exports.outcome }}" \
             "lfs-append-only:${{ steps.lfs_append_only.outcome }}" \
             "provenance-journal-scope:${{ steps.provenance_journal_scope.outcome }}"; do
             name="${pair%%:*}"
@@ -253,10 +261,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.12.0
+        uses: bazel-contrib/setup-bazel@0.19.2
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
+          cache-save: false
           repository-cache: true
 
       - name: Check formatting
@@ -278,10 +286,11 @@ jobs:
           sudo apt-get install -y -qq libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config libfreetype6-dev
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.12.0
+        uses: bazel-contrib/setup-bazel@0.19.2
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
+          cache-save: false
+          disk-cache: linux-bazel
           repository-cache: true
 
       - name: Run Clippy aspect
@@ -298,10 +307,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.12.0
+        uses: bazel-contrib/setup-bazel@0.19.2
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
+          cache-save: false
+          disk-cache: linux-bazel
           repository-cache: true
 
       - name: Cross-compile Linux aarch64 (Zig toolchain)
@@ -325,10 +335,11 @@ jobs:
           sudo apt-get install -y -qq libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config libfreetype6-dev xvfb
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.12.0
+        uses: bazel-contrib/setup-bazel@0.19.2
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
+          cache-save: false
+          disk-cache: linux-bazel
           repository-cache: true
 
       - name: Run workspace tests (with Xvfb)
@@ -345,10 +356,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.12.0
+        uses: bazel-contrib/setup-bazel@0.19.2
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
+          cache-save: false
+          disk-cache: linux-bazel
           repository-cache: true
 
       - name: Run JIT tests across host-supported x86 ISA tiers
@@ -369,10 +381,11 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.12.0
+        uses: bazel-contrib/setup-bazel@0.19.2
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
+          cache-save: false
+          disk-cache: linux-bazel
           repository-cache: true
 
       - name: Build Web (wasm32-wasip1-threads) and deny warnings

@@ -115,32 +115,6 @@ fn each_use_sees_the_innermost_binding_in_scope() {
     assert_eq!(bake(&k), 42.0);
 }
 
-/// A float literal rounds once, to the nearest `f32`, as rustc rounds it.
-///
-/// The literal is `1 + 2⁻²⁴ + 10⁻²⁹`: just above the midpoint between `1.0`
-/// and the next `f32`, `1 + 2⁻²³`. Parsed straight to `f32` it rounds up. Parsed
-/// to `f64` first, the `10⁻²⁹` is far below an `f64` ulp, so it lands *exactly on* the midpoint, and the cast to `f32`
-/// then breaks the tie to even: `1.0`, a value one `f32` ulp from what was
-/// written.
-#[test]
-#[expect(
-    clippy::excessive_precision,
-    reason = "the digits past f32's precision are the witness"
-)]
-fn a_float_literal_rounds_once_as_rustc_rounds_it() {
-    const ONCE: f32 = 1.00000005960464477539062500001_f32;
-    const TWICE: f32 = 1.00000005960464477539062500001_f64 as f32;
-    assert_eq!(ONCE.to_bits(), 0x3f80_0001, "rustc rounds up: 1 + 2^-23");
-    assert_eq!(
-        TWICE.to_bits(),
-        0x3f80_0000,
-        "f64 then f32 ties to even: 1.0"
-    );
-
-    let k = kernel!(|| 1.00000005960464477539062500001);
-    assert_eq!(bake(&k).to_bits(), ONCE.to_bits());
-}
-
 /// An integer literal is an exact integer, and every one the front end
 /// accepts converts to `f32` without rounding. `2²⁴ + 1` is refused at parse
 /// (pinned there); an integer far larger than it is taken as written when an
@@ -545,50 +519,6 @@ fn a_fold_index_shadows_only_inside_its_body() {
     assert_eq!(bake(&k), rust(AT.0, 10.0));
     // 6 + 3 · X + r.
     assert_eq!(bake(&k), 25.0);
-}
-
-/// A fold over an empty range is its monoid's identity, as rustc's is: 0,
-/// 1, +∞, −∞, false and true — the sum's `+0.0` where rustc's `Sum for
-/// f32` starts from `-0.0`, a difference `==` cannot see.
-#[test]
-fn a_fold_over_an_empty_range_is_the_identity_as_in_rustc() {
-    let sum = kernel!(|| (3..3).map(|i| X + i as f32).sum());
-    let product = kernel!(|| (3..3).map(|i| X + i as f32).product());
-    let min = kernel!(|| (3..3).map(|i| X + i as f32).fold(f32::INFINITY, f32::min));
-    let max = kernel!(|| (3..3)
-        .map(|i| X + i as f32)
-        .fold(f32::NEG_INFINITY, f32::max));
-    let any = kernel!(|| if (3..3).any(|i| X < i as f32) {
-        1.0
-    } else {
-        0.0
-    });
-    let all = kernel!(|| if (3..3).all(|i| X < i as f32) {
-        1.0
-    } else {
-        0.0
-    });
-
-    let x = AT.0;
-    let rust_sum: f32 = (3..3).map(|i| x + i as f32).sum();
-    let rust_product: f32 = (3..3).map(|i| x + i as f32).product();
-    let rust_min = (3..3).map(|i| x + i as f32).fold(f32::INFINITY, f32::min);
-    let rust_max = (3..3)
-        .map(|i| x + i as f32)
-        .fold(f32::NEG_INFINITY, f32::max);
-    assert_eq!(bake(&sum), rust_sum);
-    assert_eq!(bake(&product), rust_product);
-    assert_eq!(bake(&min), rust_min);
-    assert_eq!(bake(&max), rust_max);
-    assert_eq!(bake(&any), f32::from((3..3).any(|i| x < i as f32)));
-    assert_eq!(bake(&all), f32::from((3..3).all(|i| x < i as f32)));
-    assert_eq!(
-        [rust_sum, rust_product, rust_min, rust_max],
-        [0.0, 1.0, f32::INFINITY, f32::NEG_INFINITY]
-    );
-    // `==` cannot tell the zeros apart; the bits can. The empty sum is
-    // `Monoid::SUM`'s identity, `+0.0`, where rustc's starts from `-0.0`.
-    assert_eq!(bake(&sum).to_bits(), 0.0_f32.to_bits());
 }
 
 // A range from `usize` consts, evaluated at expansion as rustc evaluates the

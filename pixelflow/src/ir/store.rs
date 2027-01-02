@@ -165,7 +165,7 @@ impl KernelRef {
         use crate::ir::variance::KernelInput::{X, Y};
         self.summary()
             .captures
-            .get_or_init(|| self.kernel().factor_over(|i| !matches!(i, X | Y)).0)
+            .get_or_init(|| self.kernel().term().factor_over(|i| !matches!(i, X | Y)).0)
     }
 
     /// Free axes of the result before the caller substitutes its arguments.
@@ -192,6 +192,12 @@ impl KernelRef {
     #[inline]
     pub fn kernel(&self) -> &Kernel {
         &self.0.kernel
+    }
+
+    /// The [`Sort`](crate::ir::Sort) of this kernel's root expression.
+    #[must_use]
+    pub fn sort(&self) -> crate::ir::Sort {
+        crate::ir::expr::sort_of(self.kernel().term().node()).unwrap_or(crate::ir::Sort::Real)
     }
 }
 

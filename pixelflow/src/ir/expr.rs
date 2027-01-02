@@ -17,6 +17,7 @@ use crate::ir::dag::{Builder, Dag, Id, Memo, Node, SideTable};
 use crate::ir::fold::{FoldHeader, KnownRange};
 use crate::ir::kind::OpKind;
 use crate::ir::lit::Lit;
+use crate::ir::variance::At;
 
 /// Pure expression node payload.
 ///
@@ -31,7 +32,7 @@ use crate::ir::lit::Lit;
 /// so any graph containing a reference owns its referent directly and a
 /// dangling reference is unrepresentable.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
-pub enum ExprData {
+pub enum ExprPayload<R> {
     /// Bound variable: coordinate (0 for X, 1 for Y), reduction binder (from
     /// 4, one per slot of the binder space), or rewrite rule metavariable.
     Var(u8),
@@ -60,12 +61,35 @@ pub enum ExprData {
     /// and for the same reason: it names something this graph does not
     /// contain. Holding `Ref` owns the interned referent directly, so it can
     /// always be resolved back into graph without a fallible store lookup.
-    Ref(KernelRef),
+    Ref(R),
     /// A named kernel evaluated at warped coordinates: `⟦k⟧[X := cx, Y := cy]`.
     /// Two children, the warp. Holds an owning [`KernelRef`].
-    Apply(KernelRef),
+    Apply(R),
     /// A choice among certified implementations. Resolve before equality saturation.
     Precision(alloc::sync::Arc<crate::ir::requirement::Precision>),
+}
+
+/// A graph keeps every named kernel alive for the lifetime of its nodes.
+pub type ExprData = ExprPayload<KernelRef>;
+
+impl crate::ir::dag::Intern for ExprData {
+    type Identity = ExprPayload<crate::ir::KernelKey>;
+
+    fn identity(&self) -> Self::Identity {
+        match self {
+            Self::Var(v) => ExprPayload::Var(*v),
+            Self::Placeholder(v) => ExprPayload::Placeholder(*v),
+            Self::Const(v) => ExprPayload::Const(*v),
+            Self::Param(v) => ExprPayload::Param(*v),
+            Self::Buffer(v) => ExprPayload::Buffer(*v),
+            Self::Uniform(v) => ExprPayload::Uniform(*v),
+            Self::Op(v) => ExprPayload::Op(*v),
+            Self::Fold(v) => ExprPayload::Fold(*v),
+            Self::Ref(k) => ExprPayload::Ref(k.key()),
+            Self::Apply(k) => ExprPayload::Apply(k.key()),
+            Self::Precision(p) => ExprPayload::Precision(p.clone()),
+        }
+    }
 }
 
 impl ExprData {
@@ -144,80 +168,39 @@ impl ExprData {
 }
 
 /// Construction helpers on [`Builder<ExprData>`].
-pub(crate) trait ExprBuilderExt {
-    fn push_var(&mut self, var: u8) -> Id;
-    fn push_placeholder(&mut self, placeholder: u64) -> Id;
-    fn push_lit(&mut self, lit: Lit) -> Id;
-    fn push_param(&mut self, param: u8) -> Id;
-    fn push_buffer(&mut self, buf: BufferId) -> Id;
-    fn push_uniform(&mut self, uni: UniformId) -> Id;
-    fn push_nary(&mut self, op: OpKind, children: &[Id]) -> Id;
-    fn push_fold(&mut self, header: FoldHeader, children: &[Id]) -> Id;
-    fn push_ref(&mut self, referent: KernelRef) -> Id;
-    fn push_apply(&mut self, referent: KernelRef, cx: Id, cy: Id) -> Id;
-}
-
-impl ExprBuilderExt for Builder<ExprData> {
+impl Builder<ExprData> {
     #[inline]
-    fn push_var(&mut self, var: u8) -> Id {
-        self.push_unique(ExprData::Var(var), &[])
+    pub(crate) fn push_var(&mut self, var: u8) -> Id {
+        self.intern(ExprData::Var(var), &[])
     }
 
-    fn push_placeholder(&mut self, placeholder: u64) -> Id {
-        self.push_unique(ExprData::Placeholder(placeholder), &[])
+    pub(crate) fn push_placeholder(&mut self, placeholder: u64) -> Id {
+        self.intern(ExprData::Placeholder(placeholder), &[])
     }
 
     #[inline]
-    fn push_lit(&mut self, lit: Lit) -> Id {
-        self.push_unique(ExprData::Const(lit), &[])
+    pub(crate) fn push_lit(&mut self, lit: Lit) -> Id {
+        self.intern(ExprData::Const(lit), &[])
     }
 
     #[inline]
-    fn push_param(&mut self, param: u8) -> Id {
-        self.push_unique(ExprData::Param(param), &[])
+    pub(crate) fn push_uniform(&mut self, uni: UniformId) -> Id {
+        self.intern(ExprData::Uniform(uni), &[])
     }
 
     #[inline]
-    fn push_buffer(&mut self, buf: BufferId) -> Id {
-        self.push_unique(ExprData::Buffer(buf), &[])
+    pub(crate) fn push_nary(&mut self, op: OpKind, children: &[Id]) -> Id {
+        At::compose(self, ExprData::Op(op), children)
     }
 
     #[inline]
-    fn push_uniform(&mut self, uni: UniformId) -> Id {
-        self.push_unique(ExprData::Uniform(uni), &[])
+    pub(crate) fn push_ref(&mut self, referent: KernelRef) -> Id {
+        self.intern(ExprData::Ref(referent), &[])
     }
 
     #[inline]
-    fn push_nary(&mut self, op: OpKind, children: &[Id]) -> Id {
-        self.push_unique(ExprData::Op(op), children)
-    }
-
-    #[inline]
-    fn push_fold(&mut self, header: FoldHeader, children: &[Id]) -> Id {
-        assert_eq!(
-            children.len(),
-            header.arity(),
-            "a fold header with {} value bounds was given {} children",
-            header.arity() - 2,
-            children.len().saturating_sub(2)
-        );
-        self.push_unique(ExprData::Fold(header), children)
-    }
-
-    #[inline]
-    fn push_ref(&mut self, referent: KernelRef) -> Id {
-        self.push_unique(ExprData::Ref(referent), &[])
-    }
-
-    #[inline]
-    fn push_apply(&mut self, referent: KernelRef, cx: Id, cy: Id) -> Id {
-        let Some(live) = referent.variance().application([cx, cy], |id, axis| {
-            *self.dag().get(id.index()).get() == ExprData::Var(axis.var())
-        }) else {
-            return self.push_ref(referent);
-        };
-        let args = live.map(|arg| arg.unwrap_or_else(|| self.push_lit(Lit::Real(0.0))));
-        self.push_unique(ExprData::Apply(referent), &args)
+    pub(crate) fn push_apply(&mut self, referent: KernelRef, cx: Id, cy: Id) -> Id {
+        At::compose(self, ExprData::Apply(referent), &[cx, cy])
     }
 }
 
@@ -225,15 +208,17 @@ impl ExprBuilderExt for Builder<ExprData> {
 
 /// Copy the reachable subgraph from `root` into `builder`, preserving DAG sharing.
 pub(crate) fn copy_subgraph(builder: &mut Builder<ExprData>, root: Node<'_, ExprData>) -> Id {
-    let mut table = root.dag().side_table(None);
-    copy_subgraph_in(builder, root, &mut table)
+    replay(root, &mut root.dag().side_table(None), |data, args| {
+        At::compose(builder, data.clone(), args)
+    })
 }
 
-/// Copy the reachable subgraph using an existing side table for memoization.
-pub(crate) fn copy_subgraph_in(
-    builder: &mut Builder<ExprData>,
+/// Replay each distinct producer once, preserving operand order and
+/// sharing across roots. A caller can substitute inputs while replaying.
+fn replay(
     root: Node<'_, ExprData>,
     table: &mut SideTable<Option<Id>>,
+    mut emit: impl FnMut(&ExprData, &[Id]) -> Id,
 ) -> Id {
     let mut stack = alloc::vec![(root, false)];
     while let Some((node, expanded)) = stack.pop() {
@@ -245,11 +230,10 @@ pub(crate) fn copy_subgraph_in(
                 .children()
                 .map(|c| table[c].expect("child must have been copied"))
                 .collect();
-            let id = builder.push_unique(node.get().clone(), &child_ids);
-            table[node] = Some(id);
+            table[node] = Some(emit(node.get(), &child_ids));
         } else {
             stack.push((node, true));
-            for child in node.children() {
+            for child in node.children().rev() {
                 if table[child].is_none() {
                     stack.push((child, false));
                 }
@@ -303,7 +287,7 @@ pub(crate) fn substitute_vars(
             ExprData::Fold(h) if h.known_range().is_some_and(|r| r.is_empty()) => {
                 args.next().expect("empty fold requires init")
             }
-            op => builder.push_unique(op.clone(), &args.collect::<Vec<_>>()),
+            op => At::compose(builder, op.clone(), &args.collect::<Vec<_>>()),
         };
         table[node] = Some(id);
     }
@@ -317,29 +301,14 @@ pub(crate) fn close_placeholder(
     placeholder: u64,
     replacement: Id,
 ) -> Id {
-    let mut table = root.dag().side_table(None);
-    let mut stack = alloc::vec![(root, false)];
-    while let Some((node, expanded)) = stack.pop() {
-        if table[node].is_some() {
-            continue;
-        }
-        if !expanded {
-            stack.push((node, true));
-            for child in node.children() {
-                stack.push((child, false));
-            }
-            continue;
-        }
-        let id = match *node {
-            ExprData::Placeholder(identity) if identity == placeholder => replacement,
-            _ => {
-                let children: Vec<_> = node.children().map(|child| table[child].unwrap()).collect();
-                builder.push_unique(node.get().clone(), &children)
-            }
-        };
-        table[node] = Some(id);
-    }
-    table[root].expect("root must have been copied")
+    replay(
+        root,
+        &mut root.dag().side_table(None),
+        |data, args| match data {
+            ExprData::Placeholder(id) if *id == placeholder => replacement,
+            _ => At::compose(builder, data.clone(), args),
+        },
+    )
 }
 
 // ───────────────────────────────── Between the two phases ─────────────────────
@@ -357,60 +326,13 @@ pub(crate) fn layout_of(
     let mut b = Builder::new();
     let mut map = arena.dag().side_table(None::<Id>);
 
-    enum Task<'a> {
-        Descend(Node<'a, ExprData>),
-        Emit(Node<'a, ExprData>),
-    }
-    let mut stack = Vec::new();
-    for &r in roots.iter().rev() {
-        stack.push(Task::Descend(arena.at(r)));
-    }
-
-    while let Some(task) = stack.pop() {
-        match task {
-            Task::Descend(n) => {
-                if map[n].is_some() {
-                    continue;
-                }
-                stack.push(Task::Emit(n));
-                let children: Vec<Node<'_, ExprData>> = n.children().collect();
-                for c in children.into_iter().rev() {
-                    stack.push(Task::Descend(c));
-                }
-            }
-            Task::Emit(n) => {
-                if map[n].is_some() {
-                    continue;
-                }
-                let child_ids: Vec<Id> = n
-                    .children()
-                    .map(|c| map[c].expect("child must be emitted before parent"))
-                    .collect();
-                let new_id = match n.get() {
-                    ExprData::Var(i) => b.push_var(*i),
-                    ExprData::Placeholder(identity) => b.push_placeholder(*identity),
-                    ExprData::Const(v) => b.push_lit(*v),
-                    ExprData::Param(i) => b.push_param(*i),
-                    ExprData::Buffer(buf) => b.push_buffer(*buf),
-                    ExprData::Uniform(uni) => b.push_uniform(*uni),
-                    ExprData::Ref(referent) => b.push_ref(referent.clone()),
-                    ExprData::Apply(referent) => {
-                        b.push_apply(referent.clone(), child_ids[0], child_ids[1])
-                    }
-                    ExprData::Precision(c) => {
-                        b.push_unique(ExprData::Precision(c.clone()), &child_ids)
-                    }
-                    ExprData::Fold(header) => b.push_fold(*header, &child_ids),
-                    ExprData::Op(op) => b.push_nary(*op, &child_ids),
-                };
-                map[n] = Some(new_id);
-            }
-        }
-    }
-
-    let rooted_ids: Vec<Id> = roots
+    let rooted_ids: Vec<_> = roots
         .iter()
-        .map(|&r| map[arena.at(r)].expect("root must be mapped"))
+        .map(|&r| {
+            replay(arena.at(r), &mut map, |data, args| {
+                At::compose(&mut b, data.clone(), args)
+            })
+        })
         .collect();
     let env = Environment {
         buffers: arena.buffers().to_vec().into(),
@@ -686,36 +608,14 @@ pub(crate) fn splice(
         .map(|decl| env.slot_for_uniform(*decl))
         .collect();
 
-    let mut stack = alloc::vec![(root, false)];
-    while let Some((node, expanded)) = stack.pop() {
-        if table[node].is_some() {
-            continue;
-        }
-        if expanded {
-            let data = match node.get() {
-                ExprData::Buffer(b) => {
-                    let slot = buf_map[b.0 as usize];
-                    ExprData::Buffer(slot)
-                }
-                ExprData::Uniform(u) => ExprData::Uniform(uni_map[u.0 as usize]),
-                other => other.clone(),
-            };
-            let child_ids: Vec<Id> = node
-                .children()
-                .map(|c| table[c].expect("child must have been copied"))
-                .collect();
-            let id = builder.push_unique(data, &child_ids);
-            table[node] = Some(id);
-        } else {
-            stack.push((node, true));
-            for child in node.children() {
-                if table[child].is_none() {
-                    stack.push((child, false));
-                }
-            }
-        }
-    }
-    table[root].expect("root must have been copied")
+    replay(root, &mut table, |data, args| {
+        let reader = match data {
+            ExprData::Buffer(b) => ExprData::Buffer(buf_map[b.0 as usize]),
+            ExprData::Uniform(u) => ExprData::Uniform(uni_map[u.0 as usize]),
+            other => other.clone(),
+        };
+        At::compose(builder, reader, args)
+    })
 }
 
 // ────────────────────────────────────────── Inherent Node APIs ────────────────
@@ -912,6 +812,63 @@ impl<'a> Node<'a, ExprData> {
 /// each node they scan.
 pub(crate) fn names_a_kernel(data: &ExprData) -> bool {
     matches!(data, ExprData::Ref(_) | ExprData::Apply(_))
+}
+
+/// Infer the `Sort` of a node in a well-typed DAG.
+///
+/// O(1) for every fixed-signature op and leaf; only walks down through
+/// polymorphic nodes (`If`, `BitAnd`, `BitOr`, `Fold`, `Precision`) until a
+/// concrete sort is reached. Returns `None` only for an unconstrained fold
+/// binder (`Var(i >= REDUCE_BINDER_BASE)` or `Placeholder`).
+#[must_use]
+pub fn sort_of(node: Node<'_, ExprData>) -> Option<crate::ir::Sort> {
+    use crate::ir::kind::{Signature, Sort};
+    let mut stack = alloc::vec![node];
+    while let Some(n) = stack.pop() {
+        match n.get() {
+            ExprData::Var(i) => {
+                if *i < REDUCE_BINDER_BASE {
+                    return Some(Sort::Real);
+                }
+            }
+            ExprData::Placeholder(_) => {}
+            ExprData::Const(lit) => return Some(lit.sort()),
+            ExprData::Param(_) | ExprData::Uniform(_) => return Some(Sort::Real),
+            ExprData::Buffer(_) => return Some(Sort::Buffer),
+            ExprData::Ref(r) | ExprData::Apply(r) => return Some(r.sort()),
+            ExprData::Op(op) => match op.signature() {
+                Signature::Fixed { ret, .. } => return Some(ret),
+                Signature::Derivative => return Some(Sort::Real),
+                Signature::Tuple => return Some(Sort::Tuple),
+                Signature::Choice => {
+                    let kids = n.kids();
+                    if kids.len() >= 3 {
+                        stack.push(kids[2]);
+                        stack.push(kids[1]);
+                    }
+                }
+                Signature::Bitwise => {
+                    for c in n.children().rev() {
+                        stack.push(c);
+                    }
+                }
+                Signature::Leaf | Signature::Fold => {}
+            },
+            ExprData::Fold(_) => {
+                let kids = n.kids();
+                if kids.len() >= 2 {
+                    stack.push(kids[1]);
+                    stack.push(kids[0]);
+                }
+            }
+            ExprData::Precision(_) => {
+                for c in n.children().rev() {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    None
 }
 
 // ────────────────────────────────────────── Traversal Functions ───────────────
@@ -1154,7 +1111,7 @@ mod tests {
         );
         let mut b = Builder::new();
         let x = b.push_var(0);
-        let _refused = b.push_fold(header, &[x, x, x]);
+        let _refused = At::compose(&mut b, ExprData::Fold(header), &[x, x, x]);
     }
 
     #[test]

@@ -131,16 +131,34 @@ pub fn check(
     }
 }
 
-/// A binary op over operands 0 and 1.
+/// A binary op over operands 0 and 1, reinterpreting real buffer reads as words
+/// when `op` operates in the integer/bitwise domain.
 pub fn binary(op: OpKind) -> impl Fn(&mut ExprArena, &[ExprId]) -> ExprId + Copy {
-    move |arena, ops| arena.push_binary(op, ops[0], ops[1])
+    move |arena, ops| {
+        let needs_int = matches!(
+            op.signature(),
+            crate::ir::Signature::Bitwise
+                | crate::ir::Signature::Fixed {
+                    params: &[crate::ir::Sort::Int, crate::ir::Sort::Int],
+                    ..
+                }
+        );
+        if needs_int {
+            let a = arena.push_unary(OpKind::Bits, ops[0]);
+            let b = arena.push_unary(OpKind::Bits, ops[1]);
+            arena.push_binary(op, a, b)
+        } else {
+            arena.push_binary(op, ops[0], ops[1])
+        }
+    }
 }
 
 /// Operand 0 shifted by the `Const` `count`, as the arena spells it.
 pub fn shift_by(op: OpKind, count: u32) -> impl Fn(&mut ExprArena, &[ExprId]) -> ExprId + Copy {
     move |arena, ops| {
+        let word = arena.push_unary(OpKind::Bits, ops[0]);
         let c = arena.push_const(count as f32);
-        arena.push_binary(op, ops[0], c)
+        arena.push_binary(op, word, c)
     }
 }
 

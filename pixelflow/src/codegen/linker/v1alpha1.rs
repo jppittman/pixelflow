@@ -1895,7 +1895,7 @@ impl Sorts {
             | OpKind::AbsLe
             | OpKind::AbsGt
             | OpKind::AbsGe => FieldSort::Mask,
-            OpKind::BitAnd | OpKind::BitOr => {
+            OpKind::BitAnd | OpKind::BitOr | OpKind::BitXor => {
                 let operands: Vec<_> = node.children().map(|c| self.scalar(c)).collect();
                 bitwise_sort(operands)
             }
@@ -1909,7 +1909,6 @@ impl Sorts {
             | OpKind::Shl
             | OpKind::Shr
             | OpKind::Sar
-            | OpKind::BitXor
             | OpKind::Popcount
             | OpKind::Lookup
             | OpKind::RawLookup
@@ -2527,7 +2526,9 @@ mod tests {
             let Some(folded) = folded else { return };
             let mut a = ExprArena::new();
             let children: Vec<_> = args.iter().map(|&lit| a.push_lit(lit)).collect();
-            let node = a.push_nary(op, &children);
+            let Ok(node) = a.try_push_nary(op, &children) else {
+                return;
+            };
             assert_eq!(
                 *a.term(node).node().get(),
                 ExprData::Op(op),
@@ -2612,12 +2613,16 @@ mod tests {
         let real = a.push_var(0);
         let word = a.push_unary(OpKind::Bits, real);
         let mask = a.push_binary(OpKind::Lt, real, real);
-        let mixed = a.push_binary(OpKind::BitAnd, mask, word);
-        let projection = a.push_binary(OpKind::BitOr, mask, mixed);
-        assert_eq!(infer_range_sort(a.term(projection)), RangeSort::Int);
+        // Mixed-sort bitwise ops are refused at construction time.
+        assert!(a.try_push_binary(OpKind::BitAnd, mask, word).is_err());
+        assert!(a.try_push_binary(OpKind::BitAnd, real, mask).is_err());
+        // Well-typed bitwise projections preserve their operand sort.
+        let word_and = a.push_binary(OpKind::BitAnd, word, word);
+        let word_or = a.push_binary(OpKind::BitOr, word, word_and);
+        assert_eq!(infer_range_sort(a.term(word_or)), RangeSort::Int);
         let clear = a.push_lit(Lit::Mask(false));
-        let cleared = a.push_binary(OpKind::BitAnd, real, clear);
-        assert_eq!(infer_range_sort(a.term(cleared)), RangeSort::Real);
+        let cleared = a.push_binary(OpKind::BitAnd, mask, clear);
+        assert_eq!(infer_range_sort(a.term(cleared)), RangeSort::Mask);
     }
 
     /// A bitwise and, or or, of a word and a real answers in one sort
@@ -2629,12 +2634,11 @@ mod tests {
             let real = a.push_var(0);
             let word = a.push_unary(OpKind::Bits, real);
             let mask = a.push_binary(OpKind::Lt, real, real);
-            for (x, y, sort) in [
-                (word, real, RangeSort::Int),
-                (word, mask, RangeSort::Int),
-                (real, mask, RangeSort::Real),
-                (mask, mask, RangeSort::Mask),
-            ] {
+            for (x, y) in [(word, real), (word, mask), (real, mask)] {
+                assert!(a.try_push_binary(op, x, y).is_err(), "{op:?}");
+                assert!(a.try_push_binary(op, y, x).is_err(), "{op:?} swapped");
+            }
+            for (x, y, sort) in [(word, word, RangeSort::Int), (mask, mask, RangeSort::Mask)] {
                 let forward = a.push_binary(op, x, y);
                 let backward = a.push_binary(op, y, x);
                 assert_eq!(infer_range_sort(a.term(forward)), sort, "{op:?}");
@@ -2695,11 +2699,13 @@ mod tests {
         }
 
         let mut a = ExprArena::new();
-        let clear = a.push_lit(Lit::Mask(false));
+        let clear = a.push_lit(Lit::Int(0));
         let x = a.push_var(0);
         let word = a.push_unary(OpKind::TruncToInt, x);
         let unrolled = a.push_binary(OpKind::BitOr, clear, word);
         assert_eq!(infer_range_sort(a.term(unrolled)), RangeSort::Int);
+        let mask_false = a.push_lit(Lit::Mask(false));
+        assert!(a.try_push_binary(OpKind::BitOr, mask_false, word).is_err());
     }
 
     #[test]

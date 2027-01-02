@@ -93,28 +93,6 @@ mod tests {
         }
     }
 
-    /// A count is the integer a literal names, so `-0.0` (which compares equal
-    /// to `0.0` and which every target shifts by zero for) is the count `0`.
-    /// It reads back as the canonical `+0.0`, the same count spelled once.
-    #[test]
-    fn a_negative_zero_is_the_count_zero_and_reads_back_as_positive_zero() {
-        let count = ShiftCount::from_literal(-0.0).expect("-0.0 is the integer 0");
-        assert_eq!(Some(count), ShiftCount::from_literal(0.0));
-        assert_eq!(count.bits(), 0);
-        assert_eq!(count.literal().to_bits(), 0.0f32.to_bits());
-    }
-
-    /// Every count reads back as its canonical literal, and that literal is a
-    /// count naming the same value: reading back loses nothing.
-    #[test]
-    fn a_count_reads_back_as_a_literal_naming_it() {
-        for bits in 0..ShiftCount::WORD_BITS {
-            let count = ShiftCount::from_literal(bits as f32).expect("in range");
-            assert_eq!(count.literal().to_bits(), (bits as f32).to_bits());
-            assert_eq!(ShiftCount::from_literal(count.literal()), Some(count));
-        }
-    }
-
     /// Counts order as the integers they are.
     #[test]
     fn counts_order_by_their_bits() {

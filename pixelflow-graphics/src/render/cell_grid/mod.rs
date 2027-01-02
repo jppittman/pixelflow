@@ -21,7 +21,7 @@ pub use grid::*;
 
 use std::sync::{Arc, Mutex};
 
-use pixelflow_core::lattice::PIXEL_CENTER;
+use crate::render::PIXEL_CENTER;
 use pixelflow_core::{IndexRange, Kernel, Manifold, TileTable, Uniform, UniformBlock};
 
 use crate::render::Pixel;

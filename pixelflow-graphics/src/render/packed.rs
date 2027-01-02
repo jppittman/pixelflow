@@ -80,6 +80,9 @@ struct BandOrigins {
     band_y: pixelflow_core::Uniform,
 }
 
+/// Default row height of a CPU rasterizer band claim.
+pub(crate) const DEFAULT_BAND_ROWS: u32 = 8;
+
 /// A colour output compiled at a frame's lattice shape: a compiled manifold
 /// with four channels, whose root is a packed `u32` pixel for pixel format `P`,
 /// so the collapse loop stores finished pixels directly.
@@ -120,7 +123,7 @@ impl<P: Pixel> PackedManifold<P> {
             Kernel::y().add(&band_y.kernel()).add(&half),
         );
         let [w, h] = extent;
-        let band = Manifold::DEFAULT_BAND_ROWS;
+        let band = DEFAULT_BAND_ROWS;
         let mut shapes = Vec::new();
         if h >= band {
             shapes.push([w, band]);
@@ -411,7 +414,9 @@ mod comparison {
         let cpu = PackedManifold::<Bgra8>::compile_field(&kernel, extent);
         let cpu_compile = start.elapsed();
         let start = Instant::now();
-        let mut gpu = Lattice::new(extent).on(Metal).compile_pixels(&kernel)?;
+        let mut gpu = Lattice::new(extent)
+            .on(Metal)
+            .compile(&crate::render::at_pixel_centers(&kernel))?;
         let gpu_compile = start.elapsed();
         eprintln!(
             "workers={workers} build={build:?} cpu_compile={cpu_compile:?} metal_compile={gpu_compile:?}"
@@ -456,7 +461,7 @@ mod comparison {
                     assert!(
                         a.to_le_bytes()
                             .into_iter()
-                            .zip(c.to_le_bytes())
+                            .zip(c.to_bits().to_le_bytes())
                             .all(|(x, y)| x.abs_diff(y) <= 1)
                     );
                 }
@@ -503,9 +508,10 @@ mod comparison {
         let time = Uniform::new(0.);
         let color = Rgba::from(psychedelic::channels(w, h, time));
         let kernel = packed_kernel(&color, [16, 8, 0, 24]);
-        let cpu = Lattice::new(extent).compile_pixels(&kernel);
+        let centered = crate::render::at_pixel_centers(&kernel);
+        let cpu = Lattice::new(extent).compile(&centered);
         let mut args = cpu.block();
-        let mut gpu = Lattice::new(extent).on(Metal).compile_pixels(&kernel)?;
+        let mut gpu = Lattice::new(extent).on(Metal).compile(&centered)?;
         let mut plane = vec![0; (w * h) as usize];
         for (frame, t) in times.into_iter().enumerate() {
             args.set(time, t)?;
@@ -516,7 +522,8 @@ mod comparison {
             assert_eq!(plane.len(), metal.len());
             let mut changed = 0;
             let mut peak = 0;
-            for (&a, &b) in plane.iter().zip(metal) {
+            for (&a, &raw) in plane.iter().zip(metal) {
+                let b = raw.to_bits();
                 changed += usize::from(a != b);
                 assert_eq!(a >> 24, 255);
                 assert_eq!(b >> 24, 255);
@@ -526,7 +533,9 @@ mod comparison {
             }
             eprintln!("t={t} changed={changed}/{} peak={peak}", plane.len());
             if let Some(dir) = std::env::var_os("PIXELFLOW_COMPARE_DIR") {
-                for (name, words) in [("cpu", plane.as_slice()), ("metal", metal)] {
+                let metal_words: Vec<u32> = metal.iter().map(|v| v.to_bits()).collect();
+                for (name, words) in [("cpu", plane.as_slice()), ("metal", metal_words.as_slice())]
+                {
                     let bytes: Vec<_> = words.iter().flat_map(|p| p.to_le_bytes()).collect();
                     std::fs::write(
                         std::path::Path::new(&dir).join(format!("{name}-{frame}.bgra")),

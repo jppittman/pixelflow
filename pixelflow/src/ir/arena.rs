@@ -29,7 +29,7 @@ use crate::ir::KernelRef;
 use crate::ir::dag::{Builder, Dag, Id, Node};
 use crate::ir::expr::{Environment, ExprData};
 use crate::ir::fold::{Binder, Bound, BoundEnd, Fold, FoldHeader, Monoid, Placeholder};
-use crate::ir::kind::OpKind;
+use crate::ir::kind::{ExpectedSort, OpKind, Signature, Sort, TypeError};
 use crate::ir::lit::Lit;
 use crate::ir::term::Term;
 
@@ -51,6 +51,17 @@ fn to_dag_id(id: ExprId) -> Id {
 
 fn from_dag_id(id: Id) -> ExprId {
     ExprId(id.index())
+}
+
+/// The identity literal for `monoid` at `body_sort`: `BitOr` and `BitAnd` are
+/// polymorphic over `Mask` and `Int`, so an `Int` body folds from `0i` / `-1i`
+/// rather than `false` / `true`.
+fn monoid_identity_for(monoid: Monoid, body_sort: Option<Sort>) -> Lit {
+    match (monoid.op(), body_sort) {
+        (OpKind::BitOr, Some(Sort::Int)) => Lit::Int(0),
+        (OpKind::BitAnd, Some(Sort::Int)) => Lit::Int(-1),
+        _ => monoid.identity(),
+    }
 }
 
 /// Coordinate axes a lattice has, and so the coordinate `Var` indices: `X = 0`,
@@ -186,10 +197,10 @@ pub(crate) const RETIRED_COORD_AXES: [u8; 2] = [2, 3];
 /// The first `Var` index a reduction binder takes.
 ///
 /// Binder indices are dense from here, and *here* is past the reserved
-/// [`RETIRED_COORD_AXES`] rather than past [`COORD_AXES`] — which is what
+/// `RETIRED_COORD_AXES` rather than past [`COORD_AXES`] — which is what
 /// keeps them where they were when there were four axes. The gap between
 /// the two is the reason `Var`'s three meanings do not collide.
-pub(crate) const REDUCE_BINDER_BASE: u8 = COORD_AXES as u8 + RETIRED_COORD_AXES.len() as u8;
+pub const REDUCE_BINDER_BASE: u8 = COORD_AXES as u8 + RETIRED_COORD_AXES.len() as u8;
 
 /// How many reduction binders the index space holds, starting at
 /// [`REDUCE_BINDER_BASE`] — the depth of nested folds a program may carry.
@@ -785,6 +796,11 @@ impl Ord for UniformDecl {
 #[derive(Clone)]
 pub struct ExprArena {
     builder: Builder<ExprData>,
+    /// Per-node sort column, parallel to `builder.dag()` (indexed by `ExprId`).
+    /// Filled at push from the node's signature and its children's sorts.
+    /// `None` only for an unconstrained fold binder (`Var(i >= REDUCE_BINDER_BASE)`
+    /// or `Placeholder`) or a polymorphic op over bare binders.
+    sorts: Vec<Option<Sort>>,
     /// The buffer and uniform declarations, indexed by [`BufferId`] and
     /// [`UniformId`]: the same [`Environment`] a finished kernel carries
     /// (docs/compiler/2026-12-14-one-term-two-phases.md §1.2). Shapes are
@@ -812,6 +828,7 @@ impl ExprArena {
     pub fn new() -> Self {
         Self {
             builder: Builder::new(),
+            sorts: Vec::new(),
             env: Environment::new(),
         }
     }
@@ -821,6 +838,7 @@ impl ExprArena {
     pub fn with_capacity(n: usize) -> Self {
         Self {
             builder: Builder::with_capacity(n, n),
+            sorts: Vec::with_capacity(n),
             env: Environment::new(),
         }
     }
@@ -828,6 +846,7 @@ impl ExprArena {
     /// Truncate to zero nodes without deallocating backing storage.
     pub fn clear(&mut self) {
         self.builder.clear();
+        self.sorts.clear();
         self.env.buffers.clear();
         self.env.uniforms.clear();
     }
@@ -965,18 +984,47 @@ impl ExprArena {
 
     // ───────────────────── push helpers ──────────────────────
 
+    /// The `Sort` of the node at `id`, filled at push time from its
+    /// signature and its children's sorts.
+    ///
+    /// A bare fold binder (`Var(i >= REDUCE_BINDER_BASE)` or `Placeholder`)
+    /// reports `Sort::Real` here (fold indices are `Real` until T6);
+    /// `Self::node_sort` preserves its unconstrained standing for
+    /// signature checking.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn sort(&self, id: ExprId) -> Sort {
+        self.sorts[id.0 as usize].unwrap_or(Sort::Real)
+    }
+
+    /// The raw per-node sort entry: `None` for an unconstrained fold binder.
+    #[inline]
+    #[must_use]
+    pub(crate) fn node_sort(&self, id: ExprId) -> Option<Sort> {
+        self.sorts[id.0 as usize]
+    }
+
     /// Intern `data` with `children`, translating to and from this file's
     /// [`ExprId`] boundary — the one choke point every `push_*` method
     /// spends its arguments through. Structural: two pushes of equal `data`
     /// over equal `children` return the same id (see the module doc).
-    fn intern(&mut self, data: ExprData, children: &[ExprId]) -> ExprId {
+    fn intern(&mut self, data: ExprData, children: &[ExprId], _sort: Option<Sort>) -> ExprId {
         let dag_children: Vec<Id> = children.iter().copied().map(to_dag_id).collect();
-        if let ExprData::Op(op) = data
-            && let Some(id) = super::variance::At::compose(&mut self.builder, op, &dag_children)
-        {
-            return from_dag_id(id);
+        let id = from_dag_id(super::variance::At::compose(
+            &mut self.builder,
+            data,
+            &dag_children,
+        ));
+        while self.sorts.len() < self.builder.dag().len() {
+            let idx = self.sorts.len() as u32;
+            self.sorts
+                .push(super::expr::sort_of(self.builder.dag().get(idx)));
         }
-        from_dag_id(self.builder.intern(data, &dag_children))
+        id
     }
 
     /// Push a `Var(i)` node.
@@ -989,11 +1037,12 @@ impl ExprArena {
     /// index and a rewrite rule's pattern metavariable, and those namespaces
     /// are dense from zero.
     pub fn push_var(&mut self, i: u8) -> ExprId {
-        self.intern(ExprData::Var(i), &[])
+        let sort = (i < REDUCE_BINDER_BASE).then_some(Sort::Real);
+        self.intern(ExprData::Var(i), &[], sort)
     }
 
     pub(crate) fn push_placeholder(&mut self, identity: u64) -> ExprId {
-        self.intern(ExprData::Placeholder(identity), &[])
+        self.intern(ExprData::Placeholder(identity), &[], None)
     }
 
     /// The retired coordinate axis reachable from `root`, if any — the guard
@@ -1067,12 +1116,12 @@ impl ExprArena {
 
     /// Push a literal of any type.
     pub fn push_lit(&mut self, lit: Lit) -> ExprId {
-        self.intern(ExprData::Const(lit), &[])
+        self.intern(ExprData::Const(lit), &[], Some(lit.sort()))
     }
 
     /// Push a `Param(i)` node.
     pub fn push_param(&mut self, i: u8) -> ExprId {
-        self.intern(ExprData::Param(i), &[])
+        self.intern(ExprData::Param(i), &[], Some(Sort::Real))
     }
 
     /// The buffer slot naming `decl`'s memory, declaring one if this is the
@@ -1105,7 +1154,7 @@ impl ExprArena {
             id.0,
             self.env.buffers.len()
         );
-        self.intern(ExprData::Buffer(id), &[])
+        self.intern(ExprData::Buffer(id), &[], Some(Sort::Buffer))
     }
 
     /// The uniform slot naming `decl`'s instance, declaring one if this is
@@ -1137,26 +1186,40 @@ impl ExprArena {
             id.0,
             self.env.uniforms.len()
         );
-        self.intern(ExprData::Uniform(id), &[])
+        self.intern(ExprData::Uniform(id), &[], Some(Sort::Real))
     }
 
     /// Push a `Ref(referent)` leaf — a kernel named by content rather than
     /// spliced in, owning its interned referent directly.
     pub fn push_ref(&mut self, referent: KernelRef) -> ExprId {
-        self.intern(ExprData::Ref(referent), &[])
+        let sort = Some(referent.sort());
+        self.intern(ExprData::Ref(referent), &[], sort)
     }
 
     /// Preserve all legal representations across application and splicing.
     ///
     /// # Panics
-    /// Refuses invalid or over-budget certificates.
+    /// Refuses invalid or over-budget certificates, or alternatives whose sorts disagree.
     pub fn push_precision(
         &mut self,
         proof: alloc::sync::Arc<crate::ir::requirement::Precision>,
         children: &[ExprId],
     ) -> ExprId {
         proof.check(children.len());
-        self.intern(ExprData::Precision(proof), children)
+        let mut sort: Option<Sort> = None;
+        for &c in children {
+            if let Some(cs) = self.node_sort(c) {
+                if let Some(prev) = sort {
+                    assert_eq!(
+                        prev, cs,
+                        "push_precision: alternatives disagree on sort ({prev} vs {cs})"
+                    );
+                } else {
+                    sort = Some(cs);
+                }
+            }
+        }
+        self.intern(ExprData::Precision(proof), children, sort)
     }
 
     /// Push an `Apply(referent, cx, cy)` — the kernel `referent` names,
@@ -1164,14 +1227,22 @@ impl ExprArena {
     ///
     /// `Apply(k, X, Y)` is `Ref(k)` — the identity warp — so it is pushed as
     /// one: a meaning has one node.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cx` or `cy` is not of sort `Sort::Real`.
     pub fn push_apply(&mut self, referent: KernelRef, cx: ExprId, cy: ExprId) -> ExprId {
-        let Some(live) = referent.variance().application([cx, cy], |id, axis| {
-            *self.at(id) == ExprData::Var(axis.var())
-        }) else {
-            return self.push_ref(referent);
-        };
-        let args = live.map(|arg| arg.unwrap_or_else(|| self.push_const(0.0)));
-        self.intern(ExprData::Apply(referent), &args)
+        for (axis, coord) in [(Axis::X, cx), (Axis::Y, cy)] {
+            if let Some(s) = self.node_sort(coord) {
+                assert_eq!(
+                    s,
+                    Sort::Real,
+                    "push_apply: coordinate {axis:?} has sort {s}, want Real"
+                );
+            }
+        }
+        let sort = Some(referent.sort());
+        self.intern(ExprData::Apply(referent), &[cx, cy], sort)
     }
 
     /// Get the declaration for a uniform slot.
@@ -1273,7 +1344,65 @@ impl ExprArena {
             children[len] = value;
             len += 1;
         }
-        self.intern(ExprData::Fold(header), &children[..len])
+        let child_sorts: [Option<Sort>; 4] = core::array::from_fn(|i| {
+            if i < len {
+                self.node_sort(children[i])
+            } else {
+                None
+            }
+        });
+        let sort = Signature::Fold
+            .check(OpKind::Reduce, &child_sorts[..len])
+            .unwrap_or_else(|err| panic!("push_fold: {err}"));
+        self.intern(ExprData::Fold(header), &children[..len], sort)
+    }
+
+    /// Fallible version of [`Self::push_fold`]: checks operand sorts before
+    /// interning, returning `Err(TypeError)` if `init`/`step` disagree or a
+    /// value bound is not `Real`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TypeError` on a sort mismatch.
+    pub fn try_push_fold(
+        &mut self,
+        fold: Fold,
+        [lo, hi]: [Bound<ExprId>; 2],
+        [init, step]: [ExprId; 2],
+    ) -> Result<ExprId, TypeError> {
+        let (lo, hi) = Bound::discover(lo, hi, |id| self.literal_at(id))
+            .unwrap_or_else(|refusal| panic!("{refusal}: {fold:?}"));
+        let header = FoldHeader::new(fold, lo.erased(), hi.erased());
+        for (end, bound) in [(BoundEnd::Lo, lo), (BoundEnd::Hi, hi)] {
+            let Bound::Value(term) = bound else {
+                continue;
+            };
+            if let Err(refusal) =
+                fold.admits_bound(end, crate::ir::variance::variance_from(self, term))
+            {
+                panic!("{refusal}: {fold:?}");
+            }
+        }
+        let init_var = crate::ir::variance::variance_from(self, init);
+        assert!(
+            fold.init_may_read(init_var),
+            "a fold's init may not read its own index or accumulator binder: {fold:?} (reads {init_var:?})"
+        );
+        let mut children = [init, step, init, init];
+        let mut len = 2;
+        for value in [lo.value(), hi.value()].into_iter().flatten() {
+            children[len] = value;
+            len += 1;
+        }
+        let child_sorts: [Option<Sort>; 4] = core::array::from_fn(|i| {
+            if i < len {
+                self.node_sort(children[i])
+            } else {
+                None
+            }
+        });
+        let sort = Signature::Fold.check(OpKind::Reduce, &child_sorts[..len])?;
+        Ok(self.intern(ExprData::Fold(header), &children[..len], sort))
     }
 
     /// Test helper: construct a monoidal fold (`init = monoid.identity()`,
@@ -1339,7 +1468,8 @@ impl ExprArena {
         let acc = Binder::all()
             .find(|b| !taken[usize::from(b.slot())])
             .expect("free acc binder for test fold");
-        let init = self.push_lit(monoid.identity());
+        let init_lit = monoid_identity_for(monoid, self.node_sort(body));
+        let init = self.push_lit(init_lit);
         let acc_var = self.push_var(acc.var());
         let step = self.push_binary(monoid.op(), body, acc_var);
         self.push_fold(Fold::strided(binder, acc, stride), [lo, hi], [init, step])
@@ -1372,15 +1502,61 @@ impl ExprArena {
         &self.env.buffers
     }
 
+    /// Fallible version of [`Self::push_unary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `TypeError` if `op` does not accept 1 operand or `child`'s
+    /// sort disagrees with `op.signature()`.
+    pub fn try_push_unary(&mut self, op: OpKind, child: ExprId) -> Result<ExprId, TypeError> {
+        if !op.takes(1) {
+            return Err(TypeError {
+                op,
+                operand: None,
+                got: None,
+                want: ExpectedSort::Arity(op.arity()),
+            });
+        }
+        let sort = op.signature().check(op, &[self.node_sort(child)])?;
+        Ok(self.intern(ExprData::Op(op), &[child], sort))
+    }
+
     /// Push a unary operation node.
     ///
     /// # Panics
     ///
     /// Panics if `op` is not a unary op ([`OpKind::arity`] is not 1) and not
-    /// `Tuple`.
+    /// `Tuple`, or if `child`'s sort disagrees with `op.signature()`.
     pub fn push_unary(&mut self, op: OpKind, child: ExprId) -> ExprId {
         assert!(op.takes(1), "{op:?} is not a unary op");
-        self.intern(ExprData::Op(op), &[child])
+        self.try_push_unary(op, child)
+            .unwrap_or_else(|err| panic!("push_unary: {err}"))
+    }
+
+    /// Fallible version of [`Self::push_binary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `TypeError` if `op` does not accept 2 operands or an operand's
+    /// sort disagrees with `op.signature()`.
+    pub fn try_push_binary(
+        &mut self,
+        op: OpKind,
+        a: ExprId,
+        b: ExprId,
+    ) -> Result<ExprId, TypeError> {
+        if !op.takes(2) {
+            return Err(TypeError {
+                op,
+                operand: None,
+                got: None,
+                want: ExpectedSort::Arity(op.arity()),
+            });
+        }
+        let sort = op
+            .signature()
+            .check(op, &[self.node_sort(a), self.node_sort(b)])?;
+        Ok(self.intern(ExprData::Op(op), &[a, b], sort))
     }
 
     /// Push a binary operation node.
@@ -1388,10 +1564,37 @@ impl ExprArena {
     /// # Panics
     ///
     /// Panics if `op` is not a binary op ([`OpKind::arity`] is not 2) and not
-    /// `Tuple`.
+    /// `Tuple`, or if an operand's sort disagrees with `op.signature()`.
     pub fn push_binary(&mut self, op: OpKind, a: ExprId, b: ExprId) -> ExprId {
         assert!(op.takes(2), "{op:?} is not a binary op");
-        self.intern(ExprData::Op(op), &[a, b])
+        self.try_push_binary(op, a, b)
+            .unwrap_or_else(|err| panic!("push_binary: {err}"))
+    }
+
+    /// Fallible version of [`Self::push_ternary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `TypeError` if `op` does not accept 3 operands or an operand's
+    /// sort disagrees with `op.signature()`.
+    pub fn try_push_ternary(
+        &mut self,
+        op: OpKind,
+        [a, b, c]: [ExprId; 3],
+    ) -> Result<ExprId, TypeError> {
+        if !op.takes(3) {
+            return Err(TypeError {
+                op,
+                operand: None,
+                got: None,
+                want: ExpectedSort::Arity(op.arity()),
+            });
+        }
+        let sort = op.signature().check(
+            op,
+            &[self.node_sort(a), self.node_sort(b), self.node_sort(c)],
+        )?;
+        Ok(self.intern(ExprData::Op(op), &[a, b, c], sort))
     }
 
     /// Push a ternary operation node.
@@ -1399,10 +1602,27 @@ impl ExprArena {
     /// # Panics
     ///
     /// Panics if `op` is not a ternary op ([`OpKind::arity`] is not 3) and not
-    /// `Tuple`.
+    /// `Tuple`, or if an operand's sort disagrees with `op.signature()`.
     pub fn push_ternary(&mut self, op: OpKind, a: ExprId, b: ExprId, c: ExprId) -> ExprId {
         assert!(op.takes(3), "{op:?} is not a ternary op");
-        self.intern(ExprData::Op(op), &[a, b, c])
+        self.try_push_ternary(op, [a, b, c])
+            .unwrap_or_else(|err| panic!("push_ternary: {err}"))
+    }
+
+    /// Fallible version of [`Self::push_nary`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `TypeError` if `children` disagrees with `op.signature()`.
+    pub fn try_push_nary(&mut self, op: OpKind, children: &[ExprId]) -> Result<ExprId, TypeError> {
+        assert!(
+            children.len() <= u16::MAX as usize,
+            "push_nary: {} children exceeds u16::MAX",
+            children.len()
+        );
+        let child_sorts: Vec<Option<Sort>> = children.iter().map(|&c| self.node_sort(c)).collect();
+        let sort = op.signature().check(op, &child_sorts)?;
+        Ok(self.intern(ExprData::Op(op), children, sort))
     }
 
     /// Push an operation over any number of children — a variable-arity op
@@ -1415,15 +1635,30 @@ impl ExprArena {
     ///
     /// # Panics
     ///
-    /// Panics if `children.len()` exceeds `u16::MAX`: the content key
-    /// (`KernelKey`) writes a variable count in two bytes.
+    /// Panics if `children.len()` exceeds `u16::MAX` (the content key
+    /// `KernelKey` writes a variable count in two bytes), or if `children`
+    /// disagrees with `op.signature()`.
     pub fn push_nary(&mut self, op: OpKind, children: &[ExprId]) -> ExprId {
         assert!(
             children.len() <= u16::MAX as usize,
             "push_nary: {} children exceeds u16::MAX",
             children.len()
         );
-        self.intern(ExprData::Op(op), children)
+        // `push_nary` is also used by tests to build malformed-arity nodes
+        // (e.g. `Declined::Arity` in `insert.rs`) where `children.len() != op.arity()`.
+        // When the arity matches, type-check normally; otherwise allow only if
+        // the caller explicitly bypassed `push_unary`/`push_binary`/`push_ternary`.
+        if !op.takes(children.len()) {
+            let sort = match op.signature() {
+                Signature::Fixed { ret, .. } => Some(ret),
+                Signature::Derivative => Some(Sort::Real),
+                Signature::Tuple => Some(Sort::Tuple),
+                _ => None,
+            };
+            return self.intern(ExprData::Op(op), children, sort);
+        }
+        self.try_push_nary(op, children)
+            .unwrap_or_else(|err| panic!("push_nary: {err}"))
     }
 
     // ───────────────────── traversal ─────────────────────────
@@ -1928,7 +2163,7 @@ impl ExprArena {
         let (binder, acc) = self.lowest_two_free_binders(&roots).ok_or(IndexSpaceFull)?;
         let fold = Fold::new(binder, acc);
 
-        use crate::ir::expr::{ExprBuilderExt, arena_of, close_placeholder, layout_of};
+        use crate::ir::expr::{arena_of, close_placeholder, layout_of};
         let (open, tables) = layout_of(self, &roots);
         let mut closed = Builder::new();
         let index = closed.push_var(binder.var());
@@ -1942,7 +2177,8 @@ impl ExprArena {
         let mut values = ids[1..].iter().copied();
         let mut next = |_| values.next().expect("one closed root per value bound");
         let (lo, hi) = (lo.map(&mut next), hi.map(&mut next));
-        let init = arena.push_lit(monoid.identity());
+        let init_lit = monoid_identity_for(monoid, arena.node_sort(ids[0]));
+        let init = arena.push_lit(init_lit);
         let acc_var = arena.push_var(acc.var());
         let step = arena.push_binary(monoid.op(), ids[0], acc_var);
         let root = arena.push_fold(fold, [lo, hi], [init, step]);
@@ -1970,7 +2206,7 @@ impl ExprArena {
         let (binder, acc) = self.lowest_two_free_binders(&roots).ok_or(IndexSpaceFull)?;
         let fold = Fold::new(binder, acc);
 
-        use crate::ir::expr::{ExprBuilderExt, arena_of, close_placeholder, layout_of};
+        use crate::ir::expr::{arena_of, close_placeholder, layout_of};
         let (open, tables) = layout_of(self, &roots);
         let mut b1 = Builder::new();
         let idx_id = b1.push_var(binder.var());
@@ -3559,5 +3795,243 @@ mod composition_tests {
         });
         assert_eq!(copies, by_hand, "hash-consed onto the same nodes");
         assert_ne!(copies[0], copies[1]);
+    }
+
+    // ───────────────────── typed arena (T3) ──────────────────────
+
+    #[test]
+    fn sort_column_records_every_node_sort() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let y = a.push_var(1);
+        let r = a.push_const(1.5);
+        let i = a.push_lit(Lit::Int(42));
+        let m = a.push_lit(Lit::Mask(true));
+        let p = a.push_param(0);
+        let u_slot = a.declare_uniform(uniform_decl(3.0));
+        let u = a.push_uniform(u_slot);
+        let b_slot = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 2,
+        });
+        let buf = a.push_buffer(b_slot);
+
+        assert_eq!(a.sort(x), Sort::Real);
+        assert_eq!(a.sort(r), Sort::Real);
+        assert_eq!(a.sort(i), Sort::Int);
+        assert_eq!(a.sort(m), Sort::Mask);
+        assert_eq!(a.sort(p), Sort::Real);
+        assert_eq!(a.sort(u), Sort::Real);
+        assert_eq!(a.sort(buf), Sort::Buffer);
+
+        let sum = a.push_binary(OpKind::Add, x, y);
+        let cmp = a.push_binary(OpKind::Lt, x, y);
+        let trunc = a.push_unary(OpKind::TruncToInt, x);
+        let to_f = a.push_unary(OpKind::IntToFloat, i);
+        let bits = a.push_unary(OpKind::Bits, x);
+        let flt = a.push_unary(OpKind::Float, bits);
+        let isum = a.push_binary(OpKind::IAdd, trunc, i);
+        let mand = a.push_binary(OpKind::BitAnd, cmp, m);
+        let wand = a.push_binary(OpKind::BitAnd, bits, i);
+        let mxor = a.push_binary(OpKind::BitXor, cmp, m);
+        let wxor = a.push_binary(OpKind::BitXor, bits, i);
+        let if_r = a.push_ternary(OpKind::If, cmp, x, r);
+        let if_i = a.push_ternary(OpKind::If, cmp, bits, i);
+        let if_m = a.push_ternary(OpKind::If, cmp, cmp, m);
+        let gather = a.push_gather(b_slot, x, y);
+        let lookup = a.push_ternary(OpKind::Lookup, buf, y, i);
+        let tup = a.push_nary(OpKind::Tuple, &[x, i, m]);
+
+        assert_eq!(a.sort(sum), Sort::Real);
+        assert_eq!(a.sort(cmp), Sort::Mask);
+        assert_eq!(a.sort(trunc), Sort::Int);
+        assert_eq!(a.sort(to_f), Sort::Real);
+        assert_eq!(a.sort(bits), Sort::Int);
+        assert_eq!(a.sort(flt), Sort::Real);
+        assert_eq!(a.sort(isum), Sort::Int);
+        assert_eq!(a.sort(mand), Sort::Mask);
+        assert_eq!(a.sort(wand), Sort::Int);
+        assert_eq!(a.sort(mxor), Sort::Mask);
+        assert_eq!(a.sort(wxor), Sort::Int);
+        assert_eq!(a.sort(if_r), Sort::Real);
+        assert_eq!(a.sort(if_i), Sort::Int);
+        assert_eq!(a.sort(if_m), Sort::Mask);
+        assert_eq!(a.sort(gather), Sort::Real);
+        assert_eq!(a.sort(lookup), Sort::Int);
+        assert_eq!(a.sort(tup), Sort::Tuple);
+
+        let b0 = Binder::from_slot(0).unwrap();
+        let fold_r = a.push_monoid_fold((Monoid::SUM, b0), [Bound::Lit(0), Bound::Lit(4)], sum);
+        let fold_i = a.push_monoid_fold((Monoid::ISUM, b0), [Bound::Lit(0), Bound::Lit(4)], isum);
+        let fold_m = a.push_monoid_fold((Monoid::ANY, b0), [Bound::Lit(0), Bound::Lit(4)], cmp);
+        assert_eq!(a.sort(fold_r), Sort::Real);
+        assert_eq!(a.sort(fold_i), Sort::Int);
+        assert_eq!(a.sort(fold_m), Sort::Mask);
+    }
+
+    #[test]
+    fn try_push_rejects_ill_typed_constructions_with_structured_type_error() {
+        let mut a = ExprArena::new();
+        let r = a.push_var(0);
+        let i = a.push_lit(Lit::Int(7));
+        let m = a.push_lit(Lit::Mask(true));
+        let b_slot = a.declare_buffer(BufferDecl {
+            id: BufferIdentity::mint(),
+            width: 4,
+            height: 2,
+        });
+        let buf = a.push_buffer(b_slot);
+
+        assert_eq!(
+            a.try_push_binary(OpKind::Add, r, m),
+            Err(TypeError {
+                op: OpKind::Add,
+                operand: Some(1),
+                got: Some(Sort::Mask),
+                want: ExpectedSort::Exact(Sort::Real),
+            })
+        );
+        assert_eq!(
+            a.try_push_binary(OpKind::Add, r, i),
+            Err(TypeError {
+                op: OpKind::Add,
+                operand: Some(1),
+                got: Some(Sort::Int),
+                want: ExpectedSort::Exact(Sort::Real),
+            })
+        );
+        assert_eq!(
+            a.try_push_binary(OpKind::IAdd, r, i),
+            Err(TypeError {
+                op: OpKind::IAdd,
+                operand: Some(0),
+                got: Some(Sort::Real),
+                want: ExpectedSort::Exact(Sort::Int),
+            })
+        );
+        assert_eq!(
+            a.try_push_unary(OpKind::Bits, i),
+            Err(TypeError {
+                op: OpKind::Bits,
+                operand: Some(0),
+                got: Some(Sort::Int),
+                want: ExpectedSort::Exact(Sort::Real),
+            })
+        );
+        assert_eq!(
+            a.try_push_unary(OpKind::Float, r),
+            Err(TypeError {
+                op: OpKind::Float,
+                operand: Some(0),
+                got: Some(Sort::Real),
+                want: ExpectedSort::Exact(Sort::Int),
+            })
+        );
+        assert_eq!(
+            a.try_push_binary(OpKind::BitAnd, m, i),
+            Err(TypeError {
+                op: OpKind::BitAnd,
+                operand: Some(1),
+                got: Some(Sort::Int),
+                want: ExpectedSort::Exact(Sort::Mask),
+            })
+        );
+        assert_eq!(
+            a.try_push_binary(OpKind::BitOr, r, r),
+            Err(TypeError {
+                op: OpKind::BitOr,
+                operand: Some(0),
+                got: Some(Sort::Real),
+                want: ExpectedSort::Bitwise,
+            })
+        );
+        assert_eq!(
+            a.try_push_ternary(OpKind::If, [r, r, r]),
+            Err(TypeError {
+                op: OpKind::If,
+                operand: Some(0),
+                got: Some(Sort::Real),
+                want: ExpectedSort::Exact(Sort::Mask),
+            })
+        );
+        assert_eq!(
+            a.try_push_ternary(OpKind::If, [m, r, i]),
+            Err(TypeError {
+                op: OpKind::If,
+                operand: Some(2),
+                got: Some(Sort::Int),
+                want: ExpectedSort::Exact(Sort::Real),
+            })
+        );
+        assert_eq!(
+            a.try_push_ternary(OpKind::If, [m, buf, buf]),
+            Err(TypeError {
+                op: OpKind::If,
+                operand: Some(1),
+                got: Some(Sort::Buffer),
+                want: ExpectedSort::Lane,
+            })
+        );
+        assert_eq!(
+            a.try_push_ternary(OpKind::Gather, [r, r, r]),
+            Err(TypeError {
+                op: OpKind::Gather,
+                operand: Some(0),
+                got: Some(Sort::Real),
+                want: ExpectedSort::Exact(Sort::Buffer),
+            })
+        );
+        assert_eq!(
+            a.try_push_ternary(OpKind::Lookup, [buf, r, r]),
+            Err(TypeError {
+                op: OpKind::Lookup,
+                operand: Some(2),
+                got: Some(Sort::Real),
+                want: ExpectedSort::Exact(Sort::Int),
+            })
+        );
+
+        let fold = Fold::new(Binder::from_slot(0).unwrap(), Binder::from_slot(1).unwrap());
+        assert_eq!(
+            a.try_push_fold(fold, [Bound::Lit(0), Bound::Lit(4)], [r, i]),
+            Err(TypeError {
+                op: OpKind::Reduce,
+                operand: Some(1),
+                got: Some(Sort::Int),
+                want: ExpectedSort::Exact(Sort::Real),
+            })
+        );
+        let u_slot = a.declare_uniform(uniform_decl(4.0));
+        let u = a.push_uniform(u_slot);
+        let u_mask = a.push_binary(OpKind::Lt, u, u);
+        assert_eq!(
+            a.try_push_fold(fold, [Bound::Lit(0), Bound::Value(u_mask)], [r, r]),
+            Err(TypeError {
+                op: OpKind::Reduce,
+                operand: Some(2),
+                got: Some(Sort::Mask),
+                want: ExpectedSort::Exact(Sort::Real),
+            })
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "type error in Add operand 1: got Mask, want Real")]
+    fn infallible_push_panics_naming_op_and_sorts() {
+        let mut a = ExprArena::new();
+        let x = a.push_var(0);
+        let m = a.push_lit(Lit::Mask(true));
+        let _ = a.push_binary(OpKind::Add, x, m);
+    }
+
+    #[test]
+    fn arena_clear_resets_sort_column() {
+        let mut a = ExprArena::new();
+        let m = a.push_lit(Lit::Mask(true));
+        assert_eq!(a.sort(m), Sort::Mask);
+        a.clear();
+        let i = a.push_lit(Lit::Int(9));
+        assert_eq!(a.sort(i), Sort::Int);
     }
 }

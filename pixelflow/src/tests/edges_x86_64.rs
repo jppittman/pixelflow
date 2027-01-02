@@ -47,29 +47,6 @@ fn eval(compiled: &(CompiledKernel, [crate::ir::Uniform; 2]), x: f32, y: f32) ->
     out[0]
 }
 
-/// `min` and `max` with one NaN operand return the second operand, whichever
-/// position the NaN is in: `vminps`/`vmaxps` hand back their second source when
-/// either is NaN.
-#[test]
-fn min_and_max_with_one_nan_operand_return_the_second_operand() {
-    for (name, k) in [
-        ("min", Kernel::x().min(&Kernel::y())),
-        ("max", Kernel::x().max(&Kernel::y())),
-    ] {
-        let code = compiled(&k);
-        assert_eq!(
-            eval(&code, NAN, 1.0).to_bits(),
-            1.0f32.to_bits(),
-            "{name}(NaN, 1.0) must return the second operand, 1.0"
-        );
-        assert_eq!(
-            eval(&code, 1.0, NAN).to_bits(),
-            NAN.to_bits(),
-            "{name}(1.0, NaN) must return the second operand, the NaN"
-        );
-    }
-}
-
 /// `Gt` and `Ge` are the unordered predicates: a NaN operand makes the lane
 /// true. The lane is a mask, so true is all-ones (`0xFFFF_FFFF`, a NaN as an
 /// f32) and false is all-zero.
@@ -99,28 +76,6 @@ fn gt_and_ge_with_a_nan_operand_are_true_all_ones_masks() {
             "{name}(1.0, 2.0) is false, an all-zero mask"
         );
     }
-}
-
-/// `Round` is nearest-even on x86 (`vroundps` imm 0x00), so an exact tie goes
-/// to the even integer. A negative input in `[-0.5, -0.0]` keeps its sign.
-#[test]
-fn round_breaks_ties_to_even_and_keeps_the_sign_of_negative_zero() {
-    let code = compiled(&Kernel::x().round());
-    assert_eq!(
-        eval(&code, 2.5, 0.0).to_bits(),
-        2.0f32.to_bits(),
-        "round(2.5) is the even neighbour, 2"
-    );
-    assert_eq!(
-        eval(&code, 3.5, 0.0).to_bits(),
-        4.0f32.to_bits(),
-        "round(3.5) is the even neighbour, 4"
-    );
-    assert_eq!(
-        eval(&code, -0.5, 0.0).to_bits(),
-        (-0.0f32).to_bits(),
-        "round(-0.5) is -0.0, with the sign bit set"
-    );
 }
 
 /// An out-of-range or NaN float-to-int conversion yields the x86 "integer

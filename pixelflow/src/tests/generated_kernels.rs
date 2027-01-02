@@ -29,7 +29,7 @@
 //! absolute. The optimizer can turn `a / b` into `a * recip(b)`. Keep the
 //! original sensitivity allowance for an estimated reciprocal at each
 //! `Div` so the oracle is comparable across the change to x86 division.
-//! A separate emitter regression checks the quotient bit for bit.
+//! A separate emitter regression checks the quotient against the rounded reciprocal.
 //!
 //! **Range.** At the points that fail the conditioning test the answer is only
 //! required to be finite whenever the oracle is finite and stays inside a range

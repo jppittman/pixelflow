@@ -54,6 +54,7 @@ run_driver_cfg_coverage=0
 run_cfg_encapsulation=0
 run_intent=0
 run_emit_boundary=0
+run_pixelflow_exports=0
 run_doc_paths=0
 run_author_docs=0
 run_signatures=0
@@ -68,6 +69,7 @@ if [[ "$run_all" -eq 1 ]]; then
   run_cfg_encapsulation=1
   run_intent=1
   run_emit_boundary=1
+  run_pixelflow_exports=1
   run_doc_paths=1
   run_author_docs=1
   run_signatures=1
@@ -143,6 +145,12 @@ else
     esac
 
     case "$path" in
+      pixelflow*/src/lib.rs|pixelflow/src/lattice/mod.rs|pixelflow/src/lattice/native_exports.rs|pixelflow-graphics/src/components/mod.rs|pixelflow-runtime/src/api/mod.rs|pixelflow-runtime/src/api/public.rs|scripts/check-pixelflow-exports.sh|scripts/check_pixelflow_exports.py|scripts/test_check_pixelflow_exports.py|scripts/pixelflow_exports_exceptions.txt|scripts/baseline_ratchet.py|scripts/test_baseline_ratchet.py)
+        run_pixelflow_exports=1
+        ;;
+    esac
+
+    case "$path" in
       docs/*|intent.md|*/intent.md|CLAUDE.md|AGENTS.md|GEMINI.md|scripts/check-doc-paths.sh|scripts/doc-paths-baseline.txt)
         run_doc_paths=1
         ;;
@@ -208,8 +216,9 @@ else
 
   if [[ "$run_fmt" -eq 0 && "$run_bin_declarations" -eq 0 && "$run_driver_cfg_coverage" -eq 0 && \
         "$run_cfg_encapsulation" -eq 0 && "$run_intent" -eq 0 && "$run_emit_boundary" -eq 0 && \
-        "$run_doc_paths" -eq 0 && "$run_author_docs" -eq 0 && "$run_signatures" -eq 0 && \
-        "$run_platform_seams" -eq 0 && "$run_script_portability" -eq 0 && "$run_charter_jobs" -eq 0 ]]; then
+        "$run_pixelflow_exports" -eq 0 && "$run_doc_paths" -eq 0 && "$run_author_docs" -eq 0 && \
+        "$run_signatures" -eq 0 && "$run_platform_seams" -eq 0 && "$run_script_portability" -eq 0 && \
+        "$run_charter_jobs" -eq 0 ]]; then
     echo "pre-commit: no fast checks triggered for staged files."
     exit 0
   fi
@@ -260,6 +269,11 @@ fi
 if [[ "$run_emit_boundary" -eq 1 ]]; then
   echo "pre-commit: running scripts/check-emit-boundary.sh"
   bash scripts/check-emit-boundary.sh
+fi
+
+if [[ "$run_pixelflow_exports" -eq 1 ]]; then
+  echo "pre-commit: running scripts/check-pixelflow-exports.sh"
+  bash scripts/check-pixelflow-exports.sh
 fi
 
 if [[ "$run_doc_paths" -eq 1 ]]; then

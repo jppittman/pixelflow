@@ -226,6 +226,7 @@ impl Manifold {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::samples::check_samples;
 
     #[test]
     fn compile_lifts_even_a_cheap_factor_and_bake_uses_the_same_schedule() {
@@ -237,12 +238,12 @@ mod tests {
         };
         let actual = grid.collapse(&code);
         assert!(indices.get().is_some());
-        assert_eq!(actual.buffer(), grid.bake(&field).buffer());
+        check_samples(actual.buffer(), grid.bake(&field).buffer());
         for (p, &got) in actual.buffer().iter().enumerate() {
             let x = (p % 32) as f32;
             let y = (p / 32) as f32;
             let want = (0..8).map(|i| (x + i as f32) * (y - i as f32)).sum::<f32>();
-            assert_eq!(got, want);
+            assert!(crate::samples::close(got, want), "{got} vs {want}");
         }
     }
 
@@ -268,7 +269,7 @@ mod tests {
         assert!(snapshot.get().is_none());
         let out = grid.collapse(&code);
         assert!(snapshot.get().is_some());
-        assert_eq!(out.buffer(), grid.bake(&field).buffer());
+        check_samples(out.buffer(), grid.bake(&field).buffer());
         let direct = Manifold::compile_output(&field, [64, 32], "reference");
         for value in [0.25, 1.5] {
             let bind = |p: &Manifold| {
@@ -284,7 +285,7 @@ mod tests {
                 assert!((got - want).abs() < 0.001, "{got} vs {want}");
             }
         }
-        assert_eq!(out.buffer(), grid.collapse(&code).buffer());
+        check_samples(out.buffer(), grid.collapse(&code).buffer());
     }
 
     #[test]

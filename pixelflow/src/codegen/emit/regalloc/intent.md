@@ -50,8 +50,7 @@
 
 ## Enforced by
 - [Register pressure](../../pipeline/tests/register_pressure.rs), [deep frames](../../../tests/deep_frame.rs),
-  [residency](../../../tests/residency.rs), [loop values](../../../tests/loops.rs),
-  [stack probes](../../../tests/stack_probe.rs) and
+  [residency](../../../tests/residency.rs), [loop values](../../../tests/loops.rs) and
   [NEON callee-saved ABI verification](../../../tests/callee_saved_neon.rs) observe execution,
   including branches, repeated reads, and live AAPCS64 `d8..d15`/`x19..x28`/`x29`/`sp` preservation.
 - [Allocation rows](../../allocation_tests.rs) reach the scan from a trial model. A reprice moves registers and no value.

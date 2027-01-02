@@ -91,7 +91,7 @@
 //! before clamping coverage.
 //!
 //! Both layers produce coverage in `[0, 1]`. Use [`Glyph::paint`] to blend two
-//! colors, or `lattice.bake_pixels(&glyph.kernel())` to cache coverage.
+//! colors, or `lattice.bake(&at_pixel_centers(&glyph.kernel()))` to cache coverage.
 
 //! ## Supported Formats
 //!

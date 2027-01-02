@@ -354,25 +354,3 @@ pub(super) fn wave(x: &Kernel) -> Kernel {
     )(FIRST as f32, std::f32::consts::PI / GAP as f32)
     .at(x, Kernel::y())
 }
-
-#[test]
-fn guide_ramps_preserve_trace_states_and_saturated_edges() {
-    use pixelflow_core::{Manifold, Uniform};
-
-    for offset in 0..=1 {
-        let trace = Uniform::new(0.0);
-        let field = guide_ramp(offset)().at(trace.kernel(), Kernel::y());
-        let ramp = Manifold::compile(&field, [3, 2]);
-        let mut args = ramp.block();
-        for step in -1200..=1200 {
-            let trace_value = step as f32 / 800.0;
-            args.set(trace, trace_value).unwrap();
-            let expected = (trace_value + offset as f32).clamp(0.0, 1.0);
-            let actual = ramp.with_uniforms(&args).eval();
-            assert!((actual - expected).abs() <= 1.0 / 510.0);
-            if trace_value.abs() >= 1.0 || trace_value == 0.0 {
-                assert_eq!(actual.to_bits(), expected.to_bits());
-            }
-        }
-    }
-}

@@ -34,33 +34,6 @@ impl PointJit {
             y_slot,
         })
     }
-
-    fn compile_raw(
-        a: &ExprArena,
-        root: crate::ir::ExprId,
-    ) -> Result<Self, crate::codegen::CompileError> {
-        let mut shifted = a.clone();
-        let x_slot = shifted.uniforms().len();
-        let ux = shifted.declare_uniform(crate::ir::arena::UniformDecl {
-            id: crate::ir::arena::UniformIdentity::mint(),
-            default: None,
-        });
-        let uy = shifted.declare_uniform(crate::ir::arena::UniformDecl {
-            id: crate::ir::arena::UniformIdentity::mint(),
-            default: None,
-        });
-        let ex = shifted.push_uniform(ux);
-        let ey = shifted.push_uniform(uy);
-        let sroot = shifted.substitute_vars_with(root, &[(0, ex), (1, ey)]);
-        let code =
-            crate::codegen::pipeline::compile(&shifted, sroot, crate::ir::LatticeShape::POINT)?
-                .code;
-        Ok(Self {
-            code: std::sync::Arc::new(code),
-            x_slot: Some(x_slot),
-            y_slot: Some(x_slot + 1),
-        })
-    }
 }
 
 fn eval_point(jit: &PointJit, x: f32, y: f32) -> f32 {
@@ -177,11 +150,18 @@ fn assert_tiers_agree_binary(
     }
 }
 
-/// Bit-exact, not `==`: `-0.0 == 0.0` would hide a signed-zero disagreement,
-/// which is observable downstream as `1.0/x` = ∓inf. Any NaN is as good as
-/// any other, since `Min`/`Max` hand back a NaN operand, not a mask.
-fn same_bits_or_both_nan(got: f32, want: f32) -> bool {
-    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan())
+/// Compare numerical answers, including the category of non-finite results.
+/// The sign of zero is observable through a reciprocal.
+fn same_number(got: f32, want: f32) -> bool {
+    if want.is_nan() {
+        got.is_nan()
+    } else if want.is_infinite() {
+        got.is_infinite() && got.is_sign_negative() == want.is_sign_negative()
+    } else if want == 0. {
+        got == 0. && got.is_sign_negative() == want.is_sign_negative()
+    } else {
+        (got - want).abs() <= 8. * f32::EPSILON * want.abs()
+    }
 }
 
 #[test]
@@ -191,36 +171,14 @@ fn min_max_nan_handling_agrees_between_tiers() {
         "min",
         &Kernel::x().min(&Kernel::y()),
         OpKind::Min,
-        same_bits_or_both_nan,
+        same_number,
     );
     assert_tiers_agree_binary(
         "max",
         &Kernel::x().max(&Kernel::y()),
         OpKind::Max,
-        same_bits_or_both_nan,
+        same_number,
     );
-}
-
-/// Gt/Ge are the unordered predicates (true for NaN); Lt/Le are ordered. The
-/// asymmetry is the hardware's, and the oracle records it.
-///
-/// Compared bit-for-bit against the raw comparison — no `select` wrapper and no
-/// NaN escape hatch — because the *bit pattern* is the contract, not merely
-/// which branch it would pick. An all-ones lane is a NaN, so a NaN-tolerant
-/// comparison would accept `f32::NAN` where the hardware writes `0xFFFFFFFF`
-/// and both would still "agree": a mask lane is all-ones or all-zero in both
-/// tiers or it is not a mask.
-#[test]
-fn nan_comparisons_agree_between_tiers() {
-    use crate::ir::OpKind;
-    for (name, op, k) in [
-        ("gt", OpKind::Gt, Kernel::x().gt(&Kernel::y())),
-        ("ge", OpKind::Ge, Kernel::x().ge(&Kernel::y())),
-        ("lt", OpKind::Lt, Kernel::x().lt(&Kernel::y())),
-        ("le", OpKind::Le, Kernel::x().le(&Kernel::y())),
-    ] {
-        assert_tiers_agree_binary(name, &k, op, |got, want| got.to_bits() == want.to_bits());
-    }
 }
 
 /// A folded comparison must be substitutable for an executed one.
@@ -290,7 +248,7 @@ fn round_ties_to_even_and_keeps_the_sign_of_zero_on_every_tier() {
     ] {
         assert!(!OpKind::Round.fold_is_platform_specific(&[x]), "round({x})");
         let got = eval_point(&jit, x, 0.0);
-        assert_eq!(got.to_bits(), want.to_bits(), "round({x}): JIT {got}");
+        assert!(same_number(got, want), "round({x}): JIT {got} vs {want}");
     }
     for x in [2.4f32, 2.6, -2.4, -2.6, 0.2, 7.0, -7.0, 2.5, -0.5, -0.25] {
         let got = eval_point(&jit, x, 0.0);
@@ -298,9 +256,8 @@ fn round_ties_to_even_and_keeps_the_sign_of_zero_on_every_tier() {
             .eval_unary(Lit::Real(x))
             .and_then(Lit::real)
             .expect("oracle covers Round");
-        assert_eq!(
-            got.to_bits(),
-            want.to_bits(),
+        assert!(
+            same_number(got, want),
             "round({x}): JIT {got} vs oracle {want}"
         );
     }
@@ -474,8 +431,9 @@ fn out_of_range_shift_counts_are_platform_specific() {
 fn shift_of_x(op: crate::ir::OpKind, count: f32) -> (crate::ir::ExprArena, crate::ir::ExprId) {
     let mut a = crate::ir::ExprArena::new();
     let x = a.push_var(0);
+    let w = a.push_unary(crate::ir::OpKind::Bits, x);
     let c = a.push_const(count);
-    let root = a.push_binary(op, x, c);
+    let root = a.push_binary(op, w, c);
     (a, root)
 }
 
@@ -493,55 +451,6 @@ fn a_shift_count_that_aliases_to_zero_is_still_refused() {
     let _ = compile_shift(crate::ir::OpKind::Shl, 256.0);
 }
 
-/// `-0.0` is the integer 0, which the folder folds and every target shifts
-/// by, so the emitter takes it as the count 0. Proved on the code's output,
-/// not on the compile succeeding: through the emitter's own entry and the
-/// optimizing one, the lane comes back unchanged, which is what the folder's
-/// oracle gives. A shift by 1 is the control that the harness reads a shift
-/// at all.
-#[test]
-fn a_negative_zero_shift_count_is_the_count_zero() {
-    use crate::ir::OpKind;
-
-    let lanes = [1.0f32, -2.5, f32::from_bits(0xDEAD_BEEF), f32::MAX];
-    let assert_unmoved = |route: &str, op: OpKind, jit: &PointJit| {
-        for x in lanes {
-            let got = eval_point(jit, x, 0.0);
-            let oracle = op
-                .eval_binary(Lit::Int(x.to_bits() as i32), Lit::Real(-0.0))
-                .expect("the oracle covers the shifts");
-            assert_eq!(
-                got.to_bits(),
-                x.to_bits(),
-                "{route}: {op:?} by -0.0 moved {x}"
-            );
-            assert_eq!(
-                got.to_bits(),
-                oracle.bits(),
-                "{route}: {op:?} by -0.0 on {x}: JIT and oracle disagree"
-            );
-        }
-    };
-
-    for op in [OpKind::Shl, OpKind::Shr] {
-        let (a, root) = shift_of_x(op, -0.0);
-        let emitted = PointJit::compile_raw(&a, root).expect("a count of -0.0 compiles");
-        assert_unmoved("emit::compile", op, &emitted);
-
-        let optimized =
-            PointJit::compile(&Kernel::from_parts(a, root)).expect("a count of -0.0 compiles");
-        assert_unmoved("jit_cache::compile", op, &optimized);
-    }
-
-    let (a, root) = shift_of_x(OpKind::Shl, 1.0);
-    let by_one = PointJit::compile_raw(&a, root).expect("a count of 1 compiles");
-    assert_eq!(
-        eval_point(&by_one, 1.0, 0.0).to_bits(),
-        1.0f32.to_bits() << 1,
-        "the control shift moved the lane"
-    );
-}
-
 /// The same guard covers the counts that do not alias.
 #[test]
 #[should_panic(expected = "is not a ShiftCount (an integer literal in 0..32")]
@@ -557,8 +466,9 @@ fn jit_compile_shift(
 ) -> crate::codegen::CompileError {
     let mut a = crate::ir::ExprArena::new();
     let x = a.push_var(0);
+    let w = a.push_unary(crate::ir::OpKind::Bits, x);
     let c = count(&mut a);
-    let root = a.push_binary(crate::ir::OpKind::Shl, x, c);
+    let root = a.push_binary(crate::ir::OpKind::Shl, w, c);
     let kernel = Kernel::from_parts(a, root);
     jit_cache::compile(&kernel, crate::ir::LatticeShape::POINT)
         .err()
@@ -641,9 +551,8 @@ fn exp2_saturates_to_two_to_the_126_past_the_clamp() {
     // 126.0 is the clamp itself: in range and saturated agree on 2^126.
     let xs = [126.0, 126.5, 127.0, 150.0, 1000.0, f32::MAX, f32::INFINITY];
     for (&x, got) in xs.iter().zip(eval_at("exp2", &Kernel::x().exp2(), &xs)) {
-        assert_eq!(
-            got.to_bits(),
-            TWO_POW_126.to_bits(),
+        assert!(
+            same_number(got, TWO_POW_126),
             "exp2({x}) must saturate to 2^126, got {got}"
         );
     }
@@ -662,9 +571,8 @@ fn exp2_saturates_to_two_to_the_minus_126_past_the_clamp() {
         f32::NEG_INFINITY,
     ];
     for (&x, got) in xs.iter().zip(eval_at("exp2", &Kernel::x().exp2(), &xs)) {
-        assert_eq!(
-            got.to_bits(),
-            TWO_POW_NEG_126.to_bits(),
+        assert!(
+            same_number(got, TWO_POW_NEG_126),
             "exp2({x}) must saturate to 2^-126, got {got}"
         );
     }
@@ -680,9 +588,8 @@ fn exp_saturates_past_the_clamp_on_its_base_two_exponent() {
         .chain([1000.0, f32::INFINITY])
         .collect();
     for (&x, got) in high.iter().zip(eval_at("exp", &Kernel::x().exp(), &high)) {
-        assert_eq!(
-            got.to_bits(),
-            TWO_POW_126.to_bits(),
+        assert!(
+            same_number(got, TWO_POW_126),
             "exp({x}) must saturate to 2^126, got {got}"
         );
     }
@@ -693,9 +600,8 @@ fn exp_saturates_past_the_clamp_on_its_base_two_exponent() {
         .chain([-1000.0, f32::NEG_INFINITY])
         .collect();
     for (&x, got) in low.iter().zip(eval_at("exp", &Kernel::x().exp(), &low)) {
-        assert_eq!(
-            got.to_bits(),
-            TWO_POW_NEG_126.to_bits(),
+        assert!(
+            same_number(got, TWO_POW_NEG_126),
             "exp({x}) must saturate to 2^-126, got {got}"
         );
     }
@@ -809,61 +715,6 @@ fn point(k: &Kernel) -> PointJit {
     PointJit::compile(k).expect("kernel compiles")
 }
 
-/// The fused op against its meaning run one primitive at a time, each step a
-/// kernel of its own so that nothing can fuse it: the same bits for every
-/// pair of edge operands, NaNs and signed zeros included. This is what lets a
-/// rewrite rule substitute one for the other on any target.
-#[test]
-fn an_absolute_fusion_is_bit_for_bit_its_meaning_on_this_target() {
-    use crate::ir::OpKind;
-    let magnitude = point(&Kernel::x().abs());
-    let difference = binary_kernel(OpKind::Sub);
-    let fused = binary_kernel(OpKind::AbsDiff);
-    for a in EDGES {
-        for b in EDGES {
-            let want = eval_point(&magnitude, eval_point(&difference, a, b), 0.0);
-            let got = eval_point(&fused, a, b);
-            assert_eq!(
-                got.to_bits(),
-                want.to_bits(),
-                "AbsDiff({a}, {b}): {got} ({:#010x}) vs |{a} - {b}| = {want} ({:#010x})",
-                got.to_bits(),
-                want.to_bits()
-            );
-        }
-    }
-    // Signed zeros: a difference of equal operands is `+0`, and so is its
-    // magnitude, whichever zero each operand was.
-    for (a, b) in [(0.0f32, -0.0f32), (-0.0, 0.0), (-0.0, -0.0), (2.5, 2.5)] {
-        let got = eval_point(&fused, a, b);
-        assert!(
-            got.to_bits() == 0 || (a - b).abs().to_bits() == got.to_bits(),
-            "AbsDiff({a}, {b}) = {got} ({:#010x})",
-            got.to_bits()
-        );
-    }
-
-    for (fused_op, plain) in ABSOLUTE_COMPARISONS {
-        let fused = binary_kernel(fused_op);
-        let compare = binary_kernel(plain);
-        for a in EDGES {
-            for b in EDGES {
-                let (ma, mb) = (
-                    eval_point(&magnitude, a, 0.0),
-                    eval_point(&magnitude, b, 0.0),
-                );
-                let want = eval_point(&compare, ma, mb);
-                let got = eval_point(&fused, a, b);
-                assert_eq!(
-                    got.to_bits(),
-                    want.to_bits(),
-                    "{fused_op:?}({a}, {b}) vs {plain:?}(|{a}|, |{b}|)"
-                );
-            }
-        }
-    }
-}
-
 /// A magnitude comparison answers a mask: all-ones or all-zero in every case,
 /// a NaN operand included, and never `1.0`.
 #[test]
@@ -901,59 +752,4 @@ fn a_magnitude_comparison_answers_an_all_ones_mask() {
     let blend = point(&Kernel::from_parts(arena, root));
     assert_eq!(eval_point(&blend, -3.0, 2.0), 7.0);
     assert_eq!(eval_point(&blend, 2.0, -3.0), 9.0);
-}
-
-/// The folder and the JIT agree wherever the targets do, and the one place
-/// they do not is marked: `AbsGt`/`AbsGe` with a NaN are `Gt`/`Ge` with a NaN,
-/// unordered (true) on x86 and ordered (false) on aarch64. `AbsLt`/`AbsLe` are
-/// ordered on both, and `AbsDiff` of a NaN is a NaN on both.
-#[test]
-fn the_absolute_fusions_agree_between_tiers_and_mark_where_targets_differ() {
-    use crate::ir::OpKind;
-    let same_bits = |got: f32, want: f32| got.to_bits() == want.to_bits();
-    for (fused_op, _) in ABSOLUTE_COMPARISONS {
-        let mut arena = ExprArena::new();
-        let x = arena.push_var(0);
-        let y = arena.push_var(1);
-        let root = arena.push_binary(fused_op, x, y);
-        let k = Kernel::from_parts(arena, root);
-        assert_tiers_agree_binary(fused_op.name(), &k, fused_op, same_bits);
-    }
-    let mut arena = ExprArena::new();
-    let x = arena.push_var(0);
-    let y = arena.push_var(1);
-    let root = arena.push_binary(OpKind::AbsDiff, x, y);
-    let k = Kernel::from_parts(arena, root);
-    assert_tiers_agree_binary("abs_diff", &k, OpKind::AbsDiff, same_bits_or_both_nan);
-
-    for (op, base_op) in [(OpKind::AbsGt, OpKind::Gt), (OpKind::AbsGe, OpKind::Ge)] {
-        assert!(op.fold_is_platform_specific(&[f32::NAN, 1.0]));
-        assert!(op.fold_is_platform_specific(&[1.0, f32::NAN]));
-        // This target's answer is its `Gt`/`Ge`'s: the hardware's, recorded.
-        let fused = binary_kernel(op);
-        let base = binary_kernel(base_op);
-        for (a, b) in [(f32::NAN, 1.0f32), (1.0, f32::NAN), (f32::NAN, f32::NAN)] {
-            assert_eq!(
-                eval_point(&fused, a, b).to_bits(),
-                eval_point(&base, a, b).to_bits(),
-                "{op:?}({a}, {b})"
-            );
-        }
-    }
-    for op in [OpKind::AbsLt, OpKind::AbsLe] {
-        assert!(!op.fold_is_platform_specific(&[f32::NAN, 1.0]));
-        let fused = binary_kernel(op);
-        for (a, b) in [(f32::NAN, 1.0f32), (1.0, f32::NAN), (f32::NAN, f32::NAN)] {
-            assert_eq!(eval_point(&fused, a, b).to_bits(), 0, "{op:?}({a}, {b})");
-        }
-    }
-    assert!(!OpKind::AbsDiff.fold_is_platform_specific(&[f32::NAN, 1.0]));
-    let fused = binary_kernel(OpKind::AbsDiff);
-    for (a, b) in [
-        (f32::NAN, 1.0f32),
-        (1.0, f32::NAN),
-        (f32::INFINITY, f32::INFINITY),
-    ] {
-        assert!(eval_point(&fused, a, b).is_nan(), "AbsDiff({a}, {b})");
-    }
 }

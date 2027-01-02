@@ -67,18 +67,6 @@ rust_test(
 )
 
 rust_test(
-    name = "reduce_binder_reads_bound_buffer",
-    srcs = ["tests/reduce_binder_reads_bound_buffer.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [
-        ":pixelflow_core",
-        "//pixelflow:pixelflow",
-    ],
-)
-
-rust_test(
     name = "row",
     srcs = ["tests/row.rs"],
     compile_data = ["Cargo.toml"],

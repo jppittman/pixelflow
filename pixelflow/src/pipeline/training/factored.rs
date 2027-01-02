@@ -829,10 +829,51 @@ mod tests {
     #[test]
     fn every_op_prints_as_a_method_that_parses_back_to_itself() {
         const OPERAND_AXES: [u8; 3] = [0, 1, 2];
-        for op in OpKind::all().filter(|op| (1..=OPERAND_AXES.len()).contains(&op.arity())) {
+        for op in OpKind::all().filter(|op| {
+            (1..=OPERAND_AXES.len()).contains(&op.arity())
+                && !matches!(
+                    op.signature(),
+                    crate::ir::Signature::Fold
+                        | crate::ir::Signature::Tuple
+                        | crate::ir::Signature::Leaf
+                )
+                && !matches!(
+                    op.signature(),
+                    crate::ir::Signature::Fixed { params, .. }
+                        if params.contains(&crate::ir::Sort::Buffer)
+                )
+        }) {
             let axes = &OPERAND_AXES[..op.arity()];
             let mut arena = ExprArena::new();
-            let operands: Vec<ExprId> = axes.iter().map(|&i| arena.push_var(i)).collect();
+            let operands: Vec<ExprId> = axes
+                .iter()
+                .enumerate()
+                .map(|(pos, &i)| {
+                    let v = arena.push_var(i);
+                    match op.signature() {
+                        crate::ir::Signature::Fixed { params, .. } => match params[pos] {
+                            crate::ir::Sort::Real => v,
+                            crate::ir::Sort::Int => arena.push_unary(OpKind::Bits, v),
+                            crate::ir::Sort::Mask => arena.push_binary(OpKind::Lt, v, v),
+                            crate::ir::Sort::Buffer | crate::ir::Sort::Tuple => {
+                                unreachable!("no fixed-arity op takes a buffer or tuple")
+                            }
+                        },
+                        crate::ir::Signature::Choice => {
+                            if pos == 0 {
+                                arena.push_binary(OpKind::Lt, v, v)
+                            } else {
+                                v
+                            }
+                        }
+                        crate::ir::Signature::Bitwise => arena.push_unary(OpKind::Bits, v),
+                        crate::ir::Signature::Derivative
+                        | crate::ir::Signature::Tuple
+                        | crate::ir::Signature::Leaf
+                        | crate::ir::Signature::Fold => v,
+                    }
+                })
+                .collect();
             let root = match operands[..] {
                 [a] => arena.push_unary(op, a),
                 [a, b] => arena.push_binary(op, a, b),
@@ -848,7 +889,10 @@ mod tests {
             assert_eq!(reparsed_root.kind(), op, "{code:?}");
             let children: Vec<ExprData> =
                 reparsed_root.children().map(|c| c.get().clone()).collect();
-            let expected: Vec<ExprData> = axes.iter().map(|&i| ExprData::Var(i)).collect();
+            let expected: Vec<ExprData> = operands
+                .iter()
+                .map(|&id| arena.at(id).get().clone())
+                .collect();
             assert_eq!(children, expected, "{code:?}");
         }
     }

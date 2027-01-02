@@ -1,5 +1,5 @@
 use super::*;
-use crate::codegen::webgpu::{Batch, Input, Plane, Program, Staged, Surface};
+use crate::codegen::webgpu::{Batch, Input, Plane, Program, Staged};
 use crate::ir::LatticeShape;
 use crate::{
     DiscreteArgument,
@@ -46,21 +46,9 @@ impl LatticeBackend for WebGpu {
     }
 
     type Real = Result<Program<f32>, Error>;
-    type Pixels = Result<Program<u32>, Error>;
 
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real {
         Program::compile(kernel, LatticeShape::new(extent))
-    }
-
-    fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels {
-        Program::pixels(kernel, LatticeShape::new(extent))
-    }
-}
-
-impl Lattice<WebGpu> {
-    /// Prepare packed RGBA output for a browser-owned WebGPU canvas surface.
-    pub fn compile_surface(&self, kernel: &Kernel) -> Result<Program<Surface>, Error> {
-        Program::rgba(kernel, self.extent)
     }
 }
 
@@ -107,6 +95,7 @@ impl Stages<Staged> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::samples::check_samples;
     use crate::{DiscreteManifold, DiscreteParam, Kernel as K, Uniform};
     use alloc::{sync::Arc, vec};
 
@@ -119,18 +108,18 @@ mod tests {
         let shared = b.buffer().as_ptr();
         let c = b.on(Cpu).unwrap();
         assert_eq!(c.buffer().as_ptr(), shared);
-        assert_eq!(c.buffer(), grid.bake(&source).buffer());
+        check_samples(c.buffer(), grid.bake(&source).buffer());
         let back = c.clone().on(WebGpu).unwrap();
         assert_eq!(back.buffer().as_ptr(), shared);
         let device = grid.on(WebGpu).bake(&source).unwrap();
         let ptr = device.buffer().as_ptr();
         let host = device.on(Cpu).unwrap();
         assert_eq!(host.buffer().as_ptr(), ptr);
-        assert_eq!(host.buffer(), c.buffer());
+        check_samples(host.buffer(), c.buffer());
         let twice = host.kernel().add(&host.clone().kernel());
-        assert_eq!(
+        check_samples(
             grid.bake(&twice).buffer(),
-            grid.bake(&source.add(&source)).buffer()
+            grid.bake(&source.add(&source)).buffer(),
         );
     }
 

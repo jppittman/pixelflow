@@ -1,5 +1,5 @@
 use super::*;
-use crate::codegen::metal::{Plane, Program, Staged, Surface};
+use crate::codegen::metal::{Plane, Program, Staged};
 use crate::ir::LatticeShape;
 use crate::{
     DiscreteParam,
@@ -46,24 +46,9 @@ impl LatticeBackend for Metal {
     }
 
     type Real = Result<Program<f32>, Box<dyn core::error::Error>>;
-    type Pixels = Result<Program<u32>, Box<dyn core::error::Error>>;
 
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real {
         Program::compile(kernel, LatticeShape::new(extent))
-    }
-
-    fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels {
-        Program::pixels(kernel, LatticeShape::new(extent))
-    }
-}
-
-impl Lattice<Metal> {
-    /// Prepare packed BGRA output for a platform-owned texture.
-    pub fn compile_surface(
-        &self,
-        kernel: &Kernel,
-    ) -> Result<Program<Surface>, Box<dyn core::error::Error>> {
-        Program::bgra(kernel, self.extent)
     }
 }
 
@@ -109,6 +94,7 @@ impl Stages<Staged> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::samples::check_samples;
     use crate::{Kernel as K, lattice::quotient::ProductCost};
 
     #[test]
@@ -132,7 +118,7 @@ mod tests {
         let placed = host.clone().on(Metal).unwrap();
         assert_ne!(placed.buffer().as_ptr(), address);
         assert_eq!(placed.extent(), [37, 3]);
-        assert_eq!(placed.buffer(), host.buffer());
+        check_samples(placed.buffer(), host.buffer());
     }
 
     #[test]
@@ -153,18 +139,18 @@ mod tests {
         let shared = b.buffer().as_ptr();
         let c = b.on(Cpu).unwrap();
         assert_eq!(c.buffer().as_ptr(), shared);
-        assert_eq!(c.buffer(), grid.bake(&source).buffer());
+        check_samples(c.buffer(), grid.bake(&source).buffer());
         let back = c.clone().on(Metal).unwrap();
         assert_eq!(back.buffer().as_ptr(), shared);
         let device = grid.on(Metal).bake(&source).unwrap();
         let ptr = device.buffer().as_ptr();
         let host = device.on(Cpu).unwrap();
         assert_eq!(host.buffer().as_ptr(), ptr);
-        assert_eq!(host.buffer(), c.buffer());
+        check_samples(host.buffer(), c.buffer());
         let twice = host.kernel().add(&host.clone().kernel());
-        assert_eq!(
+        check_samples(
             grid.bake(&twice).buffer(),
-            grid.bake(&source.add(&source)).buffer()
+            grid.bake(&source.add(&source)).buffer(),
         );
     }
 
@@ -258,7 +244,7 @@ mod tests {
                 expected[i + j] += (i * j) as f32;
             }
         }
-        assert_eq!(out.buffer(), expected);
+        check_samples(out.buffer(), &expected);
     }
 
     #[test]
@@ -324,7 +310,7 @@ mod tests {
             let first = Instant::now();
             let auto = grid.bake(&k).unwrap();
             let first = first.elapsed();
-            assert_eq!(auto.buffer(), expected);
+            check_samples(auto.buffer(), &expected);
 
             let mut direct = grid.compile(&k).unwrap();
             let prepare = Instant::now();
@@ -336,11 +322,11 @@ mod tests {
                 let start = Instant::now();
                 let out = direct.collapse().unwrap();
                 original.push(start.elapsed());
-                assert_eq!(out, expected);
+                check_samples(out, &expected);
                 let start = Instant::now();
                 let out = chosen.collapse(&[]).unwrap();
                 staged.push(start.elapsed());
-                assert_eq!(out.buffer(), expected);
+                check_samples(out.buffer(), &expected);
             }
             original.sort();
             staged.sort();

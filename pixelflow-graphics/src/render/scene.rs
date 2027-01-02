@@ -251,7 +251,7 @@ impl<P: Pixel> Prepared<P> {
         let rows = if self.frame.row_x().is_some() {
             1
         } else if self.frame.band_y().is_some() {
-            pixelflow_core::Manifold::DEFAULT_BAND_ROWS as usize
+            super::packed::DEFAULT_BAND_ROWS as usize
         } else {
             extent[1]
         };
