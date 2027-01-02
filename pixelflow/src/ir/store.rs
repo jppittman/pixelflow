@@ -165,7 +165,7 @@ impl KernelRef {
         use crate::ir::variance::KernelInput::{X, Y};
         self.summary()
             .captures
-            .get_or_init(|| self.kernel().factor_over(|i| !matches!(i, X | Y)).0)
+            .get_or_init(|| self.kernel().term().factor_over(|i| !matches!(i, X | Y)).0)
     }
 
     /// Free axes of the result before the caller substitutes its arguments.

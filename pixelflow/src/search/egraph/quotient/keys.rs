@@ -1,7 +1,8 @@
-//! Sufficient keys for bounded, bitwise word circuits. A bit slice sees
+//! Sufficient keys for bitwise word circuits. A bit slice sees
 //! every Boolean completion of its input wires, regardless of correlation
 //! or the extent that supplied them. Only unrestricted proofs reach union.
 use super::{EClassId, EGraph, ENode, OpKind as O};
+use crate::ir::library::Terms;
 use crate::ir::{Lit, variance::finite::*};
 use crate::search::egraph::native::rewrite::RootShapes;
 use std::collections::BTreeMap;
@@ -11,7 +12,7 @@ fn bitwise(n: &ENode) -> bool {
 }
 
 // Sparse postorder for a bit slice. Only the adapter knows whether
-// identities are IR nodes or e-classes. Class order fixes the wire ABI.
+// identities are IR nodes or e-classes. First use fixes the wire order.
 type Cut = Circuit<EClassId>;
 /// The pending reader has no class yet. Its ports are existing classes.
 pub(crate) fn variance(graph: &EGraph, node: ENode) -> Option<crate::ir::Variance> {
@@ -20,12 +21,13 @@ pub(crate) fn variance(graph: &EGraph, node: ENode) -> Option<crate::ir::Varianc
         return None;
     }
     let cut = word_cut(graph, EClassId::from_index(graph.num_classes()), node)?;
-    let live = predicate_support(cut.bits(), cut.key.len());
+    let (diagram, f) = cut.diagram()?;
+    let live = diagram.support(f);
     Some(
         cut.key
             .iter()
             .enumerate()
-            .filter(|(i, _)| live & (1 << i) != 0)
+            .filter(|(i, _)| live.contains(i))
             .fold(Variance::CONST, |v, (_, &id)| v.union(graph.variance(id))),
     )
 }
@@ -59,107 +61,55 @@ fn word_cut(graph: &EGraph, out: EClassId, root: ENode) -> Option<Cut> {
     (!cut.key.is_empty()).then_some(cut)
 }
 
-// Shannon expansion on at most five wires. Equal branches drop an
-// input. Complementary branches need just one XOR.
-fn lut(g: &mut EGraph, bits: u32, inputs: &[EClassId]) -> EClassId {
-    let Some((&x, rest)) = inputs.split_last() else {
-        return g.add(ENode::Const(Lit::Int(-((bits & 1) as i32))));
-    };
-    let shift = 1 << rest.len();
-    let mask = (1u32 << shift) - 1;
-    let (lo, hi) = (bits & mask, (bits >> shift) & mask);
-    if lo == hi {
-        return lut(g, lo, rest);
-    }
-    if lo == 0 && hi == mask {
-        return x;
-    }
-    if bits & 1 != 0 {
-        let positive = lut(g, !bits, inputs);
-        let ones = g.add(ENode::Const(Lit::Int(-1)));
-        return g.add(ENode::apply(O::BitXor, &[positive, ones]));
-    }
-    if lo == 0 {
-        let b = lut(g, hi, rest);
-        return g.add(ENode::apply(O::BitAnd, &[b, x]));
-    }
-    let a = lut(g, lo, rest);
-    if hi == mask {
-        return g.add(ENode::apply(O::BitOr, &[a, x]));
-    }
-    let m = if lo ^ hi == mask {
-        x
-    } else {
-        let d = lut(g, lo ^ hi, rest);
-        g.add(ENode::apply(O::BitAnd, &[d, x]))
-    };
-    g.add(ENode::apply(O::BitXor, &[a, m]))
+trait DiagramExt {
+    fn emit(&mut self, graph: &mut EGraph, inputs: &[EClassId], root: Function) -> EClassId;
 }
 
-trait PartitionExt {
-    fn encode(&self, inputs: &[EClassId], graph: &mut EGraph) -> Vec<EClassId>;
-    fn decoder(&self, bits: u32) -> u32;
-}
-
-impl PartitionExt for Partition {
-    // Encode the class ordinal in ceil(log2(count)) shared wires.
-    // Unobserved free bits remain independent arguments of each decoder.
-    fn encode(&self, inputs: &[EClassId], graph: &mut EGraph) -> Vec<EClassId> {
-        assert_eq!(
-            self.bound,
-            (1 << inputs.len()) - 1,
-            "encoder expects packed bound slots"
-        );
-        let width = self.blocks.len().next_power_of_two().trailing_zeros();
-        let mut args = Vec::new();
-        for k in 0..width {
-            let plane = self
-                .blocks
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| j & (1 << k) != 0)
-                .fold(0, |a, (_, m)| a | m);
-            args.push(lut(graph, plane, inputs));
+impl DiagramExt for Diagram {
+    // Shannon expansion with shared cofactors. A constant derivative needs
+    // no product. The two absorption cases avoid manufacturing a complement.
+    fn emit(&mut self, graph: &mut EGraph, inputs: &[EClassId], root: Function) -> EClassId {
+        let mut values = BTreeMap::new();
+        for f in self.order(root) {
+            let Some((i, [lo, hi])) = self.split(f) else {
+                values.insert(f, graph.add(ENode::Const(Lit::Int(-i32::from(f != 0)))));
+                continue;
+            };
+            let x = inputs[i];
+            let (a, b) = (values[&lo], values[&hi]);
+            let mut gate = |op, l, r| graph.add(ENode::apply(op, &[l, r]));
+            let id = match (lo, hi) {
+                (0, TRUE) => x,
+                (0, _) => gate(O::BitAnd, b, x),
+                (_, TRUE) => gate(O::BitOr, a, x),
+                _ if self.binary(O::BitXor, [lo, hi]) == TRUE => {
+                    if x < inputs[0] {
+                        gate(O::BitXor, x, a)
+                    } else {
+                        gate(O::BitXor, a, x)
+                    }
+                }
+                _ => {
+                    let delta = gate(O::BitXor, a, b);
+                    let changed = gate(O::BitAnd, delta, x);
+                    gate(O::BitXor, a, changed)
+                }
+            };
+            values.insert(f, id);
         }
-        args
-    }
-
-    fn decoder(&self, bits: u32) -> u32 {
-        let stride = self.blocks.len().next_power_of_two();
-        let mut table = 0;
-        let mut f = 0u8;
-        for base in (0..32).step_by(stride) {
-            for (i, &members) in self.blocks.iter().enumerate() {
-                let representative = members.trailing_zeros() as u8;
-                table |= ((bits >> (representative | f)) & 1) << (base + i);
-            }
-            f = f.wrapping_sub(31 ^ self.bound) & (31 ^ self.bound);
-        }
-        table
+        values[&root]
     }
 }
-
-// Refining by all XOR-translated observations recovers the old parity
-// alternatives using the same class encoder. No basis or inverse needed.
-fn translated(bound: u8, readers: &[u32]) -> Partition {
-    let mut p = Partition::joint(bound, readers);
-    for delta in 1..=bound {
-        if p.blocks.len() == bound as usize + 1 {
-            break;
-        }
-        for &bits in readers {
-            let mut moved = bits;
-            let mut d = delta;
-            while d != 0 {
-                let i = d.trailing_zeros() as usize;
-                moved = ((moved & COLUMNS[i]) >> (1 << i)) | ((moved & !COLUMNS[i]) << (1 << i));
-                d &= d - 1;
-            }
-            p.refine(moved);
+// f(x) == f(!x) permits choosing the representative whose last bit
+// is zero. The remaining coordinates are XORs against that pivot.
+fn translated(d: &mut Diagram, f: Function) -> bool {
+    let mut flipped = BTreeMap::from([(0, 0), (TRUE, TRUE)]);
+    for v in d.order(f) {
+        if let Some((i, [lo, hi])) = d.split(v) {
+            flipped.insert(v, d.branch(i, [flipped[&hi], flipped[&lo]]));
         }
     }
-    p.blocks.sort_unstable_by_key(|m| m.trailing_zeros());
-    p
+    flipped[&f] == f
 }
 
 /// Only reachable users external to a word cone observe its result.
@@ -201,24 +151,41 @@ fn offer(graph: &mut EGraph, out: EClassId, alt: EClassId) -> bool {
     true
 }
 
-trait CutExt {
-    fn align(&self, bound: &[EClassId]) -> (u32, Vec<EClassId>);
-}
-
-impl CutExt for Cut {
-    // Move shared identities to the low slots. Remaining slots are local
-    // to this reader: their assignments are quantified independently.
-    fn align(&self, bound: &[EClassId]) -> (u32, Vec<EClassId>) {
-        let mut free = Vec::new();
-        let bits = self.bits_at(self.key.iter().map(|id| {
-            let i = bound.binary_search(id).unwrap_or_else(|_| {
-                free.push(*id);
-                bound.len() + free.len() - 1
+// Put free decisions first. Each distinct remaining function of the
+// bound ports is one observation. Their tuple is the joint AC key:
+// two assignments agree on it iff every reader agrees for every suffix.
+fn share(graph: &mut EGraph, cuts: &[&Cut], bound: &[EClassId]) -> bool {
+    let mut d = Diagram::default();
+    let mut inputs = bound.to_vec();
+    let mut slots: BTreeMap<_, _> = inputs.iter().enumerate().map(|(i, &x)| (x, i)).collect();
+    for cut in cuts {
+        for &id in &cut.key {
+            slots.entry(id).or_insert_with(|| {
+                inputs.push(id);
+                inputs.len() - 1
             });
-            COLUMNS[i]
-        }));
-        (bits, free)
+        }
     }
+    let Some(outputs) = cuts
+        .iter()
+        .map(|c| c.evaluate(&mut d, c.key.iter().map(|id| slots[id])))
+        .collect::<Option<Vec<_>>>()
+    else {
+        // The original producers still encode the joint observation.
+        return false;
+    };
+    let observations = d.quotient(&outputs, bound.len());
+    if observations.len() >= bound.len() {
+        return false;
+    }
+    // The e-graph interns each shared observation once, even across
+    // readers with different free operands.
+    let mut changed = false;
+    for (cut, f) in cuts.iter().zip(outputs) {
+        let alt = d.emit(graph, &inputs, f);
+        changed |= offer(graph, cut.root, alt);
+    }
+    changed
 }
 
 pub(crate) fn seed(graph: &mut EGraph, root: EClassId) -> bool {
@@ -239,74 +206,59 @@ pub(crate) fn seed(graph: &mut EGraph, root: EClassId) -> bool {
         }
     }
     let mut changed = false;
-    let mut groups = BTreeMap::<Vec<EClassId>, Vec<usize>>::new();
+    // Candidate bound sets are actual shared producer families. Never
+    // enumerate the power set of a reader's inputs.
+    let mut users = BTreeMap::<EClassId, Vec<usize>>::new();
     for (index, cut) in cuts.iter().enumerate() {
-        let bits = cut.bits();
-        let live = predicate_support(bits, cut.key.len());
-        let all = (1u8 << cut.key.len()) - 1;
-        let local = translated(all, &[bits]);
-        if live != all || local.blocks.len() < 1 << cut.key.len() {
-            let code = local.encode(&cut.key, graph);
-            let reduced = lut(graph, local.decoder(bits), &code);
-            changed |= offer(graph, cut.root, reduced);
-        }
-        for mask in 1..=live {
-            if mask & !live != 0 || mask.count_ones() < 2 {
-                continue;
+        let Some((mut d, f)) = cut.diagram() else {
+            // Preserve the original reader if its decision graph expands.
+            continue;
+        };
+        let live = d.support(f);
+        for &i in &live {
+            let id = cut.key[i];
+            if !external[id.index()] {
+                users.entry(id).or_default().push(index);
             }
-            let bound = cut
-                .key
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| mask & (1 << i) != 0)
-                .map(|(_, x)| *x)
-                .collect();
-            groups.entry(bound).or_default().push(index);
         }
-    }
-    // Keep the most compressive cut for each family of readers.
-    let mut best = BTreeMap::new();
-    for (bound, ids) in groups {
-        let full = ids.iter().all(|&i| cuts[i].key == bound);
-
-        let mut readers: Vec<_> = bound
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| external[a.index()])
-            .map(|(i, _)| COLUMNS[i])
-            .collect();
-        let outputs: Vec<_> = ids.iter().map(|&i| cuts[i].align(&bound)).collect();
-        readers.extend(outputs.iter().map(|x| x.0));
-        if full && readers.len() > 1 {
-            let p = translated((1 << bound.len()) - 1, &readers);
-            if p.blocks.len() < 1 << bound.len() {
-                let code = p.encode(&bound, graph);
-                for (&i, &(bits, _)) in ids.iter().zip(&outputs) {
-                    let value = lut(graph, p.decoder(bits), &code);
-                    changed |= offer(graph, cuts[i].root, value);
+        if live.len() != cut.key.len() || cut.key.len() > 2 {
+            let alt = d.emit(graph, &cut.key, f);
+            changed |= offer(graph, cut.root, alt);
+        }
+        if let Some((pivot, [low, _])) = d.split(f)
+            && live.len() > 1
+            && translated(&mut d, f)
+        {
+            let mut args = cut.key.clone();
+            for &i in &live {
+                if i != pivot {
+                    args[i] = graph.add(ENode::apply(O::BitXor, &[args[i], args[pivot]]));
                 }
             }
-        }
-        if ids.len() == 1 && full {
-            continue;
-        }
-        let p = Partition::joint((1 << bound.len()) - 1, &readers);
-        let savings = ((1usize << bound.len()) - p.blocks.len()) << (COLUMNS.len() - bound.len());
-        if savings == 0 {
-            continue;
-        }
-        if best.get(&ids).is_none_or(|&(old, _, _, _)| savings > old) {
-            best.insert(ids, (savings, p, bound, outputs));
+            // Choose positive polarity before emitting a complemented gate.
+            let mut at_zero = low;
+            while let Some((_, [l, _])) = d.split(at_zero) {
+                at_zero = l;
+            }
+            let positive = d.binary(O::BitXor, [low, at_zero]);
+            let mut alt = d.emit(graph, &args, positive);
+            if at_zero == TRUE {
+                let ones = graph.add(ENode::Const(Lit::Int(-1)));
+                alt = graph.add(ENode::apply(O::BitXor, &[alt, ones]));
+            }
+            changed |= offer(graph, cut.root, alt);
         }
     }
-    for (ids, (_, p, inputs, outputs)) in best {
-        let code = p.encode(&inputs, graph);
-        for (i, (bits, free)) in ids.into_iter().zip(outputs) {
-            let mut args = code.clone();
-            args.extend(free);
-            let value = lut(graph, p.decoder(bits), &args);
-            changed |= offer(graph, cuts[i].root, value);
+    let mut families = BTreeMap::<Vec<usize>, Vec<EClassId>>::new();
+    for (input, ids) in users {
+        families.entry(ids).or_default().push(input);
+    }
+    for (ids, bound) in families {
+        if bound.len() < 2 || (ids.len() == 1 && bound.len() == cuts[ids[0]].key.len()) {
+            continue;
         }
+        let group: Vec<_> = ids.iter().map(|&i| &cuts[i]).collect();
+        changed |= share(graph, &group, &bound);
     }
     changed
 }

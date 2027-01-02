@@ -971,12 +971,11 @@ impl ExprArena {
     /// over equal `children` return the same id (see the module doc).
     fn intern(&mut self, data: ExprData, children: &[ExprId]) -> ExprId {
         let dag_children: Vec<Id> = children.iter().copied().map(to_dag_id).collect();
-        if let ExprData::Op(op) = data
-            && let Some(id) = super::variance::At::compose(&mut self.builder, op, &dag_children)
-        {
-            return from_dag_id(id);
-        }
-        from_dag_id(self.builder.intern(data, &dag_children))
+        from_dag_id(super::variance::At::compose(
+            &mut self.builder,
+            data,
+            &dag_children,
+        ))
     }
 
     /// Push a `Var(i)` node.
@@ -1165,13 +1164,7 @@ impl ExprArena {
     /// `Apply(k, X, Y)` is `Ref(k)` — the identity warp — so it is pushed as
     /// one: a meaning has one node.
     pub fn push_apply(&mut self, referent: KernelRef, cx: ExprId, cy: ExprId) -> ExprId {
-        let Some(live) = referent.variance().application([cx, cy], |id, axis| {
-            *self.at(id) == ExprData::Var(axis.var())
-        }) else {
-            return self.push_ref(referent);
-        };
-        let args = live.map(|arg| arg.unwrap_or_else(|| self.push_const(0.0)));
-        self.intern(ExprData::Apply(referent), &args)
+        self.intern(ExprData::Apply(referent), &[cx, cy])
     }
 
     /// Get the declaration for a uniform slot.
@@ -1928,7 +1921,7 @@ impl ExprArena {
         let (binder, acc) = self.lowest_two_free_binders(&roots).ok_or(IndexSpaceFull)?;
         let fold = Fold::new(binder, acc);
 
-        use crate::ir::expr::{ExprBuilderExt, arena_of, close_placeholder, layout_of};
+        use crate::ir::expr::{arena_of, close_placeholder, layout_of};
         let (open, tables) = layout_of(self, &roots);
         let mut closed = Builder::new();
         let index = closed.push_var(binder.var());
@@ -1970,7 +1963,7 @@ impl ExprArena {
         let (binder, acc) = self.lowest_two_free_binders(&roots).ok_or(IndexSpaceFull)?;
         let fold = Fold::new(binder, acc);
 
-        use crate::ir::expr::{ExprBuilderExt, arena_of, close_placeholder, layout_of};
+        use crate::ir::expr::{arena_of, close_placeholder, layout_of};
         let (open, tables) = layout_of(self, &roots);
         let mut b1 = Builder::new();
         let idx_id = b1.push_var(binder.var());

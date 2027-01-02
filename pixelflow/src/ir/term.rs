@@ -5,7 +5,7 @@
 //! take a [`Term`].
 
 use crate::ir::arena::{BufferDecl, BufferId, UniformDecl, UniformId};
-use crate::ir::dag::{Memo, Node};
+use crate::ir::dag::{Builder, Node};
 use crate::ir::expr::{Declarations, Environment, ExprData};
 
 /// One rooted term of a term graph, borrowed: a node and the declarations its
@@ -147,14 +147,16 @@ impl<'a> Term<'a> {
         for n in self.node.descendants() {
             reached[n] = true;
         }
-        let mut class = dag.side_table(0u64);
-        let mut classes: Memo<(ExprData, alloc::vec::Vec<u64>), u64> = Memo::new();
+        let mut class = dag.side_table(None);
+        let mut classes = Builder::new();
         for n in dag.iter().filter(|&n| reached[n]) {
-            let key = (n.get().clone(), n.children().map(|c| class[c]).collect());
-            let fresh = classes.len() as u64;
-            class[n] = *classes.entry(key).or_insert(fresh);
+            let children: alloc::vec::Vec<_> = n
+                .children()
+                .map(|c| class[c].expect("unclassified child"))
+                .collect();
+            class[n] = Some(classes.intern(n.get().clone(), &children));
         }
-        classes.len()
+        classes.dag().len()
     }
 }
 
@@ -165,7 +167,7 @@ mod tests {
     use super::Term;
     use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena};
     use crate::ir::dag::Builder;
-    use crate::ir::expr::{ExprBuilderExt, arena_of};
+    use crate::ir::expr::arena_of;
     use crate::ir::fold::Monoid;
     use crate::ir::kernel::{Kernel, Uniform};
     use crate::ir::kind::OpKind;

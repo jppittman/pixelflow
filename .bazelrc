@@ -40,6 +40,7 @@ test:unit --test_tag_filters=unit
 # Clippy / Rustfmt aspects
 build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
 build:clippy --output_groups=+clippy_checks
+build:clippy --@rules_rust//rust/settings:clippy.toml=//:.clippy.toml
 build:rustfmt --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
 build:rustfmt --output_groups=+rustfmt_checks
 build:layer_lint --aspects=//bazel/rust_layer:aspect.bzl%layer_visibility_aspect
