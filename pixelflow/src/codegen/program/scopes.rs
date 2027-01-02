@@ -150,36 +150,44 @@ fn write_traversal(schedule: &mut Vec<Def>, traversal: &Traversal, value: ValueI
         });
         (id, variance)
     };
-    // A store reads its three binders for the address, so it sits inside all
-    // three loops; the lane fold it is closes the lane binder.
+    // A store reads its axis binders and lane binder for the address, so it
+    // sits inside all axis loops; the lane fold closes the lane binder.
     let stored = kernel.union(traversal.variance());
     let columns = traversal.pieces();
-    let row = (
-        Looping::Sweep {
-            binder: traversal.row,
-            stride: 1,
-        },
-        [0, u64::from(traversal.extent[1])],
-    );
+    let outer_axes: Vec<_> = traversal
+        .outer_axes()
+        .iter()
+        .map(|axis| {
+            (
+                Looping::Sweep {
+                    binder: axis.binder,
+                    stride: 1,
+                },
+                [0, u64::from(axis.extent)],
+            )
+        })
+        .collect();
     let outer = match traversal.order {
-        SweepOrder::Rows => row,
+        SweepOrder::Rows => outer_axes.clone(),
         SweepOrder::Columns => {
             let [column] = columns.as_slice() else {
                 panic!("column sweep requires uniform batches")
             };
-            (column.col, column.range)
+            let mut axes = alloc::vec![(column.col, column.range)];
+            axes.extend_from_slice(&outer_axes[1..]);
+            axes
         }
     };
     let mut pieces = Vec::new();
     for piece in columns {
         let inner = match traversal.order {
             SweepOrder::Rows => (piece.col, piece.range),
-            SweepOrder::Columns => row,
+            SweepOrder::Columns => outer_axes[0],
         };
         let (write, in_lane) = push(
             ScheduledOp::Write {
-                row: traversal.row,
-                col: traversal.col,
+                row: traversal.row(),
+                col: traversal.col(),
                 lane: traversal.lane,
                 lanes: piece.lanes,
                 value,
@@ -197,7 +205,7 @@ fn write_traversal(schedule: &mut Vec<Def>, traversal: &Traversal, value: ValueI
             in_lane.without(bit(looping.binder())),
         ));
     }
-    let (walk, variance) = pieces
+    let walk = pieces
         .into_iter()
         .reduce(|(main, main_variance), (tail, tail_variance)| {
             push(
@@ -206,16 +214,19 @@ fn write_traversal(schedule: &mut Vec<Def>, traversal: &Traversal, value: ValueI
             )
         })
         .expect("a traversal has a piece");
-    let (looping, [lo, hi]) = outer;
-    push(
-        ScheduledOp::Reduce {
-            looping,
-            lo: Bound::Lit(lo),
-            hi: Bound::Lit(hi),
-            body: walk,
-        },
-        variance.without(bit(looping.binder())),
-    );
+    outer
+        .into_iter()
+        .fold(walk, |(body, variance), (looping, [lo, hi])| {
+            push(
+                ScheduledOp::Reduce {
+                    looping,
+                    lo: Bound::Lit(lo),
+                    hi: Bound::Lit(hi),
+                    body,
+                },
+                variance.without(bit(looping.binder())),
+            )
+        });
 }
 
 /// The lane binders a scope binds by holding a store: the lane fold is

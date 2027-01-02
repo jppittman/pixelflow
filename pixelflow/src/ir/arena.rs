@@ -109,6 +109,22 @@ impl Axis {
         self as u8
     }
 
+    /// Zero-based axis ordinal (`0..COORD_AXES`).
+    #[must_use]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Look up an axis by its zero-based ordinal.
+    #[must_use]
+    pub(crate) const fn from_index(index: usize) -> Option<Self> {
+        if index < COORD_AXES {
+            Some(Self::ALL[index])
+        } else {
+            None
+        }
+    }
+
     /// The axis a derivative's second operand spells: the literal
     /// [`library::derivative`](crate::ir::library::derivative) writes, `0.0` for
     /// `X` and `1.0` for `Y`. `None` for any other number. `-0.0` is the

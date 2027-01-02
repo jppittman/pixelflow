@@ -43,51 +43,105 @@ pub(crate) struct Domain {
     pub(crate) shape: LatticeShape,
 }
 
-/// How the CPU walks a lattice: the binders its row, column and lane loops
-/// count with, the extent, and the lanes per batch.
+/// One axis of a lattice traversal: its loop binder and trip count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AxisSweep {
+    /// Loop binder for this coordinate axis.
+    pub(crate) binder: Binder,
+    /// Number of samples along this axis.
+    pub(crate) extent: u32,
+}
+
+/// How the CPU walks an N-dimensional lattice: one [`AxisSweep`] per coordinate
+/// axis (axis 0 is the vectorized innermost coordinate, axes `1..N` are outer
+/// scalar sweeps), the lane binder on axis 0, and the tier's lane width.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Traversal {
-    /// Outer sweep of the rectangular domain.
+    /// Outer sweep order of the domain.
     pub(crate) order: SweepOrder,
     /// Coordinate convention of this traversal (`Callee` binds `lane` to an
     /// arbitrary caller vector rather than `[0, 1, ..., L-1]`).
     pub(super) coordinates: Coordinates,
-    /// The row loop's binder.
-    pub(crate) row: Binder,
-    /// The column loop's binder.
-    pub(crate) col: Binder,
-    /// The lane binder: executed by lanes, never a loop counter.
+    /// Coordinate-axis sweeps in axis order (`axes[0]` = X / innermost,
+    /// `axes[1]` = Y, ...).
+    pub(crate) axes: [AxisSweep; COORD_AXES],
+    /// The lane binder on axis 0: executed by lanes, never a loop counter.
     pub(crate) lane: Binder,
-    /// Samples per axis, `[w, h]`.
-    pub(crate) extent: [u32; COORD_AXES],
     /// Lanes per batch: the tier's width in `f32`s.
     pub(crate) lanes: u32,
 }
 
-/// One store loop of a [`Traversal`]'s row: the column fold's binder, stride
-/// and range, and the lanes it stores per trip.
+/// One store loop of a [`Traversal`]'s innermost axis: the column fold's
+/// binder, stride and range, and the lanes it stores per trip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Piece {
-    /// The column loop: strided by the lane width for full batches.
+    /// The innermost axis loop: strided by the lane width for full batches.
     pub(crate) col: Looping,
-    /// The column fold's range, `[lo, hi)`.
+    /// The innermost fold's range, `[lo, hi)`.
     pub(crate) range: [u64; 2],
-    /// Lanes stored per trip: the batch, or the row's remainder.
+    /// Lanes stored per trip: the batch, or the remainder.
     pub(crate) lanes: u32,
 }
 
 impl Traversal {
-    /// The variance of the traversal's three binders together: what a value
-    /// reads when it is read inside all three loops.
+    /// Return a copy of this traversal with new per-axis extents.
+    #[cfg(test)]
+    pub(crate) fn with_extent(mut self, extent: [u32; COORD_AXES]) -> Self {
+        for (axis, ext) in self.axes.iter_mut().zip(extent) {
+            axis.extent = ext;
+        }
+        self
+    }
+
+    /// The axis sweep along coordinate `axis` (`0..COORD_AXES`).
+    #[inline]
+    pub(crate) const fn axis(&self, axis: usize) -> AxisSweep {
+        self.axes[axis]
+    }
+
+    /// The innermost vectorized coordinate axis (axis 0 / X).
+    #[inline]
+    pub(crate) const fn inner_axis(&self) -> AxisSweep {
+        self.axes[0]
+    }
+
+    /// The outer scalar coordinate axes (`1..COORD_AXES`, e.g. `[Y]`).
+    #[inline]
+    pub(crate) fn outer_axes(&self) -> &[AxisSweep] {
+        &self.axes[1..]
+    }
+
+    /// The row (axis 1) binder.
+    #[inline]
+    pub(crate) const fn row(&self) -> Binder {
+        self.axes[1].binder
+    }
+
+    /// The column (axis 0) binder.
+    #[inline]
+    pub(crate) const fn col(&self) -> Binder {
+        self.axes[0].binder
+    }
+
+    /// Per-axis extents `[x, y, ...]`.
+    #[inline]
+    pub(crate) fn extent(&self) -> [u32; COORD_AXES] {
+        core::array::from_fn(|i| self.axes[i].extent)
+    }
+
+    /// The variance of all traversal binders together: what a value reads when
+    /// it is read inside all axis loops and the lane fold.
     pub(crate) fn variance(&self) -> Variance {
-        [self.row, self.col, self.lane]
-            .into_iter()
+        self.axes
+            .iter()
+            .map(|a| a.binder)
+            .chain(core::iter::once(self.lane))
             .fold(Variance::CONST, |v, binder| {
                 v.union(Variance::from_var(binder.var()))
             })
     }
 
-    /// The column loops a row is, in order: the full batches, then the
+    /// The innermost-axis store loops, in order: the full batches, then the
     /// remainder. A loop exists only when it has trips: the batches when
     /// `w − r > 0`, the remainder when `r > 0`. When `w < L` there is no full
     /// batch, so the whole column is the remainder.
@@ -97,12 +151,13 @@ impl Traversal {
     /// If the lattice has no column, or no lane.
     pub(crate) fn pieces(&self) -> Vec<Piece> {
         assert!(self.lanes != 0, "a traversal needs a nonzero lane count");
-        let width = u64::from(self.extent[0]);
+        let inner = self.inner_axis();
+        let width = u64::from(inner.extent);
         let lanes = u64::from(self.lanes);
         let remainder = width % lanes;
         let batches = (width > remainder).then(|| Piece {
             col: Looping::Sweep {
-                binder: self.col,
+                binder: inner.binder,
                 stride: lanes,
             },
             range: [0, width - remainder],
@@ -110,7 +165,7 @@ impl Traversal {
         });
         let tail = (remainder > 0).then(|| Piece {
             col: Looping::Sweep {
-                binder: self.col,
+                binder: inner.binder,
                 stride: 1,
             },
             range: [width - remainder, width - remainder + 1],
@@ -272,24 +327,38 @@ fn bind(
         });
         Binder::from_slot(slot).expect("free() only ever yields a slot below Binder::COUNT")
     };
-    let row = next_binder("row");
-    let col = next_binder("col");
+    // Allocate outer axes (outermost first) then axis 0 and lane, preserving
+    // the exact binder slot assignment `[row=0, col=1, lane=2]` for 2D.
+    let mut binders = [Binder::from_slot(0).expect("slot 0 exists"); COORD_AXES];
+    for axis in (1..COORD_AXES).rev() {
+        binders[axis] = next_binder("outer axis");
+    }
+    binders[0] = next_binder("inner axis");
     let lane = next_binder("lane");
 
-    let i = arena.push_var(col.var());
     let l = arena.push_var(lane.var());
-    let j = arena.push_var(row.var());
-
-    let x = arena.push_binary(OpKind::Add, l, i);
-    let y = j;
+    let mut coords = [l; COORD_AXES];
+    let col_var = arena.push_var(binders[0].var());
+    coords[0] = arena.push_binary(OpKind::Add, l, col_var);
+    for axis in 1..COORD_AXES {
+        coords[axis] = arena.push_var(binders[axis].var());
+    }
 
     let body = match mode {
-        Coordinates::Flat => arena.substitute_vars_with(root, &[(0, x), (1, y)]),
+        Coordinates::Flat => {
+            let subs: [(u8, ExprId); COORD_AXES] =
+                core::array::from_fn(|axis| (axis as u8, coords[axis]));
+            arena.substitute_vars_with(root, &subs)
+        }
         Coordinates::Callee => {
             assert_eq!(domain.shape.extent(), [lanes, 1]);
-            // Lower maps the lane and row binders to the two incoming
+            // Lower maps the lane and outer-axis binders to the incoming
             // vectors. Preserve the exact caller rounding and lane variance.
-            arena.substitute_vars_with(root, &[(0, l), (1, j)])
+            let subs: [(u8, ExprId); COORD_AXES] = core::array::from_fn(|axis| {
+                let expr = if axis == 0 { l } else { coords[axis] };
+                (axis as u8, expr)
+            });
+            arena.substitute_vars_with(root, &subs)
         }
         Coordinates::Caller => {
             // Each definition includes its original warp. Only supply
@@ -299,21 +368,26 @@ fn bind(
             let mut calls = Vec::new();
             for n in source.at(root).descendants() {
                 if let ExprData::Ref(k) = n.get() {
-                    let [u, v] = k.variance().project_coordinates([x, y], zero);
+                    let [u, v] = k.variance().project_coordinates(coords, zero);
                     calls.push((source.id_of(n), arena.push_apply(k.clone(), u, v)));
                 }
             }
             let body = arena.splice_replacing(&source, root, &calls);
-            arena.substitute_vars_with(body, &[(0, x), (1, y)])
+            let subs: [(u8, ExprId); COORD_AXES] =
+                core::array::from_fn(|axis| (axis as u8, coords[axis]));
+            arena.substitute_vars_with(body, &subs)
         }
     };
+    let extent = domain.shape.extent();
+    let axes = core::array::from_fn(|i| AxisSweep {
+        binder: binders[i],
+        extent: extent[i],
+    });
     let traversal = Traversal {
         order,
         coordinates: mode,
-        row,
-        col,
+        axes,
         lane,
-        extent: domain.shape.extent(),
         lanes,
     };
     (body, traversal)
@@ -387,10 +461,17 @@ mod tests {
         Traversal {
             order: SweepOrder::Rows,
             coordinates: Coordinates::Flat,
-            row: slot(0),
-            col: slot(1),
+            axes: [
+                AxisSweep {
+                    binder: slot(1),
+                    extent: extent[0],
+                },
+                AxisSweep {
+                    binder: slot(0),
+                    extent: extent[1],
+                },
+            ],
             lane: slot(2),
-            extent,
             lanes,
         }
     }
@@ -426,7 +507,7 @@ mod tests {
         assert!(!matches!(*arena.at(body), ExprData::Fold(_)));
         assert!(!reachable_var(&arena, body, 0), "X is substituted away");
         assert!(!reachable_var(&arena, body, 1), "Y is substituted away");
-        assert_eq!((t.extent, t.lanes), ([8, 3], 4));
+        assert_eq!((t.extent(), t.lanes), ([8, 3], 4));
 
         let v = crate::ir::variance::table(arena.dag())[arena.at(body)];
         assert_eq!(
@@ -453,7 +534,7 @@ mod tests {
 
         let (body, t) = collapse(&mut arena, root, domain([2, 2]), 4, SweepOrder::Rows);
         assert_eq!(
-            [t.row.slot(), t.col.slot(), t.lane.slot()],
+            [t.row().slot(), t.col().slot(), t.lane.slot()],
             [2, 3, 4],
             "slots 0..=1 (index + acc) are taken, so the lattice takes 2, 3, 4 in ascending order"
         );
@@ -495,7 +576,7 @@ mod tests {
         else {
             panic!("the sum survives collapse");
         };
-        assert_eq!(v[row_read], Variance::from_var(t.row.var()));
+        assert_eq!(v[row_read], Variance::from_var(t.row().var()));
         assert_eq!(v[full_read], t.variance());
     }
 
@@ -510,7 +591,7 @@ mod tests {
         assert_eq!(
             pieces[0].col,
             Looping::Sweep {
-                binder: t.col,
+                binder: t.col(),
                 stride: 4
             }
         );
@@ -555,5 +636,39 @@ mod tests {
         let wrt = arena.push_const(0.0);
         let root = arena.push_binary(OpKind::Dwrt, x, wrt);
         let _ = collapse(&mut arena, root, domain([2, 2]), 4, SweepOrder::Rows);
+    }
+
+    #[test]
+    fn axis_and_traversal_expose_rank_polymorphic_accessors() {
+        use crate::ir::arena::Axis;
+        assert_eq!(Axis::X.index(), 0);
+        assert_eq!(Axis::Y.index(), 1);
+        assert_eq!(Axis::from_index(0), Some(Axis::X));
+        assert_eq!(Axis::from_index(1), Some(Axis::Y));
+        assert_eq!(Axis::from_index(COORD_AXES), None);
+
+        let shape = LatticeShape::new([13, 7]);
+        assert_eq!(shape.rank(), COORD_AXES);
+        assert_eq!(shape.dims(), &[13, 7]);
+        assert_eq!(shape.axis(0), 13);
+        assert_eq!(shape.axis(1), 7);
+        assert_eq!(shape.samples(), 91);
+
+        let t = traversal([13, 7], 4);
+        assert_eq!(
+            t.inner_axis(),
+            AxisSweep {
+                binder: t.col(),
+                extent: 13
+            }
+        );
+        assert_eq!(
+            t.outer_axes(),
+            &[AxisSweep {
+                binder: t.row(),
+                extent: 7
+            }]
+        );
+        assert_eq!(t.extent(), [13, 7]);
     }
 }

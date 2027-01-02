@@ -661,7 +661,7 @@ impl Kernel {
     pub fn y() -> Self {
         Self::coord(Axis::Y)
     }
-    fn coord(axis: Axis) -> Self {
+    pub(crate) fn coord(axis: Axis) -> Self {
         let mut b = Builder::new();
         let r = b.push_var(axis.var());
         Self::wrap(b.finish(&[r]), Environment::new(), BTreeMap::new())

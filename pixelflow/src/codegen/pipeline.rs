@@ -1067,8 +1067,8 @@ pub(crate) mod tests {
             .find(|def| matches!(def.op, ScheduledOp::TableRow(..)))
             .expect("a shuffle reads a table row");
         assert!(row.variance.is_invariant_in(native.traversal.lane.var()));
-        assert!(row.variance.is_invariant_in(native.traversal.col.var()));
-        assert!(!row.variance.is_invariant_in(native.traversal.row.var()));
+        assert!(row.variance.is_invariant_in(native.traversal.col().var()));
+        assert!(!row.variance.is_invariant_in(native.traversal.row().var()));
 
         assert_eq!(shuffles(&lowered(&by_lane, lookup)), 0);
         assert_eq!(shuffles(&lowered(&by_row, OpSet::EMPTY)), 0);
@@ -1097,7 +1097,7 @@ pub(crate) mod tests {
                     .schedule
                     .iter()
                     .filter(|def| {
-                        let hoisted = [native.traversal.lane, native.traversal.col]
+                        let hoisted = [native.traversal.lane, native.traversal.col()]
                             .iter()
                             .all(|binder| def.variance.is_invariant_in(binder.var()));
                         let word = match def.op {
@@ -1145,7 +1145,7 @@ pub(crate) mod tests {
                 .expect("legalize")
         };
         let ready = |lowered: &Lowered| -> Vec<bool> {
-            let batch = [lowered.traversal.lane, lowered.traversal.col];
+            let batch = [lowered.traversal.lane, lowered.traversal.col()];
             let is_ready = |op: &ScheduledOp| {
                 matches!(
                     op,

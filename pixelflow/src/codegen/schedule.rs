@@ -159,7 +159,7 @@ impl Pass for HoistAffine {
     type Output = Factored;
 
     fn run(self, mut factored: Self::Input) -> Result<Self::Output, CompileError> {
-        let col = factored.traversal.col.var();
+        let col = factored.traversal.col().var();
         let arena = &mut factored.arena;
         let (is_inv, has_inv_add_consumer, used_by_abs, nodes, root_idx) = {
             let dag = arena.dag();
@@ -430,7 +430,7 @@ impl Pass for BindArguments<'_> {
             for def in &mut program.schedule {
                 def.op = match def.op {
                     ScheduledOp::Lanes => ScheduledOp::Argument(0),
-                    ScheduledOp::Var(b) if b == program.traversal.row => ScheduledOp::Argument(1),
+                    ScheduledOp::Var(b) if b == program.traversal.row() => ScheduledOp::Argument(1),
                     _ => continue,
                 };
             }
