@@ -32,7 +32,7 @@ use crate::ir::variance::At;
 /// so any graph containing a reference owns its referent directly and a
 /// dangling reference is unrepresentable.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
-pub enum ExprPayload<R> {
+pub enum ExprData {
     /// Bound variable: coordinate (0 for X, 1 for Y), reduction binder (from
     /// 4, one per slot of the binder space), or rewrite rule metavariable.
     Var(u8),
@@ -61,35 +61,12 @@ pub enum ExprPayload<R> {
     /// and for the same reason: it names something this graph does not
     /// contain. Holding `Ref` owns the interned referent directly, so it can
     /// always be resolved back into graph without a fallible store lookup.
-    Ref(R),
+    Ref(KernelRef),
     /// A named kernel evaluated at warped coordinates: `⟦k⟧[X := cx, Y := cy]`.
     /// Two children, the warp. Holds an owning [`KernelRef`].
-    Apply(R),
+    Apply(KernelRef),
     /// A choice among certified implementations. Resolve before equality saturation.
     Precision(alloc::sync::Arc<crate::ir::requirement::Precision>),
-}
-
-/// A graph keeps every named kernel alive for the lifetime of its nodes.
-pub type ExprData = ExprPayload<KernelRef>;
-
-impl crate::ir::dag::Intern for ExprData {
-    type Identity = ExprPayload<crate::ir::KernelKey>;
-
-    fn identity(&self) -> Self::Identity {
-        match self {
-            Self::Var(v) => ExprPayload::Var(*v),
-            Self::Placeholder(v) => ExprPayload::Placeholder(*v),
-            Self::Const(v) => ExprPayload::Const(*v),
-            Self::Param(v) => ExprPayload::Param(*v),
-            Self::Buffer(v) => ExprPayload::Buffer(*v),
-            Self::Uniform(v) => ExprPayload::Uniform(*v),
-            Self::Op(v) => ExprPayload::Op(*v),
-            Self::Fold(v) => ExprPayload::Fold(*v),
-            Self::Ref(k) => ExprPayload::Ref(k.key()),
-            Self::Apply(k) => ExprPayload::Apply(k.key()),
-            Self::Precision(p) => ExprPayload::Precision(p.clone()),
-        }
-    }
 }
 
 impl ExprData {

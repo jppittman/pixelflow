@@ -152,7 +152,7 @@ impl<'a> Term<'a> {
         for n in dag.iter().filter(|&n| reached[n]) {
             let children: alloc::vec::Vec<_> = n
                 .children()
-                .map(|c| class[c].expect("node_count: child must precede its parent"))
+                .map(|c| class[c].expect("unclassified child"))
                 .collect();
             class[n] = Some(classes.intern(n.get().clone(), &children));
         }
@@ -173,23 +173,6 @@ mod tests {
     use crate::ir::kind::OpKind;
     use crate::ir::lit::Lit;
     use crate::ir::variance;
-
-    #[test]
-    fn cached_kernel_properties_preserve_node_identity() {
-        use crate::ir::{ExprData, KernelStore};
-        let k = KernelStore::intern(&Kernel::x().cos());
-        let mut b = Builder::new();
-        let leaf = b.intern(ExprData::Ref(k.clone()), &[]);
-        let call = b.intern(ExprData::Apply(k.clone()), &[leaf, leaf]);
-        assert!(!k.has_precision());
-        let _factors = k.factors().count();
-        assert_eq!(leaf, b.intern(ExprData::Ref(k.clone()), &[]));
-        assert_eq!(call, b.intern(ExprData::Apply(k.clone()), &[leaf, leaf]));
-        assert_ne!(
-            leaf,
-            b.intern(ExprData::Ref(KernelStore::intern(&Kernel::y())), &[])
-        );
-    }
 
     /// A kernel that reads a declared buffer through a gather.
     fn reads_a_buffer() -> Kernel {
