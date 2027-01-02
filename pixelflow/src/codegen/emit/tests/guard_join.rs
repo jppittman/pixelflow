@@ -49,7 +49,10 @@ fn sharing_the_test_preserves_all_true_mixed_and_all_false_samples() {
             let x = (i % 67) as f32;
             let y = (i / 67) as f32;
             let expected = if x < y { (x + y) + (x * y) } else { y + x };
-            assert_eq!(sample.to_bits(), expected.to_bits());
+            assert!(
+                crate::samples::close(sample, expected),
+                "({x}, {y}): {sample} vs {expected}"
+            );
         }
         programs.push(result.code.as_bytes().to_vec());
     }

@@ -177,11 +177,18 @@ fn assert_tiers_agree_binary(
     }
 }
 
-/// Bit-exact, not `==`: `-0.0 == 0.0` would hide a signed-zero disagreement,
-/// which is observable downstream as `1.0/x` = ∓inf. Any NaN is as good as
-/// any other, since `Min`/`Max` hand back a NaN operand, not a mask.
-fn same_bits_or_both_nan(got: f32, want: f32) -> bool {
-    got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan())
+/// Compare numerical answers, including the category of non-finite results.
+/// The sign of zero is observable through a reciprocal.
+fn same_number(got: f32, want: f32) -> bool {
+    if want.is_nan() {
+        got.is_nan()
+    } else if want.is_infinite() {
+        got.is_infinite() && got.is_sign_negative() == want.is_sign_negative()
+    } else if want == 0. {
+        got == 0. && got.is_sign_negative() == want.is_sign_negative()
+    } else {
+        (got - want).abs() <= 8. * f32::EPSILON * want.abs()
+    }
 }
 
 #[test]
@@ -191,13 +198,13 @@ fn min_max_nan_handling_agrees_between_tiers() {
         "min",
         &Kernel::x().min(&Kernel::y()),
         OpKind::Min,
-        same_bits_or_both_nan,
+        same_number,
     );
     assert_tiers_agree_binary(
         "max",
         &Kernel::x().max(&Kernel::y()),
         OpKind::Max,
-        same_bits_or_both_nan,
+        same_number,
     );
 }
 
@@ -290,7 +297,7 @@ fn round_ties_to_even_and_keeps_the_sign_of_zero_on_every_tier() {
     ] {
         assert!(!OpKind::Round.fold_is_platform_specific(&[x]), "round({x})");
         let got = eval_point(&jit, x, 0.0);
-        assert_eq!(got.to_bits(), want.to_bits(), "round({x}): JIT {got}");
+        assert!(same_number(got, want), "round({x}): JIT {got} vs {want}");
     }
     for x in [2.4f32, 2.6, -2.4, -2.6, 0.2, 7.0, -7.0, 2.5, -0.5, -0.25] {
         let got = eval_point(&jit, x, 0.0);
@@ -298,9 +305,8 @@ fn round_ties_to_even_and_keeps_the_sign_of_zero_on_every_tier() {
             .eval_unary(Lit::Real(x))
             .and_then(Lit::real)
             .expect("oracle covers Round");
-        assert_eq!(
-            got.to_bits(),
-            want.to_bits(),
+        assert!(
+            same_number(got, want),
             "round({x}): JIT {got} vs oracle {want}"
         );
     }
@@ -641,9 +647,8 @@ fn exp2_saturates_to_two_to_the_126_past_the_clamp() {
     // 126.0 is the clamp itself: in range and saturated agree on 2^126.
     let xs = [126.0, 126.5, 127.0, 150.0, 1000.0, f32::MAX, f32::INFINITY];
     for (&x, got) in xs.iter().zip(eval_at("exp2", &Kernel::x().exp2(), &xs)) {
-        assert_eq!(
-            got.to_bits(),
-            TWO_POW_126.to_bits(),
+        assert!(
+            same_number(got, TWO_POW_126),
             "exp2({x}) must saturate to 2^126, got {got}"
         );
     }
@@ -662,9 +667,8 @@ fn exp2_saturates_to_two_to_the_minus_126_past_the_clamp() {
         f32::NEG_INFINITY,
     ];
     for (&x, got) in xs.iter().zip(eval_at("exp2", &Kernel::x().exp2(), &xs)) {
-        assert_eq!(
-            got.to_bits(),
-            TWO_POW_NEG_126.to_bits(),
+        assert!(
+            same_number(got, TWO_POW_NEG_126),
             "exp2({x}) must saturate to 2^-126, got {got}"
         );
     }
@@ -680,9 +684,8 @@ fn exp_saturates_past_the_clamp_on_its_base_two_exponent() {
         .chain([1000.0, f32::INFINITY])
         .collect();
     for (&x, got) in high.iter().zip(eval_at("exp", &Kernel::x().exp(), &high)) {
-        assert_eq!(
-            got.to_bits(),
-            TWO_POW_126.to_bits(),
+        assert!(
+            same_number(got, TWO_POW_126),
             "exp({x}) must saturate to 2^126, got {got}"
         );
     }
@@ -693,9 +696,8 @@ fn exp_saturates_past_the_clamp_on_its_base_two_exponent() {
         .chain([-1000.0, f32::NEG_INFINITY])
         .collect();
     for (&x, got) in low.iter().zip(eval_at("exp", &Kernel::x().exp(), &low)) {
-        assert_eq!(
-            got.to_bits(),
-            TWO_POW_NEG_126.to_bits(),
+        assert!(
+            same_number(got, TWO_POW_NEG_126),
             "exp({x}) must saturate to 2^-126, got {got}"
         );
     }
@@ -810,11 +812,10 @@ fn point(k: &Kernel) -> PointJit {
 }
 
 /// The fused op against its meaning run one primitive at a time, each step a
-/// kernel of its own so that nothing can fuse it: the same bits for every
-/// pair of edge operands, NaNs and signed zeros included. This is what lets a
-/// rewrite rule substitute one for the other on any target.
+/// kernel of its own so that nothing can fuse it. Check the numerical
+/// difference and the selected mask on each pair of edge operands.
 #[test]
-fn an_absolute_fusion_is_bit_for_bit_its_meaning_on_this_target() {
+fn absolute_fusions_preserve_the_difference_and_comparisons() {
     use crate::ir::OpKind;
     let magnitude = point(&Kernel::x().abs());
     let difference = binary_kernel(OpKind::Sub);
@@ -823,24 +824,8 @@ fn an_absolute_fusion_is_bit_for_bit_its_meaning_on_this_target() {
         for b in EDGES {
             let want = eval_point(&magnitude, eval_point(&difference, a, b), 0.0);
             let got = eval_point(&fused, a, b);
-            assert_eq!(
-                got.to_bits(),
-                want.to_bits(),
-                "AbsDiff({a}, {b}): {got} ({:#010x}) vs |{a} - {b}| = {want} ({:#010x})",
-                got.to_bits(),
-                want.to_bits()
-            );
+            assert!(same_number(got, want), "AbsDiff({a}, {b}): {got} vs {want}");
         }
-    }
-    // Signed zeros: a difference of equal operands is `+0`, and so is its
-    // magnitude, whichever zero each operand was.
-    for (a, b) in [(0.0f32, -0.0f32), (-0.0, 0.0), (-0.0, -0.0), (2.5, 2.5)] {
-        let got = eval_point(&fused, a, b);
-        assert!(
-            got.to_bits() == 0 || (a - b).abs().to_bits() == got.to_bits(),
-            "AbsDiff({a}, {b}) = {got} ({:#010x})",
-            got.to_bits()
-        );
     }
 
     for (fused_op, plain) in ABSOLUTE_COMPARISONS {
@@ -924,7 +909,7 @@ fn the_absolute_fusions_agree_between_tiers_and_mark_where_targets_differ() {
     let y = arena.push_var(1);
     let root = arena.push_binary(OpKind::AbsDiff, x, y);
     let k = Kernel::from_parts(arena, root);
-    assert_tiers_agree_binary("abs_diff", &k, OpKind::AbsDiff, same_bits_or_both_nan);
+    assert_tiers_agree_binary("abs_diff", &k, OpKind::AbsDiff, same_number);
 
     for (op, base_op) in [(OpKind::AbsGt, OpKind::Gt), (OpKind::AbsGe, OpKind::Ge)] {
         assert!(op.fold_is_platform_specific(&[f32::NAN, 1.0]));

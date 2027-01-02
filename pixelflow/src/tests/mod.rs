@@ -9,7 +9,6 @@ mod backend;
 mod callee_saved_neon;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod collapse_abi_smoke;
-#[cfg(target_arch = "x86_64")]
 mod cross_tier;
 mod dag_scratch_allocation;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
