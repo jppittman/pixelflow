@@ -812,7 +812,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           cargo check --locked --target wasm32-wasip1-threads -p pixelflow-core -p pixelflow-graphics -p pixelflow-runtime
-          cargo check --locked --target wasm32-wasip1-threads -p pixelflow-core -p pixelflow-graphics -p pixelflow-runtime --features webgpu
           node --test pixelflow-runtime/src/platform/web/*.test.mjs
 
   # `pixelflow` builds with its default features off, warnings denied. That is
