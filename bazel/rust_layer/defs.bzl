@@ -7,15 +7,8 @@ and no visibility macros) and Cargo continues to compile the crate as a single u
 
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
 
-def _rel_to_pkg(ctx, file):
-    pkg = ctx.label.package
-    rel = file.short_path
-    if pkg and rel.startswith(pkg + "/"):
-        return rel[len(pkg) + 1:]
-    return rel
-
 def _promote_mod_rs_impl(ctx):
-    mod_rel = _rel_to_pkg(ctx, ctx.file.mod_root)
+    mod_rel = ctx.attr.mod_root.label.name
     out = ctx.actions.declare_file(mod_rel)
     args = ctx.actions.args()
     args.add("promote-mod")
@@ -44,7 +37,7 @@ _promote_mod_rs = rule(
 
 def _layer_root_impl(ctx):
     out = ctx.actions.declare_file(ctx.attr.name + ".rs")
-    mod_rel = _rel_to_pkg(ctx, ctx.file.mod_root)
+    mod_rel = ctx.attr.mod_root.label.name
 
     lines = [
         "#![allow(dead_code, unused_imports)]",
@@ -78,7 +71,7 @@ _layer_root = rule(
 )
 
 def _facade_lib_rs_impl(ctx):
-    lib_rel = _rel_to_pkg(ctx, ctx.file.lib_root)
+    lib_rel = ctx.attr.lib_root.label.name
     slash = lib_rel.rfind("/")
     dir_prefix = lib_rel[:slash + 1] if slash >= 0 else ""
     out_name = dir_prefix + ctx.attr.name + ".rs" if ctx.attr.strip_mods else lib_rel
