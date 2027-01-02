@@ -58,6 +58,10 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 
 ### Platform boundary
 
+**The type carries the decision.** Follow [`PlatformPixel`](pixelflow-graphics/src/render/color.rs). Rust evaluates `#[cfg(target_os = ...)]` for the build target at the selection point. The selected `platform!` invocation defines both the pixel type alias and the matching AOT author entry. [Color packing](pixelflow-graphics/src/colors.rs) uses `P: Pixel` to contramap channels into `ColorCube`. The rasterizer never asks which OS selected `P`.
+
+Use the same pattern for linking. Select the driver type once at the target boundary and carry it through the lattice. Shared linking code is generic over the driver's contract. Never recover the choice by matching a platform enum, inspecting a type or probing the host. When cross-compiling, the application's target supplies the specialization even when the compiler runs on a different host.
+
 **The linker must know as much about Metal and WebGPU as the VSync actor knows about X11 windows. Nothing.** [The VSync actor](pixelflow-runtime/src/vsync_actor.rs) receives a `Refresh` and decides when to request a frame. [The Linux driver](pixelflow-runtime/src/platform/linux/refresh.rs) owns X11 windows and XPresent notifications. The actor never asks which driver produced the refresh.
 
 Apply that same separation to linking. The linker resolves definitions and decides what to inline using the common contract. The selected driver owns emission, artifact formats, packaging and installation. No backend names, target checks, shader source types, archive formats or driver-specific branches belong in shared linker logic. Adding a new driver must leave that logic unchanged.
