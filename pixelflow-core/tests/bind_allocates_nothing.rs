@@ -53,7 +53,7 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
     rebinding_a_sole_holders_block_by_position_allocates_nothing();
 
     let ox = Uniform::new(0.0);
-    let program = Manifold::compile(&Kernel::x().add(&ox.kernel()), [512, 1]);
+    let program = Manifold::compile_regions(&Kernel::x().add(&ox.kernel()), [512, 1], [[257, 1]]);
     let mut ub = program.block();
     ub.set(ox, 17.0).unwrap();
     let bound = program.with_uniforms(&ub);

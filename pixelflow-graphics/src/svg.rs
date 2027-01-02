@@ -29,7 +29,7 @@ use std::fmt;
 use std::sync::OnceLock;
 
 use pixelflow::__private::linker::{self, StaticUnitDesc};
-use pixelflow::__private::producer;
+use pixelflow::__private::{producer, producer_shapes};
 use pixelflow_core::Kernel;
 
 use usvg::tiny_skia_path::{self, PathSegment, Transform};
@@ -290,6 +290,27 @@ impl Drawing {
     #[must_use]
     pub fn frame(&self) -> Frame {
         self.frame
+    }
+
+    /// The same drawing in a box grown to whole tiles of the scene cache,
+    /// its origin kept: transparent margin on the right and bottom. A plane
+    /// of whole tiles fills with one producer shape per channel instead of
+    /// up to four, which is most of the code a linked drawing carries.
+    ///
+    /// # Panics
+    ///
+    /// If the grown box still has a partial tile.
+    #[must_use]
+    pub fn tiled(mut self) -> Self {
+        let extent = self.frame.extent;
+        let step = producer_shapes(extent)[0];
+        self.frame.extent = [0, 1].map(|i| extent[i].div_ceil(step[i]) * step[i]);
+        assert_eq!(
+            producer_shapes(self.frame.extent).len(),
+            1,
+            "a box of whole tiles fills with one producer shape"
+        );
+        self
     }
 
     /// The pixel extent `[width, height]`.
@@ -1068,7 +1089,7 @@ mod tests {
 
     #[test]
     fn painting_v1alpha4_wire_round_trip_preserves_channels_tables_and_pixels() {
-        let drawing = Drawing::parse(SAMPLE_SVG, 1.0).expect("parses");
+        let drawing = Drawing::parse(SAMPLE_SVG, 1.0).expect("parses").tiled();
         let original = drawing.channels();
         let encoded = encode_painting(&original);
 

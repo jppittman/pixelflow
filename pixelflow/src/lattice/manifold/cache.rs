@@ -4,7 +4,6 @@
 use super::super::materialize::domain::{Reader, readers};
 use super::*;
 use crate::IndexRange;
-use crate::search::egraph::decision::SearchModel;
 use crate::search::runtime::tiles::resident_step;
 
 mod resident;
@@ -18,6 +17,7 @@ use tiles::{Claim, Patch, Tiles};
 /// including its guarded variant. Two equal tables can have different
 /// live scheduling callbacks, so their coefficients cannot key this cache.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 pub(crate) enum Reuse<'a> {
     Platform(&'a SearchModel),
     Scheduled(&'a Arc<SearchModel>),
@@ -25,32 +25,55 @@ pub(crate) enum Reuse<'a> {
 
 const SIDE: usize = 16;
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 pub(super) struct Plane {
     extent: [u32; 2],
     source: Manifold,
     body: Option<Kernel>,
-    schedule: core::panic::AssertUnwindSafe<Option<Arc<SearchModel>>>,
     tile_origin: [Option<crate::Uniform>; 2],
+    edges: Edges,
     tiles: Tiles,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 pub(crate) enum Source {
     Rows,
     Bounded,
 }
 
-/// The single tile shape compiled for a cached plane of `grid` samples.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
+enum Edges {
+    /// Each edge shape has its own entry.
+    Partial,
+    /// The producer extends the domain. Only publish requested cells.
+    Padded,
+}
+
+/// The ordinary lattice shapes for a plane of `grid` samples. A full
+/// tile comes first, then each partial tile the grid's edges leave.
+/// A linked full tile that fits the plane can also cover its edges.
 ///
-/// Every edge tile renders that same fixed tile into stack scratch storage
-/// and publishes only the in-bounds cells, so AOT and JIT producers need one
-/// tile kernel instead of up to four edge variants.
+/// One statement of the tiling, read by the cache and by whatever compiles a
+/// producer ahead of time, so the two cannot disagree about which code a
+/// plane asks for.
 #[must_use]
 pub fn producer_shapes(grid: [u32; 2]) -> Vec<[u32; 2]> {
-    alloc::vec![Plane::step(grid)]
+    let step = Plane::step(grid);
+    let mut shapes = alloc::vec![step];
+    for x in [step[0], grid[0] % step[0]] {
+        for y in [step[1], grid[1] % step[1]] {
+            if x != 0 && y != 0 && [x, y] != step {
+                shapes.push([x, y]);
+            }
+        }
+    }
+    shapes
 }
 
 /// A producer and the physical grid required by its reader.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 struct Producer<'a> {
     body: &'a Kernel,
     grid: [u32; 2],
@@ -58,20 +81,8 @@ struct Producer<'a> {
 }
 
 impl Plane {
-    /// Fixed cacheline-aligned tile shape: width is always `SIDE` (16 floats =
-    /// 1 cache line, a multiple of every SIMD width), and height is capped at
-    /// `SIDE`. Edge and narrow tiles render into stack scratch and publish only
-    /// in-bounds cells.
     pub(super) fn step(grid: [u32; 2]) -> [u32; 2] {
-        [SIDE as u32, resident_step(grid[1], SIDE as u32)]
-    }
-
-    pub(super) fn same_policy(&self, model: Option<&Arc<SearchModel>>) -> bool {
-        match (&self.schedule.0, model) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
+        grid.map(|n| resident_step(n, SIDE as u32))
     }
 
     #[cfg(test)]
@@ -83,6 +94,7 @@ impl Plane {
         )
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     fn compile(
         Producer { body, grid, source }: Producer<'_>,
         schedule: Option<&Arc<SearchModel>>,
@@ -112,8 +124,13 @@ impl Plane {
             ),
             Source::Rows => None,
         };
-        let step = padded.as_ref().map_or(step_grid, |(tile, _)| *tile);
-        let program = Manifold::compile_tile_with(&shifted, step, |kernel, shape| {
+        let (shapes, edges) = match &padded {
+            Some((tile, _)) => (alloc::vec![*tile], Edges::Padded),
+            None => (producer_shapes(grid), Edges::Partial),
+        };
+        let mut shapes = shapes.into_iter();
+        let step = shapes.next().expect("a plane has a whole tile");
+        let mut program = Manifold::regions_with(&shifted, step, shapes, |kernel, shape| {
             if let Some((tile, entry)) = &padded {
                 assert_eq!(*tile, shape.extent(), "padded image extent");
                 Ok(jit_cache::Linked {
@@ -125,20 +142,23 @@ impl Plane {
                 images.rows(kernel, shape)
             }
         });
-        let mut plane = Self::reserved(program, grid);
+        Arc::get_mut(&mut program.codes)
+            .expect("fresh plane entries")
+            .retain_policy(schedule.cloned());
+        let mut plane = Self::reserved(program, grid, edges);
         plane.body = Some(body.clone());
-        plane.schedule = core::panic::AssertUnwindSafe(schedule.cloned());
         plane.tile_origin = [tx, ty];
         plane
     }
-    fn reserved(program: Manifold, grid: [u32; 2]) -> Self {
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
+    fn reserved(program: Manifold, grid: [u32; 2], edges: Edges) -> Self {
         let tile = program.extent().map(|n| n as usize);
         Self {
             extent: grid,
             source: program,
             body: None,
-            schedule: core::panic::AssertUnwindSafe(None),
             tile_origin: [None, None],
+            edges,
             tiles: Tiles::cold(grid.map(|n| n as usize), tile),
         }
     }
@@ -174,7 +194,10 @@ impl Plane {
 
     fn compute(&self, index: usize) {
         let at = self.tiles.range(index);
-        let [width, rows] = self.tiles.tile();
+        let [width, rows] = match self.edges {
+            Edges::Padded => self.tiles.tile(),
+            Edges::Partial => [at.width(), at.rows()],
+        };
         let mut scratch = [0.; SIDE * SIDE];
         if self.tile_origin.iter().any(Option::is_some) {
             let mut block = self.source.block();
@@ -232,6 +255,7 @@ impl PlaneCache {
 
     /// Planes for local reconstruction recipes, which extend the edge of
     /// their domain and so can share a linked tile.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     pub(crate) fn planned(
         recipes: &[(DiscreteParam, Kernel, [u32; 2])],
         source: Source,
@@ -240,6 +264,7 @@ impl PlaneCache {
         Self::build(recipes, source, reuse)
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
     fn build(
         recipes: &[(DiscreteParam, Kernel, [u32; 2])],
         source: Source,
@@ -289,7 +314,6 @@ impl PlaneCache {
     }
 
     /// Producer entries in plane order, including the shapes of edge tiles.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
         self.0
             .iter()
@@ -298,13 +322,11 @@ impl PlaneCache {
 
     /// Planes with at least one published tile.
     #[must_use]
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub fn resident(&self) -> usize {
         self.0.iter().filter(|p| p.plane.published() > 0).count()
     }
     /// Published and reserved scalar sample counts across all producers.
     #[must_use]
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub fn samples(&self) -> (usize, usize) {
         self.0.iter().fold((0, 0), |(used, total), p| {
             (used + p.plane.published(), total + p.plane.tiles.len())
@@ -361,18 +383,18 @@ impl Resident {
         self.inputs.len() + usize::from(self.table.is_some())
     }
 
-    pub(super) fn prepare(&self, values: &[f32], range: IndexRange) {
+    pub(super) fn prepare(&self, values: &[f32], region: PlaneRegion) {
         if let Some(first) = self
             .inputs
             .iter()
             .position(|p| !p.plane.tiles.complete() && p.needed(values))
         {
-            self.populate(first, values, range);
+            self.populate(first, values, region);
         }
     }
 
     #[inline(never)]
-    fn populate(&self, first: usize, values: &[f32], range: IndexRange) {
+    fn populate(&self, first: usize, values: &[f32], region: PlaneRegion) {
         // Continue across planes before rechecking overlapping requests.
         // A full batch drains in encounter order so the oldest tile gets
         // checked first. No allocation, waiting or repeated projection.
@@ -385,7 +407,7 @@ impl Resident {
                 continue;
             }
             let extent = plane.extent.map(|n| n as usize);
-            input.reader.window.visit(range, values, extent, |rect| {
+            input.reader.window.visit(region, values, extent, |rect| {
                 plane.fill(rect, |index| {
                     pending[len] = Some((plane, index));
                     len += 1;
@@ -438,7 +460,7 @@ impl Manifold {
     /// Attach selected producers before taking snapshots. Each worker asks
     /// for the image of its own region under the final program's reads.
     #[must_use]
-    pub(crate) fn with_cache(self, cache: &PlaneCache) -> Self {
+    pub fn with_cache(self, cache: &PlaneCache) -> Self {
         if self.codes.parameters == 0 || cache.0.is_empty() {
             return self;
         }
@@ -661,8 +683,9 @@ mod tests {
     fn padded_edge_keeps_its_global_coordinates_and_its_own_cells() {
         let grid = [19, 23];
         let body = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(64.)));
-        let plane = Plane::new(&body, grid, Source::Bounded);
+        let mut plane = Plane::new(&body, grid, Source::Bounded);
         assert_eq!(plane.tiles.tile(), [16, 16]);
+        plane.edges = Edges::Padded;
         let request = |rect| plane.fill(rect, |_| panic!("single owner of each tile"));
         request(IndexRange::new(18, 22, 1, 1));
         // Only the lower right 3 by 7 cells were requested. The producer
@@ -717,7 +740,7 @@ mod tests {
             Kernel::x().add(&half),
             Kernel::y().add(&oy.kernel()).add(&half),
         );
-        let program = Manifold::compile(&read, [37, 8]).with_cache(&cache);
+        let program = Manifold::compile_regions(&read, [37, 8], []).with_cache(&cache);
         std::thread::scope(|scope| {
             for top in [35, 35, 34, 33] {
                 let program = &program;

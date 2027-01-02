@@ -283,7 +283,6 @@ impl Liveness {
         for block in &function.blocks {
             for pushed in &block.insts {
                 let mut reread = B::reread(&pushed.inst);
-                let mut deferred = false;
                 if B::rematerializable(&pushed.inst)
                     && let [Operand::Reg { value, .. }, reads @ ..] = &pushed.operands[..]
                 {
@@ -308,7 +307,6 @@ impl Liveness {
                         reread = Reread::Slot;
                     } else {
                         life.recompute = operand.map_or(Recompute::Leaf, Recompute::Reads);
-                        deferred = true;
                     }
                     assert!(
                         reads.next().is_none(),
@@ -319,18 +317,11 @@ impl Liveness {
                 // Count tied writes separately in case the live input needs
                 // copying. A carried parameter's new home is already charged
                 // to carry capacity, its incoming argument is a pinned read.
-                // A deferred definition is not placed here — its reads are
-                // accounted for at each use via `Liveness::read` — so skip
-                // recording a read at its definition site (otherwise an
-                // unused deferred definition leaves its base held past its
-                // last recorded read when `instruction` returns early).
                 let mut needed = [0usize; 4];
                 for operand in &pushed.operands {
                     match operand {
                         Operand::Reg { value, access } if access.reads() => {
-                            if !deferred {
-                                live.read(*value, position, &mut needed);
-                            }
+                            live.read(*value, position, &mut needed);
                         }
                         Operand::Reg { value, .. } => {
                             needed[value.class.file() as usize] += 1;

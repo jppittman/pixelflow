@@ -20,7 +20,7 @@
 use actor_scheduler::{HandlerError, mealy::Transducer};
 use pixelflow_core::{Uniform, UniformBlock};
 use pixelflow_graphics::render::packed::PackedManifold;
-use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
+use pixelflow_graphics::render::scene::{Scene, compile_platform_packed_resizable};
 use pixelflow_graphics::scene3d::Rgba;
 use pixelflow_runtime::api::public::{EngineEvent, EngineEventData};
 use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig};
@@ -28,6 +28,7 @@ use std::time::Instant;
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
+const MAX_SPAN: u32 = 64;
 
 // ============================================================================
 // THE SHADER - four channel kernels over the screen, viewport, and time
@@ -65,7 +66,7 @@ impl CompiledScene {
             [width_uniform, height_uniform],
             time,
         ));
-        let program = compile_platform_packed(&color, [width, height]);
+        let program = compile_platform_packed_resizable(&color, MAX_SPAN);
         let block = program.block();
         Self {
             width,

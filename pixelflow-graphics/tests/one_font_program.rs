@@ -50,7 +50,7 @@ fn glyphs_with_different_piece_counts_share_one_compiled_program() {
         keys.push((ch, sig.expanded.key.clone(), sig.composition.clone()));
 
         let centered = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
-        let manifold = Manifold::compile(&centered, [TILE, TILE]);
+        let manifold = Manifold::compile_regions(&centered, [TILE, TILE], [[TILE, TILE]]);
         let schedule_count = manifold.schedule_params().count();
         assert_eq!(
             schedule_count, 1,

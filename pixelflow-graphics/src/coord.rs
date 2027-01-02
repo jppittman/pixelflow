@@ -661,16 +661,8 @@ mod tests {
         assert!((r - 4.0).abs() < 1e-4 && (turn - 0.25).abs() < 1e-4);
 
         let fl = Map::floor(10.0);
-        let (fu, fv) = eval_map(&fl, 6.0, 2.0);
-        assert!(
-            (fu - 3.0).abs() < 1e-4 && (fv - 5.0).abs() < 1e-4,
-            "floor(10.0) at (6, 2): ({fu}, {fv})"
-        );
-        let (fu, fv) = eval_map(&fl, 6.0, -4.0);
-        assert!(
-            (fu - 6.0).abs() < 1e-4 && (fv - 10.0).abs() < 1e-4,
-            "floor(10.0) at (6, -4): ({fu}, {fv})"
-        );
+        assert_eq!(eval_map(&fl, 6.0, 2.0), (3.0, 5.0));
+        assert_eq!(eval_map(&fl, 6.0, -4.0), (6.0, 10.0));
 
         assert_eq!(eval_map(&Map::mirror_x(), 3.0, -2.0), (-3.0, -2.0));
         assert_eq!(eval_map(&Map::mirror_y(), 3.0, -2.0), (3.0, 2.0));

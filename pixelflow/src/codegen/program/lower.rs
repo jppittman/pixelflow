@@ -855,21 +855,6 @@ pub(crate) fn arena_to_schedule(
             }
             (ExprData::Op(op), &[_, _, _]) => not_legal(*op),
             (ExprData::Apply(k), &[x, y]) => ScheduledOp::Call(k.key(), map_child(x), map_child(y)),
-            (ExprData::Ref(k), &[])
-                if traversal.is_some_and(|t| t.coordinates == Coordinates::Caller)
-                    && !k.variance().depends_on_x()
-                    && !k.variance().depends_on_y() =>
-            {
-                // `At::compose` canonicalizes `Apply(k, 0, 0)` back to `Ref(k)`
-                // when `k` depends on neither coordinate axis.
-                let zero = define(
-                    &mut schedule,
-                    &mut next_id,
-                    ScheduledOp::Const(Lit::Real(0.0)),
-                    Variance::CONST,
-                );
-                ScheduledOp::Call(k.key(), zero, zero)
-            }
             (ExprData::Ref(k) | ExprData::Apply(k), _) => {
                 panic!("unbound or malformed kernel call {:?}", k.key())
             }

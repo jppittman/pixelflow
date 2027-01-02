@@ -89,6 +89,19 @@ pub fn compile_platform_packed(color: &Rgba, frame: [u32; 2]) -> PackedManifold 
     compile_packed_for::<PlatformPixel>(color, frame)
 }
 
+/// Compile a color field into resident power-of-two row spans up to `max_span`
+/// so window resizes reschedule without recompiling.
+#[must_use]
+pub fn compile_packed_resizable_for<P: Pixel>(color: &Rgba, max_span: u32) -> PackedManifold<P> {
+    PackedManifold::<P>::compile_resizable(color, max_span)
+}
+
+/// [`compile_packed_resizable_for`] with THIS platform's pixel byte order.
+#[must_use]
+pub fn compile_platform_packed_resizable(color: &Rgba, max_span: u32) -> PackedManifold {
+    compile_packed_resizable_for::<PlatformPixel>(color, max_span)
+}
+
 /// A solid colour as a packed scene for the pixel format `P`: four constant
 /// channel kernels over a `frame[0] × frame[1]` lattice, nothing bound.
 ///
@@ -160,13 +173,24 @@ impl<P: Pixel> Scene<P> {
     /// straight in the frame's memory, `frame.pitch()` apart row to row.
     pub fn render<M: DerefMut<Target = [P]>>(&self, frame: &mut Frame<P, M>) {
         let plane = plane_of(frame);
-        self.draw(plane, 0, frame.as_u32_slice_mut());
+        let bands = self.bands(plane);
+        for band in 0..bands.count() {
+            let words = bands.words(band).expect("a band below the count");
+            let start = words.start;
+            self.draw(plane, start, &mut frame.as_u32_slice_mut()[words]);
+        }
     }
 
-    /// The bands of a frame of `P` that the parallel renderer claims across workers.
+    /// The bands of a frame of `P` that this scene is drawn in.
     pub(crate) fn bands(&self, extent: [usize; 2]) -> Bands {
-        const WORKER_BAND_ROWS: usize = 8;
-        Bands::of_rows(extent, WORKER_BAND_ROWS)
+        let rows = if self.frame.row_x().is_some() {
+            1
+        } else if self.frame.band_y().is_some() {
+            super::packed::DEFAULT_BAND_ROWS as usize
+        } else {
+            extent[1]
+        };
+        Bands::of_rows(extent, rows)
     }
 
     /// Draw one of [`bands`](Self::bands): the words from `start` on.
@@ -177,8 +201,31 @@ impl<P: Pixel> Scene<P> {
         if let Some(tiles) = &self.tiles {
             tiles.fill(y0, rows);
         }
-        Lattice::from_buffer(IndexRange::new(0, y0, width, rows), out)
-            .collapse(self.frame.manifold());
+        if let Some(row_x) = self.frame.row_x() {
+            let band_y = self.frame.band_y();
+            let max_pow2 = 1usize << self.frame.manifold().extent()[0].ilog2().saturating_sub(1);
+            let mut pos = start;
+            let mut rem = out;
+            while !rem.is_empty() {
+                let x = pos % width;
+                let y = pos / width;
+                let max_len = rem.len().min(width - x);
+                let count = (1usize << max_len.ilog2()).min(max_pow2);
+                let (region, rest) = rem.split_at_mut(count);
+                let mut block = self.frame.manifold().block();
+                block.set(row_x, x as f32).ok();
+                if let Some(by) = band_y {
+                    block.set(by, y as f32).ok();
+                }
+                let bound = self.frame.manifold().with_uniforms(&block);
+                Lattice::from_buffer(IndexRange::new(0, 0, count, 1), region).collapse(&bound);
+                pos += count;
+                rem = rest;
+            }
+        } else {
+            Lattice::from_buffer(IndexRange::new(0, 0, width, rows), out)
+                .collapse(&self.frame.manifold_at(y0));
+        }
     }
 }
 

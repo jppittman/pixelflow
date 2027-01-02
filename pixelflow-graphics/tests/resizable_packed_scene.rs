@@ -8,7 +8,7 @@ use pixelflow_graphics::{
     render::{
         color::PlatformPixel,
         psychedelic,
-        scene::{Scene, compile_platform_packed},
+        scene::{Scene, compile_platform_packed, compile_platform_packed_resizable},
     },
 };
 
@@ -21,7 +21,7 @@ fn resizable_psychedelic_scene_matches_fixed_compile_across_resizes() {
         [width_u, height_u],
         time_u,
     ));
-    let resizable = compile_platform_packed(&color, [64, 32]);
+    let resizable = compile_platform_packed_resizable(&color, 64);
     let mut block = resizable.block();
 
     for (w, h, t) in [
