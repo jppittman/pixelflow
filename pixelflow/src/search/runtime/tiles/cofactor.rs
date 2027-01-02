@@ -62,7 +62,7 @@ impl Gate {
     #[must_use]
     pub fn project(mask: Term<'_>, arm: Arm, uniforms: &[UniformDecl]) -> Option<Self> {
         let cut = predicates(mask.node())?;
-        let (mut d, root) = cut.diagram();
+        let (mut d, root) = cut.diagram()?;
         let accepted = if arm == Arm::Then {
             root
         } else {
@@ -131,7 +131,7 @@ impl Gate {
 // The same cofactor proof is useful before variance analysis. A mask
 // with only one possible value cannot introduce a spatial dependency.
 pub(super) fn constant(a: &ExprArena, root: ExprId) -> Option<bool> {
-    match predicates(a.at(root))?.diagram().1 {
+    match predicates(a.at(root))?.diagram()?.1 {
         0 => Some(false),
         TRUE => Some(true),
         _ => None,

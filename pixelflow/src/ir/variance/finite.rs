@@ -114,14 +114,28 @@ impl Diagram {
             .collect()
     }
     fn apply(&mut self, op: O, args: [Function; 2]) -> Function {
+        self.try_apply(op, args, usize::MAX)
+            .expect("decision table exceeds address space")
+    }
+
+    fn try_apply(&mut self, op: O, args: [Function; 2], limit: usize) -> Option<Function> {
         let mut stack = vec![args];
         while let Some([a, b]) = stack.pop() {
             let key = (op, [a, b]);
             if self.memo.contains_key(&key) {
                 continue;
             }
+            if self.memo.len() >= limit {
+                return None;
+            }
             let value = if a == b {
                 if op == O::BitXor { 0 } else { a }
+            } else if a == 0 || b == 0 {
+                match op {
+                    O::BitAnd => 0,
+                    O::BitOr | O::BitXor => a.max(b),
+                    _ => unreachable!("non-Boolean operator"),
+                }
             } else if a <= TRUE && b <= TRUE {
                 match op {
                     O::BitAnd => a & b,
@@ -147,7 +161,13 @@ impl Diagram {
             };
             self.memo.insert(key, value);
         }
-        self.memo[&(op, args)]
+        Some(self.memo[&(op, args)])
+    }
+
+    fn try_select(&mut self, [p, a, b]: [Function; 3], limit: usize) -> Option<Function> {
+        let delta = self.try_apply(O::BitXor, [a, b], limit)?;
+        let masked = self.try_apply(O::BitAnd, [p, delta], limit)?;
+        self.try_apply(O::BitXor, [b, masked], limit)
     }
 
     /// A symbolic class code for joint readers. Lower slots are bound.
@@ -215,9 +235,8 @@ impl Terms for Diagram {
     }
     fn ternary(&mut self, op: O, [p, a, b]: [Function; 3]) -> Function {
         assert_eq!(op, O::If);
-        let delta = self.apply(O::BitXor, [a, b]);
-        let masked = self.apply(O::BitAnd, [p, delta]);
-        self.apply(O::BitXor, [b, masked])
+        self.try_select([p, a, b], usize::MAX)
+            .expect("decision table exceeds address space")
     }
 }
 #[derive(Clone, Copy)]
@@ -272,7 +291,20 @@ impl<I: Copy + Ord> Circuit<I> {
         Some(Residual { source, root, key })
     }
 
-    pub(crate) fn evaluate(&self, d: &mut Diagram, slots: impl Iterator<Item = usize>) -> Function {
+    /// A proof may expand exponentially on a poor variable order. Admit
+    /// work proportional to the reader, with room for one truth byte's
+    /// worth of functions. On refusal keep the structural product. No
+    /// partially evaluated function can be mistaken for a proof.
+    pub(crate) fn evaluate(
+        &self,
+        d: &mut Diagram,
+        slots: impl Iterator<Item = usize>,
+    ) -> Option<Function> {
+        let limit = d
+            .memo
+            .len()
+            .saturating_add(256)
+            .saturating_add(self.source.len().saturating_mul(16));
         let mut v: BTreeMap<_, _> = self
             .key
             .iter()
@@ -285,18 +317,18 @@ impl<I: Copy + Ord> Circuit<I> {
                 Step::Literal(0) => 0,
                 Step::Literal(-1) => TRUE,
                 Step::Literal(other) => panic!("nonuniform bit pattern {other} must remain a port"),
-                Step::Binary(op, args) => d.binary(op, args.map(|id| v[&id])),
-                Step::Select(args) => d.ternary(O::If, args.map(|id| v[&id])),
+                Step::Binary(op, args) => d.try_apply(op, args.map(|id| v[&id]), limit)?,
+                Step::Select(args) => d.try_select(args.map(|id| v[&id]), limit)?,
                 Step::Port => unreachable!("port in residual body"),
             };
             v.insert(id, value);
         }
-        v[&self.root]
+        Some(v[&self.root])
     }
-    pub(crate) fn diagram(&self) -> (Diagram, Function) {
+    pub(crate) fn diagram(&self) -> Option<(Diagram, Function)> {
         let mut d = Diagram::default();
-        let f = self.evaluate(&mut d, 0..self.key.len());
-        (d, f)
+        let f = self.evaluate(&mut d, 0..self.key.len())?;
+        Some((d, f))
     }
 }
 
@@ -429,7 +461,7 @@ impl super::At<'_> {
             };
             (*word.get_or_insert(is_word) == is_word).then_some(step)
         })?;
-        let (d, bits) = cut.diagram();
+        let (d, bits) = cut.diagram()?;
         let live = d.support(bits);
         if live.is_empty() {
             return Some(arena.intern(

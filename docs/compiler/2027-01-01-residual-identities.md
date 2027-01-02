@@ -19,8 +19,12 @@ Column j has a one in each row whose index contains j as a bit subset.
 The compiler evaluates this matrix on all 256 bytes with the existing
 `BitMatXor` folder, four bytes per call, once. A variable survives iff a
 nonzero coefficient names it. Every further variable adds ordinary decisions.
-There is no fixed arity limit. Diagram size depends on variable order and
-can be exponential.
+There is no fixed arity limit. First use keeps independent products together even when their
+inputs were declared in separate tables. The packed truth byte retains
+a canonical column order. Diagram size can still be exponential. A reader
+may spend 256 memoized cofactor pairs plus 16 per source operation on a
+proof. Exhausting that allowance declines the rewrite and preserves all
+structural ports. A partial diagram never authorizes a substitution.
 
 For a joint cut, visit the free decisions first. The remaining functions of
 the bound inputs form an observation tuple shared across readers. Agreement

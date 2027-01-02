@@ -21,7 +21,7 @@ pub(crate) fn variance(graph: &EGraph, node: ENode) -> Option<crate::ir::Varianc
         return None;
     }
     let cut = word_cut(graph, EClassId::from_index(graph.num_classes()), node)?;
-    let (diagram, f) = cut.diagram();
+    let (diagram, f) = cut.diagram()?;
     let live = diagram.support(f);
     Some(
         cut.key
@@ -166,10 +166,14 @@ fn share(graph: &mut EGraph, cuts: &[&Cut], bound: &[EClassId]) -> bool {
             });
         }
     }
-    let outputs: Vec<_> = cuts
+    let Some(outputs) = cuts
         .iter()
         .map(|c| c.evaluate(&mut d, c.key.iter().map(|id| slots[id])))
-        .collect();
+        .collect::<Option<Vec<_>>>()
+    else {
+        // The original producers still encode the joint observation.
+        return false;
+    };
     let observations = d.quotient(&outputs, bound.len());
     if observations.len() >= bound.len() {
         return false;
@@ -206,7 +210,10 @@ pub(crate) fn seed(graph: &mut EGraph, root: EClassId) -> bool {
     // enumerate the power set of a reader's inputs.
     let mut users = BTreeMap::<EClassId, Vec<usize>>::new();
     for (index, cut) in cuts.iter().enumerate() {
-        let (mut d, f) = cut.diagram();
+        let Some((mut d, f)) = cut.diagram() else {
+            // Preserve the original reader if its decision graph expands.
+            continue;
+        };
         let live = d.support(f);
         for &i in &live {
             let id = cut.key[i];
