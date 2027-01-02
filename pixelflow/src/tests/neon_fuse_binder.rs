@@ -1,9 +1,8 @@
-//! End-to-end live execution parity and emitted-code verification for the
-//! single-pass NEON `Selection` binder (`NeonFuse`) and the ops it is given:
-//! 1. Indexed-element `FMUL.S[i]`, `FMLA.S[i]`, and `FMLS.S[i]` with 4-scalar
-//!    `ConstPack`s.
-//! Runs live on both `x86_64` and `aarch64` against independent Rust oracles;
-//! NEON machine-word checks compile explicitly for NEON on every host.
+//! Tests the NEON binder’s selection of indexed-element `FMUL.S[i]`,
+//! `FMLA.S[i]`, and `FMLS.S[i]` instructions with four-scalar constant packs.
+//!
+//! Tests compare execution on `x86_64` and `aarch64` with independent Rust
+//! oracles. Every host also compiles NEON code for instruction checks.
 
 use crate::codegen::aot;
 use crate::codegen::lattice::{compile, compile_term};
