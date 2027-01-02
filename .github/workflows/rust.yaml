@@ -264,7 +264,6 @@ jobs:
         uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
           repository-cache: true
 
       - name: Check formatting
@@ -289,7 +288,7 @@ jobs:
         uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
+          disk-cache: linux-bazel
           repository-cache: true
 
       - name: Run Clippy aspect
@@ -309,7 +308,7 @@ jobs:
         uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
+          disk-cache: linux-bazel
           repository-cache: true
 
       - name: Cross-compile Linux aarch64 (Zig toolchain)
@@ -336,7 +335,7 @@ jobs:
         uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
+          disk-cache: linux-bazel
           repository-cache: true
 
       - name: Run workspace tests (with Xvfb)
@@ -356,7 +355,7 @@ jobs:
         uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
+          disk-cache: linux-bazel
           repository-cache: true
 
       - name: Run JIT tests across host-supported x86 ISA tiers
@@ -380,7 +379,7 @@ jobs:
         uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          disk-cache: ${{ github.workflow }}-bazel
+          disk-cache: linux-bazel
           repository-cache: true
 
       - name: Build Web (wasm32-wasip1-threads) and deny warnings
