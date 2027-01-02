@@ -6,18 +6,11 @@
 · [Metal programs](mod.rs) · [Metal lattice client](../../../../pixelflow/src/lattice/backend/metal.rs)
 
 ## Owns
-- The Metal dialect of [shared shader selection](../shader.rs), grid coordinates, plane and texture
+- The Metal dialect of [shared shader selection](../shader.rs), grid coordinates, plane
   stores, table bindings and dispatch. It lowers with `LoweringTarget::GPU` for domain-guarded native
   SFU transcendentals and direct 2D clamped gathers. The [Objective-C bridge](device.m) manages the device,
   buffers, command completion and GPU execution timing behind the Rust handles.
 - Input tables are bound as words (`uint`). A real read reinterprets the word it loaded.
-- `PixelCost` prices the frame and candidate tiles from [search](../../../../pixelflow/src/search/runtime/tiles.rs).
-  `TilePlan::work` supplies the live operation inventory. The target prices the visits
-  for its schedule before the [traversal comparison](../../../../pixelflow/src/search/runtime/tiles/traversal.rs).
-  The [run-height row](../../../../pixelflow/src/search/egraph/decision/runs.rs) prices four or eight
-  samples per thread only when the run divides a proved Y partition. The default keeps four.
-  The selected grid supplies the same height to the shader and dispatch. The frame stays at one
-  sample per thread. `Program<u32>::pixels_with_run_model` varies only this run preference.
 
 ## Never
 - [Lattice evaluation](../../../../pixelflow/src/lattice/backend/intent.md) decides what planes are needed.
@@ -26,9 +19,8 @@
   and supplies its own resource model.
 
 ## Contract
-- `Program::compile` evaluates real values at lattice indices. `pixels` emits packed words at pixel centers.
-  `bgra` targets a `Surface` backed by an IOSurface. `render` waits for the completed surface.
-  `collapse` borrows a plane result and `profile` also reports timing.
+- `Program::compile` evaluates real values and `Program::words` evaluates `u32` words, both at integer
+  lattice indices. `collapse` borrows a plane result and `profile` also reports timing.
 - Each program validates a nonempty grid with 32-bit indices. Output and uniforms occupy slots 0 and 1.
   `set` looks up the uniform identity before rebinding.
 - The expanded input signature has 29 physical buffer slots. Each open plane needs its own slot.

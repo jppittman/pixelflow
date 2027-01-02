@@ -1,6 +1,5 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#import <IOSurface/IOSurface.h>
 
 @interface PFProgram : NSObject
 // Each entry is a GPU buffer or NSNull while awaiting its first binding.
@@ -106,29 +105,8 @@ void pf_release(void *handle) {
     CFRelease(handle);
 }
 
-void *pf_texture(IOSurfaceRef surface, char *message, size_t capacity) {
-    @autoreleasepool {
-        if (IOSurfaceGetPixelFormat(surface) != 'BGRA') {
-            failure(message, capacity, @"Metal requires BGRA IOSurface", nil);
-            return NULL;
-        }
-        MTLTextureDescriptor *desc = [MTLTextureDescriptor
-            texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-            width:IOSurfaceGetWidth(surface) height:IOSurfaceGetHeight(surface) mipmapped:NO];
-        desc.storageMode = MTLStorageModeShared;
-        desc.usage = MTLTextureUsageShaderWrite;
-        id<MTLTexture> texture = [MTLCreateSystemDefaultDevice()
-            newTextureWithDescriptor:desc iosurface:surface plane:0];
-        if (!texture) {
-            failure(message, capacity, @"Metal IOSurface texture", nil);
-            return NULL;
-        }
-        return (__bridge_retained void *)texture;
-    }
-}
-
 bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t tile_w, uint32_t tile_h,
-                 uint32_t lanes, const float *args, size_t bytes, void *target, const void **output,
+                 uint32_t lanes, const float *args, size_t bytes, const void **output,
                  double *seconds, char *message, size_t capacity) {
     @autoreleasepool {
         PFProgram *program = (__bridge PFProgram *)handle;
@@ -140,20 +118,13 @@ bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t tile_w,
             failure(message, capacity, @"Metal buffer exceeds device limit", nil);
             return false;
         }
-        id<MTLTexture> texture = (__bridge id<MTLTexture>)target;
-        if (texture && (texture.device != device || texture.width != width || texture.height != height)) {
-            snprintf(message, capacity, "Metal grid %ux%u, texture %lux%lu, same device: %s",
-                     width, height, (unsigned long)texture.width, (unsigned long)texture.height,
-                     texture.device == device ? "yes" : "no");
-            return false;
-        }
-        if (!texture && !program.output)
+        if (!program.output)
             program.output = [device newBufferWithLength:size options:MTLResourceStorageModeShared];
         if (!program.inputs)
             program.inputs = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> inputs = program.inputs;
         if (!inputs.contents || inputs.length != bytes ||
-            (!texture && (!program.output.contents || program.output.length != size))) {
+            !program.output.contents || program.output.length != size) {
             failure(message, capacity, @"Metal shared storage", nil);
             return false;
         }
@@ -165,10 +136,7 @@ bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t tile_w,
             return false;
         }
         [encoder setComputePipelineState:program.pipeline];
-        if (texture)
-            [encoder setTexture:texture atIndex:0];
-        else
-            [encoder setBuffer:program.output offset:0 atIndex:0];
+        [encoder setBuffer:program.output offset:0 atIndex:0];
         [encoder setBuffer:inputs offset:0 atIndex:1];
         NSUInteger slot = 2;
         for (id table in program.tables) {
@@ -194,7 +162,7 @@ bool pf_dispatch(void *handle, uint32_t width, uint32_t height, uint32_t tile_w,
             failure(message, capacity, @"Metal execution", command.error);
             return false;
         }
-        if (!texture) *output = program.output.contents;
+        *output = program.output.contents;
         if (seconds) {
             seconds[0] = command.GPUEndTime - command.GPUStartTime;
             if (!(seconds[0] > 0)) {

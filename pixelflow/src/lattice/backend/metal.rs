@@ -1,5 +1,5 @@
 use super::*;
-use crate::codegen::metal::{Plane, Program, Staged, Surface};
+use crate::codegen::metal::{Plane, Program, Staged};
 use crate::ir::LatticeShape;
 use crate::{
     DiscreteParam,
@@ -46,24 +46,9 @@ impl LatticeBackend for Metal {
     }
 
     type Real = Result<Program<f32>, Box<dyn core::error::Error>>;
-    type Pixels = Result<Program<u32>, Box<dyn core::error::Error>>;
 
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real {
         Program::compile(kernel, LatticeShape::new(extent))
-    }
-
-    fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels {
-        Program::pixels(kernel, LatticeShape::new(extent))
-    }
-}
-
-impl Lattice<Metal> {
-    /// Prepare packed BGRA output for a platform-owned texture.
-    pub fn compile_surface(
-        &self,
-        kernel: &Kernel,
-    ) -> Result<Program<Surface>, Box<dyn core::error::Error>> {
-        Program::bgra(kernel, self.extent)
     }
 }
 

@@ -158,13 +158,9 @@ pub trait LatticeBackend {
 
     /// Prepared real-valued field, including any compilation error.
     type Real;
-    /// Prepared packed word field, including any compilation error.
-    type Pixels;
 
     /// Prepare an index-sampled field.
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real;
-    /// Prepare a packed field for pixel-center sampling.
-    fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Pixels;
 }
 
 /// A result shape that a backend can prepare and tabulate.
@@ -216,34 +212,10 @@ impl<B: LatticeBackend> Lattice<B> {
         kernel.tabulate(self)
     }
 
-    /// Sample a field at the same pixel centers as a rendered frame.
-    /// The underlying index lattice and ordinary `bake` stay integer-valued.
-    #[must_use]
-    pub fn bake_pixels(&self, field: &Kernel) -> B::Baked {
-        self.bake(&sample_centers(field))
-    }
-
-    /// Prepare a scalar field with the same coordinates as [Self::bake_pixels].
-    /// Discrete arguments can be supplied before each collapse.
-    #[must_use]
-    pub fn compile_samples(&self, field: &Kernel) -> B::Real {
-        self.compile(&sample_centers(field))
-    }
-
     /// Specialize the entire field without sampling it.
     pub fn compile<K: LatticeKernel<B>>(&self, kernel: &K) -> K::Program {
         kernel.prepare(self)
     }
-
-    /// Specialize the entire packed output without sampling it.
-    pub fn compile_pixels(&self, kernel: &Kernel) -> B::Pixels {
-        self.backend.compile_pixels(kernel, self.extent)
-    }
-}
-
-pub(super) fn sample_centers(field: &Kernel) -> Kernel {
-    let center = Kernel::constant(super::PIXEL_CENTER);
-    field.at(Kernel::x().add(&center), Kernel::y().add(&center))
 }
 
 mod cpu;

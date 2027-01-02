@@ -72,7 +72,7 @@
 
 use std::sync::Arc;
 
-use pixelflow_core::lattice::PIXEL_CENTER;
+use crate::render::PIXEL_CENTER;
 use pixelflow_core::{
     Admits, BindingStage, DiscreteParam, IndexRange, Kernel, Manifold, Parameter, Uniform,
     UniformBlock, UnknownUniform,

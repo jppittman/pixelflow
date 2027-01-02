@@ -618,9 +618,6 @@ fn lookup(kernel: &Kernel, shape: LatticeShape) -> Linked<Arc<CpuEntry>> {
     }
 }
 
-/// Default CPU claim height for an unconstrained row traversal.
-pub const DEFAULT_BAND_ROWS: u32 = 8;
-
 /// The compile cache's key: what the code is a function of.
 ///
 /// Without units that is the expanded kernel's structure and the shape.

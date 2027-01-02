@@ -35,12 +35,11 @@
 - Rows, pre-extracted rows and pixel plans occupy distinct lazy slots. A key hit can still need compilation.
   Threads that need an empty slot together each build it, outside any lock, and all return the first one stored.
   A failed build can be retried. A successful decision to use ordinary rows can be cached.
-- `compile_pixels` requests ordinary rows and an optional pixel tile. `plan_pixels` requests just the tile.
-  `extract_tile` separates discovery from emission, and `emit_rows` accepts an extracted, linked expression.
+- `emit_rows` accepts an extracted, linked expression.
   `linked_tile` finds a fitting linked row extent for a [plane producer](../../../pixelflow/src/lattice/manifold/cache.rs).
   The ordinary lookup still checks the full key. `stats` and `entry_count` observe cache activity.
-- Explicit frame policies use `jit_cache::compile_with_schedule`, `compile_extracted_with_schedule`
-  and `plan_pixels_with_schedule`. The same model governs source row selection, tile traversal
+- Explicit frame policies use `jit_cache::compile_with_schedule` and
+  `compile_extracted_with_schedule`. The same model governs source row selection
   and emission, including placement and allocation on native CPUs. Extracted inputs skip search.
   [FrameImages](jit_cache/images.rs) gathers legal loaded programs before compilation.
   The [cache rows](../../../pixelflow/src/search/egraph/decision/image.rs) price reuse against fresh
