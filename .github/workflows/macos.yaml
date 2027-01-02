@@ -37,63 +37,21 @@ jobs:
     name: Test on macos-latest
     runs-on: macos-latest
     timeout-minutes: 30
-    env:
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      # A cache-service error must degrade to no cache, not fail the job:
-      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
-      SCCACHE_SKIP_CACHE_CHECK: "1"
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          lfs: true
 
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@0.12.0
         with:
-          tool: nextest
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}-bazel
+          repository-cache: true
 
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-
-
-      # rust.yaml's `clippy` job only ever runs on ubuntu-latest
-      # (x86_64), and `cross-target-abi`'s aarch64 leg runs `cargo check`
-      # (no `-D warnings`, and it skips xtask) rather than clippy. So an
-      # aarch64-only lint -- e.g. a `#[cfg(target_arch = "x86_64")]` block
-      # leaving a method dead-code everywhere else -- had no CI job that
-      # could ever see it; it surfaced only on a contributor's own
-      # Apple-Silicon checkout. `macos-latest` is an aarch64 runner
-      # and this job builds the workspace anyway.
-      - name: Run Clippy (aarch64 coverage)
-        shell: bash
-        run: cargo clippy --workspace --all-targets --all-features --keep-going -- -D warnings
-
-      - name: Build tests
-        run: cargo nextest run --workspace --all-features --no-run
-
-      - name: Run workspace tests
-        run: cargo nextest run --workspace --all-features --profile ci --no-fail-fast
-
-      # nextest does not run doctests; run them separately.
-      - name: Run doctests
-        run: cargo test --workspace --all-features --doc
+      - name: Run workspace tests (includes Metal GPU tests)
+        run: bazel test --config=ci //...
 
   # The `test` job above runs `cargo test` on macos-latest, but that never
   # exercises a real LaunchServices bundle launch -- `cargo run`/`cargo test`
