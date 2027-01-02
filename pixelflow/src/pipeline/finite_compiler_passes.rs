@@ -1678,6 +1678,8 @@ mod tests {
             max_block_in_deg: max_blocks.max(4),
             word_lanes: 4,
         });
+        engine.load_egraph_extraction(&v1, &s1);
+        let _ = engine.solve_multi_seed(&[&[v1.root_cid]]);
         let addrs_before = engine.resident_entry_addrs();
         assert!(!addrs_before.is_empty());
 
@@ -1825,8 +1827,8 @@ mod tests {
         let (g2, bs2) = make_bs(2.0);
         let cap = SlackCapacity::for_egraphs(&[&bs1, &bs2], 2);
         let mut engine = SelfHostedTropicalSlackEngine::compile(cap);
-        let addrs_before = engine.resident_entry_addrs();
-        assert_eq!(addrs_before.len(), 4);
+        // Kernels link on first use; the invariant is that a second e-graph adds none.
+        let mut addrs_before = Vec::new();
 
         for (g, bs) in [(&g1, &bs1), (&g2, &bs2)] {
             let costs: Vec<u32> = (0..bs.num_nodes())
@@ -1851,6 +1853,9 @@ mod tests {
             let res = engine.solve_slack_multi_lane(&[&costs, &unit]);
             assert_eq!(res.lanes[0], scalar_tropical_slack(bs, &costs));
             assert_eq!(res.lanes[1], scalar_tropical_slack(bs, &unit));
+            if addrs_before.is_empty() {
+                addrs_before = engine.resident_entry_addrs();
+            }
         }
 
         assert_eq!(
