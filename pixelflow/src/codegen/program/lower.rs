@@ -531,6 +531,7 @@ pub(crate) fn arena_to_schedule(
     let mut id_map = arena.dag().side_table(ValueId(u64::MAX));
     let mut schedule = Vec::new();
     let mut next_id = 0;
+    let mut unused_coordinate = None;
 
     // The uniform blocks' base pointers, one `Context` def each, made on
     // first use: a block has no arena node to map, unlike a buffer, whose
@@ -855,6 +856,14 @@ pub(crate) fn arena_to_schedule(
             }
             (ExprData::Op(op), &[_, _, _]) => not_legal(*op),
             (ExprData::Apply(k), &[x, y]) => ScheduledOp::Call(k.key(), map_child(x), map_child(y)),
+            // At canonicalizes an empty coordinate projection to Ref even
+            // after traversal binding. Its two ABI slots are both dead.
+            (ExprData::Ref(k), []) if k.variance().is_const() => {
+                let unused = *unused_coordinate.get_or_insert_with(|| {
+                    define(&mut schedule, &mut next_id, ScheduledOp::Const(Lit::Real(0.)), Variance::CONST)
+                });
+                ScheduledOp::Call(k.key(), unused, unused)
+            }
             (ExprData::Ref(k) | ExprData::Apply(k), _) => {
                 panic!("unbound or malformed kernel call {:?}", k.key())
             }
@@ -956,8 +965,20 @@ mod tests {
         let _ = arena_to_schedule(&a, root, None, crate::codegen::program::XorLayout::Rows);
     }
 
-    /// A raw reference has no bound coordinates. Only a two-argument
-    /// application may enter the schedule as a native call.
+    #[test]
+    fn a_partial_with_no_live_coordinates_is_a_closed_call() {
+        use crate::ir::Kernel;
+        let linear = Kernel::x().mul(&Kernel::input(3.)).by_ref().dx();
+        let mut a = ExprArena::new();
+        let root = a.splice_term(linear.term());
+        let value = crate::ir::passes::lower_dwrt(&mut a, root).unwrap();
+        let (schedule, _) = arena_to_schedule(&a, value, None, crate::codegen::program::XorLayout::Rows);
+        let last = schedule.last().unwrap();
+        assert!(last.variance.is_const());
+        assert!(matches!(last.op, ScheduledOp::Call(_, x, y) if x == y));
+    }
+
+    /// A reference with a live coordinate requires traversal binding.
     #[test]
     #[should_panic(expected = "unbound or malformed kernel call")]
     fn an_unbound_reference_fails_loudly() {
