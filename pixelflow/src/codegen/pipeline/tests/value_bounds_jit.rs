@@ -560,20 +560,40 @@ fn a_fold_that_starts_at_a_mask() -> (ExprArena, ExprId) {
     (a, root)
 }
 
-/// A bound the emitter holds as a mask is refused by name, at either end and
-/// on every tier alike: a mask names no count. This one is a `lo`.
+/// A bound of sort `Mask` is refused at construction time (`push_fold`).
 #[test]
-#[should_panic(expected = "BoundSort")]
+#[should_panic(expected = "type error in Reduce")]
 fn a_bound_that_is_a_mask_is_refused_by_name() {
     let (a, root) = a_fold_that_starts_at_a_mask();
     let _refused = crate::codegen::pipeline::compile(&a, root, SHAPE);
 }
 
-/// The cache's entry reaches the same refusal: `Kernel::over_values` takes no
-/// computed bound, but `Kernel::from_parts` adopts any arena.
+/// The cache's entry cannot even receive a mask bound because `push_fold` refuses it.
 #[test]
-#[should_panic(expected = "BoundSort")]
+#[should_panic(expected = "type error in Reduce")]
 fn a_mask_bound_adopted_whole_is_refused_by_name_through_the_cache() {
     let (a, root) = a_fold_that_starts_at_a_mask();
     let _refused = jit_cache::compile(&Kernel::from_parts(a, root), SHAPE);
+}
+
+/// A select between two masks has sort `Mask` and is now refused as a fold
+/// bound at construction time.
+#[test]
+#[should_panic(expected = "type error in Reduce")]
+fn a_select_between_masks_is_refused_as_a_fold_bound() {
+    let mut a = ExprArena::new();
+    let slot = a.declare_uniform(Uniform::new(5.0).decl());
+    let uniform = a.push_uniform(slot);
+    let (zero, one) = (a.push_const(0.0), a.push_const(1.0));
+    let positive = a.push_binary(OpKind::Lt, zero, uniform);
+    let above_one = a.push_binary(OpKind::Lt, one, uniform);
+    let hi = a.push_ternary(OpKind::If, positive, positive, above_one);
+    let binder = Binder::from_slot(0).expect("slot 0 exists");
+    let (x, k) = (a.push_var(0), a.push_var(binder.var()));
+    let body = a.push_binary(OpKind::Add, x, k);
+    a.push_monoid_fold(
+        (Monoid::SUM, binder),
+        [Bound::Lit(0), Bound::Value(hi)],
+        body,
+    );
 }

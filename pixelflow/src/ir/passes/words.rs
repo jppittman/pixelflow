@@ -439,13 +439,21 @@ mod tests {
         let zero = word(&mut arena, 0);
         let one = word(&mut arena, 1);
         for (op, operand, literal) in [
-            (OpKind::IMul, bits, Lit::Int(0)),
-            (OpKind::IAdd, bits, Lit::Int(1)),
             (OpKind::IAdd, bits, Lit::Mask(false)),
             (OpKind::IAdd, bits, Lit::Real(0.0)),
             (OpKind::IMul, bits, Lit::Real(f32::from_bits(1))),
             (OpKind::IAdd, zero, Lit::Mask(false)),
             (OpKind::IMul, one, Lit::Real(1.0)),
+        ] {
+            let constant = arena.push_lit(literal);
+            assert!(
+                arena.try_push_binary(op, operand, constant).is_err(),
+                "{op:?} must reject {literal:?} at construction time"
+            );
+        }
+        for (op, operand, literal) in [
+            (OpKind::IMul, bits, Lit::Int(0)),
+            (OpKind::IAdd, bits, Lit::Int(1)),
             (OpKind::Add, x, Lit::Real(0.0)),
             (OpKind::Mul, x, Lit::Real(1.0)),
         ] {

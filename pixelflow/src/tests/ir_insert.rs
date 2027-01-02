@@ -153,7 +153,8 @@ fn insertion_ignores_unreachable_nodes() {
 fn unrepresentable_input_declines_rather_than_panicking() {
     let mut arena = ExprArena::new();
     let x = arena.push_var(0);
-    let masked = arena.push_binary(OpKind::BitAnd, x, x);
+    let w = arena.push_unary(OpKind::Bits, x);
+    let masked = arena.push_binary(OpKind::BitAnd, w, w);
     let mut eg = EGraph::new();
     assert_eq!(
         insert(arena.term(masked), &mut eg, Vocabulary::Templates),

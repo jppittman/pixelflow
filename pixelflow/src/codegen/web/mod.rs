@@ -282,9 +282,10 @@ mod tests {
             assert!(shader.contains(symbol), "{shader}");
             assert!(!shader.contains("0xffffffffu"), "{shader}");
             assert_eq!(shader.matches("bitcast<u32>").count(), 1, "{shader}");
-            let mixed = a.push_binary(logic, both, sum);
-            let shader = crate::codegen::wgsl::pixels(&a, mixed, &[]).unwrap();
-            assert!(shader.contains("0xffffffffu"), "{shader}");
+            assert!(
+                a.try_push_binary(logic, both, sum).is_err(),
+                "mixing Mask and Real in {logic:?} is refused by arena typing"
+            );
         }
     }
 
@@ -1090,14 +1091,10 @@ mod tests {
             a.push_gather(buf, x, zero)
         });
         let mask_word = a.push_unary(OpKind::Bits, tm);
-        let root = a.push_ternary(OpKind::If, mask_word, ta, tb);
-        let relaxed = SimdProfile::Relaxed
-            .executable(&a, root, LatticeShape::new([8, 1]))
-            .unwrap();
-        const RELAXED_LANESELECT: [u8; 3] = [0xFD, 0x8B, 0x02];
-        const BASELINE_BITSELECT: [u8; 2] = [0xFD, 0x52];
-        assert!(!contains_bytes(&relaxed, &RELAXED_LANESELECT));
-        assert!(contains_bytes(&relaxed, &BASELINE_BITSELECT));
+        assert!(
+            a.try_push_ternary(OpKind::If, [mask_word, ta, tb]).is_err(),
+            "non-canonical word mask in If is refused by arena typing"
+        );
     }
 
     #[test]
@@ -1159,7 +1156,15 @@ mod tests {
             a.push_gather(buf, x, zero)
         });
         let mask_word = a.push_unary(OpKind::Bits, tm);
-        let root = a.push_ternary(OpKind::If, mask_word, ta, tb);
+        assert!(a.try_push_ternary(OpKind::If, [mask_word, ta, tb]).is_err());
+        let ba = a.push_unary(OpKind::Bits, ta);
+        let bb = a.push_unary(OpKind::Bits, tb);
+        let all_ones = a.push_lit(crate::ir::Lit::Int(-1));
+        let not_mask = a.push_binary(OpKind::BitXor, mask_word, all_ones);
+        let lo = a.push_binary(OpKind::BitAnd, mask_word, ba);
+        let hi = a.push_binary(OpKind::BitAnd, not_mask, bb);
+        let blended = a.push_binary(OpKind::BitOr, lo, hi);
+        let root = a.push_unary(OpKind::Float, blended);
         for profile in SimdProfile::ALL {
             let module = profile
                 .executable(&a, root, LatticeShape::new([7, 1]))

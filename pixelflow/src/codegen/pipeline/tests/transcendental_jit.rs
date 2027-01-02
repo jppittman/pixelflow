@@ -431,8 +431,9 @@ fn out_of_range_shift_counts_are_platform_specific() {
 fn shift_of_x(op: crate::ir::OpKind, count: f32) -> (crate::ir::ExprArena, crate::ir::ExprId) {
     let mut a = crate::ir::ExprArena::new();
     let x = a.push_var(0);
+    let w = a.push_unary(crate::ir::OpKind::Bits, x);
     let c = a.push_const(count);
-    let root = a.push_binary(op, x, c);
+    let root = a.push_binary(op, w, c);
     (a, root)
 }
 
@@ -465,8 +466,9 @@ fn jit_compile_shift(
 ) -> crate::codegen::CompileError {
     let mut a = crate::ir::ExprArena::new();
     let x = a.push_var(0);
+    let w = a.push_unary(crate::ir::OpKind::Bits, x);
     let c = count(&mut a);
-    let root = a.push_binary(crate::ir::OpKind::Shl, x, c);
+    let root = a.push_binary(crate::ir::OpKind::Shl, w, c);
     let kernel = Kernel::from_parts(a, root);
     jit_cache::compile(&kernel, crate::ir::LatticeShape::POINT)
         .err()

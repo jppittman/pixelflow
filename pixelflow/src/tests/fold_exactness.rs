@@ -41,13 +41,13 @@ fn a_mask_and_the_nan_sharing_its_lane_are_two_classes() {
         "nor a false mask onto zero"
     );
 
-    eg.union(m, n);
-    assert_ne!(
-        eg.find(m),
-        eg.find(n),
-        "a mask is not a number, so the union is a falsehood and is refused"
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eg.union(m, n);
+    }));
+    assert!(
+        result.is_err(),
+        "unioning a Mask class with a Real class must panic"
     );
-    assert_eq!(eg.refused_const_unions(), &[(mask, nan)][..]);
 }
 
 /// The words `0` and `0x8000_0000` are two integers. They are the bits of

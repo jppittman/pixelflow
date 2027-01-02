@@ -137,7 +137,10 @@ fn popcount_counts_the_bits_of_every_pattern() {
     check(
         "popcount",
         1,
-        |arena, ops| arena.push_unary(OpKind::Popcount, ops[0]),
+        |arena, ops| {
+            let word = arena.push_unary(OpKind::Bits, ops[0]);
+            arena.push_unary(OpKind::Popcount, word)
+        },
         &words,
         |x, _| x.count_ones(),
     );
@@ -160,9 +163,11 @@ fn a_bit_matrix_product_joins_the_columns_each_byte_picks() {
             name,
             2,
             |arena, ops| {
+                let a = arena.push_unary(OpKind::Bits, ops[0]);
+                let x = arena.push_unary(OpKind::Bits, ops[1]);
                 let odd = arena.push_lit(Lit::Int(ODD as i32));
-                let high = arena.push_binary(OpKind::IMul, ops[0], odd);
-                arena.push_ternary(op, ops[0], high, ops[1])
+                let high = arena.push_binary(OpKind::IMul, a, odd);
+                arena.push_ternary(op, a, high, x)
             },
             &word_pairs(),
             |a, x| {
@@ -201,9 +206,10 @@ fn lane_invariant_bitmat_or_matches_scalar_across_all_lanes() {
             &format!("lane_invariant bitmat_or ({m0:#010x}, {m1:#010x})"),
             1,
             |arena, ops| {
+                let x = arena.push_unary(OpKind::Bits, ops[0]);
                 let lo = arena.push_lit(Lit::Int(m0 as i32));
                 let hi = arena.push_lit(Lit::Int(m1 as i32));
-                arena.push_ternary(OpKind::BitMatOr, lo, hi, ops[0])
+                arena.push_ternary(OpKind::BitMatOr, lo, hi, x)
             },
             &inputs,
             |x, _| {
@@ -226,8 +232,9 @@ fn a_word_constant_is_its_bits() {
             &format!("xor {word:#010x}"),
             1,
             |arena, ops| {
+                let x = arena.push_unary(OpKind::Bits, ops[0]);
                 let constant = arena.push_lit(Lit::Int(word));
-                arena.push_binary(OpKind::BitXor, ops[0], constant)
+                arena.push_binary(OpKind::BitXor, x, constant)
             },
             &every_kind_of_pattern(),
             |x, _| x ^ word as u32,
@@ -242,11 +249,13 @@ fn fold_of_words(
     range: std::ops::Range<u64>,
 ) -> impl Fn(&mut ExprArena, &[ExprId]) -> ExprId {
     move |arena, ops| {
+        let a = arena.push_unary(OpKind::Bits, ops[0]);
+        let b = arena.push_unary(OpKind::Bits, ops[1]);
         let binder = Binder::from_slot(0).expect("slot 0 exists");
         let index = arena.push_var(binder.var());
         let k = arena.push_unary(OpKind::TruncToInt, index);
-        let scaled = arena.push_binary(OpKind::IMul, ops[0], k);
-        let body = arena.push_binary(OpKind::BitXor, scaled, ops[1]);
+        let scaled = arena.push_binary(OpKind::IMul, a, k);
+        let body = arena.push_binary(OpKind::BitXor, scaled, b);
         arena.push_monoid_fold(
             (monoid, binder),
             [Bound::Lit(range.start), Bound::Lit(range.end)],

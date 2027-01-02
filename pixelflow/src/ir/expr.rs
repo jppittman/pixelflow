@@ -814,6 +814,63 @@ pub(crate) fn names_a_kernel(data: &ExprData) -> bool {
     matches!(data, ExprData::Ref(_) | ExprData::Apply(_))
 }
 
+/// Infer the `Sort` of a node in a well-typed DAG.
+///
+/// O(1) for every fixed-signature op and leaf; only walks down through
+/// polymorphic nodes (`If`, `BitAnd`, `BitOr`, `Fold`, `Precision`) until a
+/// concrete sort is reached. Returns `None` only for an unconstrained fold
+/// binder (`Var(i >= REDUCE_BINDER_BASE)` or `Placeholder`).
+#[must_use]
+pub fn sort_of(node: Node<'_, ExprData>) -> Option<crate::ir::Sort> {
+    use crate::ir::kind::{Signature, Sort};
+    let mut stack = alloc::vec![node];
+    while let Some(n) = stack.pop() {
+        match n.get() {
+            ExprData::Var(i) => {
+                if *i < REDUCE_BINDER_BASE {
+                    return Some(Sort::Real);
+                }
+            }
+            ExprData::Placeholder(_) => {}
+            ExprData::Const(lit) => return Some(lit.sort()),
+            ExprData::Param(_) | ExprData::Uniform(_) => return Some(Sort::Real),
+            ExprData::Buffer(_) => return Some(Sort::Buffer),
+            ExprData::Ref(r) | ExprData::Apply(r) => return Some(r.sort()),
+            ExprData::Op(op) => match op.signature() {
+                Signature::Fixed { ret, .. } => return Some(ret),
+                Signature::Derivative => return Some(Sort::Real),
+                Signature::Tuple => return Some(Sort::Tuple),
+                Signature::Choice => {
+                    let kids = n.kids();
+                    if kids.len() >= 3 {
+                        stack.push(kids[2]);
+                        stack.push(kids[1]);
+                    }
+                }
+                Signature::Bitwise => {
+                    for c in n.children().rev() {
+                        stack.push(c);
+                    }
+                }
+                Signature::Leaf | Signature::Fold => {}
+            },
+            ExprData::Fold(_) => {
+                let kids = n.kids();
+                if kids.len() >= 2 {
+                    stack.push(kids[1]);
+                    stack.push(kids[0]);
+                }
+            }
+            ExprData::Precision(_) => {
+                for c in n.children().rev() {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    None
+}
+
 // ────────────────────────────────────────── Traversal Functions ───────────────
 
 /// Depth of the expression tree rooted at `n`.

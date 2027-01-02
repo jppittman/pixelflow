@@ -113,7 +113,16 @@ fn trunc_to_int_truncates_toward_zero() {
 fn bits_and_float_are_their_operand() {
     let inputs = every_kind_of_pattern();
     check("bits", 1, unary(OpKind::Bits), &inputs, |x, _| x);
-    check("float", 1, unary(OpKind::Float), &inputs, |x, _| x);
+    check(
+        "float",
+        1,
+        |arena, ops| {
+            let bits = arena.push_unary(OpKind::Bits, ops[0]);
+            arena.push_unary(OpKind::Float, bits)
+        },
+        &inputs,
+        |x, _| x,
+    );
     check(
         "float_of_bits",
         1,
@@ -128,7 +137,8 @@ fn bits_and_float_are_their_operand() {
         "bits_of_float",
         1,
         |arena, ops| {
-            let real = arena.push_unary(OpKind::Float, ops[0]);
+            let bits = arena.push_unary(OpKind::Bits, ops[0]);
+            let real = arena.push_unary(OpKind::Float, bits);
             arena.push_unary(OpKind::Bits, real)
         },
         &inputs,

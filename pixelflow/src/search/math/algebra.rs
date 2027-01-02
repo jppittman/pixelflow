@@ -1192,7 +1192,7 @@ impl ConstantFold {
         // the target reinterprets it.
         if let Lit::Real(real) = result
             && !real.is_finite()
-            && !op.is_bitwise_domain()
+            && op != OpKind::If
         {
             return None;
         }
@@ -1555,10 +1555,11 @@ mod platform_specific_fold_tests {
 
         let mut eg = EGraph::new();
         let x = eg.add(ENode::Var(0));
+        let w = eg.add(ENode::apply(OpKind::Bits, &[x]));
         let node = ENode::Shift {
             direction: ShiftDirection::Left,
             count: ShiftCount::from_literal(3.0).expect("in range"),
-            operand: x,
+            operand: w,
         };
         let id = eg.add(node);
         assert!(ConstantFold.apply(&eg, id, &node).is_none());
@@ -1583,8 +1584,8 @@ mod platform_specific_fold_tests {
                 Some(Lit::Int(want)),
                 "{op:?}({a}, {b})"
             );
-            assert_eq!(folds_lit(op, &[Lit::Real(1.0), Lit::Real(2.0)]), None);
-            assert_eq!(folds_lit(op, &[Lit::Int(a), Lit::Real(2.0)]), None);
+            assert_eq!(op.eval_binary(Lit::Real(1.0), Lit::Real(2.0)), None);
+            assert_eq!(op.eval_binary(Lit::Int(a), Lit::Real(2.0)), None);
         }
         // Column 0 is 3 and column 1 is 6; every byte of 0x0302_0103 picks.
         let [m0, m1, x] = [0x0603, 0, 0x0302_0103].map(Lit::Int);
@@ -1593,7 +1594,7 @@ mod platform_specific_fold_tests {
             (OpKind::BitMatOr, 0x0706_0307),
         ] {
             assert_eq!(folds_lit(op, &[m0, m1, x]), Some(Lit::Int(want)), "{op:?}");
-            assert_eq!(folds_lit(op, &[m0, m1, Lit::Real(1.0)]), None, "{op:?}");
+            assert_eq!(op.eval_ternary(m0, m1, Lit::Real(1.0)), None, "{op:?}");
         }
     }
 
@@ -1675,7 +1676,7 @@ mod platform_specific_fold_tests {
     fn a_nan_is_not_a_mask_to_the_folder() {
         let nan = Lit::Real(f32::from_bits(u32::MAX));
         assert_eq!(
-            folds_lit(OpKind::If, &[nan, Lit::Real(7.0), Lit::Real(9.0)]),
+            OpKind::If.eval_ternary(nan, Lit::Real(7.0), Lit::Real(9.0)),
             None
         );
     }

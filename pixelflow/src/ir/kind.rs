@@ -7,10 +7,397 @@
 //! A bare array makes each consumer responsible for turning an op into a
 //! subscript, and every consumer that did got it wrong the same way.
 
+use core::fmt;
 use core::ops::{Index, IndexMut};
 
 use crate::ir::lit::Lit;
 use crate::ir::shift::ShiftCount;
+
+/// The base type of an IR node: what one lane holds (`Real`, `Int`, `Mask`),
+/// or a non-lane value (`Buffer`, `Tuple`) that only specific operations
+/// consume or produce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Sort {
+    /// A continuous real lane (`f32`).
+    Real,
+    /// A 32-bit word lane (`i32` / `u32` / bit pattern).
+    Int,
+    /// A comparison truth lane (all-ones or all-zero).
+    Mask,
+    /// A bound memory buffer (`Buffer` leaf).
+    Buffer,
+    /// A product of values (`Tuple`).
+    Tuple,
+}
+
+impl Sort {
+    /// Whether this sort is a lane value (`Real`, `Int`, or `Mask`).
+    #[inline]
+    #[must_use]
+    pub const fn is_lane(self) -> bool {
+        matches!(self, Self::Real | Self::Int | Self::Mask)
+    }
+
+    /// Whether this sort is a bit-domain lane (`Int` or `Mask`).
+    #[inline]
+    #[must_use]
+    pub const fn is_bitwise(self) -> bool {
+        matches!(self, Self::Int | Self::Mask)
+    }
+}
+
+impl fmt::Display for Sort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Real => f.write_str("Real"),
+            Self::Int => f.write_str("Int"),
+            Self::Mask => f.write_str("Mask"),
+            Self::Buffer => f.write_str("Buffer"),
+            Self::Tuple => f.write_str("Tuple"),
+        }
+    }
+}
+
+/// What sort an operand position required when [`Signature::check`] refused a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpectedSort {
+    /// A specific sort.
+    Exact(Sort),
+    /// Any lane sort (`Real`, `Int`, or `Mask`).
+    Lane,
+    /// A bit-domain lane sort (`Int` or `Mask`).
+    Bitwise,
+    /// Exact operand count (arity mismatch).
+    Arity(usize),
+}
+
+impl fmt::Display for ExpectedSort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exact(s) => write!(f, "{s}"),
+            Self::Lane => f.write_str("Real | Int | Mask"),
+            Self::Bitwise => f.write_str("Int | Mask"),
+            Self::Arity(n) => write!(f, "{n} operands"),
+        }
+    }
+}
+
+/// Why constructing an IR node failed type checking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeError {
+    /// The operation that refused its operands.
+    pub op: OpKind,
+    /// Which operand position failed (0-indexed), or `None` for an arity error.
+    pub operand: Option<usize>,
+    /// The sort supplied at that position, or `None` for an arity error.
+    pub got: Option<Sort>,
+    /// What sort (or arity) was required.
+    pub want: ExpectedSort,
+}
+
+impl fmt::Display for TypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.operand, self.got) {
+            (Some(idx), Some(got)) => write!(
+                f,
+                "type error in {:?} operand {idx}: got {got}, want {}",
+                self.op, self.want
+            ),
+            _ => write!(f, "type error in {:?}: want {}", self.op, self.want),
+        }
+    }
+}
+
+/// The type signature of an [`OpKind`], declared beside the op in `op_table!`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signature {
+    /// Leaf node (`Var`, `Const`, `Buffer`, `Uniform`, `Param`): sort comes from
+    /// the leaf payload itself, not from an operation signature.
+    Leaf,
+    /// Fixed operand sorts and fixed result sort.
+    Fixed {
+        /// Expected sort for each operand.
+        params: &'static [Sort],
+        /// Result sort.
+        ret: Sort,
+    },
+    /// `If`: `Mask × S × S → S` for any lane sort `S ∈ {Real, Int, Mask}`.
+    Choice,
+    /// `BitAnd` / `BitOr`: `S × S → S` for `S ∈ {Mask, Int}`.
+    Bitwise,
+    /// `Dwrt`: `S × Real → Real` for any lane sort `S` (narrowed to `Real × Real → Real` in T5).
+    Derivative,
+    /// `Reduce` / `Fold`: `[init: S, step: S, lo?: Real, hi?: Real] → S`.
+    Fold,
+    /// `Tuple`: variadic product of its children → `Tuple`.
+    Tuple,
+}
+
+impl Signature {
+    const REAL1: Self = Self::Fixed {
+        params: &[Sort::Real],
+        ret: Sort::Real,
+    };
+    const REAL2: Self = Self::Fixed {
+        params: &[Sort::Real, Sort::Real],
+        ret: Sort::Real,
+    };
+    const REAL3: Self = Self::Fixed {
+        params: &[Sort::Real, Sort::Real, Sort::Real],
+        ret: Sort::Real,
+    };
+    const CMP: Self = Self::Fixed {
+        params: &[Sort::Real, Sort::Real],
+        ret: Sort::Mask,
+    };
+    const REAL_TO_INT: Self = Self::Fixed {
+        params: &[Sort::Real],
+        ret: Sort::Int,
+    };
+    const INT_TO_REAL: Self = Self::Fixed {
+        params: &[Sort::Int],
+        ret: Sort::Real,
+    };
+    const INT1: Self = Self::Fixed {
+        params: &[Sort::Int],
+        ret: Sort::Int,
+    };
+    const INT2: Self = Self::Fixed {
+        params: &[Sort::Int, Sort::Int],
+        ret: Sort::Int,
+    };
+    const INT3: Self = Self::Fixed {
+        params: &[Sort::Int, Sort::Int, Sort::Int],
+        ret: Sort::Int,
+    };
+    const SHIFT: Self = Self::Fixed {
+        params: &[Sort::Int, Sort::Real],
+        ret: Sort::Int,
+    };
+    const GATHER: Self = Self::Fixed {
+        params: &[Sort::Buffer, Sort::Real, Sort::Real],
+        ret: Sort::Real,
+    };
+    const RAW_GATHER: Self = Self::Fixed {
+        params: &[Sort::Buffer, Sort::Real],
+        ret: Sort::Real,
+    };
+    const LOOKUP: Self = Self::Fixed {
+        params: &[Sort::Buffer, Sort::Real, Sort::Int],
+        ret: Sort::Int,
+    };
+
+    /// Check `operands` against this signature and compute the result sort.
+    ///
+    /// A `None` element in `operands` represents an unconstrained fold binder
+    /// (`Var(i >= REDUCE_BINDER_BASE)` or `Placeholder`) whose sort is fixed by
+    /// its enclosing `Fold`. Returns `Ok(None)` only when a polymorphic op's
+    /// result sort is still unconstrained (every polymorphic operand is a binder).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TypeError`] naming the op, operand position, supplied sort,
+    /// and expected sort when any operand disagrees with the signature.
+    pub fn check(self, op: OpKind, operands: &[Option<Sort>]) -> Result<Option<Sort>, TypeError> {
+        match self {
+            Self::Leaf => Err(TypeError {
+                op,
+                operand: None,
+                got: None,
+                want: ExpectedSort::Arity(0),
+            }),
+            Self::Fixed { params, ret } => {
+                if operands.len() != params.len() {
+                    return Err(TypeError {
+                        op,
+                        operand: None,
+                        got: None,
+                        want: ExpectedSort::Arity(params.len()),
+                    });
+                }
+                for (i, (&got, &want)) in operands.iter().zip(params.iter()).enumerate() {
+                    if let Some(g) = got
+                        && g != want
+                    {
+                        return Err(TypeError {
+                            op,
+                            operand: Some(i),
+                            got: Some(g),
+                            want: ExpectedSort::Exact(want),
+                        });
+                    }
+                }
+                Ok(Some(ret))
+            }
+            Self::Choice => {
+                if operands.len() != 3 {
+                    return Err(TypeError {
+                        op,
+                        operand: None,
+                        got: None,
+                        want: ExpectedSort::Arity(3),
+                    });
+                }
+                if let Some(g) = operands[0]
+                    && g != Sort::Mask
+                {
+                    return Err(TypeError {
+                        op,
+                        operand: Some(0),
+                        got: Some(g),
+                        want: ExpectedSort::Exact(Sort::Mask),
+                    });
+                }
+                if let Some(a) = operands[1]
+                    && !a.is_lane()
+                {
+                    return Err(TypeError {
+                        op,
+                        operand: Some(1),
+                        got: Some(a),
+                        want: ExpectedSort::Lane,
+                    });
+                }
+                if let Some(b) = operands[2]
+                    && !b.is_lane()
+                {
+                    return Err(TypeError {
+                        op,
+                        operand: Some(2),
+                        got: Some(b),
+                        want: ExpectedSort::Lane,
+                    });
+                }
+                match (operands[1], operands[2]) {
+                    (Some(a), Some(b)) if a != b => Err(TypeError {
+                        op,
+                        operand: Some(2),
+                        got: Some(b),
+                        want: ExpectedSort::Exact(a),
+                    }),
+                    (a, b) => Ok(a.or(b)),
+                }
+            }
+            Self::Bitwise => {
+                if operands.len() != 2 {
+                    return Err(TypeError {
+                        op,
+                        operand: None,
+                        got: None,
+                        want: ExpectedSort::Arity(2),
+                    });
+                }
+                for (i, &got) in operands.iter().enumerate() {
+                    if let Some(g) = got
+                        && !g.is_bitwise()
+                    {
+                        return Err(TypeError {
+                            op,
+                            operand: Some(i),
+                            got: Some(g),
+                            want: ExpectedSort::Bitwise,
+                        });
+                    }
+                }
+                match (operands[0], operands[1]) {
+                    (Some(a), Some(b)) if a != b => Err(TypeError {
+                        op,
+                        operand: Some(1),
+                        got: Some(b),
+                        want: ExpectedSort::Exact(a),
+                    }),
+                    (a, b) => Ok(a.or(b)),
+                }
+            }
+            Self::Derivative => {
+                if operands.len() != 2 {
+                    return Err(TypeError {
+                        op,
+                        operand: None,
+                        got: None,
+                        want: ExpectedSort::Arity(2),
+                    });
+                }
+                if let Some(g) = operands[0]
+                    && !g.is_lane()
+                {
+                    return Err(TypeError {
+                        op,
+                        operand: Some(0),
+                        got: Some(g),
+                        want: ExpectedSort::Lane,
+                    });
+                }
+                if let Some(g) = operands[1]
+                    && g != Sort::Real
+                {
+                    return Err(TypeError {
+                        op,
+                        operand: Some(1),
+                        got: Some(g),
+                        want: ExpectedSort::Exact(Sort::Real),
+                    });
+                }
+                Ok(Some(Sort::Real))
+            }
+            Self::Fold => {
+                if !(2..=4).contains(&operands.len()) {
+                    return Err(TypeError {
+                        op,
+                        operand: None,
+                        got: None,
+                        want: ExpectedSort::Arity(2),
+                    });
+                }
+                if let Some(a) = operands[0]
+                    && !a.is_lane()
+                {
+                    return Err(TypeError {
+                        op,
+                        operand: Some(0),
+                        got: Some(a),
+                        want: ExpectedSort::Lane,
+                    });
+                }
+                if let Some(b) = operands[1]
+                    && !b.is_lane()
+                {
+                    return Err(TypeError {
+                        op,
+                        operand: Some(1),
+                        got: Some(b),
+                        want: ExpectedSort::Lane,
+                    });
+                }
+                if let (Some(a), Some(b)) = (operands[0], operands[1])
+                    && a != b
+                {
+                    return Err(TypeError {
+                        op,
+                        operand: Some(1),
+                        got: Some(b),
+                        want: ExpectedSort::Exact(a),
+                    });
+                }
+                for (i, &bound) in operands.iter().enumerate().skip(2) {
+                    if let Some(g) = bound
+                        && g != Sort::Real
+                    {
+                        return Err(TypeError {
+                            op,
+                            operand: Some(i),
+                            got: Some(g),
+                            want: ExpectedSort::Exact(Sort::Real),
+                        });
+                    }
+                }
+                Ok(operands[0].or(operands[1]))
+            }
+            Self::Tuple => Ok(Some(Sort::Tuple)),
+        }
+    }
+}
 
 /// The op table: the single place an operation is declared.
 ///
@@ -28,7 +415,7 @@ use crate::ir::shift::ShiftCount;
 /// The designs this replaced, and what each got wrong, are in
 /// `docs/archive/designs/opkind-numbering-is-private.md` §4.
 macro_rules! op_table {
-    ($( $(#[$attr:meta])* $name:ident = $code:literal, )+) => {
+    ($( $(#[$attr:meta])* $name:ident = $code:literal : $sig:expr, )+) => {
         /// Unified enumeration of all IR operations.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[repr(u8)]
@@ -86,56 +473,65 @@ macro_rules! op_table {
             pub const fn variant_name(self) -> &'static str {
                 match self { $( Self::$name => stringify!($name), )+ }
             }
+
+            /// This op's type signature, declared beside the op in `op_table!`.
+            ///
+            /// Generated from the table, so an op cannot be added without one.
+            #[inline]
+            #[must_use]
+            pub const fn signature(self) -> Signature {
+                match self { $( Self::$name => $sig, )+ }
+            }
         }
     };
 }
 
 op_table! {
     // --- Basic Arithmetic ---
-    Var = 0,
-    Const = 1,
-    Add = 2,
-    Sub = 3,
-    Mul = 4,
-    Div = 5,
-    Neg = 6,
-    Sqrt = 7,
-    Rsqrt = 8,
-    Abs = 9,
-    Min = 10,
-    Max = 11,
-    MulAdd = 12,
+    Var = 0 : Signature::Leaf,
+    Const = 1 : Signature::Leaf,
+    Add = 2 : Signature::REAL2,
+    Sub = 3 : Signature::REAL2,
+    Mul = 4 : Signature::REAL2,
+    Div = 5 : Signature::REAL2,
+    Neg = 6 : Signature::REAL1,
+    Sqrt = 7 : Signature::REAL1,
+    Rsqrt = 8 : Signature::REAL1,
+    Abs = 9 : Signature::REAL1,
+    Min = 10 : Signature::REAL2,
+    Max = 11 : Signature::REAL2,
+    MulAdd = 12 : Signature::REAL3,
 
     // --- Extended Math ---
-    Recip = 13,
-    Floor = 14,
-    Ceil = 15,
-    Round = 16,
+    Recip = 13 : Signature::REAL1,
+    Floor = 14 : Signature::REAL1,
+    Ceil = 15 : Signature::REAL1,
+    Round = 16 : Signature::REAL1,
 
     // --- Trigonometry ---
-    Sin = 17,
-    Cos = 18,
-    Tan = 19,
-    Asin = 20,
-    Acos = 21,
-    Atan = 22,
-    Atan2 = 23,
+    Sin = 17 : Signature::REAL1,
+    Cos = 18 : Signature::REAL1,
+    Tan = 19 : Signature::REAL1,
+    Asin = 20 : Signature::REAL1,
+    Acos = 21 : Signature::REAL1,
+    Atan = 22 : Signature::REAL1,
+    Atan2 = 23 : Signature::REAL2,
 
     // --- Exponentials ---
-    Exp = 24,
-    Exp2 = 25,
-    Ln = 26,
-    Log2 = 27,
-    Log10 = 28,
-    Pow = 29,
+    Exp = 24 : Signature::REAL1,
+    Exp2 = 25 : Signature::REAL1,
+    Ln = 26 : Signature::REAL1,
+    Log2 = 27 : Signature::REAL1,
+    Log10 = 28 : Signature::REAL1,
+    Pow = 29 : Signature::REAL2,
 
     // --- Comparison ---
-    Lt = 30,
-    Le = 31,
-    Gt = 32,
-    Ge = 33,
-    Eq = 34,
-    Ne = 35,
+    Lt = 30 : Signature::CMP,
+    Le = 31 : Signature::CMP,
+    Gt = 32 : Signature::CMP,
+    Ge = 33 : Signature::CMP,
+    Eq = 34 : Signature::CMP,
+    Ne = 35 : Signature::CMP,
 
     // --- Control Flow ---
     /// `If(m, a, b)` is `if m then a else b`: two live cases, so it is
@@ -147,10 +543,10 @@ op_table! {
     /// that name hid the `if`, and the emitter built on the misreading —
     /// blend by default, a branch bought per node in `emit/guards.rs` —
     /// cost 73% of a glyph bake.
-    If = 36,
+    If = 36 : Signature::Choice,
 
     // --- Structure ---
-    Tuple = 37,
+    Tuple = 37 : Signature::Tuple,
 
     // --- Bit manipulation (integer-domain primitives) ---
     // These let exp/ln/log lower to arithmetic: each maps 1:1 to a single
@@ -159,20 +555,20 @@ op_table! {
     // `Float` is the one back (codes 52 and 53 below).
     /// Truncate f32 lanes to i32 (`cvttps2dq` / `fcvtzs`): a *conversion*,
     /// which changes the bits. The reinterpretation is [`OpKind::Bits`].
-    TruncToInt = 38,
+    TruncToInt = 38 : Signature::REAL_TO_INT,
     /// Convert i32 lanes to f32 (`cvtdq2ps` / `scvtf`): a *conversion*,
     /// which changes the bits. The reinterpretation is [`OpKind::Float`].
-    IntToFloat = 39,
+    IntToFloat = 39 : Signature::INT_TO_REAL,
     /// Integer (i32) lane-wise add (`paddd` / `add .4s`).
-    IAdd = 40,
+    IAdd = 40 : Signature::INT2,
     /// Logical shift-left of i32 lanes; RHS is a `Const` shift amount.
-    Shl = 41,
+    Shl = 41 : Signature::SHIFT,
     /// Logical shift-right of i32 lanes; RHS is a `Const` shift amount.
-    Shr = 42,
+    Shr = 42 : Signature::SHIFT,
     /// Bitwise AND of lane bit patterns (`andps` / `and`).
-    BitAnd = 43,
+    BitAnd = 43 : Signature::Bitwise,
     /// Bitwise OR of lane bit patterns (`orps` / `orr`).
-    BitOr = 44,
+    BitOr = 44 : Signature::Bitwise,
 
     // --- Differentiation ---
     /// Symbolic derivative `∂(child0)/∂(var)` where `child1` is a `Const` whose
@@ -181,23 +577,23 @@ op_table! {
     /// whatever survives (budget miss, unsupported op) falls to the runtime
     /// `lower_dwrt` pass, which either eliminates it or refuses to compile.
     /// It must never reach a backend.
-    Dwrt = 45,
+    Dwrt = 45 : Signature::Derivative,
 
     // --- Bound memory (lattices) ---
     /// Buffer leaf: a slot referencing a `BufferDecl` in the arena's buffer
     /// table. The declared extents are static IR; the contents are bound at
     /// JIT-compile time. See `docs/archive/designs/KERNELS_AND_LATTICES.md`.
-    Buffer = 46,
+    Buffer = 46 : Signature::Leaf,
     /// Read a bound buffer: `Gather(buffer, x, y)` where `buffer` is a
     /// `Buffer` leaf. Semantics match `DiscreteManifold::eval`: floor the
     /// indices, clamp to the declared extents, gather row-major.
-    Gather = 47,
+    Gather = 47 : Signature::GATHER,
     /// Primitive gather: `RawGather(buffer, index)` reads `buffer`'s contents
     /// at the already-computed linear lane `index` (truncated to int), with no
     /// floor/clamp/row-major math. `Gather` lowers to index arithmetic (built
     /// from existing ops) plus this primitive — the analogue of `raw_mul` under
     /// `mul`. The index is trusted to be in bounds (the lowering clamps it).
-    RawGather = 48,
+    RawGather = 48 : Signature::RAW_GATHER,
 
     // --- Reduction (lattice fold) ---
     /// Fold a body over a bounded domain: the kind of an
@@ -208,13 +604,13 @@ op_table! {
     /// data too, not children — see `fold.rs` for the `Const`-child encoding
     /// it replaced. Legal through codegen, which emits a surviving fold as a
     /// loop (`passes::legalize_back` leaves every one standing).
-    Reduce = 49,
+    Reduce = 49 : Signature::Fold,
 
     // --- Uniforms (per-call scalars) ---
     /// Uniform leaf: a slot referencing a `UniformDecl` in the arena's
     /// uniform table. A scalar invariant across the lattice, supplied per
     /// call from a block; never folded, loaded once per call.
-    Uniform = 50,
+    Uniform = 50 : Signature::Leaf,
 
     /// An unbound scalar slot: a leaf with no value. It is never folded,
     /// matched by no rewrite rule, and its derivative is zero.
@@ -224,7 +620,7 @@ op_table! {
     /// corpus's). The JIT emitter and the compiler's emission both panic on
     /// one. The e-graph holds one only under `Vocabulary::Templates`;
     /// `Vocabulary::Runtime` declines it.
-    Param = 51,
+    Param = 51 : Signature::Leaf,
 
     // --- Reinterpretation (Real ↔ Int, the same bits) ---
     /// Read a real lane's bits as an integer: `Bits : Real → Int`. The value
@@ -237,59 +633,59 @@ op_table! {
     /// [`OpKind::TruncToInt`] computes a different pattern.
     ///
     /// It folds a [`Lit::Real`] to the [`Lit::Int`] with the same bits.
-    Bits = 52,
+    Bits = 52 : Signature::REAL_TO_INT,
     /// Read an integer lane's bits as a real: `Float : Int → Real`, the
     /// inverse of [`OpKind::Bits`], and like it zero instructions: the node is
     /// its operand. `expand_exp2` builds `2^k` as `Float((k + 127) << 23)`.
     /// Not a conversion: [`OpKind::IntToFloat`] computes a different pattern.
     /// It folds a [`Lit::Int`] to the [`Lit::Real`] with the same bits.
-    Float = 53,
+    Float = 53 : Signature::INT_TO_REAL,
 
     // --- Word arithmetic ---
     // On a 32-bit word: exact, total and the same on every target, for every
     // pattern of either operand. `IAdd`, `BitAnd`, `BitOr` and the logical
     // shifts above are the rest of the set.
-    /// Bitwise exclusive or of two words.
-    BitXor = 54,
+    /// Bitwise exclusive or of two words or two masks.
+    BitXor = 54 : Signature::Bitwise,
     /// `a - b`, wrapping: the low 32 bits of the difference.
-    ISub = 55,
+    ISub = 55 : Signature::INT2,
     /// `a * b`, wrapping: the low 32 bits of the product, which are the same
     /// whether the operands are read as signed or unsigned.
-    IMul = 56,
+    IMul = 56 : Signature::INT2,
     /// The lesser of two words read as `i32`.
-    IMin = 57,
+    IMin = 57 : Signature::INT2,
     /// The greater of two words read as `i32`.
-    IMax = 58,
+    IMax = 58 : Signature::INT2,
     /// Arithmetic shift-right: `floor(i32 / 2^count)`, the sign bit shifted in.
     /// RHS is a `Const` shift amount, as for [`OpKind::Shr`].
-    Sar = 59,
+    Sar = 59 : Signature::SHIFT,
 
     // --- Words as tables ---
     /// The number of bits set in a word, `0..=32`.
-    Popcount = 60,
+    Popcount = 60 : Signature::INT1,
     /// `Lookup(buffer, row, x)`: a sixteen-entry byte table applied to each
     /// byte of a word. Byte `k` of the result is byte `x_k & 15` of the
     /// table's row `row`, where a row is four words read as sixteen
     /// little-endian bytes. `buffer` is a `Buffer` leaf four words wide; `row`
     /// is a real, floored and clamped to the buffer's rows as `Gather`'s `y`
     /// is. The table is an operand, so a bound one is replaced per call.
-    Lookup = 61,
+    Lookup = 61 : Signature::LOOKUP,
     /// The legalized `Lookup`, as `RawGather` is to `Gather`:
     /// `RawLookup(buffer, word, x)` reads the sixteen bytes that start at the
     /// already-clamped word index `word` (a real, truncated), and byte `k` of
     /// the result is byte `x_k` of them. Its domain is a word whose every byte
     /// is below sixteen; its one builder, `passes::legalize_back`, masks `x`
     /// with `0x0f0f0f0f` first, so no other word reaches it.
-    RawLookup = 62,
+    RawLookup = 62 : Signature::LOOKUP,
 
     // --- Costs: unsigned words that saturate ---
     // `min` and `+` on `0..=2^32 - 1`, a commutative semiring. Neither wraps
     // and neither reads a sign, so a sum too large to hold compares as the
     // greatest cost and never as a small one.
     /// `min(a + b, 2^32 - 1)` over the integers, both words unsigned.
-    UAddSat = 63,
+    UAddSat = 63 : Signature::INT2,
     /// The lesser of two words read as `u32`.
-    UMin = 64,
+    UMin = 64 : Signature::INT2,
 
     // --- Bit matrices ---
     // `(m0, m1, x)`: an 8×8 matrix of bits applied to each byte of a word, a
@@ -301,11 +697,11 @@ op_table! {
     // call, or differ from lane to lane.
     /// Byte `k` is the exclusive or of the columns `c` whose bit is set in
     /// byte `k` of `x`: the product over GF(2). Two terms that agree cancel.
-    BitMatXor = 65,
+    BitMatXor = 65 : Signature::INT3,
     /// Byte `k` is the or of the columns `c` whose bit is set in byte `k` of
     /// `x`: the product over the Boolean semiring. Nothing cancels, so it is
     /// the one that follows paths in a graph.
-    BitMatOr = 66,
+    BitMatOr = 66 : Signature::INT3,
     /// Fused negative multiply-add: `NegMulAdd(a, b, c) = c - a * b`.
     ///
     /// Rounds once on native FMA targets (`vfnmadd{132,213,231}ps` on
@@ -316,41 +712,41 @@ op_table! {
     /// SIMD128 baseline lowers to `f32x4.mul` + `f32x4.sub` (two roundings)
     /// — the same precision contract as [`Self::MulAdd`]. Emitted by
     /// `NegFmaFusion` and lowering.
-    NegMulAdd = 67,
+    NegMulAdd = 67 : Signature::REAL3,
     /// Signed 4-byte dot product accumulated into a 32-bit word:
     /// `IDot(acc, a, b) = acc + sum_{k=0..4} (a_k as i8 as i32) * (b_k as i8 as i32)`.
     /// Native on ARM `FEAT_DotProd` (`SDOT`); emulated in word arithmetic elsewhere.
-    IDot = 68,
+    IDot = 68 : Signature::INT3,
     /// Unsigned 4-byte dot product accumulated into a 32-bit word:
     /// `UDot(acc, a, b) = acc + sum_{k=0..4} (a_k as u8 as i32) * (b_k as u8 as i32)`.
     /// Native on ARM `FEAT_DotProd` (`UDOT`); emulated in word arithmetic elsewhere.
-    UDot = 69,
+    UDot = 69 : Signature::INT3,
     /// Mixed unsigned×signed 4-byte dot product accumulated into a 32-bit word:
     /// `UIDot(acc, a, b) = acc + sum_{k=0..4} (a_k as u8 as i32) * (b_k as i8 as i32)`.
     /// No target has an instruction for it yet: one with `IDot` gets two of
     /// those (`passes::MixedDot::ThroughSigned`), every other word arithmetic.
-    UIDot = 70,
+    UIDot = 70 : Signature::INT3,
 
     // --- Absolute-value fusions ---
     // Each is its meaning ([`OpKind::meaning`]) as one op, offered by a
     // rewrite rule and priced per target: one instruction on aarch64, the
     // meaning's own instructions everywhere else.
     /// Absolute difference: `AbsDiff(a, b) = |a - b|` (`FABD` on aarch64).
-    AbsDiff = 71,
+    AbsDiff = 71 : Signature::REAL2,
     /// `AbsLt(a, b) = |a| < |b|`: a mask, ordered like [`Self::Lt`], so false
     /// for a NaN on every target (`FACGT` with its operands swapped on
     /// aarch64).
-    AbsLt = 72,
+    AbsLt = 72 : Signature::CMP,
     /// `AbsLe(a, b) = |a| <= |b|`: a mask, ordered like [`Self::Le`]
     /// (`FACGE` with its operands swapped on aarch64).
-    AbsLe = 73,
+    AbsLe = 73 : Signature::CMP,
     /// `AbsGt(a, b) = |a| > |b|`: a mask. A NaN operand answers as
     /// [`Self::Gt`]'s does on the same target: true on x86, false on aarch64
     /// (`FACGT`).
-    AbsGt = 74,
+    AbsGt = 74 : Signature::CMP,
     /// `AbsGe(a, b) = |a| >= |b|`: a mask, with [`Self::Ge`]'s answer for a
     /// NaN on the same target (`FACGE` on aarch64).
-    AbsGe = 75,
+    AbsGe = 75 : Signature::CMP,
 }
 
 /// One primitive step in a compound [`OpKind`]'s algebraic meaning.
@@ -1200,60 +1596,6 @@ impl OpKind {
         Some(Lit::Real(real))
     }
 
-    /// Whether this op's result is a lane **bit pattern** rather than a number.
-    ///
-    /// A comparison's result is a mask, which the folder spells as
-    /// [`Lit::Mask`] and never as a float; the integer-domain primitives'
-    /// is a word, a [`Lit::Int`], and they are how exp/log lower to arithmetic;
-    /// `If`/`BitAnd`/`BitOr` pass patterns through; [`Self::Bits`] *is* the
-    /// reading of a lane as a pattern, and [`Self::Float`] is the reading
-    /// back as a number, so it is not here. `If` may hand through an arm that
-    /// is a non-finite real, which is the intended output rather than an
-    /// overflow, and is what separates it from `1e38 * 1e38` — the case a
-    /// folder is right to refuse. The predicate lasts exactly until every node
-    /// has its own type.
-    #[must_use]
-    pub const fn is_bitwise_domain(self) -> bool {
-        matches!(
-            self,
-            Self::Lt
-                | Self::Le
-                | Self::Gt
-                | Self::Ge
-                | Self::Eq
-                | Self::Ne
-                | Self::If
-                | Self::BitAnd
-                | Self::BitOr
-                | Self::TruncToInt
-                | Self::IntToFloat
-                | Self::IAdd
-                | Self::Shl
-                | Self::Shr
-                | Self::Bits
-                | Self::BitXor
-                | Self::ISub
-                | Self::IMul
-                | Self::IMin
-                | Self::IMax
-                | Self::Sar
-                | Self::Popcount
-                | Self::Lookup
-                | Self::RawLookup
-                | Self::UAddSat
-                | Self::UMin
-                | Self::BitMatXor
-                | Self::BitMatOr
-                | Self::IDot
-                | Self::UDot
-                | Self::UIDot
-                | Self::AbsLt
-                | Self::AbsLe
-                | Self::AbsGt
-                | Self::AbsGe
-        )
-    }
-
     /// Evaluate a binary operation on constant arguments.
     ///
     /// Returns `None` for non-binary operations and for arguments of the
@@ -1282,6 +1624,7 @@ impl OpKind {
                 return match self {
                     Self::BitAnd => Some(Lit::Mask(a && b)),
                     Self::BitOr => Some(Lit::Mask(a || b)),
+                    Self::BitXor => Some(Lit::Mask(a ^ b)),
                     _ => None,
                 };
             }
@@ -2083,7 +2426,7 @@ mod from_method_call {
 
 #[cfg(test)]
 mod algebraic_properties {
-    use super::OpKind;
+    use super::{OpKind, Signature, Sort};
     use crate::ir::lit::Lit;
 
     const COMMUTATIVE: &[OpKind] = &[
@@ -2205,52 +2548,16 @@ mod algebraic_properties {
         }
     }
 
-    const BITWISE_DOMAIN: &[OpKind] = &[
-        OpKind::Lt,
-        OpKind::Le,
-        OpKind::Gt,
-        OpKind::Ge,
-        OpKind::Eq,
-        OpKind::Ne,
-        OpKind::If,
-        OpKind::BitAnd,
-        OpKind::BitOr,
-        OpKind::TruncToInt,
-        OpKind::IntToFloat,
-        OpKind::IAdd,
-        OpKind::Shl,
-        OpKind::Shr,
-        OpKind::Bits,
-        OpKind::BitXor,
-        OpKind::ISub,
-        OpKind::IMul,
-        OpKind::IMin,
-        OpKind::IMax,
-        OpKind::Sar,
-        OpKind::Popcount,
-        OpKind::Lookup,
-        OpKind::RawLookup,
-        OpKind::UAddSat,
-        OpKind::UMin,
-        OpKind::BitMatXor,
-        OpKind::BitMatOr,
-        OpKind::IDot,
-        OpKind::UDot,
-        OpKind::UIDot,
-        OpKind::AbsLt,
-        OpKind::AbsLe,
-        OpKind::AbsGt,
-        OpKind::AbsGe,
-    ];
-
     #[test]
-    fn flag_masks_bitops_and_integer_primitives_as_bitwise_domain() {
+    fn every_ops_signature_matches_its_arity() {
         for op in OpKind::all() {
-            assert_eq!(
-                op.is_bitwise_domain(),
-                BITWISE_DOMAIN.contains(&op),
-                "{op:?} bitwise-domain mismatch"
-            );
+            match op.signature() {
+                Signature::Leaf | Signature::Tuple => assert_eq!(op.arity(), 0, "{op:?}"),
+                Signature::Fixed { params, .. } => assert_eq!(op.arity(), params.len(), "{op:?}"),
+                Signature::Choice => assert_eq!(op.arity(), 3, "{op:?}"),
+                Signature::Bitwise | Signature::Derivative => assert_eq!(op.arity(), 2, "{op:?}"),
+                Signature::Fold => assert_eq!(op.arity(), 1, "{op:?}"),
+            }
         }
     }
 
@@ -2271,8 +2578,20 @@ mod algebraic_properties {
             assert_eq!(OpKind::Bits.eval_unary(int), None);
             assert_eq!(OpKind::Float.eval_unary(real), None);
         }
-        assert!(OpKind::Bits.is_bitwise_domain(), "its result is a pattern");
-        assert!(!OpKind::Float.is_bitwise_domain(), "its result is a number");
+        assert_eq!(
+            OpKind::Bits.signature(),
+            Signature::Fixed {
+                params: &[Sort::Real],
+                ret: Sort::Int,
+            }
+        );
+        assert_eq!(
+            OpKind::Float.signature(),
+            Signature::Fixed {
+                params: &[Sort::Int],
+                ret: Sort::Real,
+            }
+        );
     }
 
     #[test]
@@ -2639,7 +2958,8 @@ mod eval_binary_arms {
             assert_eq!(op.eval_binary(real(1.0), real(2.0)), None, "{op:?}");
             assert_eq!(op.eval_binary(Lit::Int(a), real(2.0)), None, "{op:?}");
             let mask = Lit::Mask(true);
-            assert_eq!(op.eval_binary(mask, mask), None, "{op:?}");
+            let want_mask = (op == OpKind::BitXor).then_some(Lit::Mask(false));
+            assert_eq!(op.eval_binary(mask, mask), want_mask, "{op:?}");
         }
     }
 
