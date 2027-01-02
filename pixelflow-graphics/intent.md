@@ -43,6 +43,10 @@ Metal and WebGPU scenes require compatible surface targets.
 [FreeType](tests/freetype_oracle.rs)
 and [golden-image checks](tests/common/intent.md) cover different boundaries.
 The [manifest](Cargo.toml) has no dependency on a window runtime or terminal.
+`scripts/check-pixelflow-exports.sh` guards the crate root against new leaks
+(tracking `AttrFlags` in
+[pixelflow_exports_exceptions.txt](../scripts/pixelflow_exports_exceptions.txt),
+which only shrinks).
 
 ## Behind
 As of 2026-12-22 [packing](src/render/packed.rs) and [vector formulas](src/vector/loop_blinn.rs)

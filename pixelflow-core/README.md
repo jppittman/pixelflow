@@ -25,10 +25,10 @@ fn main() {
         .sub(&distance)
         .clamp(&Kernel::constant(0.0), &Kernel::constant(1.0));
 
-    let pixels = Lattice::frame(64, 64).bake_pixels(&coverage);
-    assert_eq!(pixels.buffer().len(), 64 * 64);
-    assert_eq!(pixels.buffer()[0], 0.0);
-    assert_eq!(pixels.buffer()[32 * 64 + 32], 1.0);
+    let samples = Lattice::frame(64, 64).bake(&coverage);
+    assert_eq!(samples.buffer().len(), 64 * 64);
+    assert_eq!(samples.buffer()[0], 0.0);
+    assert_eq!(samples.buffer()[32 * 64 + 32], 1.0);
 }
 ```
 
@@ -65,7 +65,6 @@ fn main() {
 | Operation | Samples |
 |---|---|
 | `grid.bake(&field)` | Integer indices starting at `(0, 0)` |
-| `grid.bake_pixels(&field)` | Pixel centers starting at `(0.5, 0.5)` |
 | `Lattice::index(n).bake(&field)` | A single row of `n` samples at `Y = 0` |
 | `Lattice::scanline(&field, width, y)` | A single row at integer index `y` |
 | `Lattice::eval_at(&field, x, y)` | One sample at arbitrary real coordinates |

@@ -307,8 +307,6 @@ impl PlaneRegion {
     }
 }
 
-use super::PIXEL_CENTER;
-
 /// **A manifold is a [`Kernel`] compiled at a lattice's shape** — the thing
 /// you can sample over a domain, and the only compiled object a consumer
 /// names.
@@ -460,18 +458,6 @@ impl Manifold {
             jit_cache::FrameImages::new(None).extracted(k, s)
         })
     }
-
-    pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
-        assert!(!extent.contains(&0), "empty pixel lattice");
-        let shifted = kernel.at(
-            Kernel::x().add(&Kernel::constant(0.5)),
-            Kernel::y().add(&Kernel::constant(0.5)),
-        );
-        Self::compile(&shifted, extent)
-    }
-
-    /// Default height of a worker claim.
-    pub const DEFAULT_BAND_ROWS: u32 = jit_cache::DEFAULT_BAND_ROWS;
 
     fn from_link(kernel: &Kernel, shape: LatticeShape, linked: jit_cache::Linked) -> Self {
         let link = jit_cache::Linked {

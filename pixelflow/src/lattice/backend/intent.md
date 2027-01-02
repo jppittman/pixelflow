@@ -42,14 +42,12 @@ kernel requires an immutable host capture, cached once per shared result.
   The lattice does not acquire a window or run its event loop.
 
 ## Contract
-- [`LatticeBackend`](mod.rs) exposes `bake`, `compile` and `compile_pixels`.
-  `bake_pixels` shifts the field by half a sample. Ordinary bake uses indices.
+- [`LatticeBackend`](mod.rs) exposes `bake` and `compile` over integer lattice
+  indices. Coordinate offsets (such as pixel centers) are contramaps composed on
+  the `Kernel` by the caller.
 - `LatticeKernel<B>` selects `Program` and `Table` for a supported result.
   `Collapse<B>` runs a bound demand. [CPU records](../manifold/record.rs)
   project onto these same interfaces.
-- GPU `compile_surface` prepares BGRA on Metal or RGBA on WebGPU.
-  [Graphics packing](../../../../pixelflow-graphics/src/render/packed.rs)
-  supplies the Metal surface expression.
 
 ## Enforced by
 [CPU tests](../tests.rs) check partial tails and resident origins. Tests in

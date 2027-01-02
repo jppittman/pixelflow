@@ -526,12 +526,18 @@ pub(crate) trait Key: Eq + Hash + Clone {}
 #[cfg(feature = "hash-memo")]
 impl<T: Eq + Hash + Clone> Key for T {}
 
-pub(crate) struct Builder<T: Key> {
+/// A payload owns its data while the index retains only its stable identity.
+pub(crate) trait Intern: Clone {
+    type Identity: Key;
+    fn identity(&self) -> Self::Identity;
+}
+
+pub(crate) struct Builder<T: Intern> {
     dag: Dag<T>,
     // Keyed on raw indices rather than `Id`, so the memo's `Ord`/`Hash`
     // requirement lands on a `u32` instead of forcing those bounds onto the
     // public handle, which needs neither.
-    memo: Memo<(T, Vec<u32>), u32>,
+    memo: Memo<(T::Identity, Vec<u32>), u32>,
 }
 
 // Manual, like `Dag<T>`'s own: a clone's `dag` mints a new identity (see
@@ -541,7 +547,7 @@ pub(crate) struct Builder<T: Key> {
 // calls — `ExprArena` — clones the whole arena the way every `Kernel`
 // combinator already does (composition is "fresh graph, splice, done"),
 // so this has to exist for that `#[derive(Clone)]` to keep working.
-impl<T: Key> Clone for Builder<T> {
+impl<T: Intern> Clone for Builder<T> {
     fn clone(&self) -> Self {
         Builder {
             dag: self.dag.clone(),
@@ -550,13 +556,13 @@ impl<T: Key> Clone for Builder<T> {
     }
 }
 
-impl<T: Key> Default for Builder<T> {
+impl<T: Intern> Default for Builder<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Key> Builder<T> {
+impl<T: Intern> Builder<T> {
     #[must_use]
     pub(crate) fn new() -> Self {
         Builder {
@@ -597,11 +603,14 @@ impl<T: Key> Builder<T> {
     }
 
     pub(crate) fn intern(&mut self, value: T, children: &[Id]) -> Id {
-        let key = (value, children.iter().map(|c| c.0).collect::<Vec<_>>());
+        let key = (
+            value.identity(),
+            children.iter().map(|c| c.0).collect::<Vec<_>>(),
+        );
         if let Some(&ix) = self.memo.get(&key) {
             return Id(ix);
         }
-        let id = self.dag.push(key.0.clone(), children);
+        let id = self.dag.push(value, children);
         self.memo.insert(key, id.0);
         id
     }
@@ -834,6 +843,14 @@ mod tests {
         Var(&'static str),
         Add,
         Mul,
+    }
+
+    impl crate::ir::dag::Intern for Op {
+        type Identity = Self;
+
+        fn identity(&self) -> Self {
+            self.clone()
+        }
     }
 
     fn depth<T>(n: Node<'_, T>) -> usize {

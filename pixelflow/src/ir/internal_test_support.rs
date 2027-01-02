@@ -26,6 +26,14 @@ pub enum Payload {
     Op(OpKind),
 }
 
+impl crate::ir::dag::Intern for Payload {
+    type Identity = Self;
+
+    fn identity(&self) -> Self {
+        self.clone()
+    }
+}
+
 /// How a fixture adds a node.
 #[derive(Clone, Copy)]
 pub enum Consing {
