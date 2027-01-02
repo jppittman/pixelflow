@@ -103,6 +103,7 @@ pub enum RangeSort {
 enum Definition {
     Local(Kernel),
     Import {
+        body: Option<Kernel>,
         symbol: u64,
         variance: Variance,
         range: RangeSort,
@@ -192,7 +193,7 @@ impl KernelRef {
 
     fn summary(&self) -> &Factors {
         self.0.factors.get_or_init(|| match &self.0.definition {
-            Definition::Local(kernel) => Factors::of(kernel),
+            Definition::Local(kernel) | Definition::Import { body: Some(kernel), .. } => Factors::of(kernel),
             Definition::Import { variance, .. } => Factors {
                 captures: OnceLock::new(),
                 result: *variance,
@@ -230,7 +231,7 @@ impl KernelRef {
     pub fn body(&self) -> Option<&Kernel> {
         match &self.0.definition {
             Definition::Local(k) => Some(k),
-            Definition::Import { .. } => None,
+            Definition::Import { body, .. } => body.as_ref(),
         }
     }
 
@@ -345,6 +346,11 @@ impl KernelStore {
     /// owns its realizations. The reserved first byte separates the identity
     /// from every encoding of a local term.
     pub(crate) fn import(symbol: u64, variance: Variance, range: RangeSort) -> KernelRef {
+        Self::import_with_body(symbol, variance, range, None)
+    }
+
+    /// Instances share the executable symbol but have independent bindings.
+    pub(crate) fn import_with_body(symbol: u64, variance: Variance, range: RangeSort, body: Option<Kernel>) -> KernelRef {
         let mut key = vec![u8::MAX];
         key.extend_from_slice(&symbol.to_le_bytes());
         key.extend_from_slice(&variance.bits().to_le_bytes());
@@ -357,15 +363,17 @@ impl KernelStore {
                 key.extend(fields.iter().map(|field| *field as u8));
             }
         }
+        key.push(u8::from(body.is_some()));
         let form = Canonical {
             key,
-            buffers: Vec::new(),
-            uniforms: Vec::new(),
+            buffers: body.as_ref().map_or_else(Vec::new, |k| k.buffers().to_vec()),
+            uniforms: body.as_ref().map_or_else(Vec::new, |k| k.uniforms().to_vec()),
         };
         intern_definition(
             KernelKey::of_canonical(&form),
             form,
             Definition::Import {
+                body,
                 symbol,
                 variance,
                 range,

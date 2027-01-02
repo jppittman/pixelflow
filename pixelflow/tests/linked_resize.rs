@@ -1,9 +1,8 @@
-//! Only symbol, ABI and machine images cross this boundary. A compiler
-//! invocation at runtime would need a source body the application lacks.
+//! Exercise direct execution and composition of build-time artifacts.
 use pixelflow::{IndexRange, Lattice};
 
 #[test]
-fn bind_and_resize_a_body_free_kernel() {
+fn bind_and_resize_a_linked_kernel() {
     let field = pixelflow::platform_kernel!(linked_fixture::field);
     let [offset] = field.discrete_inputs()[..] else {
         panic!("expected one discrete input")
@@ -145,4 +144,47 @@ fn a_snapshot_cannot_omit_an_open_argument() {
     };
     let field = pixelflow::Kernel::x().mul(&pixelflow::Kernel::open(&GAIN));
     let _ = field.arguments(&[], [], &[]);
+}
+
+#[test]
+fn compose_resident_definitions_at_schedule_time() {
+    use pixelflow::Kernel;
+    let a = pixelflow::platform_kernel!(linked_fixture::scalar);
+    let b = pixelflow::platform_kernel!(linked_fixture::scalar);
+    let sum = a.add(&b.at([Kernel::y(), Kernel::x()]));
+    let grid = Lattice::new([7, 3]);
+    let mut program = grid.compile(&sum);
+    for [w, h] in [[7, 3], [11, 4]] {
+        program.set_extent([w, h]).unwrap();
+        let mut out = vec![0.; (w * h) as usize];
+        let range = IndexRange::new(0, 0, w as usize, h as usize);
+        Lattice::from_buffer(range, &mut out).collapse(&program);
+        #[cfg(any(feature = "metal", target_arch = "wasm32"))]
+        {
+            let gpu = Lattice::new([w, h])
+                .on(pixelflow::PlatformGpu)
+                .compile(&sum)
+                .unwrap();
+            assert_eq!(gpu.collapse().unwrap(), out);
+        }
+        for (i, value) in out.into_iter().enumerate() {
+            let [x, y] = [i as u32 % w, i as u32 / w];
+            let sample = |n| if n == 0 { 3. } else { 19. };
+            assert_eq!(value, sample(x) + sample(y) + (x + y) as f32);
+        }
+    }
+}
+
+#[test]
+fn schedule_a_moving_import_after_swapping_axes() {
+    use pixelflow::Kernel;
+    let field = pixelflow::platform_kernel!(linked_fixture::moving);
+    let placed = field.at([Kernel::y(), Kernel::x()]);
+    let cpu = Lattice::new([3, 2]).compile(&placed).unwrap();
+    let mut block = cpu.block();
+    assert!(block.snapshot([3, 2], &[3., 99., 7.], &[]).is_empty());
+    let mut out = [0u32; 6];
+    Lattice::from_buffer(IndexRange::new(0, 0, 3, 2), &mut out[..])
+        .collapse(&cpu.with_uniforms(&block));
+    assert_eq!(out, [240, 250, 260, 241, 251, 261]);
 }

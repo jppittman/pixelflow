@@ -84,6 +84,7 @@ impl LinkedTiers {
 /// A kernel's row entry at one shape, compiled at build time for the destination.
 #[derive(Debug)]
 pub struct Artifact {
+    definitions: Vec<u8>,
     arguments: crate::ir::kernel::ArgumentLayout,
     contract: linker::Contract,
     captures: Vec<(usize, std::sync::Arc<[f32]>)>,
@@ -209,6 +210,7 @@ impl Artifact {
             body: None,
         });
         let metadata = Literal::byte_string(&meta_bytes);
+        let definitions = Literal::byte_string(&self.definitions);
         let mut flags = 0;
         if contract.cost_matrix.is_some() {
             flags |= linker::FLAG_HAS_COST_MATRIX;
@@ -267,6 +269,7 @@ impl Artifact {
         let open = &self.open;
         quote! {
             #path::StaticUnitDesc {
+                definitions: #definitions,
                 portable_key: #portable_key,
                 cache_digest: #cache_digest,
                 flags: #flags,
@@ -560,6 +563,7 @@ impl Platform {
                 }
             });
         Ok(Artifact {
+            definitions: linker::Resolver.archive(kernel)?,
             arguments,
             captures,
             contract: linker::Contract::for_image(kernel),

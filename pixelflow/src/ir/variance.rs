@@ -625,7 +625,7 @@ pub(crate) fn binding_changes(
                 ExprData::Buffer(b) => buffer(term.buffer_decl(*b)),
                 ExprData::Param(_) | ExprData::Placeholder(_) => true,
                 ExprData::Ref(k) | ExprData::Apply(k) => {
-                    if k.import().is_some() {
+                    if k.body().is_none() {
                         term.env().uniforms.iter().any(&uniform)
                             || term.env().buffers.iter().any(&buffer)
                     } else {

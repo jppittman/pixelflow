@@ -47,6 +47,7 @@ pub struct LoadedExport {
 /// A registered kernel unit inside a [`DynamicLinker`] / [`LinkRegistry`].
 #[derive(Clone)]
 pub struct LinkedUnit {
+    definitions: &'static [u8],
     /// Portable semantic contract of this unit.
     pub contract: Contract,
     /// Optional IR body (`None` for opaque native-only units).
@@ -79,8 +80,8 @@ impl Contract {
 }
 
 impl LinkedUnit {
-    /// Instantiate an independently bindable word entry without decoding
-    /// source IR. The symbol is shared, argument identities are per instance.
+    /// Instantiate an independently bindable word entry. The symbol is
+    /// shared while captures and private definitions belong to the instance.
     pub fn word_kernel(&self) -> Result<Kernel<crate::ir::Word>, LinkerError> {
         self.import(super::RangeSort::Int)
     }
@@ -98,17 +99,33 @@ impl LinkedUnit {
                 "linked kernel result type mismatch",
             ));
         }
-        Ok(Kernel::imported(
-            self.contract.import(),
-            signature.uniforms.iter().map(|s| UniformDecl {
+        let mut env = crate::ir::ExprArena::new();
+        for s in &signature.uniforms {
+            env.declare_uniform(UniformDecl {
                 id: UniformIdentity::mint_admitting_at_stage(s.admits, s.stage),
                 default: s.default,
-            }),
-            signature.buffers.iter().map(|s| BufferDecl {
+            });
+        }
+        for s in &signature.buffers {
+            env.declare_buffer(BufferDecl {
                 id: BufferIdentity::mint(),
                 width: s.width,
                 height: s.height,
-            }),
+            });
+        }
+        let symbol = if self.definitions.is_empty() {
+            self.contract.import()
+        } else {
+            let body = super::Resolver.instantiate(self.definitions, &env)?;
+            KernelStore::import_with_body(
+                self.contract.portable_key.bits(),
+                self.contract.dependencies,
+                expected,
+                Some(body),
+            )
+        };
+        Ok(Kernel::imported(
+            symbol, env.uniforms().iter().copied(), env.buffers().iter().copied(),
         ))
     }
 
@@ -244,6 +261,8 @@ pub struct CompiledSlot<'a> {
 /// The target supplies its native tiers or SIMD module and its device program.
 #[derive(Clone, Copy, Debug)]
 pub struct StaticUnitDesc {
+    /// Dependency-ordered bound terms for composition within this artifact.
+    pub definitions: &'static [u8],
     /// Stable 64-bit `v1alpha4` [`PortableKey`] digest.
     pub portable_key: u64,
     /// Digest of the kernel and its schedule ABI.
@@ -801,10 +820,18 @@ impl LinkRegistry {
             commit_batch.push((unit.contract, unit.body, unit.impls));
         }
 
-        let committed = self.commit_units(commit_batch)?;
+        let mut committed = self.commit_units(commit_batch)?;
 
         {
             let mut state = self.state.write().expect("LinkRegistry: lock poisoned");
+            for (unit, desc) in committed.iter_mut().zip(units) {
+                if !desc.definitions.is_empty() {
+                    let registered = state.by_portable.get_mut(&unit.contract.portable_key)
+                        .expect("committed static unit");
+                    registered.definitions = desc.definitions;
+                    unit.definitions = desc.definitions;
+                }
+            }
             for (owner, tiers) in devices {
                 state.devices.entry(owner).or_insert_with(|| {
                     // Zero denotes a transient, unregistered driver program.
@@ -978,6 +1005,7 @@ fn apply_unit_locked(guard: &mut RegistryState, unit: StagedUnit) -> LinkedUnit 
     }
 
     let unit = LinkedUnit {
+        definitions: &[],
         contract,
         body,
         kernel_ref: kernel_ref.clone(),
@@ -1540,6 +1568,7 @@ mod tests {
                 0
             };
         let valid = StaticUnitDesc {
+            definitions: &[],
             portable_key: contract.portable_key.bits(),
             cache_digest: crate::codegen::jit_cache::key_digest(&kernel, bounds::fixed([16, 16])),
             flags,
@@ -1596,6 +1625,7 @@ mod tests {
             .into_boxed_slice(),
         );
         let missing_fact_flag = StaticUnitDesc {
+            definitions: &[],
             portable_key: factored_contract.portable_key.bits(),
             cache_digest: 0,
             flags: FLAG_HAS_COST_MATRIX,

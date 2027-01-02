@@ -529,9 +529,14 @@ where
 /// Panics if the serialized [`WireIr`] length exceeds `u32::MAX` or if a
 /// uniform declaration slot exceeds `u32::MAX`.
 pub fn write_bound_term(out: &mut Vec<u8>, arena: &ExprArena, root: ExprId) {
-    let canonical = arena
-        .term(root)
-        .canonical_with_ref_ids(|r| super::PortableKey::of_ref(r).bits());
+    write_bound_with(out, arena, root, |r| super::PortableKey::of_ref(r).bits());
+}
+
+pub(super) fn write_bound_with(
+    out: &mut Vec<u8>, arena: &ExprArena, root: ExprId,
+    name: impl FnMut(&KernelRef) -> u64,
+) {
+    let canonical = arena.term(root).canonical_with_ref_ids(name);
     let wire = WireIr {
         abi_version: ABI_VERSION,
         buffers: canonical

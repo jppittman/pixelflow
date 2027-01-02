@@ -40,6 +40,48 @@ impl LinkOracle for Resolver {
 }
 
 impl Resolver {
+    /// Local ordinals distinguish equal code closed over different arguments.
+    /// Each record uses the entry's ABI slots, including references in warps.
+    pub(crate) fn archive(self, entry: &Kernel) -> Result<Vec<u8>, CompileError> {
+        let slots = &entry.link_signature().expanded;
+        let shape = bounds::scheduled(slots.uniforms.len());
+        let mut search = RowSearch::for_kernel(entry, shape).with_oracle(&Resolver);
+        let mut program = search.extract(None)?;
+        self.resolve(&mut program, search.model(), shape)?;
+        let (arena, root) = &*program.term;
+        let mut graph = Graph::default();
+        graph.walk(arena.term(*root))?;
+        let mut names = BTreeMap::new();
+        let mut bytes = Vec::new();
+        for name in graph.fixed.into_iter().chain(graph.scheduled) {
+            let mut local = crate::ir::ExprArena::new();
+            let id = local.splice_term(name.kernel().term());
+            let (local, id) = local.relink(id, &slots.buffers, &slots.uniforms);
+            super::wire::write_bound_with(&mut bytes, &local, id, |r| names[&r.key()]);
+            names.insert(name.key(), names.len() as u64);
+        }
+        let (root_arena, root) = arena.relink(*root, &slots.buffers, &slots.uniforms);
+        super::wire::write_bound_with(&mut bytes, &root_arena, root, |r| names[&r.key()]);
+        Ok(bytes)
+    }
+
+    pub(super) fn instantiate(
+        self, mut bytes: &[u8], env: &crate::ir::ExprArena,
+    ) -> Result<Kernel, super::LinkerError> {
+        let mut definitions: Vec<KernelRef> = Vec::new();
+        loop {
+            let (arena, id) = super::wire::read_bound_term(&mut bytes, env.clone(), |key| {
+                usize::try_from(key.bits()).ok().and_then(|i| definitions.get(i)).cloned()
+                    .ok_or(super::LinkerError::InvalidNativeImpl("forward or missing private definition"))
+            })?;
+            let body = Kernel::from_extraction(arena, id);
+            if bytes.is_empty() {
+                return Ok(body);
+            }
+            definitions.push(KernelStore::intern(&body));
+        }
+    }
+
     /// Only the work estimate sees an expansion. Emission retains the selected edges.
     pub(crate) fn quote(
         self,
@@ -95,7 +137,11 @@ impl Selection<'_> {
             assert!(existing.is_some(), "cyclic definition {key:?}");
             return Ok(());
         }
-        if k.body().is_none() || Resolver.contract(key).is_some_and(|c| !c.inlineable) {
+        // A retained artifact already contains its extracted, recursively
+        // linked definition. Only its placement in this caller is new.
+        if k.body().is_none_or(Kernel::is_extracted)
+            || Resolver.contract(key).is_some_and(|c| !c.inlineable)
+        {
             self.definitions.insert(key, Some(k.clone()));
             return Ok(());
         }

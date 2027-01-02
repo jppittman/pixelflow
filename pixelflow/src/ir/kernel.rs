@@ -2122,7 +2122,43 @@ impl Kernel {
         let mut buffers = self.inner.buffers.clone();
         merge_buffer_data(&mut buffers, &cx.inner.buffers);
         merge_buffer_data(&mut buffers, &cy.inner.buffers);
-        Self::wrap(b.finish(&[root]), env, buffers)
+        let mut result = Self::wrap(b.finish(&[root]), env, buffers);
+        if let Some(layout) = &self.inner.arguments {
+            // A coordinate change can reorder or discard reads. The actual
+            // identities, not canonical slot numbers, connect both layouts.
+            let before = &self.link_signature().expanded;
+            let after = &result.link_signature().expanded;
+            let old_tables = self.discrete_inputs();
+            let mut projected = ArgumentLayout {
+                arity: layout.arity,
+                table_count: layout.table_count,
+                scalars: Vec::with_capacity(after.uniforms.len()),
+                tables: Vec::new(),
+            };
+            for u in &after.uniforms {
+                let source = if let Some(i) = before.uniforms.iter().position(|d| d.id == u.id) {
+                    layout.scalars[i]
+                } else {
+                    let i = projected.arity;
+                    projected.arity += 1;
+                    ScalarSource::Field(i)
+                };
+                projected.scalars.push(source);
+            }
+            for p in result.discrete_inputs() {
+                let index = if let Some(i) = old_tables.iter().position(|d| *d == p) {
+                    layout.tables[i]
+                } else {
+                    let i = projected.table_count;
+                    projected.table_count += 1;
+                    i
+                };
+                projected.tables.push(index);
+            }
+            Arc::get_mut(&mut result.inner).expect("fresh application").arguments =
+                Some(Arc::new(projected));
+        }
+        result
     }
 
     /// The derivative `∂self/∂var` (0=X, 1=Y), resolved symbolically at
