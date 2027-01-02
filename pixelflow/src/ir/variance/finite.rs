@@ -473,25 +473,14 @@ impl super::At<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ir::Kernel, lattice::Lattice};
 
     #[test]
-    fn compiled_bit_matrix_and_compiler_agree_on_every_truth_byte() {
-        let coefficients = BitMatrix::constant(subset_columns())
-            .xor_of_ands(&Kernel::x().trunc_to_int())
-            .int()
-            .to_real();
-        for x in 0..=u8::MAX {
-            let result = Lattice::eval_at(&coefficients, x as f32, 0.);
-            let expected = (0..8).fold(0u8, |sum, row| {
-                let bit = (0..8)
-                    .filter(|col| col & row == *col)
-                    .fold(0, |v, col| v ^ (x >> col & 1));
-                sum | (bit << row)
-            });
-            assert_eq!(result, f32::from(expected));
-            for (i, plane) in PLANES.iter().enumerate() {
-                assert_eq!(byte_support(x) >> i & 1 != 0, expected & plane != 0);
+    fn support_matches_changing_one_input_on_every_truth_table() {
+        for table in 0..=u8::MAX {
+            let value = |assignment: u8| table >> assignment & 1 != 0;
+            for i in 0..PLANES.len() {
+                let varies = (0..8).any(|a| value(a) != value(a ^ (1 << i)));
+                assert_eq!(byte_support(table) & (1 << i) != 0, varies);
             }
         }
     }

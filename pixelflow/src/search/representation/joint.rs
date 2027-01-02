@@ -159,7 +159,6 @@ impl JointKey {
         let (_, facts) = analyze(&[term.node()], [grid, grid]);
         crate::ir::variance::spatial_images(
             term,
-            extent,
             |n| {
                 let fact = facts[n]?;
                 let linear = fact.form?;
@@ -169,8 +168,8 @@ impl JointKey {
                 let ([base, x, y], frac) = linear.forms[0].coefficients();
                 let unit = 1_i64.checked_shl(frac)?;
                 match (base, x, y) {
-                    (0, a, 0) if a == unit => Some(0),
-                    (0, 0, b) if b == unit => Some(1),
+                    (0, a, 0) if a == unit => Some((0, extent[0])),
+                    (0, 0, b) if b == unit => Some((1, extent[1])),
                     _ => None,
                 }
             },
