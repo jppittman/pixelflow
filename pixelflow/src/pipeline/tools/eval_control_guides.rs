@@ -25,7 +25,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin eval_control_guides -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- eval_control_guides \
 //!     --dev pixelflow-pipeline/data/strict_labels_dev.jsonl \
 //!     --train-guide-report docs/results/2026-09-01-train-guide-report.json \
 //!     --report-json docs/results/2026-09-01-control-guide-comparison.json \
@@ -37,11 +37,11 @@ use std::io::{BufRead, BufReader};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
-use pixelflow::search::egraph::RuleId;
-use pixelflow::search::nnue::guide::{CandidateSummary, SaturationGuide};
+use crate::search::egraph::RuleId;
+use crate::search::nnue::guide::{CandidateSummary, SaturationGuide};
 
-use pixelflow::pipeline::schema::fnv1a64_hex;
-use pixelflow::pipeline::training::guide_linear::{
+use crate::pipeline::schema::fnv1a64_hex;
+use crate::pipeline::training::guide_linear::{
     Record, auc_roc, average_precision, per_rule_rate_guide_from_report,
 };
 
@@ -108,8 +108,8 @@ struct ComparisonReport {
 /// metric); this only decides which sentence the report prints.
 const CLOSE_AUC_GAP: f64 = 0.02;
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
 
     let report_json = std::fs::read_to_string(&args.train_guide_report).unwrap_or_else(|e| {
         panic!(
@@ -168,7 +168,7 @@ fn main() {
         // PerRuleRateGuide reads only the rule identity (see that type's
         // own doc) — every other field is a don't-care filler.
         let summary = CandidateSummary {
-            rule_embed: [0.0; pixelflow::search::nnue::factored::EMBED_DIM],
+            rule_embed: [0.0; crate::search::nnue::factored::EMBED_DIM],
             neighborhood_ops: Vec::new(),
             budget_fraction: 0.0,
             rule: RuleId::from_label(&record.rule_name),

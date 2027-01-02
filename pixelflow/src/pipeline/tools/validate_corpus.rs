@@ -7,20 +7,18 @@
 //! If an existing `bench_corpus.bin` exists, its entries are loaded for dedup and preserved.
 //!
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin validate_corpus
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- validate_corpus
 //! ```
 
 use std::collections::HashSet;
 use std::io::BufRead;
 use std::path::PathBuf;
 
-use pixelflow::ir::ExprArena;
-use pixelflow::pipeline::training::corpus::{read_corpus, write_corpus};
-use pixelflow::pipeline::training::factored::{arena_to_kernel_code, parse_kernel_code_arena};
+use crate::ir::ExprArena;
+use crate::pipeline::training::corpus::{read_corpus, write_corpus};
+use crate::pipeline::training::factored::{arena_to_kernel_code, parse_kernel_code_arena};
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-
+pub(super) fn run(args: Vec<String>) {
     let input_path = args
         .get(1)
         .map(PathBuf::from)
@@ -39,7 +37,7 @@ fn main() {
 
     // Load existing binary corpus for dedup
     let mut seen = HashSet::new();
-    let mut existing: Vec<(String, ExprArena, pixelflow::ir::ExprId)> = Vec::new();
+    let mut existing: Vec<(String, ExprArena, crate::ir::ExprId)> = Vec::new();
     if output_path.exists() {
         match read_corpus(&output_path) {
             Ok(entries) => {

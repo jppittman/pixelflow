@@ -15,8 +15,8 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training --bin bench_jit_corpus
-//! cargo run --release -p pixelflow-pipeline --features training --bin bench_jit_corpus -- \
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- bench_jit_corpus
+//! cargo run --release -p pixelflow --features pipeline --bin pipeline -- bench_jit_corpus \
 //!     --corpus pixelflow-pipeline/data/corpus_train.bin \
 //!     --output pixelflow-pipeline/data/corpus_bench.jsonl \
 //!     --failures pixelflow-pipeline/data/corpus_bench_failures.jsonl
@@ -29,11 +29,11 @@ use std::time::Instant;
 use clap::Parser;
 use serde::Serialize;
 
-use pixelflow::pipeline::jit_bench::{
+use crate::pipeline::jit_bench::{
     BenchError, BenchMode, BenchPosition, BenchResult, BenchSession, CostLabel,
 };
-use pixelflow::pipeline::training::corpus;
-use pixelflow::pipeline::training::factored::arena_to_kernel_code;
+use crate::pipeline::training::corpus;
+use crate::pipeline::training::factored::arena_to_kernel_code;
 
 /// Censoring alarm threshold (audit M2): a run excluding more than this
 /// fraction of its corpus is minting a biased label set and must not be
@@ -149,8 +149,8 @@ fn bench_error_reason(e: &BenchError) -> &'static str {
     }
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
 
     let entries = corpus::read_corpus(std::path::Path::new(&args.corpus))
         .unwrap_or_else(|e| panic!("Failed to read corpus {}: {e}", args.corpus));

@@ -3,15 +3,15 @@
 //! between link/compile and the last pixel no saturation is requested, no
 //! compile is requested of the JIT cache, and no native emission starts.
 //!
-//! This file holds one test on purpose. The compiler's caches and emission
-//! counter are process globals, and a sibling test compiling on another thread
-//! would move the counters this one holds still.
+//! The compiler's caches and emission counter are process globals, and a
+//! sibling test compiling on another thread would move the counters this one
+//! holds still. So the test re-runs this test binary with only itself selected.
 //! See docs/compiler/2026-12-26-compile-ahead-schedule-at-runtime.md, law L3
 //! and §12 step 0.
 
-use pixelflow::codegen::jit_cache;
-use pixelflow::ir::{LatticeShape, Monoid, OpKind, operations::FoldSchedule};
-use pixelflow::search::{
+use crate::codegen::jit_cache;
+use crate::ir::{LatticeShape, Monoid, OpKind, operations::FoldSchedule};
+use crate::search::{
     egraph::CostModel,
     runtime::{
         saturation_cache_stats,
@@ -22,7 +22,7 @@ use pixelflow::search::{
         },
     },
 };
-use pixelflow::{DiscreteParam, IndexRange, Kernel, Lattice, Manifold, Uniform};
+use crate::{DiscreteParam, IndexRange, Kernel, Lattice, Manifold, Uniform};
 use std::sync::Arc;
 
 /// Every way this process can have asked for compilation: each lookup the
@@ -36,12 +36,40 @@ fn compiler_requests() -> [u64; 5] {
         saturation.misses as u64,
         jit.hits,
         jit.misses as u64,
-        pixelflow::codegen::emit::emission_count() as u64,
+        crate::codegen::emit::emission_count() as u64,
     ]
 }
 
+/// Set in the child process that runs the measurement alone.
+const ISOLATED: &str = "PIXELFLOW_RESIZE_ISOLATED";
+
 #[test]
 fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
+    if std::env::var_os(ISOLATED).is_some() {
+        draw_across_resizes();
+        return;
+    }
+    let module = module_path!()
+        .split_once("::")
+        .expect("a test module has a crate prefix")
+        .1;
+    let name = format!("{module}::scheduling_and_drawing_a_linked_plan_never_asks_the_compiler");
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary path"))
+        .args([name.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+        .env(ISOLATED, "1")
+        .output()
+        .expect("re-run the test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A filter that matched nothing also exits successfully.
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "isolated run of {name} failed ({}):\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn draw_across_resizes() {
     // --- Part 1: Exported + linked resident row spans across 5 (w, h, n) resizes ---
     //
     // Explicit pixel-center shift (+0.5) and explicit `row_y` uniform replace

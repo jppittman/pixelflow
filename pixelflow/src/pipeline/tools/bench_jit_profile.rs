@@ -1,12 +1,12 @@
 //! Profile JIT compilation with pprof.
-//! cargo run --release -p pixelflow-pipeline --features "training profiling" --bin bench_jit_profile
+//! cargo run --release -p pixelflow --features profiling --bin pipeline -- bench_jit_profile
 
-use pixelflow::codegen::lattice::compile;
-use pixelflow::ir::LatticeShape;
-use pixelflow::ir::arena::ExprArena;
-use pixelflow::ir::kind::OpKind;
+use crate::codegen::lattice::compile;
+use crate::ir::LatticeShape;
+use crate::ir::arena::ExprArena;
+use crate::ir::kind::OpKind;
 
-fn main() {
+pub(super) fn run() {
     let (arena, root) = build_expr(200);
     eprintln!("Arena: {} nodes", arena.len());
 
@@ -61,7 +61,7 @@ fn main() {
     }
 }
 
-fn build_expr(target_nodes: usize) -> (ExprArena, pixelflow::ir::arena::ExprId) {
+fn build_expr(target_nodes: usize) -> (ExprArena, crate::ir::arena::ExprId) {
     let mut arena = ExprArena::new();
     let x = arena.push_var(0);
     let y = arena.push_var(1);

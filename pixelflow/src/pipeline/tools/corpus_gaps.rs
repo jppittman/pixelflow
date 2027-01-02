@@ -14,7 +14,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --bin corpus_gaps -- \
+//! cargo run --release -p pixelflow --bin pipeline -- corpus_gaps \
 //!   --dumps <dir>[,<dir>...] --out rows.csv --synthetic-n 24
 //! ```
 //!
@@ -27,18 +27,18 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use clap::Parser;
-use pixelflow::ir::variance::LatticeShape;
-use pixelflow::ir::{ExprArena, ExprData, ExprId, Lit, Node, OpKind, SideTable};
-use pixelflow::pipeline::collapse_bench::{self, lanes};
-use pixelflow::pipeline::shader_bench::{NAMED_KERNEL_NAMES, SHADERTOY_KERNEL_NAMES, named_kernel};
-use pixelflow::pipeline::training::{bezier_family, sh_family};
-use pixelflow::search::arena_corpus::load_arena_dump as load_arena;
-use pixelflow::search::egraph::native::{
+use crate::ir::variance::LatticeShape;
+use crate::ir::{ExprArena, ExprData, ExprId, Lit, Node, OpKind, SideTable};
+use crate::pipeline::collapse_bench::{self, lanes};
+use crate::pipeline::shader_bench::{NAMED_KERNEL_NAMES, SHADERTOY_KERNEL_NAMES, named_kernel};
+use crate::pipeline::training::{bezier_family, sh_family};
+use crate::search::arena_corpus::load_arena_dump as load_arena;
+use crate::search::egraph::native::{
     Budget, CostModel, InputSize, KeepJournal, Optimizer, RuleSet, Vocabulary,
     collect_rule_templates, insert,
 };
-use pixelflow::search::nnue::{BwdGenConfig, BwdGenerator};
+use crate::search::nnue::{BwdGenConfig, BwdGenerator};
+use clap::Parser;
 
 #[derive(Parser)]
 struct Args {
@@ -97,8 +97,8 @@ struct Kernel {
     extent: [u32; 2],
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     let mut out = open_out(&args.out);
     let done: HashSet<String> = existing_names(&args.out);
 
@@ -659,7 +659,7 @@ fn measure(k: &Kernel, rules: &RuleSet) -> String {
     .expect("fmt");
 
     // ---- saturation: LowerDwrt, then Optimizer::production() (runtime.rs lowers after) ----
-    let (lowered, lowered_root) = pixelflow::ir::passes::lower_dwrt_owned(&k.arena, k.root)
+    let (lowered, lowered_root) = crate::ir::passes::lower_dwrt_owned(&k.arena, k.root)
         .unwrap_or_else(|e| panic!("{}: lower_dwrt failed: {e}", k.name));
     let node_count = reach_set(&lowered, lowered_root).len();
     // Costs are priced on the LOWERED term — what the e-graph is handed —
@@ -763,7 +763,7 @@ fn measure(k: &Kernel, rules: &RuleSet) -> String {
     let emit_result = if emit_arena.retired_axis(emit_root).is_some() {
         Err(None)
     } else {
-        pixelflow::codegen::jit_cache::FrameImages::new(None)
+        crate::codegen::jit_cache::FrameImages::new(None)
             .profile_extracted(emit_arena.term(emit_root), LatticeShape::new(k.extent))
             .map_err(Some)
     };
@@ -815,7 +815,7 @@ fn measure(k: &Kernel, rules: &RuleSet) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pixelflow::ir::{Binder, Bound, Fold, Uniform};
+    use crate::ir::{Binder, Bound, Fold, Uniform};
 
     /// `Σ_{i<count} i`, the bound a uniform's slot.
     fn counted_by(arena: &mut ExprArena, count: ExprId) -> ExprId {

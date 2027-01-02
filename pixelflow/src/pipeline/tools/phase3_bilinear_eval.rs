@@ -69,23 +69,21 @@ use std::time::Duration;
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 
-use pixelflow::ir::{ExprArena, ExprId, OpKind};
-use pixelflow::pipeline::journal::append_record;
-use pixelflow::pipeline::schema::fnv1a64_hex;
-use pixelflow::pipeline::training::corpus::read_corpus;
-use pixelflow::pipeline::training::eval::stop_name;
-use pixelflow::pipeline::training::guide_bilinear::load_bilinear_guide;
-use pixelflow::pipeline::training::guide_linear::{
-    load_linear_guide, per_rule_rate_guide_from_report,
-};
-use pixelflow::pipeline::training::split::{assert_train_fence, train_fence_keys};
-use pixelflow::pipeline::training::stats::percentile_sorted;
-use pixelflow::search::egraph::native::{
+use crate::ir::{ExprArena, ExprId, OpKind};
+use crate::pipeline::journal::append_record;
+use crate::pipeline::schema::fnv1a64_hex;
+use crate::pipeline::training::corpus::read_corpus;
+use crate::pipeline::training::eval::stop_name;
+use crate::pipeline::training::guide_bilinear::load_bilinear_guide;
+use crate::pipeline::training::guide_linear::{load_linear_guide, per_rule_rate_guide_from_report};
+use crate::pipeline::training::split::{assert_train_fence, train_fence_keys};
+use crate::pipeline::training::stats::percentile_sorted;
+use crate::search::egraph::native::{
     AnytimeCurveOutput, ApplicationId, Budget, CostModel, EpisodeLabels, KeepJournal, Optimizer,
     RuleId, RuleSet, config_for_node_count, run_anytime_curve,
 };
-use pixelflow::search::nnue::guide::linear::{LinearCandidateGuide, PerRuleRateGuide};
-use pixelflow::search::nnue::guide::{CandidateSummary, SaturationGuide};
+use crate::search::nnue::guide::linear::{LinearCandidateGuide, PerRuleRateGuide};
+use crate::search::nnue::guide::{CandidateSummary, SaturationGuide};
 
 // ---------------------------------------------------------------------------
 // Registered constants. Frozen by
@@ -489,7 +487,7 @@ impl SaturationGuide for RecordingGuide {
         self.inner.score_candidates(candidates)
     }
 
-    fn rule_embed(&self, rule: RuleId) -> [f32; pixelflow::search::nnue::EMBED_DIM] {
+    fn rule_embed(&self, rule: RuleId) -> [f32; crate::search::nnue::EMBED_DIM] {
         self.inner.rule_embed(rule)
     }
 }
@@ -541,7 +539,7 @@ struct CurveInput<'a> {
 fn arm_optimizer(input: &CurveInput<'_>, guide: Option<Box<dyn SaturationGuide>>) -> Optimizer {
     Optimizer::production()
         .cost(input.costs.clone())
-        .guide(guide.map(pixelflow::search::nnue::guide::into_policy))
+        .guide(guide.map(crate::search::nnue::guide::into_policy))
         .observe(Some(Box::new(KeepJournal)))
         .budget(Budget::Explicit {
             iterations: SWEEP_SAFETY_CEILING,
@@ -566,7 +564,7 @@ fn run_guided(
 struct Guides {
     control: PerRuleRateGuide,
     linear: LinearCandidateGuide,
-    bilinear: pixelflow::search::nnue::guide::bilinear::BilinearCandidateGuide,
+    bilinear: crate::search::nnue::guide::bilinear::BilinearCandidateGuide,
 }
 
 fn evaluate_expression(
@@ -1049,8 +1047,8 @@ fn run_config_identity(args: &Args) -> String {
     fnv1a64_hex(buf.as_bytes())
 }
 
-fn main() {
-    let args = Args::parse();
+pub(super) fn run(argv: Vec<String>) {
+    let args = Args::parse_from(argv);
     let rules = RuleSet::production();
     let trig = trig_rules(&rules);
     let jsonl_path = PathBuf::from(&args.out_jsonl);

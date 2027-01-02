@@ -62,6 +62,8 @@ mod prod_kernel_jit;
 mod production_budget_determinism;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod residency;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod resize_is_a_reschedule;
 mod root_shapes;
 mod saturation_ceiling_env;
 mod saturation_stop;

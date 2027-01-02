@@ -5,21 +5,18 @@
 //! arenas of increasing node count (same SDF-shaped op mix as
 //! `bench_jit_compile_cost`'s `build_kernel_arena`, so results are
 //! comparable to the existing G0 numbers) and runs each through
-//! `pixelflow::search::runtime::optimize_runtime` — saturate + extract,
+//! `crate::search::runtime::optimize_runtime` — saturate + extract,
 //! the same call `Lattice::bake` makes — reporting wall time and bytes
 //! allocated per call, plus an optional pprof CPU flamegraph.
 //!
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features "training profiling" \
-//!     --bin egraph_profile
+//! cargo run --release -p pixelflow --features profiling \
+//!     --bin pipeline -- egraph_profile
 //! ```
 
-use pixelflow::ir::arena::{ExprArena, ExprId};
-use pixelflow::ir::{LatticeShape, OpKind};
-use pixelflow::pipeline::alloc_probe::{self, CountingAlloc};
-
-#[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
+use crate::ir::arena::{ExprArena, ExprId};
+use crate::ir::{LatticeShape, OpKind};
+use crate::pipeline::alloc_probe;
 
 /// Same shape as `bench_jit_compile_cost::build_kernel_arena`: an SDF-style
 /// core plus a repeating 8-op mix (`If`, sqrt, mul, add, mul_add, max,
@@ -57,7 +54,7 @@ fn build_kernel_arena(target_nodes: usize, salt: f32) -> (ExprArena, ExprId) {
     (arena, cur)
 }
 
-fn main() {
+pub(super) fn run() {
     let sizes: &[usize] = &[16, 64, 256, 1024, 4096, 16_384];
     println!("=== e-graph saturate+extract profile ===");
     println!(
@@ -81,7 +78,7 @@ fn main() {
             alloc_probe::reset();
             let start = std::time::Instant::now();
             let out =
-                pixelflow::search::runtime::optimize_runtime(arena.term(root), LatticeShape::POINT);
+                crate::search::runtime::optimize_runtime(arena.term(root), LatticeShape::POINT);
             let elapsed = start.elapsed();
             std::hint::black_box(&out);
 
@@ -117,7 +114,7 @@ fn main() {
             let salt = 0.25 + (salt_counter as f32) * (1.0 / 65536.0);
             let (arena, root) = build_kernel_arena(4096, salt);
             let out =
-                pixelflow::search::runtime::optimize_runtime(arena.term(root), LatticeShape::POINT);
+                crate::search::runtime::optimize_runtime(arena.term(root), LatticeShape::POINT);
             std::hint::black_box(&out);
         }
         let elapsed = start.elapsed();

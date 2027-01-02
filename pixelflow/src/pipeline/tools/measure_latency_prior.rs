@@ -1,5 +1,5 @@
 //! Measure per-op costs through the JIT bench harness, to audit
-//! `pixelflow::search::egraph::cost::latency_prior_cycles()` against reality.
+//! `crate::search::egraph::cost::latency_prior_cycles()` against reality.
 //!
 //! Two protocols, both on the exact code the JIT emits (so transcendentals are
 //! measured in their `expand_transcendentals` lowered form — the form the cost
@@ -19,11 +19,11 @@
 //! entry for comparison.
 //!
 //! Run:
-//! - Bazel: `bazel run -c opt //pixelflow:measure_latency_prior`
-//! - Cargo: `cargo run --release -p pixelflow --features pipeline --bin measure_latency_prior`
+//! - Bazel: `bazel run -c opt //pixelflow:pipeline -- measure_latency_prior`
+//! - Cargo: `cargo run --release -p pixelflow --features pipeline --bin pipeline -- measure_latency_prior`
 
-use pixelflow::ir::{ExprArena, ExprId, OpKind};
-use pixelflow::pipeline::jit_bench::{BenchMode, BenchSession};
+use crate::ir::{ExprArena, ExprId, OpKind};
+use crate::pipeline::jit_bench::{BenchMode, BenchSession};
 
 const K_SHORT: usize = 8;
 const K_LONG: usize = 32;
@@ -311,7 +311,7 @@ fn measure(session: &mut BenchSession, kernel: &BenchKernel, mode: BenchMode) ->
     median_of(samples)
 }
 
-fn main() {
+pub(super) fn run() {
     let mut session = BenchSession::new();
     println!(
         "# session: call_overhead(throughput)={:.3}ns call_overhead(latency)={:.3}ns sentinel={:.3}ns",
@@ -356,7 +356,7 @@ fn main() {
         .map(|(_, &v)| v)
         .expect("Add is measured");
 
-    let prior = pixelflow::search::egraph::CostModel::latency_prior();
+    let prior = crate::search::egraph::CostModel::latency_prior();
 
     println!(
         "\n{:<10} {:>12} {:>12} {:>14} {:>12} {:>10}",

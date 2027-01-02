@@ -33,13 +33,13 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --release -p pixelflow-pipeline --features training \
-//!     --bin bench_jit_compile_cost
+//! cargo run --release -p pixelflow --features pipeline \
+//!     --bin pipeline -- bench_jit_compile_cost
 //! ```
 //!
 
-use pixelflow::ir::{ExprArena, ExprId, OpKind};
-use pixelflow::pipeline::jit_bench::{
+use crate::ir::{ExprArena, ExprId, OpKind};
+use crate::pipeline::jit_bench::{
     COMPILE_MISS_KERNELS, benchmark_compile_cached_miss, benchmark_compile_fresh,
 };
 
@@ -132,7 +132,7 @@ fn distinct_kernel_stream(target_nodes: usize, salt_counter: &mut u32) -> Vec<(E
         .collect()
 }
 
-fn main() {
+pub(super) fn run() {
     println!("=== JIT compile cost (gate G0: <= ~1us per distinct kernel) ===");
     println!(
         "arch: {}, {} distinct kernels per cell (warmup + timed), median of timed reported",
