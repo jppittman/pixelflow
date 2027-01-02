@@ -333,6 +333,12 @@ impl Strip {
         [ox, oy]: [Option<crate::ir::arena::UniformIdentity>; 2],
         expanded: &crate::ir::key::Canonical,
     ) -> Self {
+        let uniform_index: HashMap<_, _> = expanded
+            .uniforms
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.id, i))
+            .collect();
         let uniform_slots = linked
             .uniforms
             .iter()
@@ -342,23 +348,25 @@ impl Strip {
                 } else if Some(decl.id) == oy {
                     UniformSlot::OriginY
                 } else {
-                    let pos = expanded
-                        .uniforms
-                        .iter()
-                        .position(|u| u.id == decl.id)
+                    let &pos = uniform_index
+                        .get(&decl.id)
                         .expect("strip uniform missing from caller link");
                     UniformSlot::Caller(pos)
                 }
             })
             .collect();
+        let table_index: HashMap<_, _> = expanded
+            .buffers
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
         let table_slots = linked
             .buffers
             .iter()
             .map(|decl| {
-                expanded
-                    .buffers
-                    .iter()
-                    .position(|b| b.id == decl.id)
+                *table_index
+                    .get(&decl.id)
                     .expect("strip buffer missing from caller link")
             })
             .collect();
@@ -488,15 +496,15 @@ impl Manifold {
             extent.iter().all(|&e| e > 0),
             "Manifold::compile: degenerate extent {extent:?}"
         );
-        let expanded = &kernel.link_signature().expanded;
-        let linked = jit_cache::Linked {
-            kernel: (),
-            buffers: expanded.buffers.clone(),
-            uniforms: expanded.uniforms.clone(),
-        };
         let shape = LatticeShape::new(extent);
         match crate::codegen::linker::factored::CutStages::try_compile(kernel, shape) {
             Ok(Some(cuts)) => {
+                let expanded = &kernel.link_signature().expanded;
+                let linked = jit_cache::Linked {
+                    kernel: (),
+                    buffers: expanded.buffers.clone(),
+                    uniforms: expanded.uniforms.clone(),
+                };
                 let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
                 let codes = Arc::get_mut(&mut program.codes).expect("fresh factored manifold");
                 codes.cuts = Some(CutCache::new(cuts));
@@ -506,11 +514,12 @@ impl Manifold {
             Ok(None) => {}
             Err(error) => panic!("Manifold: CPU output `{output}` failed to compile: {error:?}"),
         }
-        let strip = Strip::build(kernel, expanded);
-        let entry = (LatticeShape::new([STRIP_W, 1]), Arc::clone(&strip.code));
-        let mut program = Self::from_entries(kernel, extent, linked, alloc::vec![entry]);
+        let linked = jit_cache::compile(kernel, shape).unwrap_or_else(|error| {
+            panic!("Manifold: CPU output `{output}` failed to compile: {error:?}")
+        });
+        let mut program = Self::from_link(kernel, shape, linked);
         let codes = Arc::get_mut(&mut program.codes).expect("fresh manifold");
-        codes.strip = Some(Arc::new(std::sync::OnceLock::from(strip)));
+        codes.strip = Some(Arc::new(std::sync::OnceLock::new()));
         program
     }
 
@@ -528,13 +537,12 @@ impl Manifold {
         assert!(!extent.contains(&0), "empty manifold extent");
         let expanded = &kernel.link_signature().expanded;
         let strip = Strip::build_with(kernel, expanded, compile);
-        let entry = (LatticeShape::new([STRIP_W, 1]), Arc::clone(&strip.code));
         let linked = jit_cache::Linked {
             kernel: (),
             buffers: expanded.buffers.clone(),
             uniforms: expanded.uniforms.clone(),
         };
-        let mut program = Self::from_entries(kernel, extent, linked, alloc::vec![entry]);
+        let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
         let codes = Arc::get_mut(&mut program.codes).expect("fresh unfactored manifold");
         codes.strip = Some(Arc::new(std::sync::OnceLock::from(strip)));
         program
@@ -851,7 +859,17 @@ impl Manifold {
     /// Code for the shapes prepared up front. A second agent can link these
     /// entries before it takes ownership of a real-time device.
     pub(crate) fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
-        self.codes.resident.iter().map(|(_, code)| code.as_ref())
+        self.codes
+            .resident
+            .iter()
+            .map(|(_, code)| code.as_ref())
+            .chain(
+                self.codes
+                    .strip
+                    .as_deref()
+                    .and_then(|cell| cell.get())
+                    .map(|strip| strip.code.as_ref()),
+            )
     }
 
     /// Whether this manifold executes through a fixed-strip (or factored) path.
@@ -880,30 +898,39 @@ impl Manifold {
         if let Some(cache) = &self.cache {
             cache.prepare(uniforms, range);
         }
-        if range.x0() == 0
-            && range.y0() == 0
-            && let Some(cuts) = &self.codes.cuts
-        {
+        if range.x0() == 0 && range.y0() == 0 {
             let shape = LatticeShape::new([
                 u32::try_from(range.width()).expect("width exceeds lattice"),
                 u32::try_from(range.rows()).expect("rows exceed lattice"),
             ]);
-            let plan = cuts.for_shape(self.codes.source.kernel(), shape);
-            // SAFETY: `tables` has one base pointer per `self.codes.slots`
-            // entry, `uniforms` has one value per `self.codes.link.decls`
-            // entry, and caller verified `out` capacity for `plan.shape()`.
-            unsafe {
-                plan.collapse(
-                    crate::codegen::linker::factored::CallerBindings {
-                        uniform_decls: &self.codes.link.decls,
-                        uniform_values: uniforms,
-                        buffer_decls: &self.codes.slots,
-                        table_bases: tables,
-                    },
-                    out,
-                );
+            if let Some(cuts) = &self.codes.cuts {
+                let plan = cuts.for_shape(self.codes.source.kernel(), shape);
+                // SAFETY: `tables` has one base pointer per `self.codes.slots`
+                // entry, `uniforms` has one value per `self.codes.link.decls`
+                // entry, and caller verified `out` capacity for `plan.shape()`.
+                unsafe {
+                    plan.collapse(
+                        crate::codegen::linker::factored::CallerBindings {
+                            uniform_decls: &self.codes.link.decls,
+                            uniform_values: uniforms,
+                            buffer_decls: &self.codes.slots,
+                            table_bases: tables,
+                        },
+                        out,
+                    );
+                }
+                return;
             }
-            return;
+            if let Some((_, code)) = self.codes.resident.iter().find(|(s, _)| *s == shape) {
+                let ctx = CallContext {
+                    tables,
+                    uniforms: uniforms.as_ptr(),
+                };
+                // SAFETY: the directory owners outlive the call; `shape` matches
+                // the compiled entry and caller verified `out` capacity.
+                unsafe { code.call_tables(ctx, out) };
+                return;
+            }
         }
         let Some(cell) = &self.codes.strip else {
             unreachable!("collapse_strip called on non-strip manifold");
@@ -1081,13 +1108,12 @@ impl crate::Lattice {
         };
         let expanded = &field.link_signature().expanded;
         let strip = Strip::from_row(linked_code, row_x, expanded);
-        let entry = (LatticeShape::new([STRIP_W, 1]), Arc::clone(&strip.code));
         let linked = jit_cache::Linked {
             kernel: (),
             buffers: expanded.buffers.clone(),
             uniforms: expanded.uniforms.clone(),
         };
-        let mut program = Manifold::from_entries(field, [width, 1], linked, alloc::vec![entry]);
+        let mut program = Manifold::from_entries(field, [width, 1], linked, Vec::new());
         let codes = Arc::get_mut(&mut program.codes).expect("fresh row program");
         codes.strip = Some(Arc::new(std::sync::OnceLock::from(strip)));
         program
@@ -1611,13 +1637,18 @@ mod tests {
 
     #[test]
     fn fixed_strip_reuses_code_across_resizes_and_matches_banded_collapse() {
-        // Resize reuse: different widths and heights share one [64, 1] chunk kernel.
+        // Resize reuse: off-extent collapses share one [64, 1] chunk kernel via JIT cache.
         let linear = coordinate_kernel();
         let small = crate::Lattice::frame(13, 3).compile(&linear);
         let wide = crate::Lattice::frame(197, 41).compile(&linear);
+        let mut scratch = vec![0.0f32; 16];
+        crate::Lattice::from_buffer(crate::IndexRange::new(0, 1, 16, 1), &mut scratch)
+            .collapse(&small);
+        crate::Lattice::from_buffer(crate::IndexRange::new(0, 1, 16, 1), &mut scratch)
+            .collapse(&wide);
         assert!(Arc::ptr_eq(
-            &small.codes.resident[0].1,
-            &wide.codes.resident[0].1,
+            &small.codes.strip.as_ref().unwrap().get().unwrap().code,
+            &wide.codes.strip.as_ref().unwrap().get().unwrap().code,
         ));
 
         let sx = Kernel::x().mul(&Kernel::constant(0.05)).sin();

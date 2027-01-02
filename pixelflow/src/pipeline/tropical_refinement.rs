@@ -1164,7 +1164,8 @@ mod tests {
 
         let trace = engine.ir_trace();
         assert!(trace.u_add_sat > 0 && trace.u_min > 0 && trace.fold_umin > 0);
-        let addrs_before = engine.resident_entry_addrs();
+        // Kernels link on first use; the invariant is that a second e-graph adds none.
+        let mut addrs_before = Vec::new();
 
         let vocab = OpVocab::build();
         let eval = CircuitMatrixEvaluator::new(&vocab, 123);
@@ -1184,6 +1185,9 @@ mod tests {
             };
             let result = run_tropical_global_refinement(problem, &ce, &mut engine, &cfg);
             assert!(result.final_cost <= result.initial_cost + 1e-6);
+            if addrs_before.is_empty() {
+                addrs_before = engine.resident_entry_addrs();
+            }
         }
 
         assert_eq!(
