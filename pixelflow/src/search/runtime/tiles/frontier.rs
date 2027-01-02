@@ -547,10 +547,10 @@ impl<'a> Frontier<'a> {
                 continue;
             }
             let op = node.kind();
-            if op.is_bitwise_domain() {
+            let id = arena.id_of(node);
+            if arena.sort(id) != crate::ir::Sort::Real {
                 continue;
             }
-            let id = arena.id_of(node);
             // A blend can read both b and (a - b). Once b qualifies on its
             // own, the difference saves only the subtraction. Walk in DAG
             // order so a shared input is offered before its consumers.
@@ -1195,7 +1195,7 @@ impl FrameInput<'_> {
                 || dynamic[n]
                 || !matches!(v, Variance::X | Variance::Y | Variance::COORDS)
                 || !matches!(n.get(), ExprData::Op(_) | ExprData::Fold(_))
-                || n.kind().is_bitwise_domain()
+                || arena.sort(arena.id_of(n)) != crate::ir::Sort::Real
                 || n.free_index().is_some()
             {
                 continue;

@@ -2186,6 +2186,19 @@ impl Bits {
         self.inner
     }
 
+    /// Wrap a [`Kernel`] as [`Bits`]: if its root is `Real` (e.g. a `Gather`
+    /// reading a word table), reinterpret via [`OpKind::Bits`]; if it is
+    /// already `Int` (e.g. from [`Self::into_kernel`]) or an unconstrained fold
+    /// accumulator placeholder, keep it directly.
+    #[must_use]
+    pub(crate) fn from_kernel(kernel: Kernel) -> Self {
+        if crate::ir::expr::sort_of(kernel.term().node()) == Some(crate::ir::Sort::Real) {
+            kernel.bits()
+        } else {
+            Self { inner: kernel }
+        }
+    }
+
     /// The word `word`, in every lane.
     #[must_use]
     pub fn constant(word: u32) -> Self {

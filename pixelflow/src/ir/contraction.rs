@@ -27,7 +27,7 @@ mod sealed {
             self.into_kernel()
         }
         fn decode(kernel: Kernel) -> Self {
-            kernel.bits()
+            Bits::from_kernel(kernel)
         }
     }
     impl Element for Int {
@@ -35,7 +35,7 @@ mod sealed {
             self.bits().into_kernel()
         }
         fn decode(kernel: Kernel) -> Self {
-            kernel.bits().int()
+            Bits::from_kernel(kernel).int()
         }
     }
     impl Element for Cost {
@@ -43,7 +43,7 @@ mod sealed {
             self.bits().into_kernel()
         }
         fn decode(kernel: Kernel) -> Self {
-            kernel.bits().cost()
+            Bits::from_kernel(kernel).cost()
         }
     }
 }

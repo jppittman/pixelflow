@@ -34,8 +34,7 @@ fn an_optimizer_admission_failure_is_a_compile_error() {
 #[test]
 fn a_refused_unit_is_named_by_the_compile_error() {
     let mut body = ExprArena::new();
-    let value = body.push_const(3.0);
-    let body_root = body.push_nary(OpKind::Tuple, &[value]);
+    let body_root = body.push_param(0);
     let referent = KernelStore::intern(&Kernel::from_parts(body, body_root));
     let key = referent.key();
 
@@ -53,7 +52,7 @@ fn a_refused_unit_is_named_by_the_compile_error() {
         error,
         CompileError::Optimization(OptimizationError::Admission {
             unit: Some(key),
-            reason: Declined::Op(OpKind::Tuple),
+            reason: Declined::Param(0),
         })
     );
 }

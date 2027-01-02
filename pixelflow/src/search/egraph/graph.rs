@@ -6,8 +6,9 @@ use super::node::{EClassId, ENode};
 use super::ops;
 use super::provenance::{ENodeId, Provenance};
 use super::rewrite::{RewriteAction, RootShapes};
+use crate::ir::arena::REDUCE_BINDER_BASE;
 use crate::ir::fold::{Bound, BoundEnd, BoundRefusal, Fold};
-use crate::ir::kind::OpKind;
+use crate::ir::kind::{OpKind, Signature, Sort};
 use crate::ir::{KernelKey, Lit, Variance};
 use alloc::collections::BTreeMap;
 use columns::{Birth, Columns, Kept, SaturationColumns, Slot};
@@ -531,6 +532,9 @@ impl EGraph {
         {
             self.refuse_a_varying_bound(&node);
         }
+        // Check the node's operand sorts against its signature and infer the
+        // class's sort before mutating the graph.
+        let sort = self.check_node_sort(&node);
         // `node` is canonical, so each child is already its class's root; the
         // walk is the identity here and only hands the fact column the `Root`
         // it is indexed by. Read before the graph changes.
@@ -554,6 +558,7 @@ impl EGraph {
             Birth {
                 node,
                 const_fact: node.literal(),
+                sort,
                 variance,
                 enclosure,
                 decomposition,
@@ -633,6 +638,81 @@ impl EGraph {
         self.saturation.const_fact[self.graph.columns.root(class)]
     }
 
+    /// The [`Sort`] of `class`, or `None` if unconstrained (e.g. a fold binder,
+    /// an opaque `Ref`, or a structural schedule node).
+    #[must_use]
+    pub fn sort(&self, class: EClassId) -> Option<Sort> {
+        self.saturation.sort_fact[self.graph.columns.root(class)]
+    }
+
+    /// Validate `node`'s operand sorts against its signature and return the
+    /// result sort for its e-class.
+    fn check_node_sort(&self, node: &ENode) -> Option<Sort> {
+        let child_sort = |c: EClassId| self.saturation.sort_fact[self.graph.columns.root(c)];
+        match node {
+            ENode::Var(i) => (*i < REDUCE_BINDER_BASE).then_some(Sort::Real),
+            ENode::Const(lit) => Some(lit.sort()),
+            ENode::Buffer(_) => Some(Sort::Buffer),
+            ENode::Uniform(_) | ENode::Param(_) => Some(Sort::Real),
+            ENode::Ref { .. }
+            | ENode::Partition { .. }
+            | ENode::Extent(_)
+            | ENode::Collect { .. }
+            | ENode::Pair(_) => None,
+            ENode::At { body, .. } => child_sort(*body),
+            ENode::Lift { op, children } => {
+                let mut sorts = [None; super::node::MAX_OPERANDS];
+                for (slot, &c) in sorts.iter_mut().zip(children.iter()) {
+                    *slot = child_sort(c);
+                }
+                op.signature()
+                    .check(*op, &sorts[..children.len()])
+                    .unwrap_or_else(|err| panic!("EGraph::add({node:?}): {err}"))
+            }
+            ENode::Op { op, children } => {
+                let mut sorts = [None; super::node::MAX_OPERANDS];
+                for (slot, &c) in sorts.iter_mut().zip(children.iter()) {
+                    *slot = child_sort(c);
+                }
+                op.signature()
+                    .check(*op, &sorts[..children.len()])
+                    .unwrap_or_else(|err| panic!("EGraph::add({node:?}): {err}"))
+            }
+            ENode::Shift {
+                direction, operand, ..
+            } => {
+                let op = direction.op();
+                if let Some(got) = child_sort(*operand) {
+                    assert_eq!(
+                        got,
+                        Sort::Int,
+                        "EGraph::add({node:?}): type error in {op:?} operand 0: got {got}, want Int"
+                    );
+                }
+                Some(Sort::Int)
+            }
+            ENode::Derivative { operand, .. } => {
+                if let Some(got) = child_sort(*operand) {
+                    assert!(
+                        got.is_lane(),
+                        "EGraph::add({node:?}): type error in Dwrt operand 0: got {got}, want Real | Int | Mask"
+                    );
+                }
+                Some(Sort::Real)
+            }
+            ENode::Fold { header, operands } => {
+                let len = header.arity();
+                let mut sorts = [None; 4];
+                for (slot, &c) in sorts.iter_mut().zip(operands[..len].iter()) {
+                    *slot = child_sort(c);
+                }
+                Signature::Fold
+                    .check(OpKind::Reduce, &sorts[..len])
+                    .unwrap_or_else(|err| panic!("EGraph::add({node:?}): {err}"))
+            }
+        }
+    }
+
     pub fn union(&mut self, a: EClassId, b: EClassId) -> EClassId {
         let a = self.graph.columns.root_mut(a);
         let b = self.graph.columns.root_mut(b);
@@ -667,6 +747,19 @@ impl EGraph {
         // Read the class-level fact, NOT the members: `rebuild` detaches a
         // class's members before performing congruence unions, so a
         // member-scanning guard is blind exactly when congruence closure runs.
+        let (sa, sb) = (self.saturation.sort_fact[a], self.saturation.sort_fact[b]);
+        if let (Some(sa), Some(sb)) = (sa, sb) {
+            assert_eq!(
+                sa,
+                sb,
+                "EGraph::union: cannot merge classes of different sorts ({sa} vs {sb}): \
+                 class {:?} ({:?}) vs class {:?} ({:?})",
+                a.id(),
+                self.graph.nodes(a.id()).next(),
+                b.id(),
+                self.graph.nodes(b.id()).next(),
+            );
+        }
         let (fa, fb) = (self.saturation.const_fact[a], self.saturation.const_fact[b]);
         if let (Some(la), Some(lb)) = (fa, fb)
             && !same_constant(la, lb)
@@ -702,6 +795,9 @@ impl EGraph {
         // exists), so `or` is a merge, not a choice.
         if self.saturation.const_fact[parent].is_none() {
             self.saturation.const_fact[parent] = self.saturation.const_fact[child];
+        }
+        if self.saturation.sort_fact[parent].is_none() {
+            self.saturation.sort_fact[parent] = self.saturation.sort_fact[child];
         }
         // Intersection, not a choice: see `var_fact`'s law.
         self.saturation.var_fact[parent] =
@@ -3949,5 +4045,45 @@ mod variance_fact_tests {
         let sum = eg.add(ENode::apply(OpKind::Add, &[x, y]));
         let copy = eg.clone();
         assert_eq!(copy.variance(sum), Variance::COORDS);
+    }
+
+    #[test]
+    fn egraph_tracks_sort_per_class() {
+        let mut eg = EGraph::new();
+        let x = eg.add(ENode::Var(0));
+        let r = eg.add(ENode::Const(Lit::Real(2.0)));
+        let i = eg.add(ENode::Const(Lit::Int(5)));
+        let m = eg.add(ENode::Const(Lit::Mask(true)));
+        let cmp = eg.add(ENode::apply(OpKind::Lt, &[x, r]));
+        let bits = eg.add(ENode::apply(OpKind::Bits, &[x]));
+        let band = eg.add(ENode::apply(OpKind::BitAnd, &[bits, i]));
+        let if_i = eg.add(ENode::apply(OpKind::If, &[cmp, bits, i]));
+
+        assert_eq!(eg.sort(x), Some(Sort::Real));
+        assert_eq!(eg.sort(r), Some(Sort::Real));
+        assert_eq!(eg.sort(i), Some(Sort::Int));
+        assert_eq!(eg.sort(m), Some(Sort::Mask));
+        assert_eq!(eg.sort(cmp), Some(Sort::Mask));
+        assert_eq!(eg.sort(bits), Some(Sort::Int));
+        assert_eq!(eg.sort(band), Some(Sort::Int));
+        assert_eq!(eg.sort(if_i), Some(Sort::Int));
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot merge classes of different sorts")]
+    fn egraph_union_panics_on_mixed_sorts() {
+        let mut eg = EGraph::new();
+        let r = eg.add(ENode::Const(Lit::Real(1.0)));
+        let i = eg.add(ENode::Const(Lit::Int(1)));
+        eg.union(r, i);
+    }
+
+    #[test]
+    #[should_panic(expected = "type error in Add")]
+    fn egraph_add_panics_on_ill_typed_node() {
+        let mut eg = EGraph::new();
+        let x = eg.add(ENode::Var(0));
+        let m = eg.add(ENode::Const(Lit::Mask(true)));
+        let _ = eg.add(ENode::apply(OpKind::Add, &[x, m]));
     }
 }

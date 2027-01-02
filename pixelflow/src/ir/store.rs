@@ -193,6 +193,12 @@ impl KernelRef {
     pub fn kernel(&self) -> &Kernel {
         &self.0.kernel
     }
+
+    /// The [`Sort`](crate::ir::Sort) of this kernel's root expression.
+    #[must_use]
+    pub fn sort(&self) -> crate::ir::Sort {
+        crate::ir::expr::sort_of(self.kernel().term().node()).unwrap_or(crate::ir::Sort::Real)
+    }
 }
 
 impl PartialEq for KernelRef {

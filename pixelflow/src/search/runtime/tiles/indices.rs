@@ -377,7 +377,7 @@ impl Domains {
                             .intersection(Variance::COORDS)
                             .without(allowed)
                             .is_const()
-                        && !n.kind().is_bitwise_domain()
+                        && a.sort(id) == crate::ir::Sort::Real
                         && matches!(n.get(), ExprData::Op(_))
                         && let Some(grid) = domain.grid(scopes[n])
                     {

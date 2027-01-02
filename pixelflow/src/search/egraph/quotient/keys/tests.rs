@@ -93,16 +93,16 @@ fn last_reader_changes_live_keys_in_the_real_graph() {
 #[test]
 fn no_projection_from_a_restricted_slice_or_a_floating_point_addition() {
     let mut g = EGraph::new();
-    let [a, b, c] = words(&mut g);
+    let [a, b, _c] = words(&mut g);
     // If a were observed to be zero, a&b would not depend on b. The
     // other assignments disprove that local claim at this boundary.
     let and = apply(&mut g, O::BitAnd, [a, b]);
     assert_eq!(g.variance(and), crate::ir::Variance::COORDS);
     assert!(!seed(&mut g, and));
-    let sum = apply(&mut g, O::Add, [a, b]);
-    let x = apply(&mut g, O::BitXor, [sum, c]);
-    let same = apply(&mut g, O::BitXor, [x, c]);
-    assert!(!seed(&mut g, same));
+    let ra = g.add(ENode::apply(O::Float, &[a]));
+    let rb = g.add(ENode::apply(O::Float, &[b]));
+    let fsum = apply(&mut g, O::Add, [ra, rb]);
+    assert!(!seed(&mut g, fsum));
 }
 
 #[test]

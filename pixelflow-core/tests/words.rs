@@ -481,12 +481,9 @@ fn one_threshold_classifier_step_agrees_with_scalar_rust() {
 
     let w = weight.at(&column(), &origin);
     let flips = Bits::or_over(0..SAMPLES, |s| {
-        let missed = score(s)
-            .to_real()
-            .le(&Kernel::constant(THRESHOLD as f32))
-            .and(&label.at(&origin, s).into_kernel());
+        let missed = score(s).to_real().le(&Kernel::constant(THRESHOLD as f32));
         let disagreement = w.xor(&sample.at(&column(), s));
-        Bits::select(&missed, &disagreement, &Bits::constant(0))
+        Bits::select(&missed, &disagreement, &Bits::constant(0)).and(&label.at(&origin, s))
     });
     let step = w.xor(&flips).into_kernel();
     let step = label.capture(sample.capture(step, &samples), &labels);

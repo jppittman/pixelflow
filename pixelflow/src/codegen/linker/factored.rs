@@ -434,6 +434,7 @@ impl Plan {
             if image == S::FULL
                 || size(image) > crate::ir::Fold::EXACT_BOUND
                 || !matches!(*n, ExprData::Op(_))
+                || crate::ir::expr::sort_of(n) != Some(crate::ir::Sort::Real)
                 || n.free_index().is_some()
                 || is_address(n)
                 || (n.kind() == OpKind::Floor && matches!(image, S::Grid([0, d] | [d, 0]) if d > 1))

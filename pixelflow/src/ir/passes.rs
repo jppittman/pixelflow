@@ -2516,7 +2516,11 @@ mod dwrt_tests {
             let mut a = ExprArena::new();
             let x = a.push_var(0);
             let i = a.push_var(4);
-            let body = a.push_binary(OpKind::Add, x, i);
+            let body = if matches!(monoid, Monoid::ANY | Monoid::ALL) {
+                a.push_binary(OpKind::Lt, x, i)
+            } else {
+                a.push_binary(OpKind::Add, x, i)
+            };
             let red = a.push_monoid_fold((monoid, binder()), [Bound::Lit(0), Bound::Lit(4)], body);
             let v0 = a.push_const(0.0);
             let root = a.push_binary(OpKind::Dwrt, red, v0);
@@ -2881,7 +2885,8 @@ mod dwrt_tests {
         let mut a = ExprArena::new();
         let bvar = binder().var();
         let i = a.push_var(bvar);
-        let body = a.push_unary(OpKind::Bits, i);
+        let bits = a.push_unary(OpKind::Bits, i);
+        let body = a.push_unary(OpKind::Float, bits);
         let sum = a.push_monoid_fold(
             (Monoid::SUM, binder()),
             [Bound::Lit(0), Bound::Lit(5)],
@@ -3107,7 +3112,11 @@ mod dwrt_tests {
             let gx = a.push_var(0);
             let zero = a.push_const(0.0);
             let g = a.push_gather(b, gx, zero);
-            let e = a.push_unary(op, g);
+            let arg = match op {
+                OpKind::IntToFloat | OpKind::Float => a.push_unary(OpKind::Bits, g),
+                _ => g,
+            };
+            let e = a.push_unary(op, arg);
             let v0 = a.push_const(0.0);
             let root = a.push_binary(OpKind::Dwrt, e, v0);
             match lower_dwrt_owned(&a, root) {
@@ -3139,7 +3148,12 @@ mod dwrt_tests {
             let mut a = ExprArena::new();
             let x = a.push_var(0);
             let y = a.push_var(1);
-            let e = a.push_binary(op, x, y);
+            let wx = a.push_unary(OpKind::Bits, x);
+            let wy = match op {
+                OpKind::Shl | OpKind::Shr | OpKind::Sar => y,
+                _ => a.push_unary(OpKind::Bits, y),
+            };
+            let e = a.push_binary(op, wx, wy);
             let v0 = a.push_const(0.0);
             let root = a.push_binary(OpKind::Dwrt, e, v0);
             match lower_dwrt_owned(&a, root) {
@@ -3151,7 +3165,8 @@ mod dwrt_tests {
         for op in [OpKind::BitMatXor, OpKind::BitMatOr] {
             let mut a = ExprArena::new();
             let x = a.push_var(0);
-            let e = a.push_ternary(op, x, x, x);
+            let wx = a.push_unary(OpKind::Bits, x);
+            let e = a.push_ternary(op, wx, wx, wx);
             let v0 = a.push_const(0.0);
             let root = a.push_binary(OpKind::Dwrt, e, v0);
             match lower_dwrt_owned(&a, root) {
