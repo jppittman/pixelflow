@@ -2858,7 +2858,7 @@ mod tests {
             .by_ref()
             .add(&read_buffer(BufferIdentity::mint()))
             .add(&Kernel::x());
-        let (key, _) = field.factor_over(|input| {
+        let (key, _) = field.linked().term().factor_over(|input| {
             matches!(input, crate::ir::variance::KernelInput::X)
                 || matches!(input, crate::ir::variance::KernelInput::Buffer(b) if b.id == id)
         });
