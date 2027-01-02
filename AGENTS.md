@@ -26,6 +26,9 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 
 ## Critical Constraints
 
+- **Platform-dependent behavior always belongs behind a driver.** Only the selection point chooses the implementation. Everything outside the driver uses the same contract and remains unaware of which implementation was chosen. This applies at build time and runtime, including code generation, linking, installation and presentation.
+- **Report broken abstractions immediately.** State the promised behavior, the actual failure and the combination that exposes it, even if you can fix it. Reproduce through the original interface. Fix the layer that owns the guarantee and keep a regression test there. If blocked, leave the failure visible. Never compensate in a caller, silently switch paths, weaken a check or add an escape hatch.
+
 - **NO TERMINAL LOGIC GOES IN PIXELFLOW.** PixelFlow is a general-purpose graphics library being extracted to its own crate/repo. Keep it terminal-agnostic.
 - Exporting direct manipulation of fields from pixelflow-core is strictly forbidden. Construct compute kernels at load time and render them.
 - **NO RAW LANE ARITHMETIC.** Do not perform raw operations on SIMD values without explicit direction. ALWAYS build the arena — `Kernel` values and the `kernel!` macro — and let the compiler emit the instructions.
@@ -54,6 +57,12 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
   The procedure is `.claude/skills/denotational-design/SKILL.md`: the problem in plain English (Abbott), a meaning and a law for each of its nouns and verbs (Elliott), then code in which the algebra is invisible (Pike). Run it forward before building anything new, and backward when symptoms converge — a `/simplify` run that keeps meeting the same recurring parameters or name family is the same signal.
 
 ### Platform boundary
+
+**Follow the window driver in `pixelflow-runtime/src/platform/`.** Applications supply a `WindowDescriptor` and register a transducer. The macOS driver owns Cocoa, `NSWindow` and native callbacks. Replacing Cocoa changes no application or shared runtime logic. Apply this pattern at every layer. For example, the linker requests a device program and the driver owns the platform's artifact formats and installation.
+
+Before changing platform-dependent code, identify the driver and the operation it owes its callers. Reuse the existing driver. Keep concrete types, dependencies, formats, device probes and compatibility decisions private to it. A flag, capability query, enum, build rule or helper that makes callers choose different behavior still leaks the implementation. A caller may choose a CPU or GPU lattice. It must never need to know which GPU API, shader format or installation procedure that selects.
+
+**Review by substitution.** If replacing the driver would require changing a caller, the boundary is broken. Verify the same caller through the original interface on the affected targets. Report anything unverified. A successful build alone cannot prove a runtime guarantee.
 
 Do **not** write platform-gnostic code, platform-specific forks, or new `target_os` / `target_arch` / `wasi` / `wasm32` checks without **explicit human authorization**.
 
