@@ -38,6 +38,11 @@ connect four steps.
 - Reference composition and bake
   compare kernel results. [Allocation tests](tests/bind_allocates_nothing.rs)
   measure the hot binding and collapse paths separately from compilation.
+- `scripts/check-pixelflow-exports.sh` holds the crate root to its minimal public
+  surface (`Kernel`, `Lattice`, `Manifold`, backend selectors, `harmonics`,
+  `quadrature`); legacy exports (including `KernelFn`) in
+  [pixelflow_exports_exceptions.txt](../scripts/pixelflow_exports_exceptions.txt)
+  only shrink.
 
 ## Behind
 - The crate declares `no_std`, while [manifold storage](../pixelflow/src/lattice/manifold.rs)
