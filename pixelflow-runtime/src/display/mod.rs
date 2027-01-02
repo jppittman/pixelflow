@@ -1,19 +1,15 @@
-// src/display/mod.rs
-//! Channel-based display system.
+//! The display: one window's buffers and pacing on the thread that owns the window.
 //!
-//! - `PlatformOps`: Platform-specific display backend operations (Metal, X11, Web)
-//! - `PlatformActor`: Drives `PlatformOps`, pacing, and buffer loans
-//! - `DriverActor`: Wraps a `Platform` implementation as a troupe actor
-//! - Messages: Display events and render snapshots
+//! - `driver`: the actor that thread runs, and what it does between messages
+//! - `ops`: what a platform supplies (X11, Cocoa, a browser)
+//! - `window_keeper`: who holds each frame buffer
+//! - `pacing`: which refreshes become frame requests
+//! - `messages`: what the driver hears and what it reports
 
-// pub mod generic;
+pub(crate) mod driver;
+pub mod messages;
 pub mod ops;
-pub mod platform;
+mod pacing;
 pub mod window_keeper;
 
-pub mod driver;
-pub mod messages;
-
-pub use driver::DriverActor;
 pub use messages::DisplayEvent;
-pub use platform::Platform;

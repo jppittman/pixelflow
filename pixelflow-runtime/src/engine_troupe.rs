@@ -15,21 +15,19 @@ use crate::config::{EngineConfig, PerformanceConfig};
 use crate::coordinator_node::{
     CoordinatorData, CoordinatorInbox, CoordinatorWiring, Drawn, coordinator,
 };
-use crate::display::driver::DriverActor;
-use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, WindowMeta};
+use crate::display::driver::{Desk, DriverHost, DriverMailbox};
+use crate::display::messages::WindowMeta;
 use crate::display::ops::PlatformOps;
-use crate::display::platform::PlatformActor;
 use crate::driver_line::DriverLine;
 use crate::engine_core::EngineCore;
 use crate::engine_node::{EngineMailbox, EngineWiring, NoApp};
 use crate::error::RuntimeError;
 use crate::platform::{PlatformMemory, PlatformPixel};
-use crate::vsync_actor::VsyncCommand;
 use actor_scheduler::mealy::{Node, PortTarget, Transducer};
 use actor_scheduler::sharded::InboxBuilder;
 use actor_scheduler::{
-    ActorBuilder, ActorScheduler, GreenSender, HandlerError, MailboxBuilder, Message, RunQueue,
-    SchedulerParams, TrySendError, WakeHandler, green_channel,
+    Bell, GreenSender, HandlerError, MailboxBuilder, Message, RunQueue, SchedulerParams,
+    TrySendError, green_channel,
 };
 use pixelflow_graphics::render::renderer::{self, RendererHandle};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -71,7 +69,8 @@ impl<T: Transducer> Transducer for TabNavigation<T> {
 
 /// Running PixelFlow engine troupe — identical startup and play API across Linux, macOS, and Web.
 pub struct EngineTroupe {
-    driver: ActorBuilder<DisplayData, DisplayControl, DisplayMgmt>,
+    driver: DriverMailbox,
+    target_fps: u32,
     /// The driver's own producer for the mailbox that hears it.
     from_driver: EngineActorHandle,
     /// The mailbox that hears the application. It starts once the driver exists.
@@ -86,8 +85,7 @@ pub struct EngineTroupe {
 
 /// An engine that is running, held by the thread its driver runs on.
 pub(crate) struct Run<Ops: PlatformOps> {
-    pub(crate) inbox: ActorScheduler<DisplayData, DisplayControl, DisplayMgmt>,
-    pub(crate) driver: DriverActor<PlatformActor<Ops>>,
+    pub(crate) driver: DriverHost<Ops>,
     engine: [EngineActorHandle; 2],
     quits: Receiver<()>,
 }
@@ -149,22 +147,13 @@ impl EngineTroupe {
     pub fn with_config(mut config: EngineConfig) -> Result<Self, RuntimeError> {
         crate::platform::seal_init();
         launch::configure(&mut config);
-        Self::assemble(Some(launch::waker()), &config.performance)
+        Ok(Self::assemble(launch::bell(), &config.performance))
     }
 
-    /// Everything but the platform.
-    fn assemble(
-        waker: Option<Arc<dyn WakeHandler>>,
-        performance: &PerformanceConfig,
-    ) -> Result<Self, RuntimeError> {
+    /// Everything but the platform, whose thread answers `bell`.
+    fn assemble(bell: Arc<Bell>, performance: &PerformanceConfig) -> Self {
         let queue = RunQueue::shared();
-        let mut driver = ActorBuilder::new(LANE_ROOM, waker);
-        let pacing = driver.add_producer();
-        pacing
-            .send(Message::Control(DisplayControl::Pacing(
-                VsyncCommand::UpdateRefreshRate(f64::from(performance.target_fps)),
-            )))
-            .map_err(|e| RuntimeError::InitError(format!("configure platform pacing: {e}")))?;
+        let mut driver = DriverMailbox::new(bell, LANE_ROOM);
 
         let place = queue.place();
         let mut requests = InboxBuilder::new(COORDINATOR_ROOM);
@@ -201,8 +190,9 @@ impl EngineTroupe {
 
         let mailbox = || MailboxBuilder::new(queue.place(), LANE_ROOM, SchedulerParams::DEFAULT);
         let (mut events, mut commands): (EngineMailbox, EngineMailbox) = (mailbox(), mailbox());
-        Ok(Self {
+        Self {
             driver,
+            target_fps: performance.target_fps,
             from_driver: events.add_producer(),
             engine: [events.add_producer(), commands.add_producer()],
             unregistered: Some(UnregisteredEngineHandle {
@@ -214,15 +204,16 @@ impl EngineTroupe {
             wiring: from_app,
             quits,
             tab_navigation: Arc::default(),
-        })
+        }
     }
 
     /// Give the driver its platform, and start answering the application.
     pub(crate) fn raise<Ops: PlatformOps>(self, ops: Ops) -> Run<Ops> {
         self.commands.start(EngineCore, self.wiring).keep();
         Run {
-            inbox: self.driver.build(),
-            driver: DriverActor::new(PlatformActor::new(ops, self.from_driver)),
+            driver: self
+                .driver
+                .host(Desk::new(ops, f64::from(self.target_fps)), self.from_driver),
             engine: self.engine,
             quits: self.quits,
         }

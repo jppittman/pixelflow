@@ -1,14 +1,16 @@
 //! Mailboxes on a shared queue: who runs, in what order, and what wakes them.
 
-use actor_scheduler::mealy::{Flush, Lane, Lanes, NoLane, Node, Transducer, Wiring, send_port};
-use actor_scheduler::spsc::{SpscReceiver, spsc_channel};
+use actor_scheduler::mealy::{
+    Flush, Inbox, Lane, Lanes, Node, PortTarget, Transducer, Wiring, send_port,
+};
+use actor_scheduler::spsc::{SpscReceiver, TryRecvError, spsc_channel};
 use actor_scheduler::{
     ActorHandle, GreenSender, Handler, HandlerError, MailboxBuilder, Message, RunQueue,
-    SchedulerParams, Stateful, green_channel,
+    SchedulerParams, Stateful, TrySendError, WorkerSpawner, green_channel,
 };
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SOON: Duration = Duration::from_secs(10);
 
@@ -37,17 +39,28 @@ fn fold(sum: u64, msg: u64) -> u64 {
 }
 
 struct To<T>(T);
-impl<T: actor_scheduler::mealy::PortTarget<u64>> Wiring for To<T> {
+impl<T: PortTarget<u64>> Wiring for To<T> {
     type Out = Option<u64>;
     fn flush(&mut self, out: &mut Self::Out) -> Flush {
         send_port(out, &self.0)
     }
 }
 
+/// Feed a mailbox from a thread, which may wait for room.
+fn feed<T>(tx: &GreenSender<T>, mut msg: T) {
+    while let Err(refused) = tx.try_deliver(msg) {
+        msg = match refused {
+            TrySendError::Full(msg) => msg,
+            TrySendError::Disconnected(_) => panic!("the mailbox is gone"),
+        };
+        thread::yield_now();
+    }
+}
+
 /// Start a `Fold` on `queue` that sends its sums to `target`.
 fn folding<T>(queue: &RunQueue, capacity: usize, target: T) -> GreenSender<u64>
 where
-    T: actor_scheduler::mealy::PortTarget<u64> + Send + 'static,
+    T: PortTarget<u64> + Send + 'static,
 {
     let place = queue.place();
     let (tx, data) = green_channel(capacity, place.waker());
@@ -55,8 +68,8 @@ where
         .start(Node::new(
             Stateful::new(Fold, Sum(0)),
             Lanes {
-                control: NoLane::new(),
-                management: NoLane::new(),
+                control: spsc_channel(1).1,
+                management: spsc_channel(1).1,
                 data,
             }
             .by_priority(SchedulerParams::DEFAULT),
@@ -92,7 +105,7 @@ fn messages_stay_in_order_whichever_worker_runs_them() {
             .map(|(tx, seen)| {
                 threads.spawn(move || {
                     for msg in 0..MESSAGES {
-                        tx.send(msg).expect("the mailbox is alive");
+                        feed(&tx, msg);
                     }
                     // Ends when the mailbox halts and drops its end, which it does only
                     // because dropping its last sender wakes it.
@@ -117,7 +130,7 @@ fn a_full_target_wakes_its_sender_when_it_drains() {
         let (out_tx, mut out) = spsc_channel(2);
         let tx = folding(&queue, MESSAGES as usize, out_tx);
         for msg in 0..MESSAGES {
-            tx.send(msg).expect("the inbox holds them all");
+            feed(&tx, msg);
         }
         assert_eq!(receive(&mut out, MESSAGES), sums(MESSAGES));
     });
@@ -133,7 +146,7 @@ fn a_blocked_sender_gives_its_worker_to_its_receiver() {
         let second = folding(&queue, 2, seen_tx);
         let first = folding(&queue, 2, second);
         for msg in 0..MESSAGES {
-            first.send(msg).expect("the pipeline drains");
+            feed(&first, msg);
         }
         let expected = sums(MESSAGES).into_iter().scan(0, |sum, msg| {
             *sum = fold(*sum, msg);
@@ -181,7 +194,7 @@ fn a_deep_mailbox_does_not_hold_up_a_shallow_one() {
             let place = queue.place();
             let (tx, data) = green_channel(1_000, place.waker());
             for _ in 0..messages {
-                tx.send(()).expect("room");
+                feed(&tx, ());
             }
             let go = Arc::clone(&go);
             place
@@ -212,15 +225,69 @@ fn closing_the_queue_drops_its_mailboxes() {
         let queue = RunQueue::new(2, threads);
         let (seen_tx, seen) = mpsc::channel();
         let tx = folding(&queue, 4, seen_tx);
-        tx.send(7).expect("open");
+        feed(&tx, 7);
         assert_eq!(seen.recv_timeout(SOON), Ok(7));
         drop(queue);
         assert_eq!(
             seen.recv_timeout(SOON),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
-        assert!(tx.send(8).is_err(), "nobody is left to receive");
+        assert!(tx.try_deliver(8).is_err(), "nobody is left to receive");
     });
+}
+
+/// A mailbox that always has another message still gives its worker back, to an eviction and to
+/// a closing queue alike.
+#[test]
+fn a_mailbox_that_never_empties_can_still_be_ended() {
+    struct Endless;
+    impl Inbox for Endless {
+        type Item = ();
+        fn take(&mut self) -> Result<(), TryRecvError> {
+            Ok(())
+        }
+    }
+    /// Says when it has run, and when it is dropped by closing the channel.
+    struct Busy(mpsc::Sender<()>);
+    impl Transducer for Busy {
+        type Input = ();
+        type Output = Option<u64>;
+        fn step(&mut self, (): ()) -> Result<Self::Output, HandlerError> {
+            self.0.send(()).expect("the test is listening");
+            Ok(None)
+        }
+    }
+    /// Not scoped: a worker that never comes back must fail this test and not hang it.
+    struct Detached;
+    impl WorkerSpawner for Detached {
+        fn spawn(&self, worker: impl FnOnce() + Send + 'static) {
+            thread::spawn(worker);
+        }
+    }
+
+    for end in ["evict", "close"] {
+        let queue = RunQueue::new(1, Detached);
+        let (ran_tx, ran) = mpsc::channel();
+        let (sums_tx, _sums) = mpsc::channel();
+        let seat = queue
+            .place()
+            .start(Node::new(Busy(ran_tx), Endless, To(sums_tx)));
+        ran.recv_timeout(SOON).expect("the mailbox runs");
+        let (_queue, _seat) = match end {
+            "evict" => {
+                drop(seat);
+                (Some(queue), None)
+            }
+            _ => {
+                drop(queue);
+                (None, Some(seat))
+            }
+        };
+        let deadline = Instant::now() + SOON;
+        while ran.recv().is_ok() {
+            assert!(Instant::now() < deadline, "{end}: still running");
+        }
+    }
 }
 
 /// A place reserved before the queue closed may be taken after it. The actor never runs.
@@ -236,8 +303,8 @@ fn a_place_taken_after_closing_is_empty() {
             .start(Node::new(
                 Stateful::new(Fold, Sum(0)),
                 Lanes {
-                    control: NoLane::new(),
-                    management: NoLane::new(),
+                    control: spsc_channel(1).1,
+                    management: spsc_channel(1).1,
                     data,
                 }
                 .by_priority(SchedulerParams::DEFAULT),
@@ -245,29 +312,6 @@ fn a_place_taken_after_closing_is_empty() {
             ))
             .keep();
         assert_eq!(seen.try_recv(), Err(mpsc::TryRecvError::Disconnected));
-    });
-}
-
-/// A full inbox that nobody drains is reported, not waited on forever.
-#[test]
-fn sending_to_a_stuck_mailbox_times_out() {
-    let (tx, _rx) = spsc_channel::<u64>(2);
-    tx.try_send(1).expect("room");
-    tx.try_send(2).expect("room");
-    thread::scope(|threads| {
-        let queue = RunQueue::new(1, threads);
-        let params = SchedulerParams {
-            spin_attempts: 0,
-            yield_attempts: 0,
-            min_backoff: Duration::from_micros(1),
-            max_backoff: Duration::from_micros(1),
-            ..SchedulerParams::DEFAULT
-        };
-        let tx = GreenSender::new_with_params(tx, queue.place().waker(), params);
-        assert!(matches!(
-            tx.send(3),
-            Err(actor_scheduler::SendError::Timeout)
-        ));
     });
 }
 
@@ -358,7 +402,7 @@ fn a_panicking_actor_leaves_alone() {
             Err(mpsc::RecvTimeoutError::Disconnected),
             "the failed mailbox is dropped"
         );
-        healthy.send(5).expect("seated");
+        feed(&healthy, 5);
         assert_eq!(seen.recv_timeout(SOON), Ok(fold(0, 5)));
 
         drop(queue);

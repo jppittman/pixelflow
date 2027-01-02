@@ -97,8 +97,6 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | Owner | Look here for |
 | --- | --- |
 | [actor-scheduler](../actor-scheduler/intent.md) | Bounded mailboxes, actor scheduling, waking and shutdown |
-| [Reusable actors](../actor-scheduler/src/actors/intent.md) | General actors independent of the application protocol |
-| [actor-scheduler-macros](../actor-scheduler-macros/intent.md) | Deriving typed message and actor plumbing |
 | [pixelflow-runtime](../pixelflow-runtime/intent.md) | Coordinating application demand with a display or audio pull |
 | [Application API](../pixelflow-runtime/src/api/intent.md) | Public messages and registration |
 | [Launch](../pixelflow-runtime/src/engine_troupe/launch/intent.md) | Connecting the actors and completion paths for the selected host |
@@ -122,8 +120,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | Owner | Look here for |
 | --- | --- |
 | [core-term](../core-term/intent.md) | Connecting terminal state, I/O and the graphics cell grid |
-| [I/O](../core-term/src/io/intent.md) | PTY ownership and OS-facing operations |
-| [Event monitor](../core-term/src/io/event_monitor_actor/intent.md) | Routing readiness, incoming bytes and outbound writes between actors |
+| [I/O](../core-term/src/io/intent.md) | PTY ownership, the reader and writer mailboxes, and the thread that waits on descriptors |
 | [ANSI](../core-term/src/ansi/intent.md) | Recognizing a stream split across arbitrary reads |
 | [Terminal state](../core-term/src/term/intent.md) | Screen, input vocabulary and state transitions |
 | [Emulator](../core-term/src/term/emulator/intent.md) | Applying actions to the grid, cursor and modes |

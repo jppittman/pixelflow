@@ -16,4 +16,4 @@ mod browser;
 #[cfg(target_os = "wasi")]
 use browser as os;
 
-pub(super) use os::{configure, play, waker};
+pub(super) use os::{bell, configure, play};

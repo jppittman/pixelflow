@@ -1,5 +1,5 @@
 [workspace]
-members = ["core-term", "pixelflow", "pixelflow-core", "pixelflow-graphics", "pixelflow-compiler", "xtask", "pixelflow-runtime", "actor-scheduler", "actor-scheduler-macros", "pixelflow-ml", "pixelflow-svg"]
+members = ["core-term", "pixelflow", "pixelflow-core", "pixelflow-graphics", "pixelflow-compiler", "xtask", "pixelflow-runtime", "actor-scheduler", "pixelflow-ml", "pixelflow-svg"]
 exclude = ["pixelflow-core/fuzz"]
 resolver = "2"
 

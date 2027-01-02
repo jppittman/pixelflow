@@ -13,8 +13,9 @@ use std::time::Duration;
 
 /// A frame to draw (Data lane).
 pub struct RenderRequest<P: Pixel, Meta = (), M = Vec<P>> {
-    /// The scene to render: four channel kernels compiled at the frame's
-    /// lattice shape for pixel format `P`.
+    /// The scene to render. The renderer compiles a
+    /// [`CellGridSource`](crate::render::cell_grid::CellGridSource) unless
+    /// the last one had its shape and metrics.
     pub scene: Scene<P>,
     /// The frame buffer to render into, in whatever memory `M` its owner
     /// allocated it in.
@@ -33,7 +34,8 @@ pub struct RenderRequest<P: Pixel, Meta = (), M = Vec<P>> {
 pub struct RenderResponse<P: Pixel, Meta = (), M = Vec<P>> {
     /// The rendered frame.
     pub frame: Frame<P, M>,
-    /// Time taken to render, or `None` if the renderer was paused and did not render.
+    /// Time taken to render, compiling included, or `None` if the renderer was paused and did
+    /// not render.
     ///
     /// The frame comes back either way — see [`RenderRequest::frame`]. Whether it was *rendered*
     /// is the optional part; whether the caller gets its buffer back never was.
@@ -73,6 +75,3 @@ pub struct RenderConfig {
 /// Sends requests to a renderer. [`start`](super::start) returns it.
 pub type RendererHandle<P, Meta = (), M = Vec<P>> =
     ActorHandle<RenderRequest<P, Meta, M>, RenderControl, RenderManagement>;
-
-// Implement message traits for actor-scheduler integration
-actor_scheduler::impl_control_message!(RenderControl);

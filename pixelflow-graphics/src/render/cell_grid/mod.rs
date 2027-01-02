@@ -29,19 +29,46 @@ use crate::render::color::PlatformPixel;
 use crate::render::packed::{PackedFrame, PackedManifold, pack_scalar};
 use crate::scene3d::Rgba;
 
+/// Where a grid's cells go, and the color around them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellGridLayout {
+    /// The extents. They describe the atlas after all new tiles have been
+    /// allocated. A grid of no cells is all border.
+    pub shape: CellGridShape,
+    /// The size of a cell and of a tile.
+    pub metrics: CellGridMetrics,
+    /// Linear RGBA of the frame outside the grid.
+    pub border: [f32; 4],
+}
+
+/// A grid to draw. Making one compiles nothing, and whoever draws it does.
+#[derive(Clone)]
+pub struct CellGridSource {
+    /// All that its program depends on.
+    pub layout: CellGridLayout,
+    /// Per-cell glyph and color data, row by row.
+    pub cells: Arc<Vec<f32>>,
+    /// The coverage atlas.
+    pub atlas: CellAtlas,
+}
+
 /// The current specialization of a grid for the platform frame.
 /// Shape and metric changes recompile. Cell, atlas, or border edits only bind a new snapshot.
 #[derive(Default)]
-pub struct CellGridView {
-    current: Option<Specialization>,
+pub struct CellGridView(GridView<PlatformPixel>);
+
+/// A cached grid specialization for pixel format P.
+#[derive(Default)]
+pub(crate) struct GridView<P: Pixel> {
+    current: Option<Specialization<P>>,
 }
 
-struct Specialization {
+struct Specialization<P: Pixel> {
     shape: CellGridShape,
     metrics: CellGridMetrics,
     grid: [u32; 2],
-    packed: PackedManifold,
-    tiled: Tiled,
+    packed: PackedManifold<P>,
+    tiled: Tiled<P>,
     inputs: CellGridInputs,
     border_slots: [Uniform; 4],
     border_block: UniformBlock,
@@ -120,7 +147,7 @@ impl CellGridView {
         border: [f32; 4],
     ) -> bool {
         let shifts = super::pixel::packed_shifts_of::<PlatformPixel>("CellGridView");
-        self.current.as_ref().is_some_and(|view| {
+        self.0.current.as_ref().is_some_and(|view| {
             view.shape == shape
                 && view.metrics == metrics
                 && view.border == pack_scalar(border, shifts)
@@ -135,7 +162,18 @@ impl CellGridView {
         metrics: CellGridMetrics,
         snapshot: CellGridSnapshot,
     ) -> CellGridPackedFrame {
-        let shifts = super::pixel::packed_shifts_of::<PlatformPixel>("CellGridView");
+        self.0.frame(shape, metrics, snapshot)
+    }
+}
+
+impl<P: Pixel> GridView<P> {
+    pub(crate) fn frame(
+        &mut self,
+        shape: CellGridShape,
+        metrics: CellGridMetrics,
+        snapshot: CellGridSnapshot,
+    ) -> CellGridPackedFrame<P> {
+        let shifts = super::pixel::packed_shifts_of::<P>("CellGridView");
         let packed_border = pack_scalar(snapshot.border, shifts);
         let view = match self.current.as_mut() {
             Some(view) if view.shape == shape && view.metrics == metrics => view,
@@ -148,7 +186,7 @@ impl CellGridView {
                 let color =
                     Rgba::from(&kernels.channels).select(&in_grid, &Rgba::from(&border_kernels));
                 let extent = [shape.frame_w.max(1), shape.frame_h.max(1)];
-                let packed = PackedManifold::<PlatformPixel>::compile(&color, extent);
+                let packed = PackedManifold::<P>::compile(&color, extent);
                 let mut border_block = packed.block();
                 for (slot, value) in border_slots.iter().zip(snapshot.border) {
                     border_block
@@ -343,24 +381,31 @@ pub(crate) struct TileDemand {
 }
 
 impl TileDemand {
+    pub(crate) fn missing(&self, rows: usize, out: &mut Vec<(f32, f32)>) {
+        self.table.missing(self.origins(0, rows), out);
+    }
+
+    pub(crate) fn fill_tile(&self, origin: (f32, f32)) {
+        self.table.fill(std::iter::once(origin));
+    }
+
     pub(crate) fn fill(&self, y0: usize, rows: usize) {
+        self.table.fill(self.origins(y0, rows));
+    }
+
+    fn origins(&self, y0: usize, rows: usize) -> impl Iterator<Item = (f32, f32)> + Clone {
         // The kernel's own rounding can move a sample this close to a boundary,
         // relative to its position, into the cell on the other side.
         const ROUNDING: f32 = 8.0 * f32::EPSILON;
-        if rows == 0 {
-            return;
-        }
         let row_width = self.row_width as usize;
         let cell = |row: usize| (row as f32 + PIXEL_CENTER) / self.cell_px;
         let first = (cell(y0) * (1.0 - ROUNDING)) as usize;
-        let last = (cell(y0 + rows - 1) * (1.0 + ROUNDING)) as usize;
-        let start = first.saturating_mul(row_width);
+        let last = (cell((y0 + rows).saturating_sub(1)) * (1.0 + ROUNDING)) as usize;
+        let start = first.saturating_mul(row_width).min(self.cells.len());
         let end = self.cells.len().min((last + 1) * row_width);
-        if start >= end {
-            return;
-        }
+        let end = if rows == 0 { start } else { end };
         let (cells, _) = self.cells[start..end].as_chunks::<CELL_STRIDE>();
-        self.table.fill(cells.iter().map(|cell| (cell[0], cell[1])));
+        cells.iter().map(|cell| (cell[0], cell[1]))
     }
 }
 

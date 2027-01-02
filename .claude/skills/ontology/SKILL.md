@@ -170,8 +170,8 @@ disagree, the denotation wins and the entry is stale.
 
 ### The runtime and actors — [runtime.md](runtime.md)
 
-- Priority lane (doorbell). Homonym of the SIMD lane
-- Actor and troupe
+- Priority lane. Homonym of the SIMD lane
+- Actor
 - Driver (PlatformOps)
 
 ### The terminal — [terminal.md](terminal.md)

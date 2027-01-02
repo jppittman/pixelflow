@@ -62,8 +62,6 @@ pixelflow-runtime/src/lib.rs	pixel
 pixelflow-runtime/src/lib.rs	platform
 pixelflow-runtime/src/lib.rs	render_coordinator
 pixelflow-runtime/src/lib.rs	testing
-pixelflow-runtime/src/lib.rs	traits
-pixelflow-runtime/src/lib.rs	vsync_actor
 pixelflow/src/lib.rs	Admits
 pixelflow/src/lib.rs	Algebra
 pixelflow/src/lib.rs	ArityMismatch

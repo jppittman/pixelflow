@@ -5,32 +5,13 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     compile_data = ["Cargo.toml"],
     edition = "2024",
-    proc_macro_deps = ["//actor-scheduler-macros:actor_scheduler_macros"],  # keep
     visibility = ["//visibility:public"],
     deps = [],  # keep
 )
 
 rust_test(
-    name = "callback",
-    srcs = ["tests/callback.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [":actor_scheduler"],
-)
-
-rust_test(
-    name = "generic_type",
-    srcs = ["tests/generic_type.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [":actor_scheduler"],
-)
-
-rust_test(
-    name = "launch",
-    srcs = ["tests/launch.rs"],
+    name = "hosted",
+    srcs = ["tests/hosted.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
@@ -47,44 +28,8 @@ rust_test(
 )
 
 rust_test(
-    name = "ports",
-    srcs = ["tests/ports.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [":actor_scheduler"],
-)
-
-rust_test(
-    name = "priority_and_order",
-    srcs = ["tests/priority_and_order.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [":actor_scheduler"],
-)
-
-rust_test(
     name = "run_queue",
     srcs = ["tests/run_queue.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [":actor_scheduler"],
-)
-
-rust_test(
-    name = "simple_type",
-    srcs = ["tests/simple_type.rs"],
-    compile_data = ["Cargo.toml"],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [":actor_scheduler"],
-)
-
-rust_test(
-    name = "stress_tests",
-    srcs = ["tests/stress_tests.rs"],
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],

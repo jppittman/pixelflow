@@ -14,7 +14,10 @@
 >
 > A `Node` is now an actor, its inbox, its wiring and its undelivered output. The continuation
 > slot (§2.3, `[self]` in §7.2), the dedicated-thread driver and the OS hook (§5) had no users
-> and are gone. An actor with blocking work keeps its own thread through `ActorScheduler`.
+> and are gone. So are `Actor` and `ActorScheduler`, which gave an actor a thread to block.
+> `Topology`, `Credit`, `NoLane`, `ports!`, `troupe!` and the macros crate are superseded and
+> deleted. The benches this design cites now drive mailboxes. The display driver is a mailbox run by the
+> [thread that owns the event loop](../../actor-scheduler/README.md#on-a-thread-with-an-event-loop).
 
 ## Metadata
 - **Author**: jppittman (with Claude)
@@ -547,8 +550,8 @@ signal — and still bypasses the lane cycle entirely, exactly as before.
 exactly at its budget limit used to advance lazily — only when the *next* call found it still
 there. With small limits and idle other lanes, that costs the wraparound its one spare
 iteration, and a message could sit queued while `poll()` reported `Idle`. The existing tests
-used small message counts and never wrapped a full cycle within them; `bench_priority.rs`'s
-drain-to-completion loop did, immediately. Fixed by `Node::advance_if_exhausted`: roll over the
+used small message counts and never wrapped a full cycle within them. The benchmark `bench_priority.rs` had a
+drain-to-completion loop that did, immediately. Fixed by `Node::advance_if_exhausted`: roll over the
 instant the budget is spent, not on the next call's discovery of it. A regression test was added
 alongside the fix.
 

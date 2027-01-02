@@ -7,15 +7,14 @@ use crate::api::public::{
     AppData, AppManagement, EngineEvent, EngineEventControl, EngineEventData, EngineHandle,
     WindowDescriptor,
 };
-use crate::display::messages::{DisplayEvent, Surface};
-use crate::display::ops::DriverOut;
+use crate::display::messages::{DisplayControl, DisplayEvent, DisplayMgmt, Surface, Window};
+use crate::display::ops::{DriverOut, Pump, Refresh};
 use crate::geometry::LogicalSize;
 use crate::pixel::PlatformFrame;
 use crate::testing::black_scene;
-use crate::vsync_actor::Refresh;
 use actor_scheduler::mealy::PortTarget;
 use actor_scheduler::spsc::{SpscSender, TryRecvError, spsc_channel};
-use actor_scheduler::{ActorStatus, HandlerResult, SystemStatus, TrySendError};
+use actor_scheduler::{HandlerResult, TrySendError};
 use pixelflow_graphics::render::scene::{Scene, constant_scene_for};
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::RecvTimeoutError;
@@ -24,11 +23,13 @@ use std::time::{Duration, Instant};
 const SIDE: u32 = 8;
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// A screen that refreshes whenever the driver is idle.
+/// A screen that refreshes whenever the driver looks.
 struct Screen {
     shown: Arc<AtomicUsize>,
     /// Closes the window once this many frames have been shown.
     close_after: usize,
+    /// The window the user has just closed.
+    closed: Option<WindowId>,
     /// What the user does as soon as there is a window.
     input: Vec<DisplayEvent>,
 }
@@ -42,13 +43,11 @@ impl PlatformOps for Screen {
         crate::testing::frame(surface.physical.width(), surface.physical.height())
     }
 
-    fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
-        let DisplayData::Present { window } = msg;
+    fn present(&mut self, window: Window) -> Result<Option<Window>, HandlerError> {
         if self.shown.fetch_add(1, Ordering::Relaxed) + 1 == self.close_after {
-            out.event(DisplayEvent::CloseRequested { id: window.id });
+            self.closed = Some(window.id);
         }
-        out.blitted(window);
-        Ok(())
+        Ok(Some(window))
     }
 
     fn handle_control(&mut self, _: DisplayControl, _: &mut DriverOut) -> HandlerResult {
@@ -67,19 +66,18 @@ impl PlatformOps for Screen {
         Ok(())
     }
 
-    fn handle_os(
-        &mut self,
-        _: SystemStatus,
-        out: &mut DriverOut,
-    ) -> Result<ActorStatus, HandlerError> {
+    fn pump(&mut self, _: Pump<'_>, out: &mut DriverOut) -> HandlerResult {
         std::thread::yield_now();
+        if let Some(id) = self.closed.take() {
+            out.event(DisplayEvent::CloseRequested { id });
+        }
         let now = Instant::now();
         out.refresh = Some(Refresh {
             timestamp: now,
             target_timestamp: now,
             refresh_interval: Duration::from_secs(1),
         });
-        Ok(ActorStatus::Busy)
+        Ok(())
     }
 }
 
@@ -99,6 +97,7 @@ impl Running {
         let screen = Screen {
             shown: Arc::clone(&shown),
             close_after,
+            closed: None,
             input,
         };
         let (end, ended) = channel();
@@ -143,7 +142,7 @@ fn engine() -> EngineTroupe {
         render_threads: 2,
         ..Default::default()
     };
-    EngineTroupe::assemble(None, &performance).expect("nothing here can fail")
+    EngineTroupe::assemble(Arc::new(Bell::new(None)), &performance)
 }
 
 fn window() -> WindowDescriptor {
@@ -317,7 +316,7 @@ fn a_renderer_that_dies_ends_the_run() {
 /// A driver that lends a buffer nobody asked for is a bug the coordinator refuses to survive.
 #[test]
 fn a_coordinator_that_dies_ends_the_run() {
-    use crate::display::messages::{Generation, Window};
+    use crate::display::messages::Generation;
     let loan = || {
         let meta = WindowMeta {
             id: WindowId::PRIMARY,

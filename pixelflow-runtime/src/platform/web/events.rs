@@ -6,7 +6,6 @@ use crate::{
     input::{KeySymbol, Modifiers},
     platform::web_pointer,
 };
-use actor_scheduler::WakeHandler;
 use std::cell::RefCell;
 
 #[link(wasm_import_module = "kernel")]
@@ -58,14 +57,14 @@ extern "C" fn audio_device(name: usize) {
 extern "C" fn audio_devices_listed() {
     let devices = LISTING.with_borrow_mut(|listing| std::mem::take(&mut listing.devices));
     send(DisplayEvent::AudioDevices { devices });
-    super::waker().wake();
+    super::bell().ring();
 }
 
 fn send(event: DisplayEvent) {
     EVENTS.with_borrow_mut(|out| out.event(event));
 }
 
-pub(super) fn send_key(symbol: KeySymbol, mods: u8) {
+fn send_key(symbol: KeySymbol, mods: u8) {
     send(DisplayEvent::Key {
         id: WindowId::PRIMARY,
         symbol,

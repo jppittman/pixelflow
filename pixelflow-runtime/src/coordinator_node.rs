@@ -4,25 +4,24 @@
 //! [`Coordination`] is the state the mailbox keeps between messages.
 //!
 //! [`CoordinatorInbox`] takes finished frames before anything the engine sent. A finished frame
-//! frees the render credit and the buffer the driver is waiting for, so work already started ends
+//! frees the renderer and the buffer the driver is waiting for, so work already started ends
 //! before more begins.
 //!
 //! A port the renderer or the driver has no room for keeps its message until they do. So a
 //! window request counts as sent the moment it is decided.
 
-use crate::display::messages::{DisplayControl, DisplayData, DisplayMgmt, Window, WindowMeta};
+use crate::display::messages::{DisplayData, DisplayMgmt, Window, WindowMeta};
 use crate::driver_line::DriverLine;
 use crate::geometry::PhysicalSize;
 use crate::platform::{PlatformMemory, PlatformPixel};
 use crate::render_coordinator::{Completed, RenderCoordinator, Step};
-use crate::vsync_actor::RenderedResponse;
 use actor_scheduler::mealy::{Flush, Inbox, Lane, Wiring, all, send_port};
 use actor_scheduler::sharded::ShardedInbox;
 use actor_scheduler::spsc::{SpscReceiver, TryRecvError};
 use actor_scheduler::{Handler, HandlerError, Message, Stateful};
 use pixelflow_graphics::render::renderer::{RenderRequest, RenderResponse, RendererHandle};
 use pixelflow_graphics::render::scene::Scene;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Frames between two log lines about render time.
 const LOG_FRAME_INTERVAL: u64 = 60;
@@ -60,7 +59,7 @@ impl std::fmt::Debug for CoordinatorData {
 /// most inputs move state without telling any peer, exactly as `EngineOut`.
 #[derive(Default)]
 pub(crate) struct CoordinatorOut {
-    /// → the renderer. Credit(1) bounds this edge below the reply ring's capacity, so it
+    /// → the renderer. One render at a time bounds this edge below the ring's capacity, so it
     /// never actually parks; see [`CoordinatorWiring`].
     pub(crate) render: Option<RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>>,
     /// → the driver's management lane (`DisplayMgmt::RequestWindow`). A flag, not an
@@ -70,11 +69,9 @@ pub(crate) struct CoordinatorOut {
     /// besides a non-stale render completion (migration doc §9.2), so this and the render
     /// completion are the two edges that must never drop it.
     pub(crate) present: Option<Window>,
-    /// Render completion sample for platform pacing statistics.
-    pub(crate) rendered: Option<RenderedResponse>,
 }
 
-/// The render coordinator, and the count of frames that stamps its telemetry.
+/// The render coordinator, and the count of frames that spaces its log lines.
 pub(crate) struct Coordination {
     render: RenderCoordinator,
     frame_number: u64,
@@ -109,26 +106,11 @@ impl Coordination {
         }
     }
 
-    /// Hand the drawn buffer to the `present` port and vsync's telemetry port together. Two
-    /// different ports set in one step is fine — `Wiring::flush` delivers them independently;
-    /// it is only ever a problem for two messages sharing *one* port in one step, which does not
-    /// happen here.
-    fn present_cooked_frame(
-        &mut self,
-        render_time: Duration,
-        window: Window,
-        out: &mut CoordinatorOut,
-    ) {
-        out.present = Some(window);
-
+    /// Note how long a frame took, now and then.
+    fn log_frame(&mut self, render_time: Duration) {
         self.frame_number += 1;
-        out.rendered = Some(RenderedResponse {
-            frame_number: self.frame_number,
-            rendered_at: Instant::now(),
-        });
-
         if self.frame_number.is_multiple_of(LOG_FRAME_INTERVAL) {
-            log::info!("Frame {}: render={:?}", self.frame_number, render_time);
+            log::info!("Frame {}: render={render_time:?}", self.frame_number);
         }
     }
 }
@@ -180,14 +162,13 @@ impl Handler<(Coordination, CoordinatorData), (Coordination, !), (Coordination, 
         let Completed { present, next } = state.render.completed(response);
         match present {
             Some((window, render_time)) => {
-                state.present_cooked_frame(render_time, window, &mut out)
+                state.log_frame(render_time);
+                out.present = Some(window);
             }
             // The renderer was paused, so it handed the buffer back unrendered. Presenting it
             // would blit whatever stale pixels it still holds; keeping it is the whole point of
             // the frame coming back at all. The coordinator has retained it.
-            None => {
-                log::debug!("Render skipped (paused); retaining the buffer unpresented")
-            }
+            None => log::debug!("Render skipped (paused); retaining the buffer unpresented"),
         }
         state.route(next, &mut out);
         Ok((state, out))
@@ -219,8 +200,8 @@ impl Inbox for CoordinatorInbox {
     }
 }
 
-/// Where a coordinator step's output goes: the renderer, the driver (present + window
-/// requests and render samples).
+/// Where a coordinator step's output goes: the renderer, and the driver (finished frames and
+/// window requests).
 ///
 /// The driver never waits for anyone, and each message to it is about a frame it lent or was
 /// asked for, so none of these ports stays full.
@@ -233,7 +214,7 @@ impl Wiring for CoordinatorWiring {
     type Out = CoordinatorOut;
 
     fn flush(&mut self, out: &mut CoordinatorOut) -> Flush {
-        // The render credit bounds this edge to one in flight, so `Blocked` is provably a bug —
+        // One render at a time bounds this edge, so `Blocked` is provably a bug —
         // but park, don't panic: the payload is the driver's only buffer (§9.2 of the mealy
         // design doc).
         let mut render_msg = out.render.take().map(Message::Data);
@@ -261,21 +242,7 @@ impl Wiring for CoordinatorWiring {
         let request_window_flush = send_port(&mut request_window_msg, &self.driver);
         out.request_window = request_window_msg.is_some();
 
-        let mut sample = out
-            .rendered
-            .take()
-            .map(|r| Message::Control(DisplayControl::Rendered(r)));
-        let rendered_flush = send_port(&mut sample, &self.driver);
-        if let Some(Message::Control(DisplayControl::Rendered(r))) = sample {
-            out.rendered = Some(r);
-        }
-
-        all([
-            render_flush,
-            present_flush,
-            request_window_flush,
-            rendered_flush,
-        ])
+        all([render_flush, present_flush, request_window_flush])
     }
 }
 
@@ -341,7 +308,34 @@ mod tests {
     }
 
     #[test]
-    fn render_complete_with_a_presentable_frame_emits_present_and_vsync_telemetry() {
+    fn a_frame_a_paused_renderer_returned_is_kept_and_not_presented() {
+        let mut core = coordinator();
+        core.step(Lane::Data(CoordinatorData::Submit(manifold())))
+            .unwrap();
+        let out = core
+            .step(Lane::Data(CoordinatorData::Granted(one_to_one_window())))
+            .unwrap();
+        let request = out.render.expect("expected a render request");
+
+        let out = core
+            .step(Lane::Management(RenderResponse {
+                frame: request.frame,
+                render_time: None,
+                meta: request.meta,
+            }))
+            .unwrap();
+        assert!(out.present.is_none(), "stale pixels must not be shown");
+        assert!(!out.request_window, "the buffer is still in hand");
+
+        // The next scene is drawn into the buffer that was kept.
+        let out = core
+            .step(Lane::Data(CoordinatorData::Submit(manifold())))
+            .unwrap();
+        assert!(out.render.is_some());
+    }
+
+    #[test]
+    fn a_drawn_frame_is_presented() {
         let mut core = coordinator();
         core.step(Lane::Data(CoordinatorData::Submit(manifold())))
             .unwrap();
@@ -359,41 +353,6 @@ mod tests {
             .unwrap();
 
         assert!(out.present.is_some(), "a drawn frame must be presented");
-        let rendered = out
-            .rendered
-            .expect("presenting a frame must report FPS telemetry to vsync");
-        assert_eq!(
-            rendered.frame_number, 1,
-            "the first presented frame must be numbered 1, not left at its zero default"
-        );
-    }
-
-    #[test]
-    fn the_frame_counter_advances_once_per_presented_frame() {
-        let mut core = coordinator();
-
-        for expected in 1..=3u64 {
-            core.step(Lane::Data(CoordinatorData::Submit(manifold())))
-                .unwrap();
-            let out = core
-                .step(Lane::Data(CoordinatorData::Granted(one_to_one_window())))
-                .unwrap();
-            let request = out.render.expect("expected a render request");
-
-            let out = core
-                .step(Lane::Management(RenderResponse {
-                    frame: request.frame,
-                    render_time: Some(Duration::from_millis(1)),
-                    meta: request.meta,
-                }))
-                .unwrap();
-
-            let rendered = out.rendered.expect("a drawn frame reports telemetry");
-            assert_eq!(
-                rendered.frame_number, expected,
-                "the counter must advance by exactly one per presented frame"
-            );
-        }
     }
 
     #[test]
@@ -425,14 +384,14 @@ mod tests {
 
 #[cfg(test)]
 mod node_tests {
-    //! The coordinator as a real `Node`: a real driver scheduler + spy (owning a real
-    //! `WindowKeeper`) and a real renderer scheduler + spy on the other side, with `node.poll()`
+    //! The coordinator as a real `Node`: a real driver mailbox + spy (owning a real
+    //! `WindowKeeper`) and a real renderer mailbox on the other side, with `node.poll()`
     //! standing in for a worker. Several of these found real races, which each test's own doc
     //! describes.
 
     use super::*;
     use crate::api::public::WindowId;
-    use crate::display::messages::Surface;
+    use crate::display::messages::{DisplayControl, Surface};
     use crate::display::window_keeper::{Presented, WindowKeeper, frame_at};
 
     /// Frames per window, as both platforms choose today: what these tests pin must hold with
@@ -441,54 +400,22 @@ mod node_tests {
     use actor_scheduler::mealy::{Node, Step as NodeStep};
     use actor_scheduler::sharded::InboxBuilder;
     use actor_scheduler::spsc::{SpscSender, spsc_channel};
-    use actor_scheduler::{Actor, ActorScheduler, ActorStatus, HandlerResult, SystemStatus};
+    use actor_scheduler::{Bell, Mail, MailboxBuilder, SchedulerParams};
     use pixelflow_graphics::render::renderer::{RenderControl, RenderManagement};
     use std::collections::VecDeque;
+    use std::sync::Arc;
 
-    /// Scheduler tuning for the fixture: nothing here approaches the buffer, and the burst
-    /// limit only has to be big enough that one pump drains a test's worth of messages.
-    const LANE_BURST: usize = 16;
+    /// Nothing here approaches it.
     const LANE_BUFFER: usize = 16;
 
     /// A window size, as the tests talk about them.
     type Size = (u32, u32);
 
-    #[derive(Default)]
-    struct RendererSpy {
-        requests: Vec<(crate::pixel::PlatformFrame, WindowMeta)>,
-    }
-
-    impl
-        Actor<
-            RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>,
-            RenderControl,
-            RenderManagement,
-        > for RendererSpy
-    {
-        fn handle_data(
-            &mut self,
-            req: RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>,
-        ) -> HandlerResult {
-            self.requests.push((req.frame, req.meta));
-            Ok(())
-        }
-        fn handle_control(&mut self, _msg: RenderControl) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_management(&mut self, _msg: RenderManagement) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
-        }
-    }
-
     /// A driver, minus the platform: real buffer ownership, no blit.
     struct DriverSpy {
         keeper: WindowKeeper,
-        /// Buffers lent out, waiting to reach the coordinator. A real `PlatformActor` sends
-        /// these straight back over its own engine handle; the fixture has no such handle, so
-        /// `Rig` drains this in `pump`.
+        /// Buffers lent out, waiting to reach the coordinator. A real driver sends these
+        /// through the engine; `Rig` drains this in `pump`.
         granted: Vec<Window>,
         /// Sizes actually blitted — excluding superseded buffers, which never reach a screen.
         blitted: Vec<Size>,
@@ -512,8 +439,7 @@ mod node_tests {
     }
 
     impl DriverSpy {
-        /// What `PlatformActor::flush` does at the end of every handler: issue whatever grant
-        /// has come due.
+        /// What the driver does at the end of every turn: issue whatever grant has come due.
         fn grant(&mut self) {
             if let Some(window) = self.keeper.pending_grant() {
                 self.granted.push(window);
@@ -533,9 +459,8 @@ mod node_tests {
         }
     }
 
-    impl Actor<DisplayData, DisplayControl, DisplayMgmt> for DriverSpy {
-        fn handle_data(&mut self, msg: DisplayData) -> HandlerResult {
-            let DisplayData::Present { window } = msg;
+    impl DriverSpy {
+        fn present(&mut self, window: Window) {
             match self.keeper.presented(window) {
                 Presented::Blit(window) => {
                     if self.delay_present {
@@ -548,21 +473,18 @@ mod node_tests {
                 }
                 Presented::Superseded => {}
             }
-            self.grant();
-            Ok(())
         }
-        fn handle_control(&mut self, _msg: DisplayControl) -> HandlerResult {
-            Ok(())
-        }
-        fn handle_management(&mut self, msg: DisplayMgmt) -> HandlerResult {
-            if matches!(msg, DisplayMgmt::RequestWindow) {
-                self.keeper.request();
+
+        /// Hear everything the coordinator has sent.
+        fn hear(&mut self, mail: &mut Mail<DisplayData, DisplayControl, DisplayMgmt>) {
+            while let Ok(msg) = mail.take() {
+                match msg {
+                    Lane::Data(DisplayData::Present { window }) => self.present(window),
+                    Lane::Management(DisplayMgmt::RequestWindow) => self.keeper.request(),
+                    other => panic!("the coordinator sent {other:?}"),
+                }
                 self.grant();
             }
-            Ok(())
-        }
-        fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
-            Ok(ActorStatus::Idle)
         }
     }
 
@@ -572,13 +494,12 @@ mod node_tests {
         node: CoordinatorNode,
         data_tx: SpscSender<CoordinatorData>,
         mgmt_tx: SpscSender<RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>>,
-        render_sched: ActorScheduler<
+        renderer: Mail<
             RenderRequest<PlatformPixel, WindowMeta, PlatformMemory>,
             RenderControl,
             RenderManagement,
         >,
-        render_spy: RendererSpy,
-        driver_sched: ActorScheduler<DisplayData, DisplayControl, DisplayMgmt>,
+        driver: Mail<DisplayData, DisplayControl, DisplayMgmt>,
         driver_spy: DriverSpy,
         /// Renders the renderer has been asked for and not yet answered, oldest first.
         in_flight: VecDeque<(crate::pixel::PlatformFrame, WindowMeta)>,
@@ -587,8 +508,10 @@ mod node_tests {
 
     impl Rig {
         fn new() -> Self {
-            let (driver, driver_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
-            let (renderer, render_sched) = ActorScheduler::new(LANE_BURST, LANE_BUFFER);
+            let bell = Arc::new(Bell::new(None));
+            let mut renders =
+                MailboxBuilder::hosted(Arc::clone(&bell), LANE_BUFFER, SchedulerParams::DEFAULT);
+            let mut driver = MailboxBuilder::hosted(bell, LANE_BUFFER, SchedulerParams::DEFAULT);
 
             let mut requests = InboxBuilder::new(64);
             let data_tx = requests.add_producer();
@@ -601,8 +524,8 @@ mod node_tests {
                     requests: requests.build(),
                 },
                 CoordinatorWiring {
-                    renderer,
-                    driver: DriverLine::new(driver, std::sync::mpsc::channel().0),
+                    renderer: renders.add_producer(),
+                    driver: DriverLine::new(driver.add_producer(), std::sync::mpsc::channel().0),
                 },
             );
 
@@ -610,11 +533,9 @@ mod node_tests {
                 node,
                 data_tx,
                 mgmt_tx,
-                render_sched,
-                render_spy: RendererSpy::default(),
-                driver_sched,
+                renderer: renders.mail(),
+                driver: driver.mail(),
                 driver_spy: DriverSpy::default(),
-
                 in_flight: VecDeque::new(),
                 request_log: Vec::new(),
             }
@@ -638,14 +559,13 @@ mod node_tests {
         /// leave the system mid-conversation and the assertions would read a partial state.
         fn pump(&mut self) {
             loop {
-                let _ = self.render_sched.poll_once(&mut self.render_spy);
-                for (frame, meta) in self.render_spy.requests.drain(..) {
+                while let Ok(Lane::Data(RenderRequest { frame, meta, .. })) = self.renderer.take() {
                     self.request_log
                         .push((meta.logical.width(), meta.logical.height()));
                     self.in_flight.push_back((frame, meta));
                 }
 
-                let _ = self.driver_sched.poll_once(&mut self.driver_spy);
+                self.driver_spy.hear(&mut self.driver);
                 let granted = std::mem::take(&mut self.driver_spy.granted);
                 if granted.is_empty() {
                     return;
@@ -657,7 +577,7 @@ mod node_tests {
         }
 
         /// The platform reported a window at this geometry. Both halves of what
-        /// `PlatformActor::flush` does: the keeper builds the buffer, the coordinator is nudged
+        /// the driver does: the keeper builds the buffer, the coordinator is nudged
         /// to look. Used for the initial window and for resizes alike, because the driver
         /// treats them identically.
         fn surface(&mut self, (width_px, height_px): Size) {
@@ -668,7 +588,7 @@ mod node_tests {
             );
             self.driver_spy.keeper.surface_changed(surface, frame_at);
             // A resize can answer a request that was refused while the old buffer was out, which
-            // is why `PlatformActor` flushes here too.
+            // is why the driver looks here too.
             self.driver_spy.grant();
             self.feed(CoordinatorData::Advance);
             self.pump();
@@ -791,14 +711,14 @@ mod node_tests {
         rig.app_frame();
         assert!(
             rig.render_requests().is_empty(),
-            "the in-flight render holds the edge's only credit"
+            "the renderer has a frame already"
         );
 
         rig.complete_render();
         assert_eq!(
             rig.render_requests(),
             vec![(100, 100)],
-            "the deferred manifold renders once the credit comes back"
+            "the deferred manifold renders once that one is done"
         );
     }
 
@@ -851,12 +771,7 @@ mod node_tests {
     /// A resize while a render is in flight, *with a frame already queued behind it*. The queued
     /// frame makes the coordinator ask for a buffer it cannot yet use; the resize then allocates
     /// one, so the ask is answered immediately and the coordinator is holding a second buffer
-    /// while the first is still out. The old completion then arrives with nowhere to go.
-    ///
-    /// In a debug build that trips the "one buffer" assertion. In release, a *paused*
-    /// completion — the arm that keeps its buffer rather than presenting it — overwrites the
-    /// replacement, and since the driver has already handed its only current buffer over, the
-    /// terminal never draws again.
+    /// while the first is still out.
     #[test]
     fn a_resize_does_not_grant_a_second_buffer_mid_render() {
         let mut rig = Rig::new();
@@ -887,7 +802,7 @@ mod node_tests {
     }
 
     /// The same failure one step earlier in the conversation: two asks issued *before* the
-    /// driver has answered either. The credit guard cannot see this one — no render is in flight
+    /// driver has answered either. The one-render bound cannot see this one — no render is in flight
     /// yet, so both asks are legitimate at the moment they are made.
     ///
     /// The driver answers the first and has nothing for the second, which leaves its "somebody
@@ -966,7 +881,7 @@ mod node_tests {
         rig.app_frame();
         assert_eq!(rig.render_requests(), vec![(100, 100)]);
 
-        // Frame 2 arrives mid-render; single render credit keeps it queued.
+        // Frame 2 arrives mid-render; one render at a time keeps it queued.
         rig.app_frame();
         assert!(rig.render_requests().is_empty());
 
@@ -991,7 +906,7 @@ mod node_tests {
         rig.app_frame();
         assert!(
             rig.render_requests().is_empty(),
-            "render_credit still limits concurrent renders to 1"
+            "the renderer still gets one frame at a time"
         );
 
         // Frame 2 finishes rendering and queues behind frame 1 on the presenter.

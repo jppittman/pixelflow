@@ -65,7 +65,6 @@ pub struct X11Window {
     pub gc: xlib::GC,
     pub wm_delete_window: xlib::Atom,
     pub atoms: SelectionAtoms,
-    pub wake_atom: xlib::Atom,
     pub xrm_db: Option<xlib::XrmDatabase>,
 
     // Window state
@@ -142,7 +141,6 @@ impl X11Window {
 
             // Initialize waker target
             waker.set_target(display, window);
-            let wake_atom = waker.wake_atom().unwrap();
 
             // Select Input Events
             xlib::XSelectInput(
@@ -179,7 +177,6 @@ impl X11Window {
                 gc,
                 wm_delete_window,
                 atoms,
-                wake_atom,
                 xrm_db,
                 physical_size,
                 scale_factor,

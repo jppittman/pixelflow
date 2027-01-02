@@ -9,7 +9,8 @@
 use crate::colors::Rgba;
 use crate::render::Pixel;
 use crate::render::cell_grid::{
-    CellGridPackedFrame, CellGridPackedManifold, CellGridShape, TileDemand,
+    CellGridPackedFrame, CellGridPackedManifold, CellGridShape, CellGridSnapshot, CellGridSource,
+    GridView, TileDemand,
 };
 use crate::render::color::PlatformPixel;
 use crate::render::frame::Frame;
@@ -48,31 +49,45 @@ impl Bands {
     }
 }
 
-/// A frame's compiled program and input bindings for pixel format `P`.
-pub struct Scene<P: Pixel = PlatformPixel> {
+/// A packed frame or a grid awaiting specialization for pixel format P.
+#[derive(Clone)]
+pub struct Scene<P: Pixel = PlatformPixel>(Content<P>);
+
+#[derive(Clone)]
+enum Content<P: Pixel> {
+    Packed(Prepared<P>),
+    Grid(CellGridSource),
+}
+
+/// A pass only receives fully bound frames.
+#[derive(Clone)]
+pub(crate) struct Prepared<P: Pixel> {
     frame: PackedFrame<P>,
     tiles: Option<TileDemand>,
 }
 
-impl<P: Pixel> Clone for Scene<P> {
-    fn clone(&self) -> Self {
-        Self {
-            frame: self.frame.clone(),
-            tiles: self.tiles.clone(),
-        }
+impl<P: Pixel> From<CellGridSource> for Scene<P> {
+    fn from(source: CellGridSource) -> Self {
+        Self(Content::Grid(source))
     }
 }
 
 impl<P: Pixel> From<PackedFrame<P>> for Scene<P> {
     fn from(frame: PackedFrame<P>) -> Self {
-        Self { frame, tiles: None }
+        Self(Content::Packed(Prepared { frame, tiles: None }))
+    }
+}
+
+impl<P: Pixel> From<CellGridPackedFrame<P>> for Prepared<P> {
+    fn from(cell: CellGridPackedFrame<P>) -> Self {
+        let (frame, tiles) = cell.into_parts();
+        Self { frame, tiles }
     }
 }
 
 impl<P: Pixel> From<CellGridPackedFrame<P>> for Scene<P> {
     fn from(cell: CellGridPackedFrame<P>) -> Self {
-        let (frame, tiles) = cell.into_parts();
-        Self { frame, tiles }
+        Self(Content::Packed(cell.into()))
     }
 }
 
@@ -153,12 +168,62 @@ impl<P: Pixel> Scene<P> {
     /// The frame extent `[width, height]` this scene was compiled for.
     #[must_use]
     pub fn extent(&self) -> [u32; 2] {
-        self.frame.manifold().extent()
+        match &self.0 {
+            Content::Packed(p) => p.frame.manifold().extent(),
+            Content::Grid(g) => [g.layout.shape.frame_w, g.layout.shape.frame_h],
+        }
+    }
+
+    pub(crate) fn prepare(self, view: &mut GridView<P>) -> Prepared<P> {
+        match self.0 {
+            Content::Packed(p) => p,
+            Content::Grid(g) if g.layout.shape.rows == 0 || g.layout.shape.cols == 0 => {
+                let shape = g.layout.shape;
+                let color = Rgba::from(g.layout.border.map(pixelflow_core::Kernel::constant));
+                let frame =
+                    compile_packed_for::<P>(&color, [shape.frame_w.max(1), shape.frame_h.max(1)])
+                        .frame();
+                Prepared { frame, tiles: None }
+            }
+            Content::Grid(g) => view
+                .frame(
+                    g.layout.shape,
+                    g.layout.metrics,
+                    CellGridSnapshot {
+                        cells: g.cells,
+                        atlas: g.atlas,
+                        border: g.layout.border,
+                    },
+                )
+                .into(),
+        }
     }
 
     /// Render this scene into `frame` on the calling thread. Finished pixels land
     /// straight in the frame's memory, `frame.pitch()` apart row to row.
     pub fn render<M: DerefMut<Target = [P]>>(&self, frame: &mut Frame<P, M>) {
+        match &self.0 {
+            Content::Packed(p) => p.render(frame),
+            Content::Grid(_) => self.clone().prepare(&mut GridView::default()).render(frame),
+        }
+    }
+}
+
+impl<P: Pixel> Prepared<P> {
+    pub(crate) fn missing_tiles(&self, plane: [usize; 2], out: &mut Vec<(f32, f32)>) {
+        if let Some(tiles) = &self.tiles {
+            tiles.missing(plane[1], out);
+        }
+    }
+
+    pub(crate) fn fill_tile(&self, origin: (f32, f32)) {
+        self.tiles
+            .as_ref()
+            .expect("a tile requires a grid")
+            .fill_tile(origin);
+    }
+
+    fn render<M: DerefMut<Target = [P]>>(&self, frame: &mut Frame<P, M>) {
         let plane = plane_of(frame);
         self.draw(plane, 0, frame.as_u32_slice_mut());
     }

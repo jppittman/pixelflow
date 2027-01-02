@@ -15,7 +15,7 @@ pub struct PerformanceConfig {
     pub min_draw_latency_ms: Duration,
     pub max_draw_latency_ms: Duration,
     /// Target frames per second for display refresh.
-    /// The vsync thread will attempt to present frames at this rate.
+    /// The driver asks for at most this many frames a second.
     /// Default: 120 FPS (8.33ms per frame) - supports ProMotion displays
     pub target_fps: u32,
     /// Number of threads for parallel rasterization (default: 12)

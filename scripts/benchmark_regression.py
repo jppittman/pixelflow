@@ -54,8 +54,9 @@ WORKSPACE_WIDE_FILES = frozenset(
 )
 WORKSPACE_WIDE_DIRS = (".cargo",)
 
-# Source text that marks a bench file as timing an OS thread handoff.
-THREAD_SPAWN_MARKER = "thread::spawn"
+# Source text that marks a bench file as timing an OS thread handoff. A scoped
+# thread is one too: a run queue started on a scope spawns its workers there.
+THREAD_SPAWN_MARKERS = ("thread::spawn", "thread::scope")
 
 
 @dataclass(frozen=True)

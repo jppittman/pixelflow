@@ -99,13 +99,13 @@ let _handle = troupe
    a skipped frame and returns the pacing credit. Returning a scene for
    any other event is an error.
 
-The [platform actor](src/display/platform.rs) owns the frame pool and
-[pacing policy](src/vsync_actor.rs). A native refresh can grant at most
+The [driver](src/display/driver.rs) owns the frame pool and
+[pacing policy](src/display/pacing.rs). A native refresh can grant at most
 one frame request. The platform recycles a buffer once it is available
 again. A buffer release and a display refresh are separate observations.
 During a resize, each geometry event retires the previous generation.
-At the end of the batch, outstanding demand triggers allocation for the
-latest nonempty surface. The engine rejects late replies from older
+Once the message that carried it is handled, outstanding demand triggers
+allocation for the latest nonempty surface. The engine rejects late replies from older
 generations even if their dimensions match.
 
 ## Audio

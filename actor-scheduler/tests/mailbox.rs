@@ -1,7 +1,7 @@
 //! A node is one actor's whole mailbox, state included, so any thread may run its next message.
 
 use actor_scheduler::mealy::{Flush, Wiring};
-use actor_scheduler::mealy::{Lanes, NoLane, Node, Step, send_port};
+use actor_scheduler::mealy::{Lanes, Node, Step, send_port};
 use actor_scheduler::spsc::spsc_channel;
 use actor_scheduler::{Handler, HandlerError, SchedulerParams, Stateful};
 use std::sync::mpsc;
@@ -45,8 +45,8 @@ fn a_mailbox_passed_between_threads_keeps_its_state_and_order() {
     let node = Node::new(
         Stateful::new(Fold, Tally(0)),
         Lanes {
-            control: NoLane::new(),
-            management: NoLane::new(),
+            control: spsc_channel(1).1,
+            management: spsc_channel(1).1,
             data,
         }
         .by_priority(SchedulerParams::DEFAULT),

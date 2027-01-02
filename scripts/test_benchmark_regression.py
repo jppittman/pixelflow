@@ -554,7 +554,8 @@ class AttributionTests(unittest.TestCase):
             parts = Path(rel).parts
             if len(parts) != 3:
                 continue
-            if br.THREAD_SPAWN_MARKER in (REPO_ROOT / rel).read_text(encoding="utf-8"):
+            text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            if any(marker in text for marker in br.THREAD_SPAWN_MARKERS):
                 spawning.add((parts[0], Path(rel).stem))
         self.assertEqual(
             listed - spawning, set(),

@@ -43,9 +43,8 @@ See [Foldlight native](examples/foldlight/native/intent.md) and
 [Foldlight web](examples/foldlight/web/intent.md) for the two startup sequences.
 
 ## Enforced by
-[Topology tests](tests/target_topology.rs) model the actor graph.
 [Whole runs](src/engine_troupe/tests.rs) check every way to stop.
-[Platform tests](tests/platform_actor_tests.rs) check demand and loan order.
+[Driver tests](src/display/driver.rs) check demand, loan order and a full engine.
 [Fixtures](src/testing/intent.md) use actual frame types.
 [Platform checks](../scripts/check-cfg-encapsulation.sh) guard target boundaries.
 `scripts/check-pixelflow-exports.sh` guards the crate root and `api` module
@@ -54,10 +53,11 @@ against new leaks; remaining internal exports in
 only shrink.
 
 ## Behind
-As of 2026-12-22 [traits](src/traits.rs) defines a second `EngineEvent`.
+As of 2026-12-31 nothing checks that the edges which can wait form a DAG.
+
 `audio` (`AudioScene`, `Start`), `AudioDevice`, `SinkDescriptor`, `api::private`,
 and the internal modules (`display`, `pixel`, `platform`, `render_coordinator`,
-`testing`, `traits`, `vsync_actor`) remain public as shrink-only exceptions in
+`testing`) remain public as shrink-only exceptions in
 [pixelflow_exports_exceptions.txt](../scripts/pixelflow_exports_exceptions.txt);
 audio controls belong in the message/event protocol rather than a separate public
 module surface.
