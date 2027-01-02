@@ -84,6 +84,7 @@ fn run_promote_mod(input: &str, output: &str) -> Result<(), String> {
 struct FacadeSpec {
     layer_deps: BTreeMap<String, String>,
     reexports: Vec<String>,
+    strip_mods: Vec<String>,
 }
 
 fn is_expect_attr(attr: &Attribute) -> bool {
@@ -92,14 +93,15 @@ fn is_expect_attr(attr: &Attribute) -> bool {
         return true;
     }
     if path.is_ident("cfg_attr") {
-        let mut found = false;
-        let _ = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("expect") {
-                found = true;
-            }
-            Ok(())
-        });
-        return found;
+        let Ok(list) = attr.meta.require_list() else {
+            return false;
+        };
+        let Ok(args) = list.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        ) else {
+            return false;
+        };
+        return args.iter().skip(1).any(|m| m.path().is_ident("expect"));
     }
     false
 }
@@ -108,6 +110,16 @@ fn run_facade(input: &str, output: &str, spec: &FacadeSpec) -> Result<(), String
     let src = fs::read_to_string(input).map_err(|e| format!("read {input}: {e}"))?;
     let mut file = syn::parse_file(&src).map_err(|e| format!("parse {input}: {e}"))?;
     file.attrs.retain(|attr| !is_expect_attr(attr));
+    if !spec.strip_mods.is_empty() {
+        file.attrs
+            .push(parse_quote!(#![allow(dead_code, unused_imports)]));
+    }
+    file.items.retain(|item| {
+        let Item::Mod(m) = item else {
+            return true;
+        };
+        !(m.content.is_none() && spec.strip_mods.iter().any(|s| m.ident == s))
+    });
     for item in &mut file.items {
         let Item::Mod(m) = item else {
             continue;
@@ -201,6 +213,7 @@ fn main() {
             let mut spec = FacadeSpec {
                 layer_deps: BTreeMap::new(),
                 reexports: Vec::new(),
+                strip_mods: Vec::new(),
             };
             let mut i = 3;
             while i < args.len() {
@@ -215,6 +228,10 @@ fn main() {
                     }
                     "--reexport" if i + 1 < args.len() => {
                         spec.reexports.push(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--strip-mod" if i + 1 < args.len() => {
+                        spec.strip_mods.push(args[i + 1].clone());
                         i += 2;
                     }
                     other => {
