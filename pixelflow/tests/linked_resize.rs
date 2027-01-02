@@ -133,3 +133,16 @@ fn composed_arguments_survive_static_linking_and_resize() {
         }
     }
 }
+
+#[test]
+#[should_panic(expected = "undeclared scalar input")]
+fn a_snapshot_cannot_omit_an_open_argument() {
+    static GAIN: pixelflow::Parameter = pixelflow::Parameter {
+        of: "shade",
+        name: "gain",
+        admits: pixelflow::Admits::Finite,
+        stage: pixelflow::BindingStage::Frame,
+    };
+    let field = pixelflow::Kernel::x().mul(&pixelflow::Kernel::open(&GAIN));
+    let _ = field.arguments(&[], [], &[]);
+}

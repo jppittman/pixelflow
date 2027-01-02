@@ -7,7 +7,7 @@ use proc_macro2::{Literal, TokenStream};
 use quote::quote;
 use std::fmt;
 
-use crate::ir::{Kernel, bounds};
+use crate::ir::{Kernel, bounds, kernel::ScalarSource};
 
 use crate::codegen::error::CompileError;
 use crate::codegen::isa::Isa;
@@ -173,6 +173,13 @@ impl Artifact {
             scalars,
             tables,
         } = &self.arguments;
+        let scalars = scalars.iter().map(|s| match s {
+            ScalarSource::Field(i) => quote!(::pixelflow::__private::ScalarSource::Field(#i)),
+            ScalarSource::Axis(i) => quote!(::pixelflow::__private::ScalarSource::Axis(#i)),
+            ScalarSource::Capture(bits) => {
+                quote!(::pixelflow::__private::ScalarSource::Capture(#bits))
+            }
+        });
         let descriptor = self.static_unit(quote!(::pixelflow::__private));
         quote! {{
             static ENTRY: ::std::sync::OnceLock<#ty> = ::std::sync::OnceLock::new();
@@ -539,6 +546,7 @@ impl Platform {
                                 .position(|u| u.id == *id)
                                 .expect("linked scalar absent from domain")
                         })
+                        .map(ScalarSource::Field)
                         .collect(),
                     tables: tables
                         .iter()

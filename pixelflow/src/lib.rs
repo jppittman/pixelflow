@@ -73,6 +73,7 @@ pub mod __private {
     pub use crate::__static_tiers as static_tiers;
     pub use crate::codegen::__private_emit as emit;
     pub use crate::codegen::aot;
+    pub use crate::ir::kernel::ScalarSource;
     pub use crate::codegen::linker;
     pub use crate::codegen::linker::StaticUnitDesc;
     pub use crate::lattice::manifold::producer_shapes;

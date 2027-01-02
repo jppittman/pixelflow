@@ -451,6 +451,8 @@ impl<T> Kernel<T> {
     /// Declare the product supplied by each snapshot in source order.
     /// Spatial extents are supplied by the scheduler. Unused inputs retain
     /// their source positions even when the linker eliminates their reads.
+    /// Initialized arguments outside the product are captures of this instance.
+    /// An open argument must have a source in the product.
     #[must_use]
     pub fn arguments<const D: usize>(
         self,
@@ -467,10 +469,13 @@ impl<T> Kernel<T> {
         );
         let declared: std::collections::HashMap<_, _> = fields
             .iter()
-            .map(Kernel::input_id)
-            .chain(axes.map(|p| p.identity()))
             .enumerate()
-            .map(|(i, id)| (id, i))
+            .map(|(i, k)| (k.input_id(), ScalarSource::Field(i)))
+            .chain(
+                axes.into_iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.identity(), ScalarSource::Axis(i))),
+            )
             .collect();
         assert_eq!(declared.len(), fields.len() + D, "duplicate snapshot input");
         let layout = ArgumentLayout {
@@ -481,7 +486,14 @@ impl<T> Kernel<T> {
                 .expanded
                 .uniforms
                 .iter()
-                .map(|d| *declared.get(&d.id).expect("undeclared scalar input"))
+                .map(|d| match declared.get(&d.id) {
+                    Some(&source) => source,
+                    None => ScalarSource::Capture(
+                        d.default
+                            .unwrap_or_else(|| panic!("undeclared scalar input {}", d.id))
+                            .to_bits(),
+                    ),
+                })
                 .collect(),
             tables: field
                 .discrete_inputs()
@@ -510,7 +522,7 @@ impl<T> Kernel<T> {
         planes: &[(usize, &[u8])],
         arity: usize,
         table_count: usize,
-        scalars: &[usize],
+        scalars: &[ScalarSource],
         tables: &[usize],
     ) -> Self {
         let field = self.expression();
@@ -599,13 +611,23 @@ pub struct LinkSignature {
     pub composition: Option<Vec<u8>>,
 }
 
+/// Per-instance scalar sources in the linked signature's slot order.
+/// Captures use bits so that signed zero and NaN payloads survive emission.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum ScalarSource {
+    Field(usize),
+    Axis(usize),
+    Capture(u32),
+}
+
 /// A projection of the source arguments into the linked instance. Positions
 /// are relative to the source product, never byte offsets or process IDs.
 #[derive(Debug, Clone)]
 pub(crate) struct ArgumentLayout {
     pub(crate) arity: usize,
     pub(crate) table_count: usize,
-    pub(crate) scalars: Vec<usize>,
+    pub(crate) scalars: Vec<ScalarSource>,
     pub(crate) tables: Vec<usize>,
 }
 

@@ -257,17 +257,20 @@ impl UniformBlock {
             layout.scalars.len(),
             "linked scalar layout"
         );
-        for (slot, (&i, decl)) in layout.scalars.iter().zip(&self.link.decls).enumerate() {
+        use crate::ir::kernel::ScalarSource;
+        for (slot, (&source, decl)) in layout.scalars.iter().zip(&self.link.decls).enumerate() {
             let id = decl.id;
-            let value = if i < layout.arity {
-                values[i]
-            } else {
-                assert_eq!(
-                    id.stage(),
-                    BindingStage::Schedule,
-                    "extent must be a schedule argument"
-                );
-                extent[i - layout.arity] as f32
+            let value = match source {
+                ScalarSource::Field(i) => values[i],
+                ScalarSource::Axis(i) => {
+                    assert_eq!(
+                        id.stage(),
+                        BindingStage::Schedule,
+                        "extent must be a schedule argument"
+                    );
+                    extent[i] as f32
+                }
+                ScalarSource::Capture(bits) => f32::from_bits(bits),
             };
             id.admit(value).expect("invalid snapshot value");
             self.values.set(slot, value).expect("invalid argument");

@@ -59,7 +59,7 @@ pub fn moving(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let x = Kernel::x();
     let y = Kernel::y();
     let value = x
-        .add(&y.mul(&Kernel::constant(10.)))
+        .add(&y.mul(&Kernel::input(10.)))
         .by_ref()
         .at([x.add(&dx), y.clone()])
         .at([x, y.add(&dy)])
