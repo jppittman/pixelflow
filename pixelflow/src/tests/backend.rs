@@ -1,6 +1,6 @@
 //! Two backends expose the same choice to the same extraction algorithm.
 use crate::ir::optimize::{Optimize, Rewritten};
-use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind, Term};
+use crate::ir::{ExprArena, ExprId, bounds, OpKind, Term};
 use crate::search::Saturate;
 use crate::search::egraph::{
     Alternatives, Backend, CostFunction, CostNode, Declined, Member, Vocabulary,
@@ -90,7 +90,7 @@ fn check_prices(backend: &mut dyn Backend) {
         .explore(arena.term(root), Vocabulary::Runtime)
         .unwrap();
     for (op, price) in [(OpKind::Sub, 1), (OpKind::Add, 2), (OpKind::Sub, 1)] {
-        let result = alternatives.extract(&Prefer(op), LatticeShape::POINT);
+        let result = alternatives.extract(&Prefer(op), bounds::POINT);
         let node = result.arena.term(result.root).node();
         assert_eq!(node.kind(), op);
         let mut args = node.children();
@@ -132,12 +132,12 @@ fn one_allowance_drives_saturation_and_extraction_without_rewriting_the_graph() 
             .budget(Budget::Applications(n))
             .explore(arena.term(root), Vocabulary::Runtime)
             .unwrap();
-        let extracted = choices.extract(&prior.costs, LatticeShape::POINT);
+        let extracted = choices.extract(&prior.costs, bounds::POINT);
         assert_eq!(extracted.report.allowance, u128::from(n));
         assert_eq!(extracted.report.exhausted, n == 1);
         assert_eq!(extracted.report.shared_pass.is_some(), n == 768);
         let costlier = prior.reweighted([((effort, "sweeps"), 1000)]).unwrap();
-        let limited = choices.extract(&costlier.costs, LatticeShape::POINT);
+        let limited = choices.extract(&costlier.costs, bounds::POINT);
         assert!(limited.report.exhausted);
         assert_eq!(limited.report.spent, 0);
         records.push(limited.cost.dag);
@@ -158,7 +158,7 @@ fn compiler_pass_uses_the_injected_cost_function() {
         Foreign,
         crate::search::saturate_pass::Domain {
             vocab: Vocabulary::Runtime,
-            shape: LatticeShape::POINT,
+            shape: bounds::POINT,
         },
         Prefer(OpKind::Sub),
     )
@@ -182,7 +182,7 @@ fn a_new_input_starts_a_fresh_policy_episode() {
         native(),
         crate::search::saturate_pass::Domain {
             vocab: Vocabulary::Runtime,
-            shape: LatticeShape::POINT,
+            shape: bounds::POINT,
         },
         Prefer(OpKind::Add),
     )
@@ -238,7 +238,7 @@ fn production_pass_and_cached_runtime_follow_the_same_prices() {
     use crate::search::runtime::optimize_runtime_with_search;
 
     let (arena, root) = subtraction();
-    let shape = LatticeShape::POINT;
+    let shape = bounds::POINT;
     for preferred in [OpKind::Sub, OpKind::Add, OpKind::Sub] {
         let mut model = SearchModel::default();
         for op in [OpKind::Sub, OpKind::Add] {
@@ -301,7 +301,7 @@ fn shared_selection_counts_a_producer_until_its_last_use() {
             "y" => vec![Member::Var(1)],
             _ => panic!("unexpected key {key}"),
         });
-        let result = alternatives.extract(&One, LatticeShape::POINT);
+        let result = alternatives.extract(&One, bounds::POINT);
         let root = result.arena.term(result.root);
         assert_eq!(
             root.node().children().nth(1).unwrap().kind(),

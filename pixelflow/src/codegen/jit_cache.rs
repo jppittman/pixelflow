@@ -12,10 +12,11 @@
 //! (docs/language/2026-09-09-composition-is-linking.md §2). This cache is one
 //! consumer of it.
 //!
-//! Keys are the [`LatticeShape`] the kernel is compiled for — its extents,
-//! so a lattice of a different size is a different kernel and a window
-//! resize recompiles, by decision — plus the **canonical form of the
-//! reachable subgraph**: a post-order walk from the root with structurally
+//! The cache keys a body by its loop ABI and canonical expression.
+//! A scheduled bound contributes its slot and capacity. The active width
+//! and height never enter this key. Closed compiler-local loops retain
+//! their literal bounds. Canonicalization uses a post-order walk from
+//! the root with structurally
 //! equal subterms hash-consed, so neither construction garbage (dead nodes
 //! left behind by `substitute_vars_with` / splicing rebuilds) nor the order a
 //! builder pushed the live nodes in perturbs the key, and logically
@@ -50,6 +51,7 @@
 //! to a positive lookup interval to print cache snapshots, or poll [stats].
 //! Eviction releases only the cache reference. Live callers keep their code.
 
+use crate::ir::Traversal as _;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -58,8 +60,8 @@ use std::vec::Vec;
 use crate::codegen::emit;
 use crate::codegen::emit::CompiledKernel;
 use crate::codegen::error::CompileError;
-use crate::ir::LatticeShape;
 use crate::ir::arena::{BufferDecl, UniformDecl};
+use crate::ir::bounds;
 
 mod images;
 pub use images::{FrameImages, Padding};
@@ -260,7 +262,7 @@ impl Backend for Cpu {
     fn extract_rows(
         &self,
         kernel: &Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
     ) -> Result<alloc::sync::Arc<(ExprArena, ExprId)>, CompileError> {
         crate::codegen::schedule::Rows::independent(*crate::codegen::PLATFORM_LANES, model)
@@ -273,7 +275,7 @@ impl Backend for Cpu {
         &self,
         arena: &ExprArena,
         root: ExprId,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<Self::Program, CompileError> {
         crate::codegen::host_policy::compile(arena, root, shape)
     }
@@ -285,7 +287,7 @@ pub(crate) struct Plan {
     pub(crate) key: CacheKey,
 }
 
-pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
+pub(crate) fn plan(kernel: &Kernel, shape: bounds::Axes) -> Plan {
     let signature = kernel.link_signature();
     Plan {
         buffers: signature.expanded.buffers.clone(),
@@ -299,17 +301,19 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
     }
 }
 
-/// The active prefix follows the ordinary slots in the private span ABI.
-pub(crate) fn compile_span(field: &Kernel) -> Result<Linked, CompileError> {
-    let slot = field.link_signature().expanded.uniforms.len();
-    let shape = LatticeShape::span(crate::Manifold::SPAN_WORDS as u32, slot);
-    let linked = compile(field, shape)?;
-    assert_eq!(
-        linked.uniforms.len(),
-        slot,
-        "span ABI changed during compilation"
-    );
-    Ok(linked)
+/// The schedule follows the kernel's inputs in the private collapse ABI.
+pub(crate) fn compile_span(
+    kernel: &Kernel,
+    origin: [crate::ir::ScheduleParam; 2],
+) -> Result<Linked, CompileError> {
+    let axes = bounds::scheduled(kernel.link_signature().expanded.uniforms.len());
+    let mut link = if kernel.is_extracted() {
+        compile_extracted(kernel, axes)?
+    } else {
+        compile(kernel, axes)?
+    };
+    link.uniforms.extend(origin.map(|p| p.decl()));
+    Ok(link)
 }
 
 /// Compile a [`Kernel`] to an executable [`CompiledKernel`]
@@ -337,7 +341,7 @@ pub(crate) fn compile_span(field: &Kernel) -> Result<Linked, CompileError> {
 /// `Kernel::from_parts` can carry one. The assertions live one layer down, in
 /// the lattice emitter, because that is the boundary every route to machine code
 /// passes through and this is only one of them.
-pub fn compile(kernel: &crate::ir::Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
+pub fn compile(kernel: &crate::ir::Kernel, shape: bounds::Axes) -> Result<Linked, CompileError> {
     if let Some(code) =
         crate::codegen::linker::LinkRegistry::global().lookup_compiled_kernel(kernel, shape)
     {
@@ -353,7 +357,7 @@ pub fn compile(kernel: &crate::ir::Kernel, shape: LatticeShape) -> Result<Linked
 /// Returns any optimization error reported by `pixelflow_search`.
 pub fn optimize_precision_rows(
     term: crate::ir::Term<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> Result<Arc<(ExprArena, ExprId)>, crate::search::runtime::OptimizationError> {
     crate::search::runtime::RowPricing {
         lanes: *crate::codegen::PLATFORM_LANES,
@@ -377,7 +381,7 @@ pub(crate) fn explicit<T>(kernel: &Kernel, program: T) -> Linked<T> {
 /// Returns the optimizer or target emission error.
 pub fn compile_with_schedule(
     kernel: &Kernel,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: &SearchModel,
 ) -> Result<Linked, CompileError> {
     FrameImages::new(Some(model)).rows(kernel, shape)
@@ -404,6 +408,7 @@ pub fn placed_key(
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub mod grid {
     use super::{CompileError, CompiledKernel, Kernel, Linked, SearchModel, emit, explicit};
+    use crate::ir::Traversal as _;
     use crate::search::representation::JointKey;
 
     pub use super::Grid;
@@ -541,7 +546,7 @@ pub mod grid {
 #[cfg(test)]
 fn compile_extracted_with_schedule(
     kernel: &Kernel,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: &SearchModel,
 ) -> Result<Linked, CompileError> {
     FrameImages::new(Some(model)).extracted(kernel, shape)
@@ -549,7 +554,7 @@ fn compile_extracted_with_schedule(
 
 fn selected_rows(
     kernel: &Kernel,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: &SearchModel,
 ) -> Result<Arc<CompiledKernel>, CompileError> {
     let abi = &kernel.link_signature().expanded;
@@ -568,7 +573,7 @@ fn selected_rows(
 ///
 /// # Errors
 /// Returns the target emitter's error.
-fn compile_extracted(kernel: &Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
+fn compile_extracted(kernel: &Kernel, shape: bounds::Axes) -> Result<Linked, CompileError> {
     let Linked {
         kernel: entry,
         buffers,
@@ -587,7 +592,7 @@ fn compile_extracted(kernel: &Kernel, shape: LatticeShape) -> Result<Linked, Com
 fn rows(
     link: Linked<Arc<CpuEntry>>,
     kernel: &Kernel,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> Result<Linked, CompileError> {
     let Linked {
         kernel: entry,
@@ -612,7 +617,7 @@ pub fn linked_tile(kernel: &Kernel, limit: [u32; 2]) -> Option<[u32; 2]> {
     crate::codegen::linker::LinkRegistry::global().linked_tile(kernel, limit)
 }
 
-fn lookup(kernel: &Kernel, shape: LatticeShape) -> Linked<Arc<CpuEntry>> {
+fn lookup(kernel: &Kernel, shape: bounds::Axes) -> Linked<Arc<CpuEntry>> {
     let Plan {
         buffers,
         uniforms,
@@ -665,7 +670,7 @@ pub(crate) struct TileQuery<'a> {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CacheKey {
     expanded: Vec<u8>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     as_written: Option<Vec<u8>>,
     /// Only the opt-in learned named row path carries a checkpoint.
     row_checkpoint: Option<u64>,
@@ -716,7 +721,7 @@ impl CacheKey {
 /// The digest of the compile cache's key for `kernel` at `shape`: what
 /// [`crate::codegen::linker::LinkRegistry::install_compiled`] checks linked code against.
 #[must_use]
-pub fn key_digest(kernel: &Kernel, shape: LatticeShape) -> u64 {
+pub fn key_digest(kernel: &Kernel, shape: bounds::Axes) -> u64 {
     plan(kernel, shape).key.digest()
 }
 
@@ -736,7 +741,7 @@ mod tests {
     use crate::ir::key::Canonical;
     use crate::ir::kind::OpKind;
 
-    const TEST_SHAPE: LatticeShape = LatticeShape::new([64, 64]);
+    const TEST_SHAPE: bounds::Axes = bounds::fixed([64, 64]);
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     mod native {
@@ -762,7 +767,7 @@ mod tests {
             grid::compile_grid(
                 &Kernel::x(),
                 grid::Grid {
-                    shape: LatticeShape::new([0, 4]),
+                    shape: bounds::fixed([0, 4]),
                     origin: [0.; 2],
                 },
                 crate::codegen::platform_search_model(),
@@ -817,7 +822,7 @@ mod tests {
             let x = Kernel::x();
             let y = Kernel::y();
             let field = x.lt(&y).select(x.add(&y), x.mul(&y));
-            let shape = LatticeShape::new([67, 5]);
+            let shape = bounds::fixed([67, 5]);
             let prior = crate::codegen::platform_search_model();
             let original = compile(&field, shape).unwrap();
             let selected = compile_extracted(&field, shape).unwrap();
@@ -865,7 +870,7 @@ mod tests {
 
         #[test]
         fn named_rows_reuse_identical_links_but_never_the_expansion() {
-            const SHAPE: LatticeShape = LatticeShape::new([32, 3]);
+            const SHAPE: bounds::Axes = bounds::fixed([32, 3]);
             let mut cache = Cache::new(NonZeroUsize::new(4).unwrap());
             let mut compile = |kernel: &Kernel| {
                 let Plan {
@@ -905,8 +910,9 @@ mod tests {
                     .on(crate::codegen::aot::Targets)
                     .compile(&first)
                     .expect("compile all tiers");
-                assert_eq!(artifact.digest, key_digest(&second, SHAPE));
-                assert_ne!(artifact.digest, key_digest(&flat, SHAPE));
+                let schedule = bounds::scheduled(second.link_signature().expanded.uniforms.len());
+                assert_eq!(artifact.digest, key_digest(&second, schedule));
+                assert_ne!(artifact.digest, key_digest(&flat, schedule));
                 let code = compile(&first);
                 assert!(Arc::ptr_eq(&code, &compile(&second)));
                 assert!(!Arc::ptr_eq(&code, &compile(&flat)));
@@ -917,7 +923,7 @@ mod tests {
         #[test]
         #[should_panic(expected = "different kernel or pricing checkpoint")]
         fn named_link_refuses_the_other_pricing_mode_before_loading_code() {
-            const SHAPE: LatticeShape = LatticeShape::new([32, 3]);
+            const SHAPE: bounds::Axes = bounds::fixed([32, 3]);
             let kernel = applied_kernel();
             let mut other = plan(&kernel, SHAPE).key;
             other.row_checkpoint = match other.row_checkpoint {
@@ -937,7 +943,7 @@ mod tests {
         #[test]
         #[should_panic(expected = "different kernel or pricing checkpoint")]
         fn named_link_refuses_a_different_checkpoint_before_loading_code() {
-            const SHAPE: LatticeShape = LatticeShape::new([32, 3]);
+            const SHAPE: bounds::Axes = bounds::fixed([32, 3]);
             let kernel = applied_kernel();
             let mut other = plan(&kernel, SHAPE).key;
             other.row_checkpoint = Some(crate::codegen::isa::named_rows::test_checkpoints().1);
@@ -957,7 +963,7 @@ mod tests {
         let mut cache = Cache::new(NonZeroUsize::new(2).unwrap());
         let field = Kernel::x();
         let mut get = |width| {
-            let shape = LatticeShape::new([width, 1]);
+            let shape = bounds::fixed([width, 1]);
             let Plan {
                 buffers,
                 uniforms,
@@ -1006,7 +1012,7 @@ mod tests {
         let mut cache = Cache::new(NonZeroUsize::MIN);
         let field = Kernel::x();
         for width in 1..=1024 {
-            let key = plan(&field, LatticeShape::new([width, 1])).key;
+            let key = plan(&field, bounds::fixed([width, 1])).key;
             drop(cache.lookup(key));
             let stats = cache.stats();
             assert_eq!(stats.resident, 1);
@@ -1212,7 +1218,7 @@ mod tests {
         let k = circle_arena();
         let frame = kernel_of(&k);
         let again = kernel_of(&k);
-        let wider = compile(&k, LatticeShape::new([65, 64]))
+        let wider = compile(&k, bounds::fixed([65, 64]))
             .expect("compile")
             .kernel;
         assert!(

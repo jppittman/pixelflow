@@ -30,7 +30,7 @@ fn table(x: usize, y: usize) -> WordParam {
     WordParam::new([x as u32, y as u32])
 }
 fn compile(b: Kernel<Word>, x: usize, y: usize) -> Manifold {
-    Manifold::compile(&b.into_kernel(), [x as u32, y as u32])
+    pixelflow_core::Lattice::new([x as u32, y as u32]).compile(&b.into_kernel())
 }
 fn run<const LEN: usize>(m: &Manifold, inputs: &[DiscreteArgument], width: usize) -> [u32; LEN] {
     assert_eq!(LEN % width, 0);
@@ -81,10 +81,7 @@ fn encoder(points: WordParam) -> Manifold {
         })
         .reduce(|a, b| a.or(&b))
         .unwrap();
-    Manifold::compile(
-        &split.capture(word.into_kernel(), &interval_table()),
-        [W as u32, (D * 2) as u32],
-    )
+    pixelflow_core::Lattice::new([W as u32, (D * 2) as u32]).compile(&split.capture(word.into_kernel(), &interval_table()))
 }
 
 // Forward evaluation is incremental. Scores are four bit planes.

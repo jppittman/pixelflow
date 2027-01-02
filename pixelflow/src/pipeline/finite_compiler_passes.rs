@@ -171,7 +171,7 @@ impl SelfHostedBitMatrixReachability {
             BitMatrix::from_words([m0, m1]).or_of_ands(&x_vec)
         });
         let or_kernel = state_param.at(&col, &row).or(&or_step).into_kernel();
-        let or_manifold = Manifold::compile_regions(&or_kernel, extent, []);
+        let or_manifold = crate::Lattice::new(extent).compile(&or_kernel);
 
         // Labeled GF(2) XOR control (demonstrates path cancellation on diamonds):
         //   step_xor(x, r) = XOR_k (A_{r, src(k,r)} ·_XOR state(x, src(k,r)))
@@ -183,7 +183,7 @@ impl SelfHostedBitMatrixReachability {
             BitMatrix::from_words([m0, m1]).xor_of_ands(&x_vec)
         });
         let xor_control_kernel = xor_step.into_kernel();
-        let xor_control_manifold = Manifold::compile_regions(&xor_control_kernel, extent, []);
+        let xor_control_manifold = crate::Lattice::new(extent).compile(&xor_control_kernel);
 
         let src_block_vals = WordValues::new(&vec![b_max; cap.max_block_in_deg * cap.max_blocks]);
         let mat_lo_vals = WordValues::new(&vec![0u32; cap.max_block_in_deg * cap.max_blocks]);
@@ -862,7 +862,7 @@ impl SelfHostedTropicalSlackEngine {
             .min(&best_in_chunk)
             .bits()
             .into_kernel();
-        let fwd_manifold = Manifold::compile_regions(&fwd_kernel, [lanes, fc_max], []);
+        let fwd_manifold = crate::Lattice::new([lanes, fc_max]).compile(&fwd_kernel);
 
         // 1b. Forward critical-path arrival chunk step (Min-Max-Plus semiring):
         //     `own +_sat umax(fwd[ch_0], ..., fwd[ch_{k-1}])`, using the exact
@@ -891,7 +891,7 @@ impl SelfHostedTropicalSlackEngine {
             .min(&best_cp_in_chunk)
             .bits()
             .into_kernel();
-        let fwd_cp_manifold = Manifold::compile_regions(&fwd_cp_kernel, [lanes, fc_max], []);
+        let fwd_cp_manifold = crate::Lattice::new([lanes, fc_max]).compile(&fwd_cp_kernel);
 
         // 2. Backward context chunk step (`O(C + E/8)` chunks of fixed width 8):
         let bwd_owner = bwd_chunk_owner_param
@@ -917,7 +917,7 @@ impl SelfHostedTropicalSlackEngine {
             .min(&best_from_parents)
             .bits()
             .into_kernel();
-        let bwd_manifold = Manifold::compile_regions(&bwd_kernel, [lanes, bc_max], []);
+        let bwd_manifold = crate::Lattice::new([lanes, bc_max]).compile(&bwd_kernel);
 
         // 3. Exact per-e-node completion cost (`Cost::sum_over` + `Cost::add`):
         let cls = node_class_param
@@ -937,7 +937,7 @@ impl SelfHostedTropicalSlackEngine {
             .bits()
             .into_kernel();
         let through_node_manifold =
-            Manifold::compile_regions(&through_node_kernel, [lanes, n_max], []);
+            crate::Lattice::new([lanes, n_max]).compile(&through_node_kernel);
 
         // Pre-allocate reusable WordValues buffers with sentinel rows initialized.
         let fwd_chunk_node_vals =
@@ -1595,7 +1595,7 @@ pub fn scalar_tropical_slack(bs: &BitSlicedEGraph, node_costs: &[u32]) -> Tropic
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{ExprArena, LatticeShape};
+    use crate::ir::{ExprArena, bounds};
     use crate::search::egraph::native::{
         CostModel, EGraph, Extraction, Optimizer, Vocabulary, insert,
     };
@@ -1684,7 +1684,7 @@ mod tests {
             let p1 = a.push_binary(OpKind::Mul, s, c1);
             let p2 = a.push_binary(OpKind::Mul, s, c2);
             let r = a.push_binary(OpKind::Add, p1, p2);
-            let mut opt = Optimizer::production().for_lattice(LatticeShape::new([16, 16]));
+            let mut opt = Optimizer::production().for_lattice(bounds::fixed([16, 16]));
             let mut eg = opt.egraph();
             let rc = insert(a.term(r), &mut eg, Vocabulary::Runtime).unwrap();
             let _ = opt.run(&mut eg, rc);
@@ -1739,7 +1739,7 @@ mod tests {
         let t2 = a.push_binary(OpKind::Mul, s, c2);
         let root = a.push_binary(OpKind::Add, t1, t2);
 
-        let mut opt = Optimizer::production().for_lattice(LatticeShape::new([16, 16]));
+        let mut opt = Optimizer::production().for_lattice(bounds::fixed([16, 16]));
         let mut eg = opt.egraph();
         let rc = insert(a.term(root), &mut eg, Vocabulary::Runtime).unwrap();
         let _ = opt.run(&mut eg, rc);
@@ -1837,7 +1837,7 @@ mod tests {
             let c = a.push_const(scale);
             let t = a.push_binary(OpKind::Mul, x, c);
             let r = a.push_binary(OpKind::Add, t, y);
-            let mut opt = Optimizer::production().for_lattice(LatticeShape::new([16, 16]));
+            let mut opt = Optimizer::production().for_lattice(bounds::fixed([16, 16]));
             let mut eg = opt.egraph();
             let rc = insert(a.term(r), &mut eg, Vocabulary::Runtime).unwrap();
             let _ = opt.run(&mut eg, rc);

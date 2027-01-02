@@ -6,13 +6,14 @@
 //! and per-expression plausibility floors. Findings referenced as H#/M#/L#
 //! come from `docs/results/2026-08-05-bench-harness-integrity-audit.md`.
 
+use crate::ir::Traversal as _;
 use std::fmt;
 
 use crate::codegen::CompileError;
 use crate::codegen::emit::CompileResult;
 pub mod lattice;
 use crate::codegen::jit_cache::FrameImages;
-use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
+use crate::ir::{ExprArena, ExprId, bounds, OpKind};
 
 /// Number of timed samples per expression. Take the median.
 const TIMED_RUNS: usize = 20;
@@ -395,7 +396,7 @@ fn input_tuples() -> &'static [[f32; 2]; INPUT_TUPLES] {
 /// Which dependency structure the timed loop imposes (audit H3).
 ///
 /// Every mode now measures a **whole collapse**: a compiled kernel is a
-/// [`LatticeShape`] baked in at compile time (`compile(arena, root, shape)`),
+/// [`bounds::Axes`] baked in at compile time (`compile(arena, root, shape)`),
 /// and one `code.call(ctx, out, pitch)` fills that entire plane — there is no
 /// per-batch entry any more, and a coordinate is `x = x0 + col`, `y = y0 +
 /// row` for whatever `(x0, y0)` origin the call supplies, not a free
@@ -452,17 +453,17 @@ pub enum BenchMode {
 }
 
 impl BenchMode {
-    /// The [`LatticeShape`] a mode's compiled kernel is baked at.
+    /// The [`bounds::Axes`] a mode's compiled kernel is baked at.
     ///
     /// [`BenchMode::Throughput`] and [`BenchMode::Latency`] share one shape (one
     /// [`lanes`]-wide batch), so [`BenchSession::benchmark_arena_both`] compiles
     /// once and measures both; [`BenchMode::Scanline`] compiles separately at the
     /// wider row shape.
     #[must_use]
-    pub fn shape(self) -> LatticeShape {
+    pub fn shape(self) -> bounds::Axes {
         match self {
-            BenchMode::Throughput | BenchMode::Latency => LatticeShape::new([lanes() as u32, 1]),
-            BenchMode::Scanline => LatticeShape::new([(SCANLINE_GROUPS * lanes()) as u32, 1]),
+            BenchMode::Throughput | BenchMode::Latency => bounds::fixed([lanes() as u32, 1]),
+            BenchMode::Scanline => bounds::fixed([(SCANLINE_GROUPS * lanes()) as u32, 1]),
         }
     }
 }
@@ -838,7 +839,7 @@ pub struct BenchProgram {
     image: CompileResult,
     uniforms: Vec<f32>,
     has_origin: bool,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     ops: usize,
 }
 
@@ -851,7 +852,7 @@ impl BenchProgram {
     fn for_lattice(
         arena: &ExprArena,
         root: ExprId,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<Self, BenchError> {
         let mut shifted = arena.clone();
         let ux = shifted.declare_uniform(crate::ir::Uniform::new(0.0).decl());
@@ -872,7 +873,7 @@ impl BenchProgram {
 
     fn prepare_lattice(
         term: crate::ir::Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         emit: impl FnOnce() -> Result<CompileResult, CompileError>,
     ) -> Result<Self, BenchError> {
         if !term.env().buffers.is_empty() {
@@ -1547,7 +1548,7 @@ pub fn benchmark_compile_cached_miss(kernels: Vec<(ExprArena, ExprId)>) -> Resul
 
     for (arena, root) in kernels.by_ref().take(COMPILE_WARMUP_ITERS) {
         let k = crate::ir::Kernel::from_parts(arena, root);
-        let compiled = jit_cache::compile(&k, crate::ir::LatticeShape::POINT)
+        let compiled = jit_cache::compile(&k, crate::ir::bounds::POINT)
             .map_err(BenchError::CompileFailed)?
             .kernel;
         std::hint::black_box(&compiled);
@@ -1558,7 +1559,7 @@ pub fn benchmark_compile_cached_miss(kernels: Vec<(ExprArena, ExprId)>) -> Resul
         let (arena, root) = kernels.next().expect("stream length asserted above");
         let start = nanos_now();
         let k = crate::ir::Kernel::from_parts(arena, root);
-        let compiled = jit_cache::compile(&k, crate::ir::LatticeShape::POINT)
+        let compiled = jit_cache::compile(&k, crate::ir::bounds::POINT)
             .map_err(BenchError::CompileFailed)?
             .kernel;
         std::hint::black_box(&compiled);
@@ -1589,7 +1590,7 @@ pub fn benchmark_compile_cached_miss(kernels: Vec<(ExprArena, ExprId)>) -> Resul
 /// [`benchmark_compile_cached_miss`]. Keep this series for attributing how
 /// much of the miss cost is codegen proper.
 ///
-/// Compiles at [`LatticeShape::POINT`] — matching
+/// Compiles at [`bounds::POINT`] — matching
 /// [`benchmark_compile_cached_miss`]'s own shape (via `jit_cache::compile`),
 /// so the two series stay comparable; compile cost is not what this shape
 /// choice is measuring.
@@ -1599,7 +1600,7 @@ pub fn benchmark_compile_fresh(
 ) -> Result<CompileCostResult, BenchError> {
     for _ in 0..COMPILE_WARMUP_ITERS {
         let result = FrameImages::new(None)
-            .profile_extracted(arena.term(root), LatticeShape::POINT)
+            .profile_extracted(arena.term(root), bounds::POINT)
             .map_err(BenchError::CompileFailed)?;
         std::hint::black_box(result.code.as_bytes().first());
     }
@@ -1609,7 +1610,7 @@ pub fn benchmark_compile_fresh(
     for t in &mut times {
         let start = nanos_now();
         let result = FrameImages::new(None)
-            .profile_extracted(arena.term(root), LatticeShape::POINT)
+            .profile_extracted(arena.term(root), bounds::POINT)
             .map_err(BenchError::CompileFailed)?;
         std::hint::black_box(result.code.as_bytes().first());
         code_bytes = result.code.as_bytes().len();

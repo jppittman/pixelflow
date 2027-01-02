@@ -1,6 +1,7 @@
 //! Row extraction, layout pricing, and scheduling of the winning entry and its callees.
+use crate::ir::Traversal as _;
 use super::{CompileError, Native, Pass, Ready, schedule_for_batches};
-use crate::ir::{ExprArena, ExprId, LatticeShape, Term};
+use crate::ir::{ExprArena, ExprId, bounds, Term};
 use crate::search::runtime::ProductFold;
 use crate::search::{
     egraph::decision::SearchModel,
@@ -74,7 +75,7 @@ impl<'m> Rows<'m> {
     pub(crate) fn extract(
         self,
         kernel: &crate::ir::Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<std::sync::Arc<(ExprArena, ExprId)>, CompileError> {
         let mut search = RowSearch::for_kernel(kernel, shape).with_search(self.model);
         let choice = self.select(
@@ -115,7 +116,7 @@ impl<'m> Rows<'m> {
     fn layouts(
         self,
         candidate: &crate::search::runtime::ColumnProgram,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         link: crate::codegen::backend::Slots<'_>,
     ) -> Result<Vec<crate::search::runtime::LaneLayout<Narrow<'m>>>, CompileError> {
         use crate::codegen::program::half;
@@ -161,7 +162,7 @@ impl<'m> Rows<'m> {
         self,
         native: Native,
         body: RowBody<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<Prepared<'m>, CompileError> {
         let RowBody { term, product } = body;
 
@@ -188,7 +189,7 @@ impl<'m> Rows<'m> {
             crate::codegen::linker::Resolver.visit(term, |key, body| {
                 let local = self.model.focused("definition", body);
                 let callee = schedule_for_batches(
-                    LatticeShape::new([lanes, 1]),
+                    bounds::fixed([lanes, 1]),
                     lanes,
                     native,
                     local.as_ref(),

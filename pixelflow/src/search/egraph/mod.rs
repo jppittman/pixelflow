@@ -37,7 +37,7 @@ pub use native::{
 };
 
 use crate::ir::arena::{BufferDecl, UniformDecl};
-use crate::ir::{Bound, ExprArena, ExprId, Fold, LatticeShape, Lit, OpKind, ShiftCount, Term};
+use crate::ir::{Bound, ExprArena, ExprId, Fold, bounds, Lit, OpKind, ShiftCount, Term};
 use native::and_or::Frozen;
 use native::extract::{Pricing, extract_dag_over};
 use std::collections::HashMap;
@@ -89,7 +89,7 @@ impl Backend for native::Optimizer {
 impl Alternatives {
     /// Price all reachable choices through the production extraction algorithm.
     #[must_use]
-    pub fn extract<C: CostFunction>(&self, costs: &C, shape: LatticeShape) -> Extracted {
+    pub fn extract<C: CostFunction>(&self, costs: &C, shape: bounds::Axes) -> Extracted {
         let problem = self.frozen.problem();
         let selected = extract_dag_over(problem, &Pricing { costs, shape });
         let (arena, root) = selected.to_arena(problem.egraph());

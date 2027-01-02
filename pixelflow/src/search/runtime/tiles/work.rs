@@ -1,19 +1,20 @@
 //! Work of a linked DAG on a traversal. Attribute loop-local work to
 //! the enclosing reduction so two independent loops using the same binder
 //! slot cannot appear to share it.
+use crate::ir::Traversal as _;
 use crate::ir::operations::{MatrixError, OperationMatrix, ROWS, RowTotals, visit_fold_work};
-use crate::ir::{ExprArena, ExprData, LatticeShape, Node, SideTable, Variance, variance};
+use crate::ir::{ExprArena, ExprData, bounds, Node, SideTable, Variance, variance};
 use crate::search::egraph::{CostFunction, CostModel};
 
 pub(crate) struct Work<'a> {
-    shape: LatticeShape,
+    shape: bounds::Axes,
     costs: &'a CostModel,
     scopes: SideTable<Variance>,
     loops: Option<SideTable<u128>>,
 }
 
 impl<'a> Work<'a> {
-    pub(crate) fn new(arena: &ExprArena, shape: LatticeShape, costs: &'a CostModel) -> Self {
+    pub(crate) fn new(arena: &ExprArena, shape: bounds::Axes, costs: &'a CostModel) -> Self {
         let scopes = variance::table(arena.dag());
         let loops = arena
             .dag()
@@ -43,7 +44,7 @@ impl<'a> Work<'a> {
     }
 
     // A projected producer has the same loop costs, on a smaller lattice.
-    pub(crate) fn on(&self, shape: LatticeShape, n: Node<'_, ExprData>) -> u128 {
+    pub(crate) fn on(&self, shape: bounds::Axes, n: Node<'_, ExprData>) -> u128 {
         let scope = self.scopes[n];
         if scope.depends_on_binder() {
             // Paid by the loop that discharges its last free index.
@@ -88,14 +89,14 @@ pub struct Frequencies(pub [u64; ROWS.len()]);
 impl Frequencies {
     /// Existing row traversal. X-only work runs in each row.
     #[must_use]
-    pub fn rows(shape: LatticeShape) -> Self {
+    pub fn rows(shape: bounds::Axes) -> Self {
         Self(ROWS.map(|v| shape.evals(v)))
     }
 
     /// Each distinct projection is evaluated once. Storage and reads must
     /// still be priced by the placement model before selecting this plan.
     #[must_use]
-    pub fn projected(shape: LatticeShape) -> Self {
+    pub fn projected(shape: bounds::Axes) -> Self {
         Self(ROWS.map(|v| {
             let cells = v.cardinality(|axis| {
                 shape
@@ -326,7 +327,7 @@ pub fn operation_matrix(k: &crate::ir::Kernel, model: &CostModel) -> OperationMa
     if k.term().has_precision() {
         return producer_matrix(
             k,
-            LatticeShape::POINT.extent(),
+            bounds::POINT.extent(),
             &super::SearchModel::from_cost_model(model.clone()),
         );
     }
@@ -412,7 +413,7 @@ pub(crate) fn joint_price(
         ..Inputs::default()
     };
     let stores = u128::from(keys);
-    let fill = price(batches(LatticeShape::new([keys, 1]), lanes))
+    let fill = price(batches(bounds::fixed([keys, 1]), lanes))
         .checked_add(stores)
         .expect("joint fill overflow");
     let table = Inputs {
@@ -464,14 +465,14 @@ pub fn tabulation_cost_with_search(
     assert!(!grid.contains(&0), "empty tabulation grid");
     let stores = u128::from(grid[0]) * u128::from(grid[1]);
     let operations = producer_matrix(producer, grid, model);
-    Frequencies::rows(LatticeShape::new(grid))
+    Frequencies::rows(bounds::fixed(grid))
         .price(&operations, &model.costs)
         .checked_add(stores)
         .expect("tabulation work exceeds u128")
 }
 
 #[cfg(test)]
-fn total(k: &crate::ir::Kernel, shape: LatticeShape, costs: &CostModel) -> u128 {
+fn total(k: &crate::ir::Kernel, shape: bounds::Axes, costs: &CostModel) -> u128 {
     // Composition can concatenate two layouts with equal operations.
     // Intern once before adding costs, as for the consumer and its reads.
     let mut arena = ExprArena::new();
@@ -486,14 +487,14 @@ mod tests {
     use crate::ir::{Kernel, OpKind};
 
     fn measure(k: &Kernel, costs: &CostModel) -> u128 {
-        total(k, LatticeShape::new([7, 3]), costs)
+        total(k, bounds::fixed([7, 3]), costs)
     }
 
     #[test]
     fn joint_strip_charges_one_fill_and_contiguous_reads_at_a_tunable_price() {
         use crate::search::{egraph::decision::SearchModel, representation::JointKey};
 
-        let shape = LatticeShape::new([960, 540]);
+        let shape = bounds::fixed([960, 540]);
         let phase = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(2.)));
         let channel = phase.mul(&phase).trunc_to_int();
         let field = channel.shl(8).or(&channel).into_kernel();
@@ -507,7 +508,7 @@ mod tests {
         };
         let (direct, table) = joint_price(work, &key, &model);
         let samples = 960 * 540u128;
-        let fill = total(&field, LatticeShape::new([key.keys(), 1]), &model.costs);
+        let fill = total(&field, bounds::fixed([key.keys(), 1]), &model.costs);
         let stores = u128::from(key.keys());
         let bytes = stores * 4;
         assert_eq!(direct, total(&field, shape, &model.costs));
@@ -543,11 +544,11 @@ mod tests {
         let (full, projected) = joint_price(vector, &key, &model);
         assert_eq!(
             full,
-            total(&field, LatticeShape::new([240, 540]), &model.costs)
+            total(&field, bounds::fixed([240, 540]), &model.costs)
         );
         assert_eq!(
             projected,
-            total(&field, LatticeShape::new([510, 1]), &model.costs) + stores + bytes + samples
+            total(&field, bounds::fixed([510, 1]), &model.costs) + stores + bytes + samples
         );
         let narrow = JointWork {
             settled: Some(1),
@@ -564,7 +565,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let field = Kernel::x().add(&Kernel::y()).sin();
-        let shape = LatticeShape::new([16, 8]);
+        let shape = bounds::fixed([16, 8]);
         let key = JointKey::prove(field.term(), shape, [0.; 2]).expect("diagonal cut");
         let log = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&log);
@@ -676,7 +677,7 @@ mod tests {
         assert!(core::ptr::eq(before, calls.clone().operations()));
         for size in [[7, 3], [17, 19]] {
             let actual = tabulation_cost(&calls, size);
-            let old = total(&calls.linked(), LatticeShape::new(size), &prices);
+            let old = total(&calls.linked(), bounds::fixed(size), &prices);
             assert_eq!(actual, old + u128::from(size[0]) * u128::from(size[1]));
         }
         for (v, sin, cos, mul, add) in [
@@ -711,7 +712,7 @@ mod tests {
         for cycles in [70, 1, 310] {
             prices.set_cost(OpKind::Sin, cycles);
             for size in [[1, 1], [1, 31], [49, 1], [960, 540], [3840, 2160]] {
-                let shape = LatticeShape::new(size);
+                let shape = bounds::fixed(size);
                 let [w, h] = size.map(u128::from);
                 let row = Frequencies::rows(shape).price(&matrix, &prices);
                 let projected = Frequencies::projected(shape).price(&matrix, &prices);
@@ -766,7 +767,7 @@ mod tests {
         assert_eq!(m.row(Variance::COORDS)[OpKind::Add], 2);
         assert_eq!(m.row(Variance::Y)[OpKind::Add], 1);
         assert_eq!(
-            Frequencies::rows(LatticeShape::new([7, 3])).price(&m, &model),
+            Frequencies::rows(bounds::fixed([7, 3])).price(&m, &model),
             measure(&combined.linked(), &model)
         );
     }
@@ -789,11 +790,11 @@ mod tests {
         assert_eq!(split.row(Variance::Y)[OpKind::Cos], 5);
         assert_eq!(split.row(Variance::CONST)[OpKind::Abs], 5);
         assert_eq!(split.row(Variance::COORDS)[OpKind::Add], 5 * 2 + 5);
-        for shape in [LatticeShape::POINT, LatticeShape::new([31, 3])] {
+        for shape in [bounds::POINT, bounds::fixed([31, 3])] {
             let scheduled = Frequencies::rows(shape).price(&inline, &prices);
             assert_eq!(scheduled, total(&field, shape, &prices));
             let projected = Frequencies::projected(shape).price(&split, &prices);
-            if shape == LatticeShape::POINT {
+            if shape == bounds::POINT {
                 assert_eq!(projected, scheduled);
             } else {
                 assert!(projected < scheduled);
@@ -827,7 +828,7 @@ mod tests {
         assert_eq!(m.row(Variance::COORDS)[OpKind::Mul], 3 + 5 + 3 * 5);
         for price in [0, 2, 51] {
             costs.set_cost(OpKind::Add, price);
-            for shape in [LatticeShape::POINT, LatticeShape::new([31, 3])] {
+            for shape in [bounds::POINT, bounds::fixed([31, 3])] {
                 assert_eq!(
                     Frequencies::rows(shape).price(&m, &costs),
                     total(&program, shape, &costs)
@@ -848,14 +849,14 @@ mod tests {
         let root = g.add(ENode::apply(OpKind::Add, &[term, term]));
         g.rebuild();
         let mut hardware = CostModel::latency_prior();
-        let choice = extract_dag_scoped(&g, root, &hardware, LatticeShape::POINT);
+        let choice = extract_dag_scoped(&g, root, &hardware, bounds::POINT);
         let (arena, entry) = choice.to_arena(g.as_frozen());
         let k = Kernel::from_parts(arena, entry);
         let matrix = operation_matrix(&k, &hardware);
         for latency in [1, 70, 199] {
             hardware.set_cost(OpKind::Sin, latency);
             for grid in [[1, 1], [1, 18], [7, 1], [122, 47], [960, 540]] {
-                let shape = LatticeShape::new(grid);
+                let shape = bounds::fixed(grid);
                 let reference = extract_dag_scoped(&g, root, &hardware, shape).cost();
                 let prediction = Frequencies::rows(shape).price(&matrix, &hardware);
                 assert_eq!(prediction, reference.dag as u128, "{grid:?}");
@@ -895,7 +896,7 @@ mod tests {
         for k in &variants {
             let counts = operation_matrix(k, &model);
             for dims in [[1, 1], [8, 3], [960, 540]] {
-                let shape = LatticeShape::new(dims);
+                let shape = bounds::fixed(dims);
                 assert_eq!(
                     Frequencies::rows(shape).price(&counts, &model),
                     total(&k.linked(), shape, &model)

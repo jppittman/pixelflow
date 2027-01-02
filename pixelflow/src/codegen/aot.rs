@@ -33,7 +33,7 @@ use proc_macro2::{Literal, TokenStream};
 use quote::quote;
 use std::fmt;
 
-use crate::ir::{Kernel, LatticeShape};
+use crate::ir::{Kernel, bounds};
 
 use crate::codegen::error::CompileError;
 use crate::codegen::isa::Isa;
@@ -112,14 +112,11 @@ impl LinkedTiers {
 pub struct Artifact {
     arguments: crate::ir::kernel::ArgumentLayout,
     contract: linker::Contract,
-    spans: Vec<(u32, HostImage)>,
     captures: Vec<(usize, std::sync::Arc<[f32]>)>,
     metal: (String, ([u32; 2], u32)),
     web_gpu: (u32, String, [u32; 2]),
     surface: Option<SurfaceCode>,
     open: Vec<usize>,
-    /// The lattice extent the code's loops run over, `[x, y]`.
-    pub extent: [u32; 2],
     /// The compile cache's key for this kernel and shape
     /// ([`key_digest`](crate::codegen::jit_cache::key_digest)): what
     /// [`crate::codegen::linker::LinkRegistry::install_compiled`] checks.
@@ -235,7 +232,6 @@ impl Artifact {
             code(linker::IsaTag::Neon),
         );
         let wasm = Literal::byte_string(&self.wasm);
-        let [w, h] = self.extent;
 
         let (metal, ([x, y], lanes)) = &self.metal;
         let (kind, wgsl, [tw, th]) = &self.web_gpu;
@@ -250,40 +246,15 @@ impl Artifact {
             }
             None => (quote!(None), quote!(None)),
         };
-        let spans = self.spans.iter().map(|(width, image)| {
-            let bytes = |tag| {
-                Literal::byte_string(
-                    &image
-                        .tiers
-                        .iter()
-                        .find(|(isa, _)| *isa == tag)
-                        .expect("missing span tier")
-                        .1,
-                )
-            };
-            let avx2 = bytes(IsaTag::Avx2);
-            let avx512 = bytes(IsaTag::Avx512);
-            let neon = bytes(IsaTag::Neon);
-            let wasm = Literal::byte_string(&image.wasm);
-            quote! {
-                (#width, #path::static_tiers!(
-                    avx2: #avx2, avx512: #avx512, neon: #neon, wasm: #wasm,
-                    metal: ((#metal, [#x, #y], #lanes), None),
-                    wgsl: ((#kind, #wgsl, [#tw, #th]), None), open: &[]
-                ))
-            }
-        });
         let open = &self.open;
         quote! {
             #path::StaticUnitDesc {
-                extent: [#w, #h],
                 portable_key: #portable_key,
                 cache_digest: #cache_digest,
                 flags: #flags,
                 tables: #tables,
                 uniforms: #uniforms,
                 metadata: #metadata,
-                spans: &[#(#spans),*],
                 tiers: #path::static_tiers!(
                     avx2: #avx2, avx512: #avx512, neon: #neon, wasm: #wasm,
                     metal: ((#metal, [#x, #y], #lanes), #texture), wgsl: ((#kind, #wgsl, [#tw, #th]), #fragment), open: &[#(#open),*]
@@ -312,7 +283,7 @@ impl Artifact {
     /// ready for native `.o` emission.
     #[must_use]
     pub fn code_entries(&self, arch: ObjectArch) -> Vec<ObjectCodeEntry> {
-        let extent = ExtentSpec::Fixed(self.extent);
+        let extent = ExtentSpec::Dynamic;
         self.tiers
             .iter()
             .filter_map(|(tier, bytes)| {
@@ -356,34 +327,15 @@ pub struct Targets;
 
 use crate::codegen::shader::Sort;
 
-trait Output {
+pub(crate) trait Output {
     const SORT: Sort;
 }
 
-impl Output for crate::Real {
+impl Output for crate::ir::Real {
     const SORT: Sort = Sort::Real;
 }
-impl<T: crate::Refinement> Output for T {
-    const SORT: Sort = Sort::Real;
-}
-impl Output for crate::Word {
+impl Output for crate::ir::Word {
     const SORT: Sort = Sort::Word;
-}
-
-impl<T: Output> crate::lattice::LatticeKernel<Targets> for Kernel<T>
-where
-    Self: crate::lattice::LatticeKernel<crate::Cpu>,
-{
-    type Program = Result<Artifact, Box<dyn std::error::Error>>;
-    type Table = <Self as crate::lattice::LatticeKernel<crate::Cpu>>::Table;
-
-    fn tabulate(&self, grid: &crate::Lattice<Targets>) -> Self::Table {
-        crate::Lattice::new(grid.extent).bake(self)
-    }
-
-    fn prepare(&self, grid: &crate::Lattice<Targets>) -> Self::Program {
-        Targets::emit(&self.expression(), grid.extent, T::SORT)
-    }
 }
 
 #[derive(Debug)]
@@ -395,7 +347,7 @@ struct HostImage {
 impl HostImage {
     fn emit(
         kernel: &Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         slots: &crate::ir::key::Canonical,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut search = crate::search::runtime::RowSearch::for_kernel(kernel, shape);
@@ -430,36 +382,19 @@ impl HostImage {
 }
 
 impl Targets {
-    fn emit(
-        kernel: &Kernel,
-        extent: [u32; 2],
-        sort: Sort,
+    pub(crate) fn emit<T: Output>(
+        field: &Kernel<T>,
     ) -> Result<Artifact, Box<dyn std::error::Error>> {
+        let sort = T::SORT;
+        let kernel = &field.expression();
         use crate::codegen::wgsl_compute::ComputeKind;
         use crate::codegen::wgsl_program::Target;
-        let shape = LatticeShape::new(extent);
         let slots = &kernel.link_signature().expanded;
-        let HostImage { tiers, wasm } = HostImage::emit(kernel, shape, slots)?;
-        let mut spans = Vec::new();
-        {
-            let origin = [crate::ScheduleParam::new(0), crate::ScheduleParam::new(0)];
-            let field = crate::Manifold::span_field(kernel, origin);
-            let mut span_slots = slots.clone();
-            span_slots.uniforms.extend(origin.map(|p| p.decl()));
-            for size in crate::Manifold::span_shapes() {
-                spans.push((
-                    size[0],
-                    HostImage::emit(
-                        &field,
-                        LatticeShape::span(size[0], span_slots.uniforms.len()),
-                        &span_slots,
-                    )?,
-                ));
-            }
-        }
+        let schedule = bounds::scheduled(slots.uniforms.len());
+        let HostImage { tiers, wasm } = HostImage::emit(kernel, schedule, slots)?;
         let metal = |field: &Kernel, target: msl::Metal| -> Result<_, Box<dyn std::error::Error>> {
             let linked = msl::Linked::new(field, &target, Some(&mut Vec::new()))?;
-            let (source, grid) = linked.compile(field, shape)?;
+            let (source, grid) = linked.compile(field, msl::TILE)?;
             Ok((source, grid.dispatch_geometry()))
         };
         let (plane, compute, surface) = match sort {
@@ -484,7 +419,7 @@ impl Targets {
                     )?,
                     web_gpu: crate::codegen::wgsl_program::portable(
                         kernel,
-                        shape,
+                        crate::codegen::wgsl_program::TILE,
                         Target::Surface,
                     )?,
                 }),
@@ -552,19 +487,17 @@ impl Targets {
         Ok(Artifact {
             arguments,
             captures,
-            spans,
             contract: linker::Contract::for_image(kernel),
             metal: plane,
             surface,
             web_gpu: crate::codegen::wgsl_program::portable(
                 kernel,
-                shape,
+                crate::codegen::wgsl_program::TILE,
                 Target::Compute(compute),
             )?,
             open,
             wasm,
-            extent,
-            digest: crate::codegen::jit_cache::key_digest(kernel, shape),
+            digest: crate::codegen::jit_cache::key_digest(kernel, schedule),
             tiers,
         })
     }
@@ -584,13 +517,25 @@ mod tests {
             .on(Targets)
             .compile(&k)
             .unwrap();
+        let resized = crate::Lattice::new([1025, 1])
+            .on(Targets)
+            .compile(&k)
+            .unwrap();
+        assert_eq!(a.digest, resized.digest);
+        assert_eq!(a.tiers, resized.tiers);
+        assert_eq!(a.wasm, resized.wasm);
+        assert_eq!(a.metal, resized.metal);
+        assert_eq!(a.web_gpu, resized.web_gpu);
         assert!(a.web_gpu.1.contains("@compute"));
         let texture = a.surface.expect("packed programs include presentation");
         assert!(texture.metal.0.contains("texture2d<float, access::write>"));
         assert!(texture.web_gpu.1.contains("@fragment"));
         assert_eq!(
             a.digest,
-            crate::codegen::jit_cache::key_digest(&k.expression(), LatticeShape::new(a.extent))
+            crate::codegen::jit_cache::key_digest(
+                &k.expression(),
+                bounds::scheduled(k.expression().link_signature().expanded.uniforms.len())
+            )
         );
     }
 
@@ -654,7 +599,7 @@ mod tests {
 
     /// `kernel`'s row entry for `target`.
     fn emitted(kernel: &Kernel, target: Target) -> crate::codegen::emit::Machine {
-        let shape = LatticeShape::new(EXTENT);
+        let shape = bounds::fixed(EXTENT);
         let mut search = crate::search::runtime::RowSearch::new(kernel.term(), shape);
         let (machine, _) = crate::codegen::pipeline::rows_machine(
             target,
@@ -891,10 +836,12 @@ mod tests {
     /// and then only a kernel the feature serves is emitted differently.
     #[test]
     fn linked_bytes_are_the_jits_for_the_same_target() {
-        let shape = LatticeShape::new(EXTENT);
         let running = isa::target();
         for (_, kernel, feature, _) in served() {
-            let jit = crate::codegen::jit_cache::compile(&kernel, shape).expect("compiles");
+            let origin = [crate::ScheduleParam::new(0), crate::ScheduleParam::new(0)];
+            let abi = &kernel.link_signature().expanded;
+            let axes = bounds::scheduled(abi.uniforms.len());
+            let jit = crate::codegen::jit_cache::compile_span(&kernel, origin).expect("compiles");
             let linked = crate::Lattice::new(EXTENT)
                 .on(Targets)
                 .compile(&kernel)
@@ -904,7 +851,10 @@ mod tests {
                 .into_iter()
                 .find(|&(isa, _)| isa == IsaTag::from(running.isa()))
                 .expect("every tier is emitted");
-            assert!(jit.kernel.as_bytes() == emitted(&kernel, running).code);
+            let mut search = crate::search::runtime::RowSearch::for_kernel(&kernel, axes);
+            let (machine, _) =
+                crate::codegen::pipeline::rows_machine(running, &mut search, abi).unwrap();
+            assert!(jit.kernel.as_bytes() == machine.code);
             let differs = running.features().any(|has| Some(has) == feature);
             assert_eq!(jit.kernel.as_bytes() != linked, differs);
         }

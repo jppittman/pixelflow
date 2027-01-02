@@ -196,12 +196,12 @@ impl<const N: usize> RegionField<N> {
             let inside = d.lt(&read(&row, 5.)).and(&active.gt(&0.0.into()));
             top = inside.select(row, top);
             edge = inside.select(d, edge);
-            let cell = RecordKernel::select(
+            let cell = RecordKernel::select_record(
                 &active.lt(&1.5.into()),
                 &fields::choose((i + 1) as f32),
                 &fields::block(),
             );
-            surface.reply = RecordKernel::select(&inside, &cell, &surface.reply);
+            surface.reply = RecordKernel::select_record(&inside, &cell, &surface.reply);
         }
         let row = top.max(&0.0.into());
         let ink = paint(Cell {

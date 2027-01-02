@@ -1,8 +1,9 @@
 //! Mixed-width lowering of proven unsigned integer regions. A layout is a
 //! common permutation of samples throughout one lane-local region. Infer
 //! the compatible projections once, before pricing any schedules.
+use crate::ir::Traversal as _;
 use super::*;
-use crate::ir::{LatticeShape, operations::OperationMatrix};
+use crate::ir::{bounds, operations::OperationMatrix};
 use crate::search::{egraph::decision::routing, runtime::LaneLayout};
 use core::num::NonZeroU32;
 use std::collections::{BTreeMap, BTreeSet};
@@ -555,7 +556,7 @@ impl Plan {
 
 pub(crate) fn layouts(
     scoped: &ScopedSchedule<Flow>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     routes: &[Route],
 ) -> Vec<LaneLayout<(usize, Plan)>> {
     assert!(!routes.is_empty(), "empty matrix compilation");
@@ -632,7 +633,7 @@ pub(crate) fn layouts(
                 if route.with_constant && plan.join_outputs(scoped, j, &mut removed).is_none() {
                     continue;
                 }
-                let groups = LatticeShape::new([width / narrow, height]);
+                let groups = bounds::fixed([width / narrow, height]);
                 let (issued, routing) = plan.issued(u128::from(groups.evals(Variance::COORDS)));
                 layouts.push(LaneLayout {
                     lanes: narrow,

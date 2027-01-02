@@ -33,7 +33,7 @@ impl WgslTarget for ComputeStore {
     }
 }
 use crate::ir::kind::OpKind;
-use crate::ir::{ExprArena, ExprId, LatticeShape, Lit};
+use crate::ir::{ExprArena, ExprId, bounds, Lit};
 
 /// Number of vertically adjacent samples evaluated per thread when multi-row runs are active.
 pub(crate) const RUN_ROWS: u32 = 4;
@@ -86,7 +86,7 @@ pub(crate) fn cost_model() -> &'static crate::search::egraph::CostModel {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum ComputeKind {
+pub(crate) enum ComputeKind {
     RealIndices,
     WordIndices,
 }
@@ -99,6 +99,7 @@ pub(super) enum ComputeKind {
 const LANES: u32 = 64;
 const WORKGROUP_2D_X: u32 = 8;
 const WORKGROUP_2D_Y: u32 = 8;
+pub(super) const WORKGROUP: [u32; 2] = [WORKGROUP_2D_X, WORKGROUP_2D_Y * RUN_ROWS];
 const MAX_WORKGROUPS_PER_DIM: u32 = 65_535;
 
 /// Resolved compute dispatch geometry shared between WGSL emission and host launch.
@@ -146,7 +147,7 @@ impl DispatchGrid {
 /// Plan the dispatch geometry shared by [`ComputeSpec::emit`] and host submission.
 /// Bind a new domain to a compiled workgroup. The logical tile layout
 /// belongs to the image. Only the number of groups varies with the domain.
-pub(super) fn bind_grid(
+pub(crate) fn bind_grid(
     extent: [u32; 2],
     tile: [u32; 2],
 ) -> Result<[u32; 2], Box<dyn std::error::Error>> {
@@ -309,7 +310,7 @@ impl ComputeSpec<'_> {
                 (
                     x_coord,
                     y_coord,
-                    LatticeShape::new([LANES, rows_per_thread]),
+                    bounds::fixed([LANES, rows_per_thread]),
                     pre,
                 )
             }
@@ -320,7 +321,7 @@ impl ComputeSpec<'_> {
                     "let linear_index = (group.x + group.y * counts.x) * {LANES}u + lane;\n\
                      let xy = vec2f(f32(linear_index % extent.x), f32(linear_index / extent.x));\n"
                 );
-                (tgx, tgy, LatticeShape::new([LANES, 1]), pre)
+                (tgx, tgy, bounds::fixed([LANES, 1]), pre)
             }
         };
         let mapped_root = mapped.substitute_vars_with(root, &[(0, px), (1, py)]);

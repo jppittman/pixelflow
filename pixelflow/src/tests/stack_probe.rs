@@ -15,7 +15,7 @@
 ))]
 
 use crate::codegen::lattice::compile;
-use crate::ir::LatticeShape;
+use crate::ir::bounds;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -88,7 +88,7 @@ fn run(code: &crate::codegen::emit::CompiledKernel) -> Vec<f32> {
 #[test]
 fn a_frame_past_a_page_touches_every_page_as_it_takes_it() {
     let (arena, root) = rows::deep_frame(rows::DEEP_FRAME_TERMS);
-    let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
+    let shape = bounds::fixed([WIDTH as u32, ROWS as u32]);
     let compiled = compile(&arena, root, shape).expect("a deep frame compiles");
     let frame = usize::try_from(compiled.frame_bytes).expect("a frame fits the address space");
     assert!(

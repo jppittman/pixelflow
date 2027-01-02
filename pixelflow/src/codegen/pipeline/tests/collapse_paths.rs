@@ -11,7 +11,7 @@ use crate::ir::arena::{
     BufferDecl, BufferIdentity, ExprArena, ExprId, UniformDecl, UniformIdentity,
 };
 use crate::ir::fold::{Binder, Bound, Monoid};
-use crate::ir::{LatticeShape, OpKind};
+use crate::ir::{bounds, OpKind};
 
 /// Width with a non-zero remainder on 4-, 8-, and 16-lane vectors alike.
 const WIDTH: usize = 35;
@@ -22,7 +22,7 @@ const ORIGIN: [f32; 2] = [0.0, 0.0];
 /// buffers and uniforms the arena declares supplied from `buffers` and
 /// `uniforms`.
 fn collapse(arena: &ExprArena, root: ExprId, buffers: &[&[f32]], uniforms: &[f32]) -> Vec<f32> {
-    let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
+    let shape = bounds::fixed([WIDTH as u32, ROWS as u32]);
     let code = compile(arena, root, shape).expect("compile");
     let mut out = vec![f32::NAN; ROWS * WIDTH];
     let mut ctx: Vec<*const f32> = buffers.iter().map(|b| b.as_ptr()).collect();
@@ -299,7 +299,7 @@ fn a_shape_narrower_than_a_batch_is_all_remainder() {
     let x = a.push_var(0);
     let y = a.push_var(1);
     let root = a.push_binary(OpKind::Sub, x, y);
-    let shape = LatticeShape::new([3, 2]);
+    let shape = bounds::fixed([3, 2]);
     let code = compile(&a, root, shape).expect("compile");
     let mut out = vec![f32::NAN; 2 * 3];
     let ctx: [*const f32; 1] = [core::ptr::null()];

@@ -19,7 +19,7 @@ use crate::codegen::CompileError;
 use crate::codegen::pipeline::compile;
 use crate::ir::arena::{BufferDecl, BufferIdentity};
 use crate::ir::fold::{Binder, Bound, Monoid};
-use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
+use crate::ir::{ExprArena, ExprId, bounds, OpKind};
 
 const ROWS: u32 = 2;
 const ORIGIN: [f32; 2] = [0.0, 0.0];
@@ -59,7 +59,7 @@ fn exact(x: f32, y: f32) -> f32 {
 /// The samples of a `width`-wide, two-row lattice.
 fn run(width: usize) -> Vec<f32> {
     let (arena, root) = kernel();
-    let shape = LatticeShape::new([width as u32, ROWS]);
+    let shape = bounds::fixed([width as u32, ROWS]);
     let compiled = compile(&arena, root, shape).expect("the kernel compiles");
     let mut out = vec![f32::NAN; ROWS as usize * width];
     let uniforms: [f32; 0] = [];
@@ -109,7 +109,7 @@ fn a_fold_the_kernel_writes_over_nothing_is_its_identity() {
 
     let width = 3;
     let compiled =
-        compile(&a, root, LatticeShape::new([width as u32, ROWS])).expect("the kernel compiles");
+        compile(&a, root, bounds::fixed([width as u32, ROWS])).expect("the kernel compiles");
     let mut out = vec![f32::NAN; ROWS as usize * width];
     let uniforms: [f32; 0] = [];
     let ctx = [uniforms.as_ptr()];
@@ -172,7 +172,7 @@ fn dx_of_a_read_addressed_by_a_fold(trips: u64) -> (ExprArena, ExprId) {
 fn the_derivative_of_a_read_addressed_by_a_fold_over_nothing_is_zero() {
     let (a, root) = dx_of_a_read_addressed_by_a_fold(0);
     let table: Vec<f32> = (0..WIDE * ROWS as usize).map(|i| 1.0 + i as f32).collect();
-    let compiled = compile(&a, root, LatticeShape::new([WIDE as u32, ROWS]))
+    let compiled = compile(&a, root, bounds::fixed([WIDE as u32, ROWS]))
         .expect("the derivative of a constant address compiles");
     let mut out = vec![f32::NAN; ROWS as usize * WIDE];
     let uniforms: [f32; 0] = [];
@@ -193,7 +193,7 @@ fn the_derivative_of_a_read_addressed_by_a_fold_over_nothing_is_zero() {
 #[test]
 fn the_derivative_of_a_read_addressed_by_a_fold_over_something_is_refused() {
     let (a, root) = dx_of_a_read_addressed_by_a_fold(PIECES);
-    let refused = compile(&a, root, LatticeShape::new([WIDE as u32, ROWS])).err();
+    let refused = compile(&a, root, bounds::fixed([WIDE as u32, ROWS])).err();
     assert_eq!(
         refused,
         Some(CompileError::Legalize(
@@ -206,5 +206,5 @@ fn the_derivative_of_a_read_addressed_by_a_fold_over_something_is_refused() {
 #[should_panic(expected = "degenerate extent")]
 fn a_lattice_with_no_column_is_refused() {
     let (arena, root) = kernel();
-    drop(compile(&arena, root, LatticeShape::new([0, ROWS])));
+    drop(compile(&arena, root, bounds::fixed([0, ROWS])));
 }

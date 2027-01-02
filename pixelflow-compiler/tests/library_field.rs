@@ -15,7 +15,7 @@ impl From<f32> for Pair {
     }
 }
 impl Pair {
-    fn at(&self, x: &Kernel, y: &Kernel) -> Self {
+    fn at(&self, [x,y]: [&Kernel; 2]) -> Self {
         Self(self.0.at([x, y]), self.1.at([x, y]))
     }
 

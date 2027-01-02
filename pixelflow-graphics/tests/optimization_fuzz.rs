@@ -41,7 +41,7 @@ kernel! {
 
 static BOUNDED_ARITHMETIC: LazyLock<[Manifold; 3]> = LazyLock::new(|| {
     let entries: [fn(f32, f32) -> Kernel; 3] = [bounded_add, bounded_sub, bounded_mul];
-    entries.map(|entry| Manifold::compile(&entry(0.0, 0.0), [1, 1]))
+    entries.map(|entry| pixelflow_core::Lattice::new([1, 1]).compile(&entry(0.0, 0.0)))
 });
 
 /// Maximum relative error tolerance for floating-point comparisons.

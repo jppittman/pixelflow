@@ -11,7 +11,7 @@ pub struct SearchPoint<'a> {
     pub incumbent: &'a Circuit,
     graph: &'a EGraph,
     root: EClassId,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 }
 
 impl SearchPoint<'_> {
@@ -235,7 +235,7 @@ impl Episode {
         Ok(Self::new(graph, witness.root, position, HashSet::new()))
     }
 
-    fn point(&self, shape: LatticeShape) -> SearchPoint<'_> {
+    fn point(&self, shape: bounds::Axes) -> SearchPoint<'_> {
         SearchPoint {
             incumbent: self.position.circuit(),
             graph: self.graph.graph(),
@@ -576,7 +576,7 @@ mod tests {
             ProgramSpec {
                 arena: &arena,
                 root,
-                shape: LatticeShape::new([64, 64]),
+                shape: bounds::fixed([64, 64]),
             },
             &ce,
         )

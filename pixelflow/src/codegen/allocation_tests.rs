@@ -5,7 +5,7 @@
 use crate::codegen::emit::{CompileResult, Trips};
 use crate::codegen::pipeline::compile_term_with_schedule;
 use crate::codegen::platform_search_model;
-use crate::ir::{Kernel, LatticeShape, Monoid, Uniform};
+use crate::ir::{Kernel, bounds, Monoid, Uniform};
 use crate::search::egraph::decision::SearchModel;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,7 @@ fn pressure() -> Kernel {
 }
 
 fn compile(model: &SearchModel) -> CompileResult {
-    let shape = LatticeShape::new([WIDTH as u32, HEIGHT as u32]);
+    let shape = bounds::fixed([WIDTH as u32, HEIGHT as u32]);
     compile_term_with_schedule(pressure().term(), shape, model).expect("compile")
 }
 
@@ -107,7 +107,7 @@ fn the_allocator_counts_an_unknown_fold_as_extraction_does() {
         k.mul(&Kernel::x())
     });
     let estimates = |model: &SearchModel| -> BTreeSet<u64> {
-        let shape = LatticeShape::new([1, 1]);
+        let shape = bounds::fixed([1, 1]);
         let compiled = compile_term_with_schedule(sum.term(), shape, model).expect("compile");
         let estimated = |t: &Trips| match t {
             Trips::Estimated(trips) => Some(*trips),
@@ -191,7 +191,7 @@ fn nested_folds_keep_their_values_when_allocation_orders_change() {
             x.lt(&threshold).select(x.add(&row), x.mul(&threshold))
         })
     });
-    let shape = LatticeShape::new([WIDTH as u32, HEIGHT as u32]);
+    let shape = bounds::fixed([WIDTH as u32, HEIGHT as u32]);
     let run = |prices| samples(&compile_term_with_schedule(field.term(), shape, prices).unwrap());
     let stock = platform_search_model();
     let trial = stock

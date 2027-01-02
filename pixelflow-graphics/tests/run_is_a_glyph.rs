@@ -11,7 +11,7 @@
 //! catch it. The pixel-for-pixel agreement with the old merge is pinned
 //! separately by `font_rasterization_regression`'s text goldens.
 
-use pixelflow_core::{Kernel, Lattice, Manifold};
+use pixelflow_core::{Kernel, Lattice};
 use pixelflow_graphics::fonts::{Contour, Font, Outline, Segment, loop_blinn, text};
 
 const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
@@ -28,7 +28,7 @@ fn font() -> Font<'static> {
 /// tables the run reads must have travelled with its kernel.
 fn render(glyph: &loop_blinn::Glyph) -> Vec<f32> {
     let kernel = glyph.kernel();
-    let bound = Manifold::compile(&kernel, EXTENT);
+    let bound = pixelflow_core::Lattice::new(EXTENT).compile(&kernel);
     Lattice::frame(EXTENT[0] as usize, EXTENT[1] as usize)
         .collapse(&bound)
         .buffer()
@@ -174,7 +174,7 @@ fn a_box_is_a_glyph() {
     assert!(coverage.contains(&0.0), "and bounded");
     // Composes as an ordinary kernel: doubling coverage is just arithmetic.
     let doubled = one.kernel().mul(&Kernel::constant(2.0));
-    let bound = Manifold::compile(&doubled, EXTENT);
+    let bound = pixelflow_core::Lattice::new(EXTENT).compile(&doubled);
     let out = Lattice::frame(EXTENT[0] as usize, EXTENT[1] as usize)
         .collapse(&bound)
         .buffer()

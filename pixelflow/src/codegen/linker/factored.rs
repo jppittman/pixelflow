@@ -4,7 +4,7 @@
 //! without inlining their residual bodies — along strict spatial cut boundaries
 //! (`CONST`, `X`, `Y`) using the exact pullback rules of [`Factorization`]:
 //!
-//! - **`CONST` cuts** compile once at `LatticeShape::new([1, 1])` and run once
+//! - **`CONST` cuts** compile once at `bounds::fixed([1, 1])` and run once
 //!   per collapse into scalar wire [`UniformIdentity`] slots.
 //! - X and Y cuts and the residual share the scheduled span ABI. A tile
 //!   binds the global sample origin and each strip's local origin. Strip
@@ -14,6 +14,7 @@
 //! threads; per-thread scratch storage is reused with zero steady-state heap
 //! allocation.
 
+use crate::ir::Traversal as _;
 extern crate std;
 
 #[cfg(test)]
@@ -26,11 +27,11 @@ use crate::codegen::emit::CallContext;
 use crate::codegen::error::CompileError;
 use crate::codegen::jit_cache;
 use crate::codegen::linker::v1alpha1::{Factorization, strict_bound_index};
-use crate::ir::LatticeShape;
 use crate::ir::arena::{
     BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId, UniformDecl, UniformId,
     UniformIdentity,
 };
+use crate::ir::bounds;
 use crate::ir::dag::{Node, SideTable};
 use crate::ir::expr::ExprData;
 use crate::ir::kernel::Kernel;
@@ -176,7 +177,7 @@ std::thread_local! {
     static STAGE_SCRATCH: RefCell<StageScratch> = const { RefCell::new(StageScratch::new()) };
 }
 
-const CAPACITY: usize = crate::Manifold::SPAN_WORDS;
+const CAPACITY: usize = crate::ir::bounds::SPAN_WORDS;
 
 /// Hoisted AC-factorization cut stages owned directly by [`Manifold`](crate::Manifold).
 ///
@@ -210,9 +211,9 @@ impl CutStages {
             return Ok(None);
         }
 
-        let shape = LatticeShape::new([CAPACITY as u32; 2]);
-        let strip_origin_x = crate::ScheduleParam::new(0).identity();
-        let strip_origin_y = crate::ScheduleParam::new(0).identity();
+        let shape = bounds::fixed([CAPACITY as u32; 2]);
+        let strip_origin_x = crate::ir::ScheduleParam::new(0).identity();
+        let strip_origin_y = crate::ir::ScheduleParam::new(0).identity();
         let mut split = Splitter {
             shape,
             strip_origin_x,
@@ -234,17 +235,17 @@ impl CutStages {
             return Ok(None);
         }
 
-        let const_shape = LatticeShape::new([1, 1]);
+        let const_shape = bounds::fixed([1, 1]);
         let mut const_cuts = Vec::with_capacity(split.const_cuts.len());
         for (uid, cut_kernel) in split.const_cuts {
             const_cuts.push((uid, jit_cache::compile(&cut_kernel, const_shape)?));
         }
 
-        let origin = [crate::ScheduleParam::new(0), crate::ScheduleParam::new(0)];
-        let compile = |field: &Kernel| {
-            let shifted = crate::Manifold::span_field(field, origin);
-            jit_cache::compile_span(&shifted)
-        };
+        let origin = [
+            crate::ir::ScheduleParam::new(0),
+            crate::ir::ScheduleParam::new(0),
+        ];
+        let compile = |field: &Kernel| jit_cache::compile_span(field, origin);
         let x_cut_kernels = split
             .x_cuts
             .into_iter()
@@ -290,13 +291,11 @@ impl CutStages {
     /// - `bindings.uniform_values.len()` must equal `bindings.uniform_decls.len()`.
     pub unsafe fn collapse(
         &self,
-        region: PlaneRegion,
+        [width, rows]: [usize; 2],
         origin: [usize; 2],
         bindings: CallerBindings<'_>,
         out: OutputPlane,
     ) {
-        let width = region.width;
-        let rows = region.rows;
         let [x0, y0] = origin;
         for (base, n) in origin.into_iter().zip([width, rows]) {
             assert!(
@@ -478,7 +477,7 @@ impl WarpContext {
 }
 
 struct Splitter {
-    shape: LatticeShape,
+    shape: bounds::Axes,
     strip_origin_x: UniformIdentity,
     strip_origin_y: UniformIdentity,
     const_cuts: Vec<(UniformIdentity, Kernel)>,
@@ -870,7 +869,7 @@ mod tests {
         cur
     }
 
-    fn eval_linked(linked: &jit_cache::Linked, shape: LatticeShape, _origin: [f32; 2]) -> Vec<f32> {
+    fn eval_linked(linked: &jit_cache::Linked, shape: bounds::Axes, _origin: [f32; 2]) -> Vec<f32> {
         let [w, h] = shape.extent().map(|n| n as usize);
         let uniforms: Vec<f32> = linked
             .uniforms
@@ -892,7 +891,7 @@ mod tests {
     #[test]
     fn nested_chains_collapse_via_manifold_and_match_inlined_at_depths_1_2_4_6() {
         let extent = [32_u32, 24];
-        let shape = LatticeShape::new(extent);
+        let shape = bounds::fixed(extent);
         let [w, h] = extent.map(|n| n as usize);
         let gain = Uniform::new(1.25);
 
@@ -901,7 +900,7 @@ mod tests {
             let inlined = nested.linked();
 
             let compiled_inlined = jit_cache::compile(&inlined, shape).expect("compile inlined");
-            let manifold = Manifold::compile(&nested, extent);
+            let manifold = crate::Lattice::new(extent).compile(&nested);
 
             let fact = Contract::from_kernel(&nested).factorization;
             let (cc, xc, yc) = manifold
@@ -950,7 +949,7 @@ mod tests {
     #[test]
     fn transpose_warp_lifts_child_x_cut_to_y_stage() {
         let extent = [24_u32, 16];
-        let shape = LatticeShape::new(extent);
+        let shape = bounds::fixed(extent);
         let [w, h] = extent.map(|n| n as usize);
         let x = Kernel::x();
         let y = Kernel::y();
@@ -958,7 +957,7 @@ mod tests {
         let child = x.mul(&Kernel::constant(0.1)).sin().add(&y);
         let parent = child.by_ref().at([&y, &x]).mul(&Kernel::constant(2.0));
 
-        let manifold = Manifold::compile(&parent, extent);
+        let manifold = crate::Lattice::new(extent).compile(&parent);
         let (cc, xc, yc) = manifold
             .cut_counts()
             .expect("transpose warp must activate AC factorization");
@@ -982,7 +981,7 @@ mod tests {
     #[test]
     fn coupled_warp_collapses_child_x_cut_to_residual_while_preserving_y_and_const() {
         let extent = [24_u32, 16];
-        let shape = LatticeShape::new(extent);
+        let shape = bounds::fixed(extent);
         let [w, h] = extent.map(|n| n as usize);
         let gain = Uniform::new(0.75);
         let x = Kernel::x();
@@ -997,7 +996,7 @@ mod tests {
             .by_ref()
             .at([Kernel::from(x.add(&y)), Kernel::from(&y)]);
 
-        let manifold = Manifold::compile(&parent, extent);
+        let manifold = crate::Lattice::new(extent).compile(&parent);
         let (cc, xc, yc) = manifold
             .cut_counts()
             .expect("coupled warp must preserve CONST and Y cuts");
@@ -1021,7 +1020,7 @@ mod tests {
     #[test]
     fn constant_warp_lifts_child_x_cut_to_const_stage() {
         let extent = [20_u32, 12];
-        let shape = LatticeShape::new(extent);
+        let shape = bounds::fixed(extent);
         let [w, h] = extent.map(|n| n as usize);
         let u = Uniform::new(1.5);
         let x = Kernel::x();
@@ -1036,7 +1035,7 @@ mod tests {
             .at([Kernel::from(u.kernel()), Kernel::from(&y)])
             .add(&x);
 
-        let manifold = Manifold::compile(&parent, extent);
+        let manifold = crate::Lattice::new(extent).compile(&parent);
         let (cc, xc, yc) = manifold
             .cut_counts()
             .expect("const warp must lift CONST and Y cuts");
@@ -1066,7 +1065,7 @@ mod tests {
         let nested = build_nested_chain(3, &gain);
         let shifted = nested.at([Kernel::x(), Kernel::y().add(&band_y.kernel())]);
 
-        let manifold = Arc::new(Manifold::compile(&shifted, extent));
+        let manifold = Arc::new(crate::Lattice::new(extent).compile(&shifted));
         assert!(manifold.cut_counts().is_some());
 
         // Collapse across 4 parallel threads on 8-row stripes using explicit `band_y`.
@@ -1099,7 +1098,7 @@ mod tests {
 
         // Compare against raw unfactored linked reference at lattice indices.
         let reference =
-            jit_cache::compile(&nested.linked(), LatticeShape::new(extent)).expect("compile ref");
+            jit_cache::compile(&nested.linked(), bounds::fixed(extent)).expect("compile ref");
         let uniforms: Vec<f32> = reference
             .uniforms
             .iter()
@@ -1143,14 +1142,14 @@ mod tests {
     #[test]
     fn trivial_kernels_do_not_trigger_factorization() {
         let trivial = Kernel::x().add(&Kernel::y());
-        let manifold = Manifold::compile(&trivial, [64, 64]);
+        let manifold = crate::Lattice::new([64, 64]).compile(&trivial);
         assert!(
             manifold.cut_counts().is_none(),
             "trivial x + y must not trigger factorization"
         );
 
         let linear = Kernel::x().mul(&Kernel::constant(100.0)).add(&Kernel::y());
-        let manifold_linear = Manifold::compile(&linear, [64, 64]);
+        let manifold_linear = crate::Lattice::new([64, 64]).compile(&linear);
         assert!(
             manifold_linear.cut_counts().is_none(),
             "cheap linear x * 100 + y must not trigger factorization"

@@ -1,7 +1,7 @@
 //! # Lattice: Representable Functor for Kernel Evaluation
 //!
 //! A Lattice is a finite box domain that tabulates a [`Manifold`] — a
-//! [`Kernel`] compiled at that domain's shape — into a discrete buffer. This
+//! [`Kernel`] compiled for the selected backend — into a discrete buffer. This
 //! is the `tabulate`/`index` pair from representable functors:
 //!
 //! - **[`Lattice::collapse`]** = `tabulate`: `(Rep -> a) -> F a` -- the manifold at every point
@@ -152,7 +152,7 @@ pub use backend::Metal;
 
 #[cfg(target_arch = "wasm32")]
 pub use backend::WebGpu;
-pub use backend::{Borrowed, Collapse, LatticeBackend, LatticeKernel, Placement};
+pub use backend::{Borrowed, Collapse, LatticeBackend, Placement};
 
 /// A finite box domain over the two coordinate axes (X, Y): the indices
 /// `[0, extent[0]) × [0, extent[1])` and nothing else.
@@ -295,82 +295,11 @@ pub struct BilinearSampler {
     tex: DiscreteManifold,
 }
 
-/// The 4-tap bilinear blend over one declared buffer, as an arena fragment:
-/// `Σ tap(x?, y?) · weight` with `x0 = floor(X)`, `fx = X − x0`, and the
-/// mirrored pair in y. Gather clamps each tap to the buffer edge.
-fn bilinear_arena(
-    id: crate::ir::arena::BufferIdentity,
-    width: u32,
-    height: u32,
-) -> (crate::ir::ExprArena, crate::ir::ExprId) {
-    use crate::ir::arena::BufferDecl;
-    use crate::ir::{ExprArena, OpKind};
-
-    let mut a = ExprArena::new();
-    let buf = a.declare_buffer(BufferDecl { id, width, height });
-    let x = a.push_var(0);
-    let y = a.push_var(1);
-    let one = a.push_const(1.0);
-
-    let x0 = a.push_unary(OpKind::Floor, x);
-    let y0 = a.push_unary(OpKind::Floor, y);
-    let x1 = a.push_binary(OpKind::Add, x0, one);
-    let y1 = a.push_binary(OpKind::Add, y0, one);
-    let fx = a.push_binary(OpKind::Sub, x, x0);
-    let fy = a.push_binary(OpKind::Sub, y, y0);
-    let gx = a.push_binary(OpKind::Sub, one, fx);
-    let gy = a.push_binary(OpKind::Sub, one, fy);
-
-    let c00 = a.push_gather(buf, x0, y0);
-    let c10 = a.push_gather(buf, x1, y0);
-    let c01 = a.push_gather(buf, x0, y1);
-    let c11 = a.push_gather(buf, x1, y1);
-
-    let w00 = a.push_binary(OpKind::Mul, gx, gy);
-    let w10 = a.push_binary(OpKind::Mul, fx, gy);
-    let w01 = a.push_binary(OpKind::Mul, gx, fy);
-    let w11 = a.push_binary(OpKind::Mul, fx, fy);
-
-    let t00 = a.push_binary(OpKind::Mul, c00, w00);
-    let t10 = a.push_binary(OpKind::Mul, c10, w10);
-    let t01 = a.push_binary(OpKind::Mul, c01, w01);
-    let t11 = a.push_binary(OpKind::Mul, c11, w11);
-
-    let s0 = a.push_binary(OpKind::Add, t00, t10);
-    let s1 = a.push_binary(OpKind::Add, s0, t01);
-    let root = a.push_binary(OpKind::Add, s1, t11);
-    (a, root)
-}
-
 impl BilinearSampler {
     /// The buffer this sampler reads (row-major f32).
     #[must_use]
     pub fn texture(&self) -> &DiscreteManifold {
         &self.tex
-    }
-
-    /// The 4-tap blend over a buffer of these extents, as a composable
-    /// fragment — read it at *computed* coordinates inside a larger kernel
-    /// with `.at(&u, &v)` instead of only at the caller's own.
-    ///
-    /// Takes extents rather than a sampler because extents are all the IR
-    /// carries; the data binds later. So a program can compose against a
-    /// buffer shape it has not filled yet, which is what lets a grid compile
-    /// from its geometry alone. `bilinear` compiles from this same builder,
-    /// so the composed and called forms cannot drift apart.
-    #[must_use]
-    fn kernel_for(
-        id: crate::ir::arena::BufferIdentity,
-        width: u32,
-        height: u32,
-    ) -> crate::ir::Kernel {
-        // Clamping a tap to zero needs at least one sample.
-        assert!(
-            width > 0 && height > 0,
-            "BilinearSampler::kernel_for: empty buffer ({width}x{height})"
-        );
-        let (arena, root) = bilinear_arena(id, width, height);
-        crate::ir::Kernel::from_parts(arena, root)
     }
 
     /// This sampler's blend as a composable fragment, its own texture
@@ -385,7 +314,7 @@ impl BilinearSampler {
     /// Panics when an extent exceeds `u32`.
     #[must_use]
     pub fn kernel(&self) -> crate::ir::Kernel {
-        Self::kernel_for(
+        crate::ir::discrete::bilinearsampler_kernel(
             self.tex.id,
             u32::try_from(self.tex.width).expect("buffer width exceeds u32"),
             u32::try_from(self.tex.height).expect("buffer height exceeds u32"),
@@ -395,35 +324,6 @@ impl BilinearSampler {
 }
 
 impl DiscreteManifold {
-    /// A nearest-neighbour read of a buffer of these extents, as a composable
-    /// fragment — `.at(&idx, &row)` reads at *computed* indices.
-    ///
-    /// One `Gather` applies the sampling rules in order. Floor each index,
-    /// clamp to the declared extents, index row-major. Takes extents rather
-    /// than `&self` for the same reason as the bilinear sampler —
-    /// extents are what the IR holds, the data binds later.
-    ///
-    /// # Panics
-    ///
-    /// Panics on a zero extent, which would make every gather clamp onto an
-    /// empty buffer.
-    #[must_use]
-    fn kernel_for(
-        id: crate::ir::arena::BufferIdentity,
-        width: u32,
-        height: u32,
-    ) -> crate::ir::Kernel {
-        assert!(
-            width > 0 && height > 0,
-            "DiscreteManifold::kernel_for: empty buffer ({width}x{height})"
-        );
-        let mut a = crate::ir::ExprArena::new();
-        let buf = a.declare_buffer(crate::ir::arena::BufferDecl { id, width, height });
-        let (x, y) = (a.push_var(0), a.push_var(1));
-        let root = a.push_gather(buf, x, y);
-        crate::ir::Kernel::from_parts(a, root)
-    }
-
     /// This buffer's nearest-neighbour read as a composable fragment, this
     /// buffer's own contents seeded into the result
     /// ([`Kernel::with_buffer_data`](crate::ir::Kernel::with_buffer_data)) — the data travels with the value
@@ -438,7 +338,7 @@ impl DiscreteManifold {
     /// Panics on an empty buffer, or when an extent exceeds `u32`.
     #[must_use]
     pub fn kernel(&self) -> crate::ir::Kernel {
-        Self::kernel_for(
+        crate::ir::discrete::discretemanifold_kernel(
             self.id,
             u32::try_from(self.width).expect("buffer width exceeds u32"),
             u32::try_from(self.height).expect("buffer height exceeds u32"),
@@ -486,9 +386,9 @@ mod device;
 pub mod exports {
     pub use super::device::*;
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    pub use crate::codegen::metal::Surface as PlatformSurface;
+    pub use crate::lattice::backend::metal::device::Surface as PlatformSurface;
     #[cfg(target_arch = "wasm32")]
-    pub use crate::codegen::webgpu::Surface as PlatformSurface;
+    pub use crate::lattice::backend::webgpu::device::Surface as PlatformSurface;
 
     pub use super::native_exports::*;
     pub use super::uniform::{

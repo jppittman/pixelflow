@@ -1502,7 +1502,7 @@ impl CompiledBitSlicedReachability {
         let step_expr = active_param.at(&col, &row).or(&propagated).into_kernel();
         let step_kernel =
             pclass_param.capture(pnode_param.capture(step_expr, &pnode_words), &pclass_words);
-        let step_manifold = Manifold::compile(&step_kernel, [JIT_WORDS as u32, c_len as u32]);
+        let step_manifold = crate::Lattice::new([JIT_WORDS as u32, c_len as u32]).compile(&step_kernel);
 
         // Boolean derivative kernels:
         //   `enter = cur & !base & valid`
@@ -1514,8 +1514,8 @@ impl CompiledBitSlicedReachability {
 
         let enter_expr = cur.and(&base.xor(&all_ones)).and(&valid).into_kernel();
         let leave_expr = base.and(&cur.xor(&all_ones)).and(&valid).into_kernel();
-        let enter_manifold = Manifold::compile(&enter_expr, [JIT_WORDS as u32, c_len as u32]);
-        let leave_manifold = Manifold::compile(&leave_expr, [JIT_WORDS as u32, c_len as u32]);
+        let enter_manifold = crate::Lattice::new([JIT_WORDS as u32, c_len as u32]).compile(&enter_expr);
+        let leave_manifold = crate::Lattice::new([JIT_WORDS as u32, c_len as u32]).compile(&leave_expr);
 
         Self {
             num_classes: c_len,
@@ -1656,7 +1656,7 @@ fn unpack_masks_u32(src: &[u32], rows: usize) -> Vec<BitMask> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{ExprArena, LatticeShape, OpKind};
+    use crate::ir::{ExprArena, bounds, OpKind};
     use crate::pipeline::egraph_search::{
         EGraphPosition, IncrementalEvaluator, LatencyPriorIncremental, Move,
     };
@@ -1679,7 +1679,7 @@ mod tests {
         let r2_plus_0 = a.push_binary(OpKind::Add, r2, zero);
         let root = a.push_binary(OpKind::Add, sum, r2_plus_0);
 
-        let mut opt = Optimizer::production().for_lattice(LatticeShape::new([64, 64]));
+        let mut opt = Optimizer::production().for_lattice(bounds::fixed([64, 64]));
         let mut eg = opt.egraph();
         let rc = insert(a.term(root), &mut eg, Vocabulary::Runtime).unwrap();
         let _ = opt.run(&mut eg, rc);

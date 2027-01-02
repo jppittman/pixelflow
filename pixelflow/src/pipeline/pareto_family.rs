@@ -463,7 +463,7 @@ pub fn nondominated_3d_speed_size_spills(impls: &[MeasuredImpl]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{ExprArena, LatticeShape};
+    use crate::ir::{ExprArena, bounds};
     use crate::search::egraph::native::{Optimizer, Vocabulary, insert_with_witness};
 
     use crate::pipeline::factor_pgo::{CircuitMatrixEvaluator, KernelSummaryCache, OpVocab};
@@ -507,7 +507,7 @@ mod tests {
         let c = a.push_const(2.0);
         let root = a.push_binary(OpKind::Add, t, c);
 
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
         let mut opt = Optimizer::production().for_lattice(shape);
         let mut eg = opt.egraph();
         let w = insert_with_witness(a.term(root), &mut eg, Vocabulary::Runtime).unwrap();
@@ -556,7 +556,7 @@ mod tests {
         for _ in 0..36 {
             cur = a.push_binary(OpKind::Add, cur, cur);
         }
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
         let opt = Optimizer::production().for_lattice(shape);
         let mut eg = opt.egraph();
         let w = insert_with_witness(a.term(cur), &mut eg, Vocabulary::Runtime).unwrap();

@@ -3,7 +3,7 @@
 #![deny(warnings)]
 
 use pixelflow_compiler::{kernel, kernel_raw};
-use pixelflow_core::{Kernel, Lattice, Manifold, WrongArguments};
+use pixelflow_core::{Kernel, Lattice, WrongArguments};
 
 kernel! {
     /// What a blow is made of.
@@ -130,7 +130,7 @@ fn the_host_enum_is_an_ordinary_one() {
 #[test]
 fn a_program_is_rebound_to_another_variant() {
     let shifted = lit(Element::Fire).at([Kernel::constant(8.0), Kernel::constant(0.0)]);
-    let program = Manifold::compile(&shifted, [1, 1]);
+    let program = pixelflow_core::Lattice::new([1, 1]).compile(&shifted);
     let mut block = program.block();
     for (element, glow) in EVERY.into_iter().zip([1.0, 0.5, 0.25]) {
         LitArgs { element }.write_into(&mut block).expect("its own");

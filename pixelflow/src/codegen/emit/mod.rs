@@ -44,6 +44,8 @@
 //! value is stored right after its definition, which every path that reads it
 //! has run, and reloaded into a register the allocator chose for the reload.
 
+#[cfg(test)]
+use crate::ir::Traversal as _;
 mod aarch64;
 mod asm;
 mod avx2;
@@ -1143,7 +1145,7 @@ impl AsRef<[u8]> for Machine {
 mod tests {
     use super::*;
     use crate::codegen::program::BinaryOp;
-    use crate::ir::LatticeShape;
+    use crate::ir::bounds;
     use crate::ir::arena::{ExprArena, ExprId};
     use crate::ir::lit::Lit;
     use crate::search::egraph::decision::SearchModel;
@@ -1161,7 +1163,7 @@ mod tests {
     /// schedule at `B`'s own lane count, then the stages `compile` runs after it.
     fn compile_for<B: Physical>(
         term: crate::ir::Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<CompileResult, CompileError> {
         let mut result = machine_for::<B>(term, shape)?.load()?;
         result.code.tables = term.env().buffers.len();
@@ -1259,12 +1261,12 @@ mod tests {
     /// One sample, so the lattice's origin *is* the point the kernel is
     /// evaluated at: what a test about arithmetic rather than about the loop
     /// nest compiles for.
-    const POINT: LatticeShape = LatticeShape::new([1, 1]);
+    const POINT: bounds::Axes = bounds::fixed([1, 1]);
 
     /// One full batch of one row: `x` runs `x0 .. x0 + lanes()`, which is
     /// what a test about per-lane behaviour needs.
-    fn batch() -> LatticeShape {
-        LatticeShape::new([lanes() as u32, 1])
+    fn batch() -> bounds::Axes {
+        bounds::fixed([lanes() as u32, 1])
     }
 
     fn shift_arena(a: &ExprArena, root: ExprId) -> (ExprArena, ExprId) {
@@ -1290,7 +1292,7 @@ mod tests {
     fn compile(
         arena: &ExprArena,
         root: ExprId,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<CompileResult, CompileError> {
         let (shifted, sroot) = shift_arena(arena, root);
         crate::codegen::pipeline::compile(&shifted, sroot, shape)
@@ -1307,7 +1309,7 @@ mod tests {
         buffers: &[*const f32],
         uniforms: &[f32],
         origin: [f32; 2],
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Vec<f32> {
         let [width, height] = shape.extent().map(|n| n as usize);
         let mut out = alloc::vec![f32::NAN; width * height];
@@ -1349,7 +1351,7 @@ mod tests {
     /// what the spliced composition emits.
     #[test]
     fn a_reference_compiles_through_the_entry_point() {
-        let shape = LatticeShape::new([4, 4]);
+        let shape = bounds::fixed([4, 4]);
         let body = crate::ir::Kernel::x().mul(&crate::ir::Kernel::constant(3.0));
         let named = body.by_ref().add(&crate::ir::Kernel::y());
         let direct = body.add(&crate::ir::Kernel::y());
@@ -2175,8 +2177,8 @@ mod tests {
 
         for (kernel, shape) in [
             (from_the_outer_index, POINT),
-            (a_wall, LatticeShape::new([8, 2])),
-            (ragged, LatticeShape::new([37, 3])),
+            (a_wall, bounds::fixed([8, 2])),
+            (ragged, bounds::fixed([37, 3])),
         ] {
             compile_for::<aarch64::Neon>(kernel.term(), shape).expect("NEON emit");
             compile_for::<avx2::Avx2>(kernel.term(), shape).expect("AVX2 emit");
@@ -3313,7 +3315,7 @@ mod tests {
             let tail = a.push_binary(OpKind::Mul, x, second);
             let root = a.push_binary(OpKind::Add, sel, tail);
 
-            let shape = LatticeShape::new([lanes() as u32, 1]);
+            let shape = bounds::fixed([lanes() as u32, 1]);
             let result = compile(&a, root, shape).expect("compiles");
             let expect = |x: f32| {
                 let sel = if x > 0.0 {
@@ -3475,7 +3477,7 @@ mod tests {
     /// backend `B` (without requiring `B` to be the host ISA).
     fn machine_for<B: Physical>(
         term: crate::ir::Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<Machine, CompileError> {
         let schedule = crate::codegen::schedule::schedule_for_batches(
             shape,
@@ -3854,7 +3856,7 @@ mod tests {
         let root = a.push_binary(OpKind::Add, fma, c);
 
         let machine =
-            machine_for::<avx2::Avx2>(a.term(root), LatticeShape::new([8, 1])).expect("AVX2 emit");
+            machine_for::<avx2::Avx2>(a.term(root), bounds::fixed([8, 1])).expect("AVX2 emit");
         let text_len: usize = machine
             .traffic
             .scopes
@@ -3927,7 +3929,7 @@ mod tests {
         let s = a.push_binary(OpKind::Add, t3, t1);
         let root = a.push_binary(OpKind::Add, s, b2);
 
-        let shape = LatticeShape::new([4, 1]);
+        let shape = bounds::fixed([4, 1]);
         let machine = machine_for::<aarch64::Neon>(a.term(root), shape).expect("NEON emit");
 
         // Decode emitted AArch64 words in the text section and verify `BIT`,
@@ -4257,7 +4259,7 @@ mod tests {
             let root = a.push_gather(buf, x_center, zero);
             let model = model_for::<B>();
             crate::codegen::schedule::schedule_for_batches(
-                LatticeShape::new([width, 1]),
+                bounds::fixed([width, 1]),
                 lanes_of::<B>(),
                 B::NATIVE,
                 model,
@@ -4392,7 +4394,7 @@ mod tests {
         let root = arena.push_gather(buf_id, sx, sy);
 
         let scoped = crate::codegen::schedule::schedule_for_batches(
-            LatticeShape::new(extent),
+            bounds::fixed(extent),
             lanes,
             native_schedule(target),
             target.search_model(),
@@ -4892,7 +4894,7 @@ mod tests {
             });
         }
         let kernel = kernel.unwrap();
-        let shape = LatticeShape::new([16, 16]);
+        let shape = bounds::fixed([16, 16]);
         let mut search = crate::search::runtime::RowSearch::for_kernel(&kernel, shape)
             .with_oracle(crate::codegen::linker::LinkRegistry::global());
 
@@ -4922,7 +4924,7 @@ mod tests {
     #[test]
     fn x86_coordinate_zeroes_merge_operand_in_instruction_selection() {
         use crate::codegen::emit::x86_64::{Inst, Op, X86};
-        use crate::ir::{Kernel, LatticeShape};
+        use crate::ir::{Kernel, bounds};
 
         fn check_backend<B: X86>() {
             // 1. Direct instruction selection check: `B::coordinate` itself
@@ -4990,7 +4992,7 @@ mod tests {
             // compiled kernel (including inside the inner column loop) must be
             // immediately preceded by `Inst::Zero` targeting its `merge` reg.
             let kernel = Kernel::x().add(&Kernel::y());
-            let shape = LatticeShape::new([64, 8]);
+            let shape = bounds::fixed([64, 8]);
             let selected = crate::codegen::schedule::schedule_for_batches(
                 shape,
                 lanes_of::<B>(),

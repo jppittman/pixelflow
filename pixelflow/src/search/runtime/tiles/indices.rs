@@ -1,9 +1,10 @@
 //! Project a reduction onto its own integer lattice. Once a projection is
 //! proved, the frame extractor chooses among the legal storage recipes.
 //! The residual still combines the terms in the original order.
+use crate::ir::Traversal as _;
 use super::cache_cost::Inputs;
 use super::work::Work;
-use crate::ir::LatticeShape;
+use crate::ir::bounds;
 use crate::ir::arena::{BufferDecl, BufferIdentity};
 use crate::ir::{Bound, ExprArena, ExprData, ExprId, Fold, Kernel, OpKind, SideTable, Variance};
 use crate::search::egraph::extract::storage::Edges;
@@ -44,7 +45,7 @@ impl Projection {
         prices: super::FramePrices<'_>,
         physical_read: impl Fn(crate::ir::Term<'_>) -> u64,
     ) -> (u128, i128) {
-        let shape = LatticeShape::new(prices.extent);
+        let shape = bounds::fixed(prices.extent);
         let model = prices.model;
         let mut correction = 0i128;
         let mut charge = |k: &Kernel, shape| {
@@ -111,7 +112,7 @@ impl Projection {
             inputs.bytes += cells * size_of::<f32>() as u128;
             inputs.producer = inputs
                 .producer
-                .checked_add(charge(body, LatticeShape::new([decl.width, decl.height])))
+                .checked_add(charge(body, bounds::fixed([decl.width, decl.height])))
                 .expect("producer cost overflow");
         }
         let price = model

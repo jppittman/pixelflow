@@ -355,7 +355,7 @@ impl Site for Staged {
         if let Some(ty) = self.fields.get(&field).cloned() {
             let x = self.scalar_field(&x);
             let y = self.scalar_field(&y);
-            return self.field_step(&ty, emitted!(#ty::at(&#field, &#x, &#y)));
+            return self.field_step(&ty, emitted!(#ty::at(&#field, [&#x, &#y])));
         }
         self.step(emitted!(__arena.warp(#field, [#x, #y])))
     }

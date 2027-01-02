@@ -1,6 +1,6 @@
 use super::super::{RowEmitter, compile_term_with_schedule, isa};
 use crate::codegen::isa::Isa;
-use crate::ir::{Kernel, LatticeShape, Monoid};
+use crate::ir::{Kernel, bounds, Monoid};
 use crate::search::egraph::decision::{SearchModel, Site};
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +20,7 @@ fn interleave_reprices_real_machine_code_only_at_supported_widths() {
     let y = Kernel::y();
     let field = x.lt(&y).select(x.add(&y), x.mul(&y));
     // 16 full NEON vectors plus a single partial store, forcing a row sweep.
-    let shape = LatticeShape::new([67, 5]);
+    let shape = bounds::fixed([67, 5]);
     for tier in [Isa::Neon, Isa::Avx2, Isa::Avx512] {
         let target = tier.guaranteed();
         let model = target.search_model();
@@ -101,7 +101,7 @@ fn interleave_excludes_reductions_and_incomplete_groups() {
                 log.lock().unwrap().push(group);
             }
         });
-        let shape = LatticeShape::new([width, 3]);
+        let shape = bounds::fixed([width, 3]);
         let (image, _) = RowEmitter {
             target,
             model: &trial,

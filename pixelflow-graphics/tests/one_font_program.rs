@@ -50,7 +50,7 @@ fn glyphs_with_different_piece_counts_share_one_compiled_program() {
         keys.push((ch, sig.expanded.key.clone(), sig.composition.clone()));
 
         let centered = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
-        let manifold = Manifold::compile_regions(&centered, [TILE, TILE], [[TILE, TILE]]);
+        let manifold = pixelflow_core::Lattice::new([TILE, TILE]).compile(&centered);
         let code = manifold
             .resident_entries()
             .next()
@@ -142,7 +142,7 @@ fn one_glyph_program_bakes_every_glyph_matching_reference() {
         let centered = loop_blinn::glyph(&outline)
             .kernel()
             .at(Kernel::x().add(&half), Kernel::y().add(&half));
-        let compiled = Manifold::compile(&centered, [TILE, TILE]);
+        let compiled = pixelflow_core::Lattice::new([TILE, TILE]).compile(&centered);
         let from_glyph = Lattice::frame(TILE as usize, TILE as usize)
             .collapse(&compiled)
             .into_buffer();
@@ -244,7 +244,7 @@ fn loop_bound_is_a_schedule_param_distinct_from_frame_uniforms() {
 
     // Frame writers (`UniformBlock::set`) refuse schedule-stage slots even at
     // an untyped boundary (the kernel input).
-    let compiled = Manifold::compile(&by_schedule, [4, 4]);
+    let compiled = pixelflow_core::Lattice::new([4, 4]).compile(&by_schedule);
     let mut block = compiled.block();
     let leaked_handle = sched.kernel();
     assert!(

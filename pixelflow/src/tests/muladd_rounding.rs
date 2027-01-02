@@ -19,7 +19,7 @@ use crate::codegen::jit_cache::FrameImages;
 use crate::ir::arena::{ExprArena, ExprId};
 use crate::ir::{Lit, OpKind};
 
-/// One point of a kernel compiled at [`crate::ir::LatticeShape::POINT`],
+/// One point of a kernel compiled at [`crate::ir::bounds::POINT`],
 /// the one sample read back. `CompiledKernel::call` is the collapse driver's
 /// entry; a test that wants one number owns this loop rather than the crate
 /// growing a point API for it.
@@ -130,7 +130,7 @@ fn an_unspilled_muladd_rounds_once() {
     let root = a.push_ternary(OpKind::MulAdd, x, y, z);
 
     let result = FrameImages::new(None)
-        .profile_extracted(a.term(root), crate::ir::LatticeShape::POINT)
+        .profile_extracted(a.term(root), crate::ir::bounds::POINT)
         .expect("compile MulAdd(X, Y, U)");
     // `result.spill_count` is not asserted: it counts the frame's slots, and is
     // nonzero for every kernel at a one-point lattice.
@@ -226,7 +226,7 @@ fn a_spilled_muladd_rounds_once_on_every_target() {
         (a, muladd)
     }
 
-    let shape = crate::ir::LatticeShape::POINT;
+    let shape = crate::ir::bounds::POINT;
     let (a, muladd) = scenario();
     let result = FrameImages::new(None)
         .profile_extracted(a.term(muladd), shape)

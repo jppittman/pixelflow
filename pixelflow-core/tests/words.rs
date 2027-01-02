@@ -75,7 +75,7 @@ fn a_lookup_maps_every_byte_through_its_row() {
     let x = input.at(&column(), &Kernel::constant(0.0));
     let kernel = table.lookup(&row(), &x).into_kernel();
     let kernel = input.capture(table.capture(kernel, &table_words), &inputs);
-    let got = words_of(&Manifold::compile(&kernel, [64, 5]));
+    let got = words_of(&pixelflow_core::Lattice::new([64, 5]).compile(&kernel));
     for r in 0..5 {
         for (i, &word) in inputs.iter().enumerate() {
             assert_eq!(
@@ -119,7 +119,7 @@ fn a_lookup_row_may_vary_by_lane_and_clamps() {
     let x = input.at(&column(), &Kernel::constant(0.0));
     let kernel = table.lookup(&lane_row, &x).into_kernel();
     let kernel = input.capture(table.capture(kernel, &table_words), &inputs);
-    let got = words_of(&Manifold::compile(&kernel, [64, 1]));
+    let got = words_of(&pixelflow_core::Lattice::new([64, 1]).compile(&kernel));
     for (i, &word) in inputs.iter().enumerate() {
         assert_eq!(
             got[i],
@@ -175,7 +175,7 @@ fn the_split_nibble_product_is_the_field_product_for_every_pair() {
     let high = low.add(&Kernel::constant(1.0));
     let product = table.lookup(&low, &x).xor(&table.lookup(&high, &x.shr(4)));
     let kernel = input.capture(table.capture(product.into_kernel(), &tables), &inputs);
-    let got = words_of(&Manifold::compile(&kernel, [64, 256]));
+    let got = words_of(&pixelflow_core::Lattice::new([64, 256]).compile(&kernel));
     for c in 0..=255u8 {
         for x in 0..=255u8 {
             let word = got[64 * usize::from(c) + usize::from(x / 4)];
@@ -203,7 +203,7 @@ fn a_table_and_its_inverse_round_trip() {
     let there = table.lookup(&Kernel::constant(0.0), &x);
     let back = table.lookup(&Kernel::constant(1.0), &there);
     let kernel = input.capture(table.capture(back.into_kernel(), &tables), &inputs);
-    let got = words_of(&Manifold::compile(&kernel, [64, 1]));
+    let got = words_of(&pixelflow_core::Lattice::new([64, 1]).compile(&kernel));
     for (i, &word) in inputs.iter().enumerate() {
         assert_eq!(got[i], word & 0x0f0f_0f0f, "{word:#010x}");
     }
@@ -236,11 +236,11 @@ fn every_bit_pattern_passes_through_and_counts() {
     let param = WordParam::new([8, 1]);
     let read = param.at(&column(), &Kernel::constant(0.0));
     let identity = param.capture(read.clone().into_kernel(), &edges);
-    assert_eq!(words_of(&Manifold::compile(&identity, [8, 1])), edges);
+    assert_eq!(words_of(&pixelflow_core::Lattice::new([8, 1]).compile(&identity)), edges);
 
     let counts = param.capture(read.popcount().bits().into_kernel(), &edges);
     let expected: Vec<u32> = edges.iter().map(|w| w.count_ones()).collect();
-    assert_eq!(words_of(&Manifold::compile(&counts, [8, 1])), expected);
+    assert_eq!(words_of(&pixelflow_core::Lattice::new([8, 1]).compile(&counts)), expected);
 }
 
 /// The three word folds over a table: wrapping sum, exclusive or and or, for
@@ -272,7 +272,7 @@ fn the_word_folds_agree_with_scalar_folds() {
         ];
         for (name, fold, expected) in folds {
             let kernel = table.capture(fold.into_kernel(), &table_words);
-            let got = words_of(&Manifold::compile(&kernel, [4, 1]));
+            let got = words_of(&pixelflow_core::Lattice::new([4, 1]).compile(&kernel));
             assert!(
                 got.iter().all(|&w| w == expected),
                 "{name} over 0..{end}: {got:x?} against {expected:#x}"
@@ -316,7 +316,7 @@ fn a_min_plus_product_agrees_with_scalar_rust() {
             a.at(k, &row()).cost().add(&b.at(&column(), k).cost())
         });
         let kernel = b.capture(a.capture(product.bits().into_kernel(), &left), &right);
-        let got = words_of(&Manifold::compile(&kernel, [COLUMNS as u32, ROWS as u32]));
+        let got = words_of(&pixelflow_core::Lattice::new([COLUMNS as u32, ROWS as u32]).compile(&kernel));
 
         let expected: Vec<u32> = (0..ROWS)
             .flat_map(|i| (0..COLUMNS).map(move |j| (i, j)))
@@ -346,9 +346,9 @@ fn the_cheapest_schedule_is_the_least_saturating_sum() {
     const LOOPS: usize = 16;
     let prices = WordParam::new([LOOPS as u32, SCHEDULES as u32]);
     let score = |s: &Kernel| Cost::sum_over(0..LOOPS as u32, |l| prices.at(l, s).cost());
-    let scores = Manifold::compile(&score(&row()).bits().into_kernel(), [1, SCHEDULES as u32]);
+    let scores = pixelflow_core::Lattice::new([1, SCHEDULES as u32]).compile(&score(&row()).bits().into_kernel());
     let cheapest = Cost::min_over(0..SCHEDULES as u32, score);
-    let cheapest = Manifold::compile(&cheapest.bits().into_kernel(), [1, 1]);
+    let cheapest = pixelflow_core::Lattice::new([1, 1]).compile(&cheapest.bits().into_kernel());
 
     let mut generator = Words(0x00dd_ba11);
     let small: Vec<u32> = (0..SCHEDULES * LOOPS)
@@ -392,7 +392,7 @@ fn an_empty_cost_fold_is_free_or_unaffordable() {
         (Cost::sum_over(0..0, nothing), 0),
         (Cost::min_over(0..0, nothing), u32::MAX),
     ] {
-        let manifold = Manifold::compile(&fold.bits().into_kernel(), [4, 1]);
+        let manifold = pixelflow_core::Lattice::new([4, 1]).compile(&fold.bits().into_kernel());
         assert_eq!(words_of(&manifold), [expected; 4]);
     }
 }
@@ -424,7 +424,7 @@ fn reachability_is_an_or_of_ands_and_not_an_exclusive_or() {
     let path = |k: &Kernel| edge.at(k, &row()).and(&rows.at(&Kernel::constant(0.0), k));
     let bind = |fold: Kernel<Word>| {
         let kernel = rows.capture(edge.capture(fold.into_kernel(), &edges), &adjacency);
-        words_of(&Manifold::compile(&kernel, [1, N as u32]))
+        words_of(&pixelflow_core::Lattice::new([1, N as u32]).compile(&kernel))
     };
     let reached = bind(Kernel::<Word>::or_over(0..N as u32, path));
     let cancelled = bind(Kernel::<Word>::xor_over(0..N as u32, path));
@@ -477,7 +477,7 @@ fn one_threshold_classifier_step_agrees_with_scalar_rust() {
         })
     };
     let scores = sample.capture(score(&row()).bits().into_kernel(), &samples);
-    let scores = Manifold::compile(&scores, [1, SAMPLES]);
+    let scores = pixelflow_core::Lattice::new([1, SAMPLES]).compile(&scores);
 
     let w = weight.at(&column(), &origin);
     let flips = Kernel::<Word>::or_over(0..SAMPLES, |s| {
@@ -490,7 +490,7 @@ fn one_threshold_classifier_step_agrees_with_scalar_rust() {
     });
     let step = w.xor(&flips).into_kernel();
     let step = label.capture(sample.capture(step, &samples), &labels);
-    let step = Manifold::compile(&step, [WORDS, 1]);
+    let step = pixelflow_core::Lattice::new([WORDS, 1]).compile(&step);
 
     let scalar_scores = |w: &[u32]| -> Vec<u32> {
         (0..SAMPLES as usize)
@@ -653,7 +653,7 @@ fn boolean_coordinate_descent_scores_every_flip_exactly() {
     let kernel = target.capture(kernel, &net.target);
     let kernel = out.capture(kernel, &net.out);
     let kernel = flips.capture(kernel, Net::FLIPS.as_flattened());
-    let scores = Manifold::compile(&kernel, [bits, 3 * gates]);
+    let scores = pixelflow_core::Lattice::new([bits, 3 * gates]).compile(&kernel);
 
     let mut values = WordValues::new(&weights);
     for step in 0..STEPS {
@@ -765,7 +765,7 @@ fn a_bit_matrix_product_is_its_definition_for_every_byte() {
     for (name, product, join) in PRODUCTS {
         let kernel = product(&matrix_at(table, &row()), &x).into_kernel();
         let kernel = input.capture(table.capture(kernel, &packed(&matrices)), &inputs);
-        let got = words_of(&Manifold::compile(&kernel, [columns, rows]));
+        let got = words_of(&pixelflow_core::Lattice::new([columns, rows]).compile(&kernel));
         for (matrix, got) in matrices.iter().zip(got.chunks(inputs.len())) {
             for (&x, &got) in inputs.iter().zip(got) {
                 assert_eq!(
@@ -791,7 +791,7 @@ fn a_bit_matrix_may_be_a_constant_or_differ_by_lane() {
     for (name, product, join) in PRODUCTS {
         let by_lane = product(&matrix_at(table, &column()), &x).into_kernel();
         let by_lane = input.capture(table.capture(by_lane, &packed(&matrices)), &inputs);
-        let got = words_of(&Manifold::compile(&by_lane, [64, 1]));
+        let got = words_of(&pixelflow_core::Lattice::new([64, 1]).compile(&by_lane));
         let expected: Vec<u32> = matrices
             .iter()
             .zip(&inputs)
@@ -802,7 +802,7 @@ fn a_bit_matrix_may_be_a_constant_or_differ_by_lane() {
         for matrix in &matrices[..3] {
             let constant = product(&BitMatrix::constant(*matrix), &x).into_kernel();
             let constant = input.capture(constant, &inputs);
-            let got = words_of(&Manifold::compile(&constant, [64, 1]));
+            let got = words_of(&pixelflow_core::Lattice::new([64, 1]).compile(&constant));
             let expected: Vec<u32> = inputs.iter().map(|&x| each_byte(matrix, x, join)).collect();
             assert_eq!(got, expected, "{name}, constant {matrix:x?}");
         }
@@ -844,7 +844,7 @@ fn each_word_of_a_bit_matrix_product_varies_on_its_own() {
                 .fold(sum.into_kernel(), |k, (param, table)| {
                     param.capture(k, table)
                 });
-            let got = words_of(&Manifold::compile(&kernel, EXTENT));
+            let got = words_of(&pixelflow_core::Lattice::new(EXTENT).compile(&kernel));
             for (at, &got) in (0..).zip(&got) {
                 let (x, y) = (at % EXTENT[0], at / EXTENT[0]);
                 let expected = (0..TERMS).fold(0, |sum, term| {
@@ -874,7 +874,7 @@ fn each_bit_matrix_product_is_linear_over_its_own_sum() {
     let y = y.mul(&Int::constant(0x0101_0101)).bits();
     let side = |k: Kernel<Word>| {
         let kernel = input.capture(k.into_kernel(), &every_byte());
-        words_of(&Manifold::compile(&kernel, [64, 256]))
+        words_of(&pixelflow_core::Lattice::new([64, 256]).compile(&kernel))
     };
     let sums: [fn(&Kernel<Word>, &Kernel<Word>) -> Kernel<Word>; 2] =
         [Kernel::<Word>::xor, Kernel::<Word>::or];
@@ -908,7 +908,7 @@ fn a_product_of_bit_matrices_is_one_after_the_other() {
         let [composed, in_turn] = [composed, in_turn].map(|k| {
             let kernel = a.capture(k.into_kernel(), &packed(&left));
             let kernel = input.capture(b.capture(kernel, &packed(&right)), &every_byte());
-            words_of(&Manifold::compile(&kernel, [64, PAIRS]))
+            words_of(&pixelflow_core::Lattice::new([64, PAIRS]).compile(&kernel))
         });
         assert_eq!(composed, in_turn, "{name}");
         let expected: Vec<u32> = left
@@ -939,7 +939,7 @@ fn two_paths_cancel_under_xor_and_not_under_or() {
         (BitMatrix::xor_of_ands, 0),
     ] {
         let two_steps = product(&edges, &product(&edges, &start));
-        let manifold = Manifold::compile(&two_steps.into_kernel(), [4, 1]);
+        let manifold = pixelflow_core::Lattice::new([4, 1]).compile(&two_steps.into_kernel());
         assert_eq!(words_of(&manifold), [expected; 4]);
     }
 }
@@ -993,7 +993,7 @@ fn a_blocked_closure_reaches_what_a_search_reaches() {
         BitMatrix::from_words([first, second].map(|w| table.at(&w, &row())))
             .or_of_ands(&table.at(&column(), k))
     });
-    let square = Manifold::compile(&square.into_kernel(), extent);
+    let square = pixelflow_core::Lattice::new(extent).compile(&square.into_kernel());
     let mut closure = pack(&start);
     // 2^6 = 64 steps is past the longest path of 40 vertices.
     for _ in 0..6 {

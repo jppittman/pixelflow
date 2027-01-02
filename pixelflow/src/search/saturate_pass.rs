@@ -3,7 +3,7 @@
 
 use crate::ir::arena::{ExprArena, ExprId};
 use crate::ir::optimize::{Optimize, Rewritten};
-use crate::ir::{LatticeShape, Term};
+use crate::ir::{bounds, Term};
 
 use crate::search::egraph::{
     Alternatives, Backend, CostFunction, CostModel, Declined, Vocabulary, decision::SearchModel,
@@ -16,7 +16,7 @@ use crate::search::tier::Tier;
 #[derive(Clone, Copy)]
 pub struct Domain {
     pub vocab: Vocabulary,
-    pub shape: LatticeShape,
+    pub shape: bounds::Axes,
 }
 
 /// Rewrite a term under a vocabulary, a backend and a cost function.
@@ -24,7 +24,7 @@ pub struct Domain {
 pub struct Saturate<B = Optimizer, C = CostModel> {
     backend: B,
     costs: C,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     vocab: Vocabulary,
     #[cfg(feature = "saturation-telemetry")]
     tier: Tier,
@@ -33,7 +33,7 @@ pub struct Saturate<B = Optimizer, C = CostModel> {
 impl Saturate {
     /// Production runtime rules and costs at the kernel's known extent.
     #[must_use]
-    pub fn runtime(shape: LatticeShape) -> Self {
+    pub fn runtime(shape: bounds::Axes) -> Self {
         Self::using(
             crate::search::runtime::runtime_optimizer(shape),
             Domain {
@@ -51,7 +51,7 @@ impl Saturate {
             Optimizer::production(),
             Domain {
                 vocab: Vocabulary::Templates,
-                shape: LatticeShape::POINT,
+                shape: bounds::POINT,
             },
             SearchModel::production().costs.clone(),
         );
@@ -206,7 +206,7 @@ mod tests {
             DecliningBackend { calls: 0 },
             Domain {
                 vocab: Vocabulary::Runtime,
-                shape: LatticeShape::new([16, 16]),
+                shape: bounds::fixed([16, 16]),
             },
             CostModel::latency_prior(),
         );
@@ -247,7 +247,7 @@ mod tests {
         let prod = a.push_binary(OpKind::Mul, x, y);
         let root = a.push_binary(OpKind::Add, prod, x);
 
-        let shape = LatticeShape::POINT;
+        let shape = bounds::POINT;
         let mut pass = Saturate::runtime(shape);
         let alts = pass.explore(a.term(root)).expect("explore");
 

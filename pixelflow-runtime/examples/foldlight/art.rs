@@ -362,7 +362,7 @@ fn guide_ramps_preserve_trace_states_and_saturated_edges() {
     for offset in 0..=1 {
         let trace = Kernel::input(0.0);
         let field = guide_ramp(offset)().at(trace.clone(), Kernel::y());
-        let ramp = Manifold::compile(&field, [3, 2]);
+        let ramp = pixelflow_core::Lattice::new([3, 2]).compile(&field);
         let mut args = ramp.block();
         for step in -1200..=1200 {
             let trace_value = step as f32 / 800.0;

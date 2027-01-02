@@ -36,7 +36,7 @@
 //! f32 squares comfortably.
 
 use crate::codegen::jit_cache;
-use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, OpKind};
+use crate::ir::{ExprArena, ExprId, Kernel, bounds, OpKind};
 
 const SEED: u64 = 0x005e_ed0f_6e4e_7a7e;
 const KERNELS: usize = 200;
@@ -329,7 +329,7 @@ fn run(g: &Generated, root: usize) -> Vec<f32> {
     let uy = crate::ir::Uniform::new(ORIGIN[1]);
     let kernel = Kernel::from_parts(g.arena.clone(), g.ids[root])
         .at([Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel())]);
-    let shape = LatticeShape::new([WIDTH as u32, HEIGHT as u32]);
+    let shape = bounds::fixed([WIDTH as u32, HEIGHT as u32]);
     let linked = jit_cache::compile(&kernel, shape).expect("a generated kernel compiles");
     assert!(
         linked.buffers.is_empty(),

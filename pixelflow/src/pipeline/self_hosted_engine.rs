@@ -215,7 +215,7 @@ impl SelfHostedStructuralEngine {
             active_param.at(&col, &pc).and(&sel_param.at(&col, &pn))
         });
         let reach_expr = active_param.at(&col, &row).or(&reach_prop).into_kernel();
-        let reach_manifold = Manifold::compile_regions(&reach_expr, extent, []);
+        let reach_manifold = crate::Lattice::new(extent).compile(&reach_expr);
 
         // 2. Acyclicity peeling step:
         //    `acyclic'(x, c) = acyclic(x, c) | (active(x, c) & OR_j (sel(x, cn_j) & AND_a acyclic(x, ch_{a, cn_j})))`
@@ -237,7 +237,7 @@ impl SelfHostedStructuralEngine {
             .at(&col, &row)
             .or(&active_param.at(&col, &row).and(&acyclic_prop))
             .into_kernel();
-        let acyclic_manifold = Manifold::compile_regions(&acyclic_expr, extent, []);
+        let acyclic_manifold = crate::Lattice::new(extent).compile(&acyclic_expr);
 
         // 3. Exact Boolean derivatives:
         //    `enter = cur & !base & valid`
@@ -249,8 +249,8 @@ impl SelfHostedStructuralEngine {
 
         let enter_expr = cur.and(&base.xor(&all_ones)).and(&valid).into_kernel();
         let leave_expr = base.and(&cur.xor(&all_ones)).and(&valid).into_kernel();
-        let enter_manifold = Manifold::compile_regions(&enter_expr, extent, []);
-        let leave_manifold = Manifold::compile_regions(&leave_expr, extent, []);
+        let enter_manifold = crate::Lattice::new(extent).compile(&enter_expr);
+        let leave_manifold = crate::Lattice::new(extent).compile(&leave_expr);
 
         // Pre-allocate reusable WordValues buffers with sentinel rows initialized.
         let pclass_vals = WordValues::new(&vec![0u32; cap.max_in_deg * cap.max_classes]);
@@ -635,7 +635,7 @@ impl SelfHostedMoveScreener {
             g.mul(&ha.sub(&hc))
         });
 
-        let screen_manifold = Manifold::compile_regions(&dot_expr, [m_u32, 1], []);
+        let screen_manifold = crate::Lattice::new([m_u32, 1]).compile(&dot_expr);
 
         let total = max_moves * EMBED_DIM;
         Self {
@@ -802,7 +802,7 @@ fn unpack_masks_u32(src: &[u32], rows: usize) -> Vec<BitMask> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{ExprArena, LatticeShape, OpKind};
+    use crate::ir::{ExprArena, bounds, OpKind};
     use crate::search::egraph::native::{
         CostModel, EClassId, EGraph, Optimizer, Vocabulary, insert,
     };
@@ -830,7 +830,7 @@ mod tests {
         let r2_plus_0 = a.push_binary(OpKind::Add, r2, zero);
         let root = a.push_binary(OpKind::Add, sum, r2_plus_0);
 
-        let mut opt = Optimizer::production().for_lattice(LatticeShape::new([64, 64]));
+        let mut opt = Optimizer::production().for_lattice(bounds::fixed([64, 64]));
         let mut eg = opt.egraph();
         let rc = insert(a.term(root), &mut eg, Vocabulary::Runtime).unwrap();
         let _ = opt.run(&mut eg, rc);
@@ -859,7 +859,7 @@ mod tests {
         let cross = a.push_binary(OpKind::Add, xy, yz);
         let root = a.push_binary(OpKind::Add, poly_id, cross);
 
-        let mut opt = Optimizer::production().for_lattice(LatticeShape::new([64, 64]));
+        let mut opt = Optimizer::production().for_lattice(bounds::fixed([64, 64]));
         let mut eg = opt.egraph();
         let rc = insert(a.term(root), &mut eg, Vocabulary::Runtime).unwrap();
         let _ = opt.run(&mut eg, rc);

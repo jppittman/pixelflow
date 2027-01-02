@@ -1348,9 +1348,31 @@ impl<B: Selection> Selector<'_, B> {
                     assert_eq!((start, stride), (0, lanes));
                     let base = self.b.context(0)?;
                     let width = self.lane(LaneOp::Uniform { base, element })?;
+                    let batches = end / stride;
+                    let fold = &self.scoped.folds[j];
+                    // A grouped tail may speculate arithmetic, never reads or calls
+                    // outside the active prefix. Keep their original lane footprint.
+                    let factor = if fold.schedule.iter().any(|d| {
+                        matches!(
+                            d.op,
+                            ScheduledOp::Reduce { .. }
+                                | ScheduledOp::Call(..)
+                                | ScheduledOp::Gather(..)
+                                | ScheduledOp::Gather2D(..)
+                                | ScheduledOp::LoadContiguous(..)
+                        )
+                    }) {
+                        1
+                    } else {
+                        self.b.column_batches(
+                            batches,
+                            fold.schedule.len(),
+                            fold.analysis.arms.len(),
+                        )
+                    };
                     let (head, index) = self
                         .b
-                        .begin_sweep(scope(Count::Exact(u64::from(end / stride))), seed)?;
+                        .begin_sweep(scope(Count::Exact(u64::from(batches / factor))), seed)?;
                     let values = self.columns(
                         j,
                         body,
@@ -1358,28 +1380,35 @@ impl<B: Selection> Selector<'_, B> {
                             binder,
                             index,
                             stride,
-                            factor: 1,
+                            factor,
                         },
                     )?;
                     let cursor = self.b.output(self.binder(row).index(), index);
                     let x = self.b.coordinate(index);
                     let left = self.binary(BinaryOp::Sub, width, x)?;
-                    // Only the last batch can be partial. All lanes agree on
-                    // the remaining length, so exactly one store executes.
+                    // All lanes agree on the count. A complete group uses the
+                    // target's paired stores. Only its last vector can be partial.
                     let mut tails = Vec::new();
-                    for n in (2..=lanes).rev() {
+                    for n in (2..=factor * lanes).rev() {
                         let k = self.constant(Lit::Real(n as f32))?;
                         let mask = self.lane(LaneOp::Compare(CompareOp::Ge, left, k))?;
                         let full = self.b.open_arm(Scope::Fold(j), mask, IfArm::True)?;
-                        self.b.store(cursor, &values, n)?;
+                        let count = (n / lanes) as usize;
+                        let mut ptr = cursor;
+                        if count != 0 {
+                            ptr = self.b.store(cursor, &values[..count], lanes)?;
+                        }
+                        if n % lanes != 0 {
+                            self.b.store(ptr, &values[count..count + 1], n % lanes)?;
+                        }
                         self.b.close_arm(full);
                         tails.push(self.b.open_arm(Scope::Fold(j), mask, IfArm::False)?);
                     }
-                    self.b.store(cursor, &values, 1)?;
+                    self.b.store(cursor, &values[..1], 1)?;
                     for tail in tails.into_iter().rev() {
                         self.b.close_arm(tail);
                     }
-                    let step = self.b.advance(index, stride);
+                    let step = self.b.advance(index, stride * factor);
                     let x = self.b.coordinate(step);
                     let done = self.lane(LaneOp::Compare(CompareOp::Ge, x, width))?;
                     self.b.repeat(head, step, SweepEnd::Reached(done), None)?;

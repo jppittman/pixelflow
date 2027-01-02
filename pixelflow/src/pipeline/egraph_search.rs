@@ -2646,7 +2646,7 @@ fn priced_op(node: &ENode) -> Option<OpKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::LatticeShape;
+    use crate::ir::bounds;
     use crate::search::egraph::native::{Optimizer, Vocabulary, insert};
 
     #[test]
@@ -2722,7 +2722,7 @@ mod tests {
         let xx = a.push_binary(OpKind::Mul, x, x);
         let root = a.push_binary(OpKind::Add, sum, xx);
 
-        let mut opt = Optimizer::production().for_lattice(LatticeShape::new([64, 64]));
+        let mut opt = Optimizer::production().for_lattice(bounds::fixed([64, 64]));
         let mut eg = opt.egraph();
         let rc = insert(a.term(root), &mut eg, Vocabulary::Runtime).unwrap();
         let _ = opt.run(&mut eg, rc);

@@ -619,8 +619,8 @@ fn a_program_of_glyph_units_draws_each_glyph() {
         .collect();
     let named: Vec<Kernel> = glyphs.iter().map(Kernel::by_ref).collect();
     let id = Kernel::input(0.0);
-    let units = Manifold::compile(&id_tree(&id.clone(), &named, 0), extent);
-    let inlined = Manifold::compile(&id_tree(&id.clone(), &glyphs, 0), extent);
+    let units = pixelflow_core::Lattice::new(extent).compile(&id_tree(&id.clone(), &named, 0));
+    let inlined = pixelflow_core::Lattice::new(extent).compile(&id_tree(&id.clone(), &glyphs, 0));
 
     let draw = |program: &Manifold, which: usize| -> Vec<f32> {
         let mut block = program.block();
@@ -644,7 +644,7 @@ fn a_program_of_glyph_units_draws_each_glyph() {
         .map(coverage)
         .collect();
         let alone = Lattice::frame(SIZE, SIZE)
-            .collapse(&Manifold::compile(&glyphs[which], extent))
+            .collapse(&pixelflow_core::Lattice::new(extent).compile(&glyphs[which]))
             .into_buffer();
         for (name, program) in [("units", &units), ("inlined", &inlined)] {
             let drawn = draw(program, which);

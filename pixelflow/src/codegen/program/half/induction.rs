@@ -66,7 +66,7 @@ impl Plan<()> {
     // Derive the domain before pricing either conversion or induction.
     pub(super) fn coordinates(
         nest: &ScopedSchedule<Flow>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Option<Coordinates<'_>> {
         use BinaryOp as B;
         use OpKind as O;
@@ -389,7 +389,7 @@ mod tests {
         column[6].op = Binary(B::Mul, V(6), V(3));
         column[10].op = Binary(B::Mul, V(7), V(3));
         column.retain(|d| ![V(8), V(9), V(12), V(13)].contains(&d.value));
-        let shape = LatticeShape::new([8, 2]);
+        let shape = bounds::fixed([8, 2]);
         let facts = Plan::coordinates(&nest, shape).expect("fixed grid");
         assert_eq!(facts.upper(V(10)), Some(28));
         assert_eq!(facts.upper(V(14)), Some(32));
@@ -435,7 +435,7 @@ mod tests {
                 variance: Variance::CONST,
             },
         );
-        let shape = LatticeShape::new([8, 2]);
+        let shape = bounds::fixed([8, 2]);
         let routes = [Route {
             order: core::array::from_fn(|i| i),
             enter: Op::Gather,
@@ -457,7 +457,7 @@ mod tests {
     #[test]
     fn every_proven_stream_competes_and_shared_words_survive() {
         let mut nest = two_conversions();
-        let shape = LatticeShape::new([8, 2]);
+        let shape = bounds::fixed([8, 2]);
         let routes = [Route {
             order: core::array::from_fn(|i| i),
             enter: Op::Gather,

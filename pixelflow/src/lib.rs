@@ -59,7 +59,7 @@ pub use lattice::BilinearSampler;
 pub use lattice::exports::*;
 pub(crate) use lattice::manifold::PlaneRegion;
 pub use lattice::{
-    Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, LatticeKernel, Record, RecordField,
+    Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, Record, RecordField,
     RecordKernel, RecordTable,
 };
 
@@ -82,7 +82,7 @@ pub mod __private {
     }
     pub mod ir {
         pub use crate::ir::{
-            Bound, ExprArena, ExprId, Fold, Kernel, LatticeShape, Lit, Monoid, OpKind, arena, fold,
+            Bound, ExprArena, ExprId, Fold, Kernel, bounds, Lit, Monoid, OpKind, arena, fold,
             library, requirement, variance,
         };
     }

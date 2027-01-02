@@ -1,7 +1,7 @@
 //! Native row calls, including their search and binding contracts.
 use super::super::compile_term;
 use crate::codegen::{aot, emit, isa::Isa, jit_cache};
-use crate::ir::{ExprArena, Kernel, LatticeShape, Uniform};
+use crate::ir::{ExprArena, Kernel, bounds, Uniform};
 use crate::search::runtime::RowSearch;
 
 fn instruction_words(text: &[u8]) -> impl Iterator<Item = u32> + '_ {
@@ -19,7 +19,7 @@ fn scheduled_rows_use_the_measurement_model_from_search_through_allocation() {
     let gain = Uniform::new(3.);
     let body = Kernel::x().mul(&gain.kernel()).add(&Kernel::y());
     let kernel = body.by_ref().at([Kernel::y(), Kernel::x()]).sin();
-    let shape = LatticeShape::new([64, 8]);
+    let shape = bounds::fixed([64, 8]);
     let observed = Arc::new(Mutex::new(BTreeSet::new()));
     let rows = observed.clone();
     let stock = crate::codegen::platform_search_model();
@@ -47,7 +47,7 @@ fn scheduled_rows_use_the_measurement_model_from_search_through_allocation() {
 fn only_extraction_can_erase_a_held_reference() {
     let body = Kernel::x().add(&Kernel::y()).sin();
     let caller = body.by_ref().mul(&Kernel::constant(7.));
-    let shape = LatticeShape::new([13, 3]);
+    let shape = bounds::fixed([13, 3]);
     let ordinary = Isa::Neon.guaranteed().search_model();
     let mut held = ordinary.clone();
     held.boundary.invoke = crate::search::runtime::tiles::invocation::Weights::ZERO;
@@ -93,7 +93,7 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
         .at([Kernel::from(y.add(&Kernel::constant(1.))), Kernel::from(&x)])
         .add(&x);
     let extent = [16, 2];
-    let shape = LatticeShape::new(extent);
+    let shape = bounds::fixed(extent);
     let term = RowSearch::new(caller.term(), shape)
         .with_oracle(&crate::codegen::linker::Resolver)
         .with_search(Isa::Neon.guaranteed().search_model())
@@ -192,7 +192,7 @@ fn repeated_bindings_keep_both_choices_in_the_template() {
     let b = Uniform::new(7.);
     let f = |v: &Uniform| Kernel::x().add(&v.kernel()).sin().by_ref();
     let caller = f(&a).sub(&f(&b));
-    let shape = LatticeShape::new([13, 3]);
+    let shape = bounds::fixed([13, 3]);
     let observed = Arc::new(Mutex::new(Vec::new()));
     let log = observed.clone();
     let mut policy = Isa::Neon
@@ -235,7 +235,7 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
     let y = Kernel::y();
     let width = 13usize;
     let height = 3usize;
-    let shape = LatticeShape::new([width as u32, height as u32]);
+    let shape = bounds::fixed([width as u32, height as u32]);
     let u = Uniform::new(3.0);
     let v = Uniform::new(7.0);
     let a = x.mul(&x).add(&y).add(&u.kernel());
@@ -299,7 +299,7 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
 fn nested_definitions_bind_arguments_and_captures() {
     let gain = Uniform::new(2.);
     let k = crate::codegen::linker::nested(gain);
-    let shape = LatticeShape::new([16, 2]);
+    let shape = bounds::fixed([16, 2]);
     let model = crate::codegen::linker::held(crate::codegen::platform_search_model());
     let mut search = RowSearch::for_kernel(&k, shape).with_search(&model);
     for tier in Isa::ALL {

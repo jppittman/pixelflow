@@ -7,9 +7,9 @@
 use std::sync::Arc;
 
 use crate::codegen::jit_cache::compile;
-use crate::ir::{ExprArena, Kernel, LatticeShape, OpKind};
+use crate::ir::{ExprArena, Kernel, bounds, OpKind};
 
-const SHAPE: LatticeShape = LatticeShape::new([64, 64]);
+const SHAPE: bounds::Axes = bounds::fixed([64, 64]);
 
 /// `sqrt(x*x + y*y)`, built into `a`.
 fn circle_in(mut a: ExprArena) -> Kernel {

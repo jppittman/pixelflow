@@ -2,7 +2,7 @@
 //! subexpression is cheap only under the hypothesis that its inputs repeat.
 //! Never add that hypothesis to the common saturation as an equality.
 use super::{Job, OptimizationError, runtime_optimizer, saturated_for};
-use crate::ir::{ExprArena, ExprData, ExprId, LatticeShape, arena::UniformIdentity};
+use crate::ir::{ExprArena, ExprData, ExprId, bounds, arena::UniformIdentity};
 use crate::search::egraph::{
     CostFunction, ENode, FrozenGraph,
     and_or::Problem,
@@ -304,7 +304,7 @@ pub fn extract_with_search(
     extent: [u32; 2],
     model: &SearchModel,
 ) -> Result<(ExprArena, ExprId), OptimizationError> {
-    let shape = LatticeShape::new(extent);
+    let shape = bounds::fixed(extent);
     let job = Job {
         input: crate::search::runtime::Prepared::new(arena.term(root)),
         leaves: &std::collections::BTreeMap::new(),
@@ -469,7 +469,7 @@ mod tests {
             let root = src.splice_term(field.linked().term());
             let normal = crate::search::runtime::optimize_runtime(
                 src.term(root),
-                LatticeShape::new([321, 201]),
+                bounds::fixed([321, 201]),
             )
             .unwrap();
             assert!(!groups_cosine_and_root(&normal.0));

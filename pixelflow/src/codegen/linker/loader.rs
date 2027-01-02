@@ -19,7 +19,8 @@ use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::ir::{Kernel, KernelRef, KernelStore, LatticeShape};
+use crate::ir::Traversal as _;
+use crate::ir::{Kernel, KernelRef, KernelStore, bounds};
 
 use crate::codegen::linker::dynamic_link::{
     CompiledSlot, LinkRegistry, LoadedExport, validate_external_desc,
@@ -162,7 +163,9 @@ pub unsafe fn register_manifest(
     let mut commit_batch = Vec::with_capacity(staged.units.len());
     for unit in staged.units {
         if let Some((shape, digest, native)) = unit.host_install {
-            if let Some(kernel) = &unit.body {
+            if let Some(kernel) = &unit.body
+                && shape.width_slot().is_none()
+            {
                 install_plan.push((kernel.clone(), shape, digest, native));
             } else {
                 // SAFETY: the manifest guarantees permanent executable storage.
@@ -217,7 +220,7 @@ struct ValidatedUnit {
     export: ExportBinding,
     body: Option<Kernel>,
     impls: Vec<NativeImpl>,
-    host_install: Option<(LatticeShape, u64, NativeImpl)>,
+    host_install: Option<(bounds::Axes, u64, NativeImpl)>,
 }
 
 struct StagedManifest<'a> {
@@ -324,9 +327,13 @@ impl<'a> StagedManifest<'a> {
 
         let install = match host_collapse.extent {
             ExtentSpec::Fixed(extent) => {
-                Some((LatticeShape::new(extent), desc.cache_digest, host_collapse))
+                Some((bounds::fixed(extent), desc.cache_digest, host_collapse))
             }
-            ExtentSpec::Dynamic => None,
+            ExtentSpec::Dynamic => Some((
+                bounds::scheduled(contract.signature.uniforms.len()),
+                desc.cache_digest,
+                host_collapse,
+            )),
         };
         let body = match wire_ir {
             Some(wire) => {
@@ -348,8 +355,13 @@ impl<'a> StagedManifest<'a> {
                     if native.abi != AbiKind::Collapse {
                         continue;
                     }
-                    if let ExtentSpec::Fixed(extent) = native.extent {
-                        let shape = LatticeShape::new(extent);
+                    {
+                        let shape = match native.extent {
+                            ExtentSpec::Fixed(extent) => bounds::fixed(extent),
+                            ExtentSpec::Dynamic => {
+                                bounds::scheduled(contract.signature.uniforms.len())
+                            }
+                        };
                         let expected_digest = crate::codegen::jit_cache::key_digest(&kernel, shape);
                         if desc.cache_digest != expected_digest {
                             return Err(LinkerError::InvalidNativeImpl(

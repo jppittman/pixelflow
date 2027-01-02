@@ -814,7 +814,7 @@ pub fn run_tropical_global_refinement(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{ExprArena, LatticeShape, OpKind};
+    use crate::ir::{ExprArena, bounds, OpKind};
     use crate::search::egraph::native::{
         EClassId, ENode, Optimizer, Vocabulary, insert_with_witness,
     };
@@ -860,7 +860,7 @@ mod tests {
         let z = a.push_lit(crate::ir::Lit::Real(0.0));
         let root = a.push_binary(OpKind::Add, sq, z);
 
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
         let mut opt = Optimizer::production().for_lattice(shape);
         let mut eg = opt.egraph();
         let witness = insert_with_witness(a.term(root), &mut eg, Vocabulary::Runtime).unwrap();
@@ -1067,7 +1067,7 @@ mod tests {
         let half = a.push_lit(crate::ir::Lit::Real(0.5));
         let root = a.push_binary(OpKind::Mul, r, half);
 
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
         let mut opt = Optimizer::production().for_lattice(shape);
         let mut eg = opt.egraph();
         let witness = insert_with_witness(a.term(root), &mut eg, Vocabulary::Runtime).unwrap();
@@ -1138,7 +1138,7 @@ mod tests {
 
     #[test]
     fn gate4_zero_recompilation_and_pr1622_ir_trace() {
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
 
         let build_graph = |use_div: bool| {
             let mut a = ExprArena::new();

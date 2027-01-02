@@ -2,7 +2,7 @@
 //! cargo run --release -p pixelflow-pipeline --features "training profiling" --bin bench_jit_profile
 
 use pixelflow::codegen::lattice::compile;
-use pixelflow::ir::LatticeShape;
+use pixelflow::ir::bounds;
 use pixelflow::ir::arena::ExprArena;
 use pixelflow::ir::kind::OpKind;
 
@@ -11,9 +11,9 @@ fn main() {
     eprintln!("Arena: {} nodes", arena.len());
 
     // Compile-cost profiling only, so the shape is not the point:
-    // `LatticeShape::POINT`, the smallest lattice, keeps the loop-nest
+    // `bounds::POINT`, the smallest lattice, keeps the loop-nest
     // codegen work (and this profile) minimal.
-    let shape = LatticeShape::POINT;
+    let shape = bounds::POINT;
 
     // Warmup
     for _ in 0..100 {

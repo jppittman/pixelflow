@@ -6,10 +6,11 @@
 //! the input. Extraction compares settled choices under the same prices.
 //! Tree and sharing-aware estimates are both heuristic.
 
+use crate::ir::Traversal as _;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::ir::{ExprArena, ExprId, LatticeShape};
+use crate::ir::{ExprArena, ExprId, bounds};
 
 use super::and_or::{Frozen, Problem};
 use super::cost::CostModel;
@@ -303,7 +304,7 @@ pub struct Optimizer {
     budget: Budget,
     exploration: Exploration,
     cost: CostModel,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     guide: Option<Box<dyn Policy>>,
     mask: Option<ApplicationMask>,
     /// The guided episode's carried state — dedup set and feature constant — created on the first guided [`Self::run`] and
@@ -409,7 +410,7 @@ impl Optimizer {
             budget: Budget::Production,
             exploration: model.exploration.clone(),
             cost: model.costs.clone(),
-            shape: LatticeShape::POINT,
+            shape: bounds::POINT,
             guide: None,
             mask: None,
             episode: None,
@@ -428,11 +429,11 @@ impl Optimizer {
     /// so extraction chooses the factorization rather than leaving it to a
     /// later hoisting pass.
     ///
-    /// The default, [`LatticeShape::POINT`], weights everything by one — what
+    /// The default, [`bounds::POINT`], weights everything by one — what
     /// a caller with no lattice (the `kernel!` macros, expanding before any
     /// bake) should use.
     #[must_use]
-    pub fn for_lattice(mut self, shape: LatticeShape) -> Self {
+    pub fn for_lattice(mut self, shape: bounds::Axes) -> Self {
         self.shape = shape;
         self
     }
@@ -819,7 +820,7 @@ impl Optimizer {
         }
     }
 
-    pub(super) fn lattice(&self) -> LatticeShape {
+    pub(super) fn lattice(&self) -> bounds::Axes {
         self.shape
     }
     pub(super) fn extraction(&self) -> &super::decision::Extraction {
@@ -1057,7 +1058,7 @@ mod tests {
         }
 
         let priced_elsewhere = Optimizer::production()
-            .for_lattice(LatticeShape::new([16, 16]))
+            .for_lattice(bounds::fixed([16, 16]))
             .cost(CostModel::default())
             .no_ceiling();
         assert_eq!(

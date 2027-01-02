@@ -26,9 +26,12 @@ fn a_sample_does_not_depend_on_the_block_it_is_pulled_in() {
         let u = t.div(&Kernel::input(seconds));
         let tone = u.mul(&Kernel::constant(PHASE)).sin().mul(&u);
         let mut image = Vec::new();
-        Lattice::export_row(&tone, WIDTH, &mut image);
+        Lattice::export(&tone, &mut image);
         for image in [None, Some(image.as_slice())] {
-            let row = Lattice::compile_row(&tone, WIDTH, image);
+            let row = Lattice::new([WIDTH, 1]).compile(&match image {
+                Some(bytes) => Lattice::import(&tone, bytes),
+                None => tone.clone(),
+            });
             let whole = pulled(&row, 4096, WIDTH as usize);
             for block in [1, 2, 7, 127] {
                 for (i, (a, b)) in whole.iter().zip(pulled(&row, 4096, block)).enumerate() {

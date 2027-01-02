@@ -278,7 +278,7 @@ impl PlaneCache {
             recipes
                 .iter()
                 .map(|(p, k, g)| {
-                    assert_eq!(p.extent, *g, "plane and destination extents differ");
+                    assert_eq!(p.extent(), *g, "plane and destination extents differ");
                     assert!(
                         k.link_signature()
                             .expanded
@@ -346,7 +346,7 @@ impl PlaneCache {
         // Only full-table consumers need a barrier here. Row rendering
         // continues to publish individual tiles on demand.
         for p in needed.iter().filter(|p| !p.plane.tiles.complete()) {
-            let [w, h] = p.param.extent.map(|n| n as usize);
+            let [w, h] = p.param.extent().map(|n| n as usize);
             p.plane
                 .fill(IndexRange::new(0, 0, w, h), |i| p.plane.finish(i));
         }
@@ -388,7 +388,7 @@ impl Resident {
         self.table.as_deref()
     }
 
-    pub(super) fn prepare(&self, values: &[f32], region: PlaneRegion) {
+    pub(super) fn prepare(&self, values: &[f32], region: IndexRange) {
         if let Some(first) = self
             .inputs
             .iter()
@@ -399,7 +399,7 @@ impl Resident {
     }
 
     #[inline(never)]
-    fn populate(&self, first: usize, values: &[f32], region: PlaneRegion) {
+    fn populate(&self, first: usize, values: &[f32], region: IndexRange) {
         // Continue across planes before rechecking overlapping requests.
         // A full batch drains in encounter order so the oldest tile gets
         // checked first. No allocation, waiting or repeated projection.
@@ -489,7 +489,7 @@ impl Manifold {
             matches!(self.state.directory, Directory::Open) && self.state.cache.is_none(),
             "inputs already bound"
         );
-        let keys: Vec<_> = cache.0.iter().map(|p| p.param.id).collect();
+        let keys: Vec<_> = cache.0.iter().map(|p| p.param.declaration().id).collect();
         let mut demand = readers(self.state.codes.source.kernel(), self.uniforms(), &keys);
         // The residual may also read application tables alongside its index
         // factors. Both get a new snapshot when the frame is bound.
@@ -573,7 +573,7 @@ impl Manifold {
             "inputs already bound"
         );
         assert_eq!(
-            param.extent.map(|n| n as usize),
+            param.extent().map(|n| n as usize),
             table.extent(),
             "tile table extent disagreement"
         );
@@ -628,7 +628,7 @@ mod tests {
         let source = Kernel::constant(7.);
         let cache = PlaneCache::new(&[(cached, source, grid)]);
         let field = cached.nearest().add(&live.nearest());
-        let open = Manifold::compile(&field, grid).with_cache(&cache);
+        let open = crate::Lattice::new(grid).compile(&field).with_cache(&cache);
         assert_eq!(cache.resident(), 0);
         let first = open.with_inputs(&[live.snapshot(Arc::new(alloc::vec![2.;15]))]);
         let second = open.with_inputs(&[live.snapshot(Arc::new(alloc::vec![8.;15]))]);
@@ -647,7 +647,9 @@ mod tests {
         let [cached, live] = [(); 2].map(|_| DiscreteParam::new(grid));
         let cache = PlaneCache::new(&[(cached, Kernel::x(), grid)]);
         let field = cached.nearest().add(&live.nearest());
-        let open = Manifold::compile(&field, grid).with_cached_planes(&cache, &[live]);
+        let open = crate::Lattice::new(grid)
+            .compile(&field)
+            .with_cached_planes(&cache, &[live]);
         let _sample = open.eval();
     }
 
@@ -677,7 +679,9 @@ mod tests {
         let p = DiscreteParam::new(grid);
         let cache = PlaneCache::new(&[(p, Kernel::x().add(&Kernel::y()), grid)]);
         cache.0[0].plane.tiles.abandon();
-        let program = Manifold::compile(&p.nearest(), grid).with_cache(&cache);
+        let program = crate::Lattice::new(grid)
+            .compile(&p.nearest())
+            .with_cache(&cache);
         let mut out = alloc::vec![0.; 137 * 139];
         program.collapse_rows(PlaneRegion::new(137, 139), &mut out);
         assert_eq!(cache.samples(), (out.len(), out.len()));
@@ -744,7 +748,9 @@ mod tests {
             Kernel::x().add(&half),
             Kernel::y().add(&oy.kernel()).add(&half),
         ]);
-        let program = Manifold::compile_regions(&read, [37, 8], []).with_cache(&cache);
+        let program = crate::Lattice::new([37, 8])
+            .compile(&read)
+            .with_cache(&cache);
         std::thread::scope(|scope| {
             for top in [35, 35, 34, 33] {
                 let program = &program;
@@ -776,7 +782,9 @@ mod tests {
             ux.kernel().sub(&Kernel::constant(0.5)),
             uy.kernel().sub(&Kernel::constant(0.5)),
         ]);
-        let program = Manifold::compile(&read, [1; 2]).with_cache(&cache);
+        let program = crate::Lattice::new([1; 2])
+            .compile(&read)
+            .with_cache(&cache);
         let mut block = program.block();
         block.set(ux, 16.).unwrap();
         block.set(uy, 16.).unwrap();
@@ -807,7 +815,9 @@ mod tests {
         let other = Arc::new(model.as_ref().clone());
         let last = PlaneCache::planned(&recipe, Source::Bounded, Some(Reuse::Scheduled(&other)));
         assert!(!Arc::ptr_eq(&second.0[0].plane, &last.0[0].plane));
-        let program = Manifold::compile(&slot.nearest(), grid).with_cache(&second);
+        let program = crate::Lattice::new(grid)
+            .compile(&slot.nearest())
+            .with_cache(&second);
         assert_eq!(program.plane_entries().count(), 1);
         assert!(core::ptr::eq(
             program.plane_entries().next().unwrap(),
@@ -854,7 +864,9 @@ mod tests {
         let mut overpriced = base;
         overpriced.reuse.compare_bytes = u32::MAX;
         assert!(!same(&make(next, 0, overpriced)));
-        let out = Manifold::compile(&next.nearest(), grid).with_cache(&shared);
+        let out = crate::Lattice::new(grid)
+            .compile(&next.nearest())
+            .with_cache(&shared);
         assert_eq!(out.eval().to_bits(), 0);
         assert_eq!(original.samples(), (64, 64));
     }

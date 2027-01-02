@@ -1,9 +1,10 @@
 //! Browser device installation and dispatch.
-use super::wgsl_program::{Compilation, Shader, Target};
-use crate::codegen::{wgsl::WgslCaps, wgsl_compute::ComputeKind};
-use crate::ir::{Kernel, LatticeShape, arena::BufferDecl};
+use crate::codegen::internal::{Compilation, Shader, Target};
+use crate::codegen::internal::{ComputeKind, WgslCaps};
+use crate::ir::Traversal as _;
+use crate::ir::{Kernel, arena::BufferDecl, bounds};
 type Error = Box<dyn std::error::Error>;
-use crate::codegen::wgsl_compute::decode_device_caps;
+use crate::codegen::internal::decode_device_caps;
 use std::ffi::CStr;
 
 const DIAGNOSTIC_BYTES: usize = 4096;
@@ -131,38 +132,36 @@ impl Plane {
     }
 }
 
-impl Shader {
-    fn install(&self, definition: usize) -> Result<u32, Error> {
-        let Self {
-            kind,
-            source,
-            tables,
-            planes,
-            ..
-        } = self;
-        let table_words = tables.concat();
-        let mut message = [0u8; DIAGNOSTIC_BYTES];
-        // SAFETY: source and table_words slices remain valid for the duration of the host compile call,
-        // and message is writable for DIAGNOSTIC_BYTES.
-        let handle = unsafe {
-            pf_wg_link_v2(
-                *kind,
-                source.as_ptr(),
-                source.len(),
-                table_words.as_ptr(),
-                table_words.len(),
-                *planes,
-                message.as_mut_ptr(),
-                message.len(),
-                self.frame_words,
-                definition,
-            )
-        };
-        if handle == 0 {
-            return Err(diagnostic(&message));
-        }
-        Ok(handle)
+fn install(shader: &Shader, definition: usize) -> Result<u32, Error> {
+    let Shader {
+        kind,
+        source,
+        tables,
+        planes,
+        ..
+    } = shader;
+    let table_words = tables.concat();
+    let mut message = [0u8; DIAGNOSTIC_BYTES];
+    // SAFETY: source and table_words slices remain valid for the duration of the host compile call,
+    // and message is writable for DIAGNOSTIC_BYTES.
+    let handle = unsafe {
+        pf_wg_link_v2(
+            *kind,
+            source.as_ptr(),
+            source.len(),
+            table_words.as_ptr(),
+            table_words.len(),
+            *planes,
+            message.as_mut_ptr(),
+            message.len(),
+            shader.frame_words,
+            definition,
+        )
+    };
+    if handle == 0 {
+        return Err(diagnostic(&message));
     }
+    Ok(handle)
 }
 
 pub(crate) type Program<T = f32> = crate::Manifold<crate::WebGpu, T>;
@@ -183,14 +182,14 @@ mod resident {
         type State<T> = State<T>;
 
         fn prepare_word(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
-            let mut program = Program::words(kernel, LatticeShape::new(extent))?;
+            let mut program = Program::words(kernel, bounds::fixed(extent))?;
             program.state.surface = Some(Box::new(Program::rgba(kernel, extent)?));
             Ok(program)
         }
 
         fn bake_words(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Self::Words, Error> {
             // A completed plane never needs a presentation pipeline.
-            Self::words(Program::words(kernel, LatticeShape::new(extent))?)
+            Self::words(Program::words(kernel, bounds::fixed(extent))?)
         }
 
         type Words = Vec<u32>;
@@ -215,7 +214,7 @@ impl<T> Drop for resident::State<T> {
 
 impl Program {
     /// Compile a real-valued compute kernel over index coordinates.
-    pub(crate) fn indices(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    pub(crate) fn indices(kernel: &Kernel, shape: bounds::Axes) -> Result<Self, Error> {
         Self::build(kernel, shape, Target::Compute(ComputeKind::RealIndices))
     }
 
@@ -246,7 +245,7 @@ impl<T> Program<T> {
 
     /// Reschedule the resident pipelines without recompiling either entry.
     pub fn set_extent(&mut self, extent: [u32; 2]) -> Result<(), Error> {
-        self.state.workgroups = crate::codegen::wgsl_compute::bind_grid(extent, self.state.tile)?;
+        self.state.workgroups = crate::codegen::internal::bind_grid(extent, self.state.tile)?;
         self.extent = extent;
         if let Some(surface) = &mut self.state.surface {
             surface.extent = extent;
@@ -269,7 +268,7 @@ impl Program<u32> {
     }
 
     /// Compile a word kernel at lattice indices.
-    fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    fn words(kernel: &Kernel, shape: bounds::Axes) -> Result<Self, Error> {
         Self::build(kernel, shape, Target::Compute(ComputeKind::WordIndices))
     }
 }
@@ -277,7 +276,7 @@ impl Program<u32> {
 impl Program<Surface> {
     /// Compile an RGBA fragment shader for direct canvas presentation.
     pub(crate) fn rgba(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
-        Self::build(kernel, LatticeShape::new(extent), Target::Surface)
+        Self::build(kernel, bounds::fixed(extent), Target::Surface)
     }
 
     /// Draw the compiled scene onto the browser WebGPU canvas surface.
@@ -359,11 +358,11 @@ pub struct Staged {
 
 impl Staged {
     /// Compile with immutable captures and leave the other planes open.
-    pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    pub fn compile(kernel: &Kernel, shape: bounds::Axes) -> Result<Self, Error> {
         let mut slots = Vec::new();
         let program = Program::link(
             kernel,
-            Compilation::on_device(shape, Target::Compute(ComputeKind::RealIndices))?,
+            on_device(shape, Target::Compute(ComputeKind::RealIndices))?,
             Some(&mut slots),
         )?;
         Ok(Self { program, slots })
@@ -497,19 +496,17 @@ fn execute<T>(steps: &[Dispatch<'_>], out: &mut [T]) -> Result<(), Error> {
     Ok(())
 }
 
-impl Compilation {
-    fn on_device(shape: LatticeShape, target: Target) -> Result<Self, Error> {
-        Ok(Self {
-            shape,
-            target,
-            caps: device_caps()?,
-        })
-    }
+fn on_device(shape: bounds::Axes, target: Target) -> Result<Compilation, Error> {
+    Ok(Compilation {
+        shape,
+        target,
+        caps: device_caps()?,
+    })
 }
 
 impl<T> Program<T> {
-    fn build(kernel: &Kernel, shape: LatticeShape, target: Target) -> Result<Self, Error> {
-        Self::link(kernel, Compilation::on_device(shape, target)?, None)
+    fn build(kernel: &Kernel, shape: bounds::Axes, target: Target) -> Result<Self, Error> {
+        Self::link(kernel, on_device(shape, target)?, None)
     }
     fn link(
         kernel: &Kernel,
@@ -529,7 +526,7 @@ impl<T> Program<T> {
         if let Some(out) = open {
             out.extend_from_slice(&slots);
         }
-        let handle = shader.install(image.map_or(0, |(id, _)| id))?;
+        let handle = install(&shader, image.map_or(0, |(id, _)| id))?;
         Ok(Self {
             state: resident::State {
                 surface: None,

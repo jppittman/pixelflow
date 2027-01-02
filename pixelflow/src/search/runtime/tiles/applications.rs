@@ -1,10 +1,11 @@
 //! Application search. Every call has a named composite. Only selected calls
 //! also have an expansion. Only the extractor sees tile-local facts and prices.
+use crate::ir::Traversal as _;
 use super::super::{Callees, Job, OptimizationError};
 use super::cache_cost::{CacheModel, Inputs};
 use super::{Frozen, TilePlan, TileProgram, Tiling, runtime_optimizer};
 use crate::ir::{
-    ExprArena, ExprData, ExprId, Kernel, KernelKey, KernelRef, KernelStore, LatticeShape, Lit,
+    ExprArena, ExprData, ExprId, Kernel, KernelKey, KernelRef, KernelStore, bounds, Lit,
     Node, OpKind, Term, Variance,
     arena::{UniformDecl, UniformIdentity},
     variance,
@@ -217,7 +218,7 @@ impl<'a> Application<'a> {
 fn measured(
     arena: &ExprArena,
     root: ExprId,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     costs: &CostModel,
 ) -> (u128, Variance) {
     let work = super::work::Work::new(arena, shape, costs);
@@ -230,7 +231,7 @@ impl Prices<'_> {
         &self,
         caller: Term<'_>,
         links: &BTreeMap<KernelKey, (ExprArena, ExprId)>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Vec<(KernelKey, u64)> {
         let mut pool = ExprArena::new();
         let roots: Vec<_> = caller
@@ -395,7 +396,7 @@ impl<'a> ApplicationSearch<'a> {
 // require an outer driver and must never leak into that program.
 pub(in crate::search::runtime) fn frame(
     term: Term<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     callees: &mut Callees<'_>,
 ) -> Option<Result<(ExprArena, ExprId), OptimizationError>> {
     if !term.node().names_a_kernel() {
@@ -571,7 +572,7 @@ fn prices_expansion(
     }
     if has_fold {
         let matrix = super::operation_matrix(body, costs);
-        inputs.body_work = super::Frequencies::rows(LatticeShape::POINT).price(&matrix, costs);
+        inputs.body_work = super::Frequencies::rows(bounds::POINT).price(&matrix, costs);
     }
     match crossing {
         Crossing::Ordinary => {}
@@ -723,7 +724,7 @@ impl Sites {
         }
         let selected = crate::search::runtime::precision::resolve_term(
             term,
-            LatticeShape::new(extent),
+            bounds::fixed(extent),
             callees.model,
         )?;
         Ok(Self::nested_with_oracle(selected.term(), oracle))
@@ -902,7 +903,7 @@ fn search_with(
         oracle,
     } = hooks;
     let search = model;
-    let mut optimizer = runtime_optimizer(LatticeShape::new(extent)).model(search);
+    let mut optimizer = runtime_optimizer(bounds::fixed(extent)).model(search);
     let costs = &search.costs;
     let model = search.calls;
     let Sites {
@@ -1353,7 +1354,7 @@ fn search_with(
     for &w in &widths[0] {
         for &h in &widths[1] {
             let tile = [w, h];
-            let shape = LatticeShape::new(tile);
+            let shape = bounds::fixed(tile);
             let mut prices = Prices {
                 base: costs
                     .focused_demand(&|path| {
@@ -1796,7 +1797,7 @@ fn search_with(
 // of two projections of the same traversal. Individual nodes are priced
 // with their exact pulled-back dependencies above.
 #[cfg(test)]
-fn child_shape(parent: LatticeShape, [a, b]: [Variance; 2]) -> LatticeShape {
+fn child_shape(parent: bounds::Axes, [a, b]: [Variance; 2]) -> bounds::Axes {
     let [w, h] = parent.extent();
     let independent = |v| match v {
         Variance::CONST => Some(1),
@@ -1807,14 +1808,14 @@ fn child_shape(parent: LatticeShape, [a, b]: [Variance; 2]) -> LatticeShape {
     if a.intersection(b) == Variance::CONST
         && let (Some(x), Some(y)) = (independent(a), independent(b))
     {
-        return LatticeShape::new([x, y]);
+        return bounds::fixed([x, y]);
     }
     let visits = parent.evals(a.union(b));
     let outer = parent.evals(b);
     // A large two-dimensional frame may not fit on a single u32 axis.
     // Its original factorization still preserves the joint visit count.
     match (u32::try_from(visits / outer), u32::try_from(outer)) {
-        (Ok(x), Ok(y)) => LatticeShape::new([x, y]),
+        (Ok(x), Ok(y)) => bounds::fixed([x, y]),
         _ => parent,
     }
 }
@@ -1899,7 +1900,7 @@ mod tests {
             .unwrap(),
         );
         let selected = resolve_precision(&field, extent, &model).unwrap();
-        let point = resolve_precision(&field, LatticeShape::POINT.extent(), &model).unwrap();
+        let point = resolve_precision(&field, bounds::POINT.extent(), &model).unwrap();
         trials.store(0, Ordering::Relaxed);
         assert_eq!(
             tiles::tabulation_cost_with_search(&field, extent, &model),
@@ -1918,7 +1919,7 @@ mod tests {
         let y = Kernel::y();
         let name = x.by_ref();
         let mut callees = Callees::default();
-        let wide = LatticeShape::new([17, 3]);
+        let wide = bounds::fixed([17, 3]);
         for (u, v) in [
             (x.abs(), y.clone()),
             (x.floor(), y.clone()),
@@ -1943,7 +1944,7 @@ mod tests {
         let x = Kernel::x();
         let y = Kernel::y();
         let inputs = [Uniform::new(1.), Uniform::new(1.)];
-        let shape = LatticeShape::new([17, 3]);
+        let shape = bounds::fixed([17, 3]);
         let mut callees = Callees::default();
         for input in inputs {
             let child = x.add(&input.kernel());
@@ -1985,7 +1986,7 @@ mod tests {
         assert!(plan.calls > 1, "the candidate set must include nested uses");
         assert_eq!(offered.len(), 1, "only the outer use reached insertion");
         assert_eq!(offered, plan.retained_callees);
-        let shape = LatticeShape::new([8, 2]);
+        let shape = bounds::fixed([8, 2]);
         for _ in 0..2 {
             let result = optimize_runtime(field.term(), shape).expect("nested shift");
             assert!(!result.0.at(result.1).names_a_kernel());
@@ -1994,7 +1995,7 @@ mod tests {
 
     #[test]
     fn a_warp_charges_only_the_actual_shared_dependencies() {
-        let shape = LatticeShape::new([32, 8]);
+        let shape = bounds::fixed([32, 8]);
         let costs = CostModel::latency_prior();
         let mut body = ExprArena::new();
         let x = body.push_var(0);
@@ -2296,7 +2297,7 @@ mod tests {
     fn repricing_an_identity_call_changes_admission_without_poisoning_the_cache() {
         let body = Kernel::x().add(&Kernel::y());
         let call = body.by_ref().sub(&body);
-        let shape = LatticeShape::new([31, 7]);
+        let shape = bounds::fixed([31, 7]);
         let evaluate = |model| {
             let term =
                 crate::search::runtime::optimize_runtime_with_model(call.term(), shape, model)
@@ -2326,7 +2327,7 @@ mod tests {
         let cheap = small.by_ref().sub(&small);
         let (arena, r) = frame(
             cheap.term(),
-            LatticeShape::new([31, 7]),
+            bounds::fixed([31, 7]),
             &mut Callees::default(),
         )
         .expect("a direct reference can simplify in its caller")
@@ -2374,7 +2375,7 @@ mod tests {
     /// Where opening them costs more, the units stay apart.
     #[test]
     fn a_small_name_that_holds_another_opens_only_when_it_pays() {
-        let shape = LatticeShape::new([64, 48]);
+        let shape = bounds::fixed([64, 48]);
         let x = Kernel::x();
         let inner = x.add(&Kernel::y()).by_ref();
         let outer = inner.mul(&Kernel::constant(3.)).by_ref();
@@ -2566,7 +2567,7 @@ mod tests {
             .at([Kernel::from(x.add(&Kernel::constant(1.))), Kernel::from(0.)]);
         let plan = frame(
             field.term(),
-            LatticeShape::new([19, 1]),
+            bounds::fixed([19, 1]),
             &mut Callees::default(),
         )
         .expect("a closed application")
@@ -2578,14 +2579,14 @@ mod tests {
     fn nested_warps_share_their_callers_domain() {
         let xy = Variance::COORDS;
         for extent in [[1920, 1080], [100_000, 100_000]] {
-            let frame = LatticeShape::new(extent);
+            let frame = bounds::fixed(extent);
             let mut domain = frame;
             for _ in 0..4 {
                 domain = child_shape(domain, [xy, xy]);
                 assert_eq!(domain.evals(xy), frame.evals(xy));
             }
         }
-        let frame = LatticeShape::new([1920, 1080]);
+        let frame = bounds::fixed([1920, 1080]);
         assert_eq!(child_shape(frame, [xy, Variance::Y]), frame);
         assert_eq!(
             child_shape(frame, [Variance::Y, Variance::Y]).extent(),

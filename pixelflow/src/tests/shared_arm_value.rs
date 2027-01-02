@@ -15,7 +15,7 @@
 
 use crate::codegen::lattice::compile;
 use crate::ir::fold::{Binder, Bound, Monoid};
-use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
+use crate::ir::{ExprArena, ExprId, bounds, OpKind};
 
 const ROWS: u32 = 2;
 const WIDTH: usize = 64;
@@ -88,7 +88,7 @@ fn a_fold_reads_a_value_a_skipped_arm_would_have_computed() {
     );
 
     let (arena, root) = kernel();
-    let compiled = compile(&arena, root, LatticeShape::new([WIDTH as u32, ROWS]))
+    let compiled = compile(&arena, root, bounds::fixed([WIDTH as u32, ROWS]))
         .expect("the kernel compiles");
     let mut out = vec![f32::NAN; ROWS as usize * WIDTH];
     let uniforms: [f32; 0] = [];

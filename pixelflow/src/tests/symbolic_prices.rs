@@ -2,7 +2,7 @@
 //! compare schedules without walking the expression or its columns again.
 
 use crate::ir::{
-    Fold, Kernel, LatticeShape, Monoid, OpKind, Uniform,
+    Fold, Kernel, bounds, Monoid, OpKind, Uniform,
     operations::{FoldSchedule, MatrixError},
 };
 use crate::search::{
@@ -54,7 +54,7 @@ fn early_contraction_matches_full_matrices_on_shared_and_nested_work() {
                 if weights.cost(OpKind::Cos) == 1 {
                     assert_eq!(rows, [0, 0, a, 0], "the closed child is paid once");
                 }
-                for shape in [LatticeShape::POINT, LatticeShape::new([13, 7])] {
+                for shape in [bounds::POINT, bounds::fixed([13, 7])] {
                     for visits in [Frequencies::rows(shape), Frequencies::projected(shape)] {
                         assert_eq!(
                             visits.contract(rows).unwrap(),
@@ -81,7 +81,7 @@ fn both_uniforms_can_switch_a_direct_evaluation_to_an_exact_x_strip() {
     let weights = CostModel::latency_prior();
     let priced = matrix.contract(weights.costs()).unwrap();
     let model = DecisionMatrix::from_cost_model(&weights);
-    let shape = LatticeShape::new([8, 3]);
+    let shape = bounds::fixed([8, 3]);
     let quote = |a, b| {
         let rows = priced
             .bind(|id| Some(if id == n.identity() { a } else { b }))

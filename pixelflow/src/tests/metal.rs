@@ -1,9 +1,10 @@
-use crate::codegen::{jit_cache, metal::Program};
-use crate::ir::{Kernel, LatticeShape, Uniform};
+use crate::codegen::jit_cache;
+use crate::lattice::backend::metal::device::Program;
+use crate::ir::{Kernel, bounds, Uniform};
 
 #[test]
 fn metal_matches_cpu_at_each_point_after_rebinding() {
-    let shape = LatticeShape::new([37, 11]);
+    let shape = bounds::fixed([37, 11]);
     let offset = Uniform::new(3.);
     let x = Kernel::x();
     let y = Kernel::y();
@@ -42,7 +43,7 @@ fn metal_matches_cpu_at_each_point_after_rebinding() {
 #[test]
 fn refuses_a_mask_as_a_real_output() {
     let mask = Kernel::x().gt(&Kernel::y());
-    let Err(error) = Program::indices(&mask, LatticeShape::new([2, 2])) else {
+    let Err(error) = Program::indices(&mask, bounds::fixed([2, 2])) else {
         panic!("accepted a mask as real")
     };
     assert!(error.to_string().contains("expected Real"), "{error}");
@@ -55,7 +56,7 @@ fn bench_metal_isa_comparison() {
     const WARM: usize = 10;
     const ITERS: usize = 50;
 
-    let bench_f32 = |name: &str, kernel: &Kernel, shape: LatticeShape| {
+    let bench_f32 = |name: &str, kernel: &Kernel, shape: bounds::Axes| {
         let mut gpu = Program::indices(kernel, shape).unwrap();
         let mut times = Vec::with_capacity(ITERS);
         for i in 0..WARM + ITERS {
@@ -72,7 +73,7 @@ fn bench_metal_isa_comparison() {
             times[ITERS * 95 / 100],
         );
     };
-    let bench_u32 = |name: &str, kernel: &Kernel, shape: LatticeShape| {
+    let bench_u32 = |name: &str, kernel: &Kernel, shape: bounds::Axes| {
         let mut gpu =
             Program::words(&crate::lattice::backend::sample_centers(kernel), shape).unwrap();
         let mut times = Vec::with_capacity(ITERS);
@@ -102,7 +103,7 @@ fn bench_metal_isa_comparison() {
         .sin()
         .add(&v.mul(&Kernel::constant(12.0)).cos())
         .add(&u.mul(&u).add(&v.mul(&v)).sqrt());
-    bench_f32("procedural_1080p", &proc_k, LatticeShape::new([1920, 1080]));
+    bench_f32("procedural_1080p", &proc_k, bounds::fixed([1920, 1080]));
 
     // 2. 1080p 2D gather (table 256x256 sampled with 2D warp)
     let tex = DiscreteManifold::new(
@@ -124,7 +125,7 @@ fn bench_metal_isa_comparison() {
     bench_f32(
         "gather_2d_1080p",
         &gather_k,
-        LatticeShape::new([1920, 1080]),
+        bounds::fixed([1920, 1080]),
     );
 
     // 3. 1080p vertical runs (Y-quantized 8-row band + per-pixel X)
@@ -134,7 +135,7 @@ fn bench_metal_isa_comparison() {
     bench_u32(
         "vertical_runs_1080p",
         &runs_k,
-        LatticeShape::new([1920, 1080]),
+        bounds::fixed([1920, 1080]),
     );
 
     // 4. 128x128 & 256x256 matmul contraction (ProductFold 4x2 tiled on Metal!)
@@ -153,7 +154,7 @@ fn bench_metal_isa_comparison() {
             .at([Kernel::from(k), Kernel::from(&y)])
             .mul(&b.kernel().at([Kernel::from(&x), Kernel::from(k)]))
     });
-    bench_f32("matmul_128", &mm_k, LatticeShape::new([128, 128]));
+    bench_f32("matmul_128", &mm_k, bounds::fixed([128, 128]));
 
     let a2 = DiscreteManifold::new(
         (0..256 * 256).map(|i| (i % 13) as f32 * 0.1).collect(),
@@ -170,7 +171,7 @@ fn bench_metal_isa_comparison() {
             .at([Kernel::from(k), Kernel::from(&y)])
             .mul(&b2.kernel().at([Kernel::from(&x), Kernel::from(k)]))
     });
-    bench_f32("matmul_256", &mm2_k, LatticeShape::new([256, 256]));
+    bench_f32("matmul_256", &mm2_k, bounds::fixed([256, 256]));
 }
 
 #[test]
@@ -190,7 +191,7 @@ fn metal_product_fold_matmul_and_native_dot_match_rust() {
             .at([Kernel::from(k), Kernel::from(&y)])
             .mul(&b.kernel().at([Kernel::from(&x), Kernel::from(k)]))
     });
-    let mut gpu = Program::indices(&mm, LatticeShape::new([128, 128])).unwrap();
+    let mut gpu = Program::indices(&mm, bounds::fixed([128, 128])).unwrap();
     let got = gpu.collapse().unwrap();
     for row in [0, 3, 63, 127] {
         for col in [0, 1, 63, 64, 127] {
@@ -282,7 +283,7 @@ fn pixel_runs_preserve_coordinates_and_caller_uniforms() {
     for height in [24, 23] {
         let mut gpu = Program::words(
             &crate::lattice::backend::sample_centers(&field),
-            LatticeShape::new([37, height]),
+            bounds::fixed([37, height]),
         )
         .unwrap();
         for v in [3u32, 17] {
@@ -307,7 +308,7 @@ fn an_open_argument_is_refused_by_name_until_it_is_set() {
     };
     let pose = Uniform::open(&POSE);
     let field = Kernel::x().add(&pose.kernel());
-    let mut gpu = Program::indices(&field, LatticeShape::new([2, 1])).unwrap();
+    let mut gpu = Program::indices(&field, bounds::fixed([2, 1])).unwrap();
     let error = gpu.collapse().expect_err("nobody set pose").to_string();
     assert!(error.contains("`hero.pose`"), "{error}");
     gpu.set(pose, 0.).unwrap();
@@ -317,7 +318,7 @@ fn an_open_argument_is_refused_by_name_until_it_is_set() {
 #[test]
 fn metal_native_popcount_and_addsat_match_rust() {
     use crate::ir::{Cost, ExprArena, Lit, OpKind};
-    let shape = LatticeShape::new([16, 4]);
+    let shape = bounds::fixed([16, 4]);
 
     // Mix pixel coordinates into arbitrary 32-bit patterns including overflow
     // territory for `addsat` and varied bit densities for `popcount`.
@@ -428,7 +429,7 @@ fn packed_rows_preserve_word_payloads() {
 
 #[test]
 fn shared_packed_rows_rebind_without_capturing_host_slices() {
-    use crate::codegen::metal::{Plane, Staged};
+    use crate::lattice::backend::metal::device::{Plane, Staged};
     use crate::ir::{
         arena::{BufferDecl, BufferIdentity},
         contraction::PackedRows,
@@ -480,7 +481,7 @@ fn metal_eval_1d(inputs: &[f32], build: impl FnOnce(Kernel) -> Kernel) -> Vec<f3
     let input_k =
         Kernel::from_parts(a, loaded).with_buffer_data(decl.id, std::sync::Arc::from(inputs));
     let kernel = build(input_k);
-    let mut gpu = Program::indices(&kernel, LatticeShape::new([n, 1])).unwrap();
+    let mut gpu = Program::indices(&kernel, bounds::fixed([n, 1])).unwrap();
     gpu.collapse().unwrap().to_vec()
 }
 
@@ -514,7 +515,7 @@ fn metal_eval_2d(pairs: &[(f32, f32)], build: impl FnOnce(Kernel, Kernel) -> Ker
     let ka = load_table(decl_a, xs);
     let kb = load_table(decl_b, ys);
     let kernel = build(ka, kb);
-    let mut gpu = Program::indices(&kernel, LatticeShape::new([n, 1])).unwrap();
+    let mut gpu = Program::indices(&kernel, bounds::fixed([n, 1])).unwrap();
     gpu.collapse().unwrap().to_vec()
 }
 
@@ -884,9 +885,9 @@ fn metal_gather_2d_clamps_axes_independently_including_extremes() {
 }
 
 mod table_bindings {
-    use crate::codegen::metal::{Program, Staged};
+    use crate::lattice::backend::metal::device::{Program, Staged};
     use crate::ir::{
-        ExprArena, Kernel, LatticeShape,
+        ExprArena, Kernel, bounds,
         arena::{BufferDecl, BufferIdentity},
     };
 
@@ -925,7 +926,7 @@ mod table_bindings {
         for height in [24, 23] {
             let mut gpu = Program::words(
                 &crate::lattice::backend::sample_centers(&pixels),
-                LatticeShape::new([8, height]),
+                bounds::fixed([8, height]),
             )
             .unwrap();
             let (rows, remainder) = gpu.collapse().unwrap().as_chunks::<8>();
@@ -939,7 +940,7 @@ mod table_bindings {
 
     #[test]
     fn staged_planes_rebind_independently_of_captured_tables() {
-        let shape = LatticeShape::new([1, 1]);
+        let shape = bounds::fixed([1, 1]);
         let (a, first) = table(1);
         let (b, second) = table(1);
         let mut field = first;
@@ -965,7 +966,7 @@ mod table_bindings {
 
     #[test]
     fn rejects_input_sets_that_cannot_share_bindings() {
-        let shape = LatticeShape::new([1, 1]);
+        let shape = bounds::fixed([1, 1]);
         let mut field = Kernel::constant(0.);
         for _ in 0..29 {
             field = field.add(&table(1).1);

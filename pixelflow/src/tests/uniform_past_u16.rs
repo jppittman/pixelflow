@@ -6,7 +6,7 @@
 
 use crate::codegen::lattice::compile;
 use crate::ir::arena::{ExprArena, UniformDecl, UniformIdentity};
-use crate::ir::{LatticeShape, OpKind};
+use crate::ir::{bounds, OpKind};
 
 /// Slot 3 shifted up by a full 16-bit range: the slot a 16-bit offset would
 /// wrap to 3.
@@ -34,7 +34,7 @@ fn a_uniform_past_u16_is_read_at_its_value() {
     let root = a.push_binary(OpKind::Add, xy, u);
 
     let compiled =
-        compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32])).expect("compiles");
+        compile(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32])).expect("compiles");
     // Slot i holds -(i as f32): slot 3 (what a wrapped offset reads) holds
     // -3.0, slot PAST_U16 holds -65539.0.
     let block: Vec<f32> = (0..ARGUMENTS).map(|i| -(i as f32)).collect();

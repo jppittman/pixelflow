@@ -1,9 +1,10 @@
 //! Cost of one opaque invocation. The competing inline arm is the ordinary
 //! DAG in the same e-class. Its operands are priced in their own scopes,
 //! so charging it a second copy of the operation inventory would be wrong.
+use crate::ir::Traversal as _;
 use super::work::Frequencies;
 use crate::ir::{
-    Kernel, KernelKey, LatticeShape, Variance,
+    Kernel, KernelKey, bounds, Variance,
     kind::OpMap,
     operations::{OperationMatrix, OperationSummary, ROWS},
 };
@@ -165,7 +166,7 @@ impl RefFactorization {
 /// Spatial visit count of a bound set on `shape`:
 /// `CONST -> 1`, `X -> W`, `Y -> H`, `COORDS` (or binder) `-> W * H`.
 #[must_use]
-const fn spatial_evals(shape: LatticeShape, bound: Variance) -> u64 {
+fn spatial_evals(shape: bounds::Axes, bound: Variance) -> u64 {
     if bound.depends_on_binder() {
         return shape.evals(bound);
     }
@@ -227,7 +228,7 @@ impl RefContract {
     pub fn factored_work(
         &self,
         actual: [Variance; 2],
-        shape: LatticeShape,
+        shape: bounds::Axes,
         costs: &CostModel,
     ) -> u128 {
         let scope = self.variance.pullback(actual);
@@ -635,7 +636,7 @@ mod tests {
         let add_cost = costs.cost(OpKind::Add) as u128;
         assert!(sin_cost > 1, "Sin must have nontrivial cost");
 
-        let shape = LatticeShape::new([64, 16]);
+        let shape = bounds::fixed([64, 16]);
         let (w, h, wh) = (64u128, 16u128, 64u128 * 16u128);
 
         let mut ops = OperationMatrix::default();

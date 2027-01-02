@@ -26,7 +26,7 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use pixelflow_core::{DiscreteManifold, Kernel, Lattice, Manifold};
+use pixelflow_core::{DiscreteManifold, Kernel, Lattice};
 
 /// Wide enough to span several SIMD batches at every supported width.
 const WIDTH: usize = 64;
@@ -190,7 +190,7 @@ fn check_per_call(
     values: &[f64],
     want: impl Fn(f64, f64, f64) -> f64,
 ) {
-    let program = Manifold::compile(kernel, [WIDTH as u32, HEIGHT as u32]);
+    let program = pixelflow_core::Lattice::new([WIDTH as u32, HEIGHT as u32]).compile(kernel);
     let mut block = program.block();
     for &v in values {
         block

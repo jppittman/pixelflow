@@ -1,6 +1,7 @@
 //! Static spatial frontiers, reference preservation and exact specialization.
 //! The caller supplies how to read a selected plane. The compiler alone
 //! chooses the cuts and constructs the residual.
+use crate::ir::Traversal as _;
 use super::cache_cost::{CacheModel, Inputs, Scores};
 use super::coordinates::Coordinates;
 use crate::ir::{ExprArena, ExprData, ExprId, Kernel, OpKind, Variance};
@@ -485,7 +486,7 @@ impl<'a> Frontier<'a> {
         // at the same point lattice as the cuts below. Keep the resolved
         // field so restoring an uncut name cannot reintroduce an obligation.
         // Frame placement instead knows the full extent before discovery.
-        let point = crate::ir::LatticeShape::POINT;
+        let point = crate::ir::bounds::POINT;
         let field = if field.term().has_precision() {
             Cow::Owned(
                 crate::search::runtime::resolve_precision(field, point.extent(), &model)
@@ -565,7 +566,7 @@ impl<'a> Frontier<'a> {
                 visited[n] = Some(id);
                 nodes += 1;
                 correction = correction
-                    .checked_add(edges.on(crate::ir::LatticeShape::POINT, n))
+                    .checked_add(edges.on(crate::ir::bounds::POINT, n))
                     .expect("cache admission correction overflow");
                 cost = cost
                     .checked_add(unit.price(n))
@@ -647,7 +648,7 @@ impl Frontier<'_> {
     }
 
     fn price(&self, extent: [u32; 2], mut record: impl FnMut(Quote)) -> (&[Candidate], Estimate) {
-        use crate::ir::LatticeShape;
+        use crate::ir::bounds;
         // Linear indices must be exactly representable on this path.
         const EXACT_INDICES: u64 = 1 << 24;
 
@@ -662,7 +663,7 @@ impl Frontier<'_> {
         if extent.contains(&0) {
             return (best, winner);
         }
-        let shape = LatticeShape::new(extent);
+        let shape = bounds::fixed(extent);
         let frames = u128::from(self.frames.get());
         let work = super::work::Work::new(&self.arena, shape, &self.model.costs);
         let dag = self.arena.dag();
@@ -725,7 +726,7 @@ impl Frontier<'_> {
                     break;
                 }
                 let node = self.arena.at(c.id);
-                let small = LatticeShape::new(grid);
+                let small = bounds::fixed(grid);
                 let (build, added) = *producer[node].get_or_insert_with(|| {
                     node.descendants_in(&mut scratch)
                         .try_fold((0u128, 0i128), |(sum, adj), n| {

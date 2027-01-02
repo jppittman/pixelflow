@@ -4,9 +4,11 @@ use super::{
     metal_cost::cost_model,
     shader::{Bindings, Sort, Syntax, WideSpec, emit},
 };
+use crate::ir::Traversal as _;
 use crate::ir::{
-    ExprArena, ExprId, Kernel, LatticeShape,
+    ExprArena, ExprId, Kernel,
     arena::BufferDecl,
+    bounds,
     kind::{OpKind, OpSet},
 };
 use crate::search::egraph::decision::SearchModel;
@@ -15,13 +17,15 @@ type Error = Box<dyn std::error::Error>;
 /// Virtual SIMD lane width of the Metal ISA backend (4 Apple Silicon
 /// SIMD-groups of 32 threads = 128 thread-per-lane vector).
 pub(crate) const METAL_LANES: u32 = 128;
+/// Price one product tile. Active dimensions are dispatch arguments.
+pub(crate) const TILE: bounds::Axes = bounds::fixed([2 * METAL_LANES, 4]);
 /// 2D tile geometry contramapped onto `METAL_LANES` linear lanes (`16 × 8 = 128`).
 const TILE_2D_W: u32 = 16;
 const TILE_2D_H: u32 = 8;
 const TILE_2D_SHIFT: u8 = 4;
 
 #[derive(PartialEq)]
-pub(super) enum Grid {
+pub(crate) enum Grid {
     Line,
     Frame,
     Product { lanes: u32, tile: [u32; 2] },
@@ -29,7 +33,7 @@ pub(super) enum Grid {
 impl Grid {
     /// The threadgroup layout is part of the linked code. Only the number
     /// of threadgroups changes when the scheduler binds a new extent.
-    pub(super) fn dispatch_geometry(&self) -> ([u32; 2], u32) {
+    pub(crate) fn dispatch_geometry(&self) -> ([u32; 2], u32) {
         match self {
             Self::Line => ([METAL_LANES, 1], METAL_LANES),
             Self::Frame => ([TILE_2D_W, TILE_2D_H], METAL_LANES),
@@ -38,24 +42,24 @@ impl Grid {
     }
 }
 
-pub(super) enum Destination {
+pub(crate) enum Destination {
     Plane,
     Texture,
 }
 
-pub(super) enum Sampling {
+pub(crate) enum Sampling {
     Indices,
     Pixels,
     #[cfg(feature = "schedule-experiment")]
     Reference,
 }
 
-pub(super) struct Metal {
-    pub(super) destination: Destination,
-    pub(super) sort: Sort,
-    pub(super) sampling: Sampling,
+pub(crate) struct Metal {
+    pub(crate) destination: Destination,
+    pub(crate) sort: Sort,
+    pub(crate) sampling: Sampling,
 }
-pub(super) fn metal_search_model() -> &'static SearchModel {
+pub(crate) fn metal_search_model() -> &'static SearchModel {
     static MODEL: std::sync::LazyLock<crate::search::egraph::decision::SearchModel> =
         std::sync::LazyLock::new(|| {
             crate::search::egraph::decision::SearchModel::from_cost_model(cost_model().clone())
@@ -67,16 +71,16 @@ pub(super) fn metal_search_model() -> &'static SearchModel {
 const FIRST_INPUT: usize = 2;
 const INPUT_LIMIT: usize = 31 - FIRST_INPUT;
 
-pub(super) enum Input<'a> {
+pub(crate) enum Input<'a> {
     Capture(Cow<'a, [f32]>),
     Plane(BufferDecl),
 }
 
 // Canonical table numbers are shared by frame and tile code. Only their
 // physical bindings may change when the combined signature outgrows Metal.
-pub(super) struct Linked<'a> {
+pub(crate) struct Linked<'a> {
     target: &'a Metal,
-    pub(super) inputs: Vec<Input<'a>>,
+    pub(crate) inputs: Vec<Input<'a>>,
     parameters: String,
     aliases: String,
 }
@@ -92,7 +96,7 @@ impl<'a> Linked<'a> {
         Ok(())
     }
 
-    pub(super) fn new(
+    pub(crate) fn new(
         kernel: &'a Kernel,
         target: &'a Metal,
         mut slots: Option<&mut Vec<(usize, BufferDecl)>>,
@@ -165,7 +169,7 @@ impl Backend for Linked<'_> {
     fn extract_rows(
         &self,
         kernel: &Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
     ) -> Result<alloc::sync::Arc<(ExprArena, ExprId)>, Error> {
         Ok(
@@ -180,14 +184,14 @@ impl Backend for Linked<'_> {
         &self,
         arena: &ExprArena,
         root: ExprId,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<(String, Grid), Error> {
         self.emit_frame(arena, root, shape)
     }
 }
 
 impl Metal {
-    pub(super) fn pixels(destination: Destination) -> Self {
+    pub(crate) fn pixels(destination: Destination) -> Self {
         Self {
             sort: Sort::Word,
             sampling: Sampling::Pixels,
@@ -195,14 +199,14 @@ impl Metal {
         }
     }
 
-    pub(super) fn words() -> Self {
+    pub(crate) fn words() -> Self {
         Self {
             sort: Sort::Word,
             ..Self::indices()
         }
     }
 
-    pub(super) fn indices() -> Self {
+    pub(crate) fn indices() -> Self {
         Self {
             sort: Sort::Real,
             destination: Destination::Plane,
@@ -216,7 +220,7 @@ impl Linked<'_> {
         &self,
         arena: &ExprArena,
         root: ExprId,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<(String, Grid), Error> {
         let ty = self.target.sort.msl();
         let center_offset = match self.target.sampling {
@@ -320,8 +324,8 @@ impl Linked<'_> {
         let mapped_root = mapped.substitute_vars_with(root, &[(0, px), (1, py)]);
 
         let per_tg_shape = match &grid {
-            Grid::Line | Grid::Frame => LatticeShape::new([lanes, 1]),
-            Grid::Product { tile, .. } => LatticeShape::new(*tile),
+            Grid::Line | Grid::Frame => bounds::fixed([lanes, 1]),
+            Grid::Product { tile, .. } => bounds::fixed(*tile),
         };
         let lanes_nz = core::num::NonZeroU32::new(lanes).expect("nonzero lanes");
         let body = emit(
@@ -497,7 +501,7 @@ fn emit_msl(arena: &ExprArena, root: ExprId, sort: Sort) -> String {
     emit(
         mapped.term(mapped_root),
         WideSpec {
-            shape: LatticeShape::new([1, 1]),
+            shape: bounds::fixed([1, 1]),
             lanes: core::num::NonZeroU32::MIN,
             tg_base,
             want: sort,
@@ -514,7 +518,7 @@ fn plane_edges_and_pitch_come_from_the_dispatch() {
     let target = Metal::words();
     let kernel = Kernel::x().add(&Kernel::y()).trunc_to_int().expression();
     let linked = Linked::new(&kernel, &target, None).unwrap();
-    let emit = |extent| linked.compile(&kernel, LatticeShape::new(extent)).unwrap();
+    let emit = |extent| linked.compile(&kernel, bounds::fixed(extent)).unwrap();
     let (aligned, grid) = emit([32, 16]);
     let (partial, resized) = emit([37, 11]);
     assert_eq!(grid.dispatch_geometry(), resized.dispatch_geometry());
@@ -532,7 +536,7 @@ fn texture_edges_are_bound_by_the_drawable() {
     };
     let kernel = Kernel::x().add(&Kernel::y());
     let linked = Linked::new(&kernel, &target, None).unwrap();
-    let emit = |extent| linked.compile(&kernel, LatticeShape::new(extent)).unwrap();
+    let emit = |extent| linked.compile(&kernel, bounds::fixed(extent)).unwrap();
     let (aligned, grid) = emit([32, 16]);
     let (partial, resized) = emit([37, 11]);
     assert_eq!(grid.dispatch_geometry(), resized.dispatch_geometry());
@@ -744,7 +748,7 @@ fn metal_wide_isa_runs_128_lanes_with_2d_tile_contramap_and_sweep_loops() {
     let body = emit(
         a.term(root),
         WideSpec {
-            shape: LatticeShape::new([METAL_LANES, 1]),
+            shape: bounds::fixed([METAL_LANES, 1]),
             lanes,
             tg_base: 0,
             want: Sort::Real,
@@ -780,7 +784,7 @@ fn metal_wide_isa_runs_128_lanes_with_2d_tile_contramap_and_sweep_loops() {
     let body_runs = emit(
         b.term(root_b),
         WideSpec {
-            shape: LatticeShape::new([METAL_LANES, 4]),
+            shape: bounds::fixed([METAL_LANES, 4]),
             lanes,
             tg_base: 0,
             want: Sort::Real,
@@ -810,7 +814,7 @@ fn both_shader_targets_compile_a_fold_without_a_device() {
     let target = Metal::indices();
     let (msl, _) = Linked::new(&kernel, &target, None)
         .unwrap()
-        .compile(&kernel, LatticeShape::new([37, 11]))
+        .compile(&kernel, bounds::fixed([37, 11]))
         .unwrap();
     assert!(
         msl.contains("kernel void collapse") && msl.contains("min("),

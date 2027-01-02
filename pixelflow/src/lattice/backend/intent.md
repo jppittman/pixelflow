@@ -4,7 +4,7 @@
 and extent to an execution target.
 
 ## Owns
-- [Target adapters](mod.rs) specialize a field for the requested extent.
+- [Target adapters](mod.rs) bind a schedule for the requested extent.
   For packed fields, `grid.compile(&kernel)` returns a fallible
   `Manifold<B>` on every backend. The lattice type selects the backend.
   `block()` and `set_uniforms()` share one binding contract. A snapshot
@@ -12,7 +12,6 @@ and extent to an execution target.
   private and binding a frame never reads pixels back.
 - [CPU](cpu.rs) prepares `Manifold` on native and WASI. A collapse can allocate
   a table or borrow an exact rectangular buffer with an absolute index origin.
-  [Raster](../../raster/intent.md) distributes the writes.
 - [Metal](metal.rs) and [WebGPU](webgpu.rs) store device resources in the manifold.
   On each GPU a one-shot bake handles empty extents, then considers staged
   execution before a direct launch. Compilation errors propagate to the caller.
@@ -50,12 +49,11 @@ kernel requires an immutable host capture, cached once per shared result.
 - [`Lattice::compile`](mod.rs) accepts a kernel with its declared result type.
   Baking a packed demand materializes its words on the host.
   `bake_pixels` shifts the field by half a sample. Ordinary bake uses indices.
-- `LatticeKernel<B>` selects `Program` and `Table` for a supported result.
-  `Collapse<B>` runs a bound demand. [CPU records](../manifold/record.rs)
-  project onto these same interfaces.
-- GPU `compile_surface` prepares BGRA on Metal or RGBA on WebGPU.
-  [Graphics packing](../../../../pixelflow-graphics/src/render/packed.rs)
-  supplies the Metal surface expression.
+- The kernel retains its result refinement through composition. The backend selects
+  its storage and program type. `Collapse<B>` runs the bound demand.
+  [Record projections](../manifold/record.rs) use the same interface.
+- GPU word programs include the surface entry. [Graphics packing](../../../../pixelflow-graphics/src/render/packed.rs)
+  supplies the expression and the pixel-center contramap.
 
 ## Enforced by
 [Packed field tests](../../../../pixelflow-core/tests/manifold.rs) check snapshot isolation

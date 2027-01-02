@@ -61,10 +61,10 @@ kernel! {
 
 #[test]
 fn cyclic_words_return_to_values_after_the_last_word_operation() {
-    use pixelflow_core::{Kernel, Manifold};
+    use pixelflow_core::{Kernel};
     let ux = Kernel::input(0.0);
-    let signed = Manifold::compile(&signed_product().at([ux.clone(), Kernel::y()]), [1, 1]);
-    let address = Manifold::compile(&address().at([ux.clone(), Kernel::y()]), [1, 1]);
+    let signed = pixelflow_core::Lattice::new([1, 1]).compile(&signed_product().at([ux.clone(), Kernel::y()]));
+    let address = pixelflow_core::Lattice::new([1, 1]).compile(&address().at([ux.clone(), Kernel::y()]));
     let mut sb = signed.block();
     let mut ab = address.block();
     for n in -1024_i32..=1024 {

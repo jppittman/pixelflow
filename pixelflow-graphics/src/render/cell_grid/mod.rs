@@ -22,7 +22,7 @@ pub use grid::*;
 use std::sync::{Arc, Mutex};
 
 use pixelflow_core::lattice::PIXEL_CENTER;
-use pixelflow_core::{IndexRange, Kernel, Manifold, TileTable, Uniform, UniformBlock};
+use pixelflow_core::{IndexRange, Kernel, Manifold, TileTable, UniformBlock};
 
 use crate::render::Pixel;
 use crate::render::color::PlatformPixel;
@@ -394,8 +394,6 @@ impl<P: Pixel> CellGridPackedFrame<P> {
     pub fn manifold(&self) -> &Manifold {
         self.frame.manifold()
     }
-
-
 
     /// The frame indices the grid covers.
     #[must_use]

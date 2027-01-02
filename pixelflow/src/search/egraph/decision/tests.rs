@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::{ExprArena, ExprData, Kernel, LatticeShape};
+use crate::ir::{ExprArena, ExprData, Kernel, bounds};
 use crate::search::egraph::{
     Budget, EGraph, ExtractionObjective, InputSize, Limits, Optimizer, Rewrite, RewriteAction,
     RootShapes, RuleSet, extract::extract_dag_scoped, extract_dag,
@@ -312,7 +312,7 @@ fn template_and_runtime_passes_take_the_same_model() {
     let root = arena.push_unary(OpKind::Sin, x);
     for tier in [
         crate::search::Saturate::macro_tier(),
-        crate::search::Saturate::runtime(LatticeShape::POINT),
+        crate::search::Saturate::runtime(bounds::POINT),
     ] {
         let (mut model, log) = observed();
         model.extraction_mut().run_shared.fixed = 2;
@@ -329,7 +329,7 @@ fn template_and_runtime_passes_take_the_same_model() {
 fn column_search_competes_with_reusing_rows_only_for_a_legal_fold() {
     use crate::search::runtime::RowSearch;
     use core::num::NonZeroU32;
-    let shape = LatticeShape::new([64, 32]);
+    let shape = bounds::fixed([64, 32]);
     let fold = Kernel::sum_over(64, |i| Kernel::x().sub(&i.sqrt()));
     let lanes = NonZeroU32::new(4);
     let (mut model, log) = observed();
@@ -666,7 +666,7 @@ fn path_breaks_work_ties_only_when_the_matrix_requests_it() {
         #[cfg(feature = "provenance-journal")]
         {
             let report =
-                crate::search::egraph::witness::trace(&g, parent, &m.costs, LatticeShape::POINT);
+                crate::search::egraph::witness::trace(&g, parent, &m.costs, bounds::POINT);
             for pass in [report.tree, report.shared.expect("shared pass")] {
                 assert_eq!(pass.table.key_of(root, 0), Some(expected[0]));
                 assert_eq!(pass.table.key_of(root, 1), Some(expected[1]));
@@ -721,7 +721,7 @@ fn guards_and_variance_are_repriced_in_both_passes_and_on_output() {
     let root = g.add(ENode::apply(OpKind::If, &[mask, yes, no]));
     g.rebuild();
     let mut m = SearchModel::default();
-    let shape = LatticeShape::new([3, 5]);
+    let shape = bounds::fixed([3, 5]);
     m.costs.set_cost(OpKind::Lt, 1);
     m.costs.set_cost(OpKind::If, 2);
     m.costs.set_cost(OpKind::Sin, 3);
@@ -749,7 +749,7 @@ fn named_calls_share_the_same_observer() {
     let body = Kernel::x().add(&Kernel::y());
     let call = body.by_ref().sub(&body);
     let _result =
-        crate::search::runtime::optimize_runtime_with_search(call.term(), LatticeShape::POINT, &m)
+        crate::search::runtime::optimize_runtime_with_search(call.term(), bounds::POINT, &m)
             .unwrap();
     let log = sites.lock().unwrap();
     for site in [
@@ -820,7 +820,7 @@ fn runtime_reuses_a_graph_on_repricing_and_resaturates_for_a_new_policy() {
     let k = Kernel::x().sin().add(&Kernel::constant(718.125));
     let run = |model: &SearchModel| {
         log.lock().unwrap().clear();
-        let _result = optimize_runtime_with_search(k.term(), LatticeShape::POINT, model).unwrap();
+        let _result = optimize_runtime_with_search(k.term(), bounds::POINT, model).unwrap();
         let rows = log.lock().unwrap();
         assert!(rows.contains(&Site::Tree));
         rows.iter().any(|site| matches!(site, Site::Rule(_)))
@@ -1687,7 +1687,7 @@ fn scheduler_and_observer_share_the_batch_and_recompute_on_every_run() {
     let k = Kernel::x().sin().add(&Kernel::constant(17.25));
     for _ in 0..2 {
         seen.lock().unwrap().clear();
-        let _term = optimize_runtime_with_search(k.term(), LatticeShape::POINT, &model).unwrap();
+        let _term = optimize_runtime_with_search(k.term(), bounds::POINT, &model).unwrap();
         let rows = seen.lock().unwrap();
         assert!(
             rows.iter()
@@ -1738,7 +1738,7 @@ fn retry_order_is_a_vector_independent_of_the_witness_price() {
             }
         });
         model.extraction_mut().revisit = weights;
-        let result = alternatives.extract(&model.costs, LatticeShape::POINT);
+        let result = alternatives.extract(&model.costs, bounds::POINT);
         let visits = observed.lock().unwrap().clone();
         (result.cost, visits)
     };
@@ -1772,7 +1772,7 @@ fn scheduler_compares_current_ready_classes_together() {
         }
         batch.iter().map(|row| row.score).collect()
     });
-    let result = alternatives.extract(&model.costs, LatticeShape::POINT);
+    let result = alternatives.extract(&model.costs, bounds::POINT);
     let batches = batches.lock().unwrap();
     assert_eq!(batches[0].len(), 2);
     assert_ne!(batches[0][0], batches[0][1]);
@@ -1784,7 +1784,7 @@ fn scheduler_compares_current_ready_classes_together() {
     assert_eq!(
         result.cost,
         alternatives
-            .extract(&SearchModel::production().costs, LatticeShape::POINT)
+            .extract(&SearchModel::production().costs, bounds::POINT)
             .cost
     );
 }

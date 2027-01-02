@@ -15,7 +15,7 @@
 //! ```
 
 use pixelflow::ir::arena::{ExprArena, ExprId};
-use pixelflow::ir::{LatticeShape, OpKind};
+use pixelflow::ir::{bounds, OpKind};
 use pixelflow::pipeline::alloc_probe::{self, CountingAlloc};
 
 #[global_allocator]
@@ -81,7 +81,7 @@ fn main() {
             alloc_probe::reset();
             let start = std::time::Instant::now();
             let out =
-                pixelflow::search::runtime::optimize_runtime(arena.term(root), LatticeShape::POINT);
+                pixelflow::search::runtime::optimize_runtime(arena.term(root), bounds::POINT);
             let elapsed = start.elapsed();
             std::hint::black_box(&out);
 
@@ -117,7 +117,7 @@ fn main() {
             let salt = 0.25 + (salt_counter as f32) * (1.0 / 65536.0);
             let (arena, root) = build_kernel_arena(4096, salt);
             let out =
-                pixelflow::search::runtime::optimize_runtime(arena.term(root), LatticeShape::POINT);
+                pixelflow::search::runtime::optimize_runtime(arena.term(root), bounds::POINT);
             std::hint::black_box(&out);
         }
         let elapsed = start.elapsed();

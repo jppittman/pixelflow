@@ -5,7 +5,7 @@
 //! `0.0` (or `1.0`), and extraction may hand back any member of the class.
 //! `lower_dwrt` then cannot read the axis and refuses the whole program.
 
-use crate::ir::{Binder, Bound, ExprArena, ExprData, ExprId, LatticeShape, Monoid, OpKind};
+use crate::ir::{Binder, Bound, ExprArena, ExprData, ExprId, bounds, Monoid, OpKind};
 use crate::search::egraph::decision::SearchModel;
 use crate::search::runtime::interactions::encode;
 use crate::search::runtime::optimize_runtime_with_search;
@@ -56,7 +56,7 @@ fn a_derivative_keeps_its_axis_through_extraction() {
         -255,
     )]));
     let optimized =
-        optimize_runtime_with_search(arena.term(root), LatticeShape::new(SHAPE), &model)
+        optimize_runtime_with_search(arena.term(root), bounds::fixed(SHAPE), &model)
             .unwrap_or_else(|refused| {
                 panic!("a differentiable kernel was refused after extraction: {refused:?}")
             });

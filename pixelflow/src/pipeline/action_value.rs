@@ -33,7 +33,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use crate::ir::{ExprArena, ExprId, LatticeShape};
+use crate::ir::{ExprArena, ExprId, bounds};
 use crate::search::egraph::native::{
     EClassId, EGraph, ENodeId, RewriteTarget, RuleIdx, Saturation,
 };
@@ -1465,7 +1465,7 @@ mod tests {
         let xx = a.push_binary(OpKind::Mul, x, x);
         let sum = a.push_binary(OpKind::Add, t1, t2);
         let root = a.push_binary(OpKind::Add, sum, xx);
-        let shape = LatticeShape::new([16, 16]);
+        let shape = bounds::fixed([16, 16]);
 
         let rollout_cfg = RolloutConfig {
             snapshot_steps: vec![0, 4],

@@ -21,6 +21,7 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
+use crate::ir::Traversal as _;
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
@@ -30,16 +31,16 @@ use crate::codegen::isa::Isa;
 use crate::codegen::jit_cache;
 use crate::ir::arena::UniformDecl;
 use crate::ir::fold::{Binder, Bound, Monoid};
-use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, OpKind, Uniform};
+use crate::ir::{ExprArena, ExprId, Kernel, bounds, OpKind, Uniform};
 use crate::search::egraph::DEFAULT_UNKNOWN_TRIPS;
 
 /// Wide enough for a main column fold at every lane count (4, 8 and 16), and
 /// several rows so the row fold is a loop around the columns.
-const SHAPE: LatticeShape = LatticeShape::new([64, 4]);
+const SHAPE: bounds::Axes = bounds::fixed([64, 4]);
 
 /// A width that leaves a remainder at every lane count, so the column fold is
 /// strip-mined and the same `Write` is stored by a main fold and a remainder.
-const RAGGED: LatticeShape = LatticeShape::new([37, 3]);
+const RAGGED: bounds::Axes = bounds::fixed([37, 3]);
 
 /// Where the lattice's sample `(0, 0)` lies: integers, so every sample is.
 const ORIGIN: [f32; 2] = [0.0, 0.0];
@@ -130,7 +131,7 @@ fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
 fn run_arena(
     arena: &ExprArena,
     root: ExprId,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     block: &[f32],
 ) -> (Vec<f32>, EmitTraffic) {
     let compiled =
@@ -139,7 +140,7 @@ fn run_arena(
 }
 
 /// The plane `code` fills at `shape`, its uniform block `block`.
-fn call(code: &emit::CompiledKernel, block: &[f32], shape: LatticeShape) -> Vec<f32> {
+fn call(code: &emit::CompiledKernel, block: &[f32], shape: bounds::Axes) -> Vec<f32> {
     let [width, height] = shape.extent().map(|n| n as usize);
     let mut out = vec![f32::NAN; width * height];
     // No buffers: the uniform block, then the origin's.
@@ -152,7 +153,7 @@ fn call(code: &emit::CompiledKernel, block: &[f32], shape: LatticeShape) -> Vec<
 }
 
 /// `kernel` as written, with the uniforms at their defaults.
-fn run_raw(kernel: &Kernel, shape: LatticeShape) -> (Vec<f32>, EmitTraffic) {
+fn run_raw(kernel: &Kernel, shape: bounds::Axes) -> (Vec<f32>, EmitTraffic) {
     let mut arena = ExprArena::new();
     let root = arena.splice_term(kernel.term());
     let block: Vec<f32> = arena.uniforms().iter().map(held).collect();
@@ -161,14 +162,14 @@ fn run_raw(kernel: &Kernel, shape: LatticeShape) -> (Vec<f32>, EmitTraffic) {
 
 /// `kernel` through the optimizer and the shape-keyed cache, with the uniforms
 /// at their defaults in the link's order.
-fn run_linked(kernel: &Kernel, shape: LatticeShape) -> Vec<f32> {
+fn run_linked(kernel: &Kernel, shape: bounds::Axes) -> Vec<f32> {
     let linked = jit_cache::compile(kernel, shape).expect("the kernel compiles");
     let block: Vec<f32> = linked.uniforms.iter().map(held).collect();
     call(&linked.kernel, &block, shape)
 }
 
 /// What a sample's `(x, y)` is, at `(col, row)`.
-fn at(shape: LatticeShape, i: usize) -> (f32, f32) {
+fn at(shape: bounds::Axes, i: usize) -> (f32, f32) {
     let width = shape.extent()[0] as usize;
     (
         ORIGIN[0] + (i % width) as f32,
@@ -178,7 +179,7 @@ fn at(shape: LatticeShape, i: usize) -> (f32, f32) {
 
 /// A built kernel's answer on both paths, labelled, each inside the watchdog.
 fn both(
-    shape: LatticeShape,
+    shape: bounds::Axes,
     build: impl Fn() -> Kernel + Send + Copy + 'static,
 ) -> [(&'static str, Vec<f32>); 2] {
     [
@@ -191,7 +192,7 @@ fn both(
 /// NaN.
 #[track_caller]
 fn assert_plane<const PATHS: usize>(
-    shape: LatticeShape,
+    shape: bounds::Axes,
     planes: [(&'static str, Vec<f32>); PATHS],
     context: &str,
     want: impl Fn(f32, f32) -> f32,
@@ -273,8 +274,8 @@ fn a_ragged_row_runs_the_guard_in_both_column_folds() {
 fn a_count_at_the_exact_bound_runs_every_trip() {
     let build =
         || Kernel::over_values(Monoid::SUM, &zero(), &count(TOP), |_| Kernel::constant(1.0));
-    let planes = both(LatticeShape::POINT, build);
-    assert_plane(LatticeShape::POINT, planes, "Σ_{k<2^24} 1", |_, _| TOP);
+    let planes = both(bounds::POINT, build);
+    assert_plane(bounds::POINT, planes, "Σ_{k<2^24} 1", |_, _| TOP);
 }
 
 /// Outside the domain the fold is NaN, and the loop is not entered. Unguarded,
@@ -835,7 +836,7 @@ fn nested_counts(depth: usize, n: &Uniform, acc: Kernel) -> Kernel {
 
 /// A frame, wide and tall enough that a nest a few levels shallower than
 /// [`PAST_U64`] is priced past `u64` once the row and column folds are in.
-const FRAME: LatticeShape = LatticeShape::new([1920, 1080]);
+const FRAME: bounds::Axes = bounds::fixed([1920, 1080]);
 
 /// A nest priced past `u64` compiles: the allocator weighs a read by the nest's
 /// price and adds the weights of a value's reads, so the sum saturates where it
@@ -844,9 +845,9 @@ const FRAME: LatticeShape = LatticeShape::new([1920, 1080]);
 #[test]
 fn a_nest_priced_past_u64_still_compiles() {
     let shapes_and_depths = [
-        (LatticeShape::POINT, PAST_U64 - 1),
-        (LatticeShape::POINT, PAST_U64),
-        (LatticeShape::POINT, PAST_U64 + 1),
+        (bounds::POINT, PAST_U64 - 1),
+        (bounds::POINT, PAST_U64),
+        (bounds::POINT, PAST_U64 + 1),
         (FRAME, PAST_U64 - 2),
     ];
     for (shape, depth) in shapes_and_depths {

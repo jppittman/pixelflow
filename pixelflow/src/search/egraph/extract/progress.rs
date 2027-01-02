@@ -169,7 +169,7 @@ mod tests {
             fixed: 2,
             ..Default::default()
         };
-        let (tree, shared) = extract_dag_objectives(&g, root, &costs, LatticeShape::POINT);
+        let (tree, shared) = extract_dag_objectives(&g, root, &costs, bounds::POINT);
         assert_eq!(tree.report.allowance, 2);
         assert_eq!(tree.report.spent, 0);
         assert_eq!(shared.report.allowance, 2);

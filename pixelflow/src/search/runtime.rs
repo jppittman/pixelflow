@@ -116,13 +116,14 @@
 //! `PIXELFLOW_SATURATION_TELEMETRY=/path/to/log.jsonl cargo run --features saturation-telemetry`,
 //! or set it to `-` for stderr. An unset variable disables output.
 
+use crate::ir::Traversal as _;
 mod alternatives;
 pub mod interactions;
 mod precision;
 pub use precision::{resolve_frame_precision, resolve_precision};
 pub mod temporal;
 pub mod tiles;
-use crate::ir::LatticeShape;
+use crate::ir::bounds;
 use crate::ir::OpKind;
 use crate::ir::arena::{BufferDecl, ExprArena, ExprId, UniformDecl};
 use crate::ir::key::Canonical;
@@ -258,7 +259,7 @@ pub enum OptimizationError {
 /// has its linked outer arena built as the unit walk always built it.
 pub fn optimize_runtime(
     term: Term<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
     optimize_runtime_with_search(term, shape, SearchModel::production())
 }
@@ -271,7 +272,7 @@ pub fn optimize_runtime(
 /// Same admission and differentiation refusals as [`optimize_runtime`].
 pub fn optimize_runtime_with_model(
     term: Term<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: tiles::cache_cost::DecisionMatrix,
 ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
     optimize_runtime_with_search(
@@ -291,7 +292,7 @@ pub fn optimize_runtime_with_model(
 /// Propagates admission and differentiation errors.
 pub fn optimize_runtime_with_search(
     term: Term<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: &SearchModel,
 ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
     RowPricing {
@@ -318,7 +319,7 @@ impl RowPricing<'_> {
     pub fn optimize(
         self,
         term: Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<Arc<(ExprArena, ExprId)>, OptimizationError> {
         RowSearch::new(term, shape)
             .with_search(self.model)
@@ -428,7 +429,7 @@ impl<'a> Callees<'a> {
     fn optimize(
         &mut self,
         term: Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<(ExprArena, ExprId), OptimizationError> {
         self.optimize_bound(BoundTerm::new(term), shape)
     }
@@ -436,7 +437,7 @@ impl<'a> Callees<'a> {
     fn optimize_bound(
         &mut self,
         input: BoundTerm<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<(ExprArena, ExprId), OptimizationError> {
         let term = input.term();
         check_no_differentiated_opaque(term, self.oracle)?;
@@ -567,7 +568,7 @@ pub struct ColumnProgram {
 pub struct RowSelection<L> {
     program: ColumnProgram,
     layout: Option<L>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     lanes: NonZeroU32,
     settled: Option<u128>,
 }
@@ -576,7 +577,7 @@ pub struct RowSelection<L> {
 #[derive(Clone, Copy, Debug)]
 pub struct SamplingGrid {
     /// Number of samples along each axis.
-    pub shape: LatticeShape,
+    pub shape: bounds::Axes,
     /// Cartesian coordinates of the first sample.
     pub origin: [f32; 2],
 }
@@ -664,7 +665,7 @@ pub struct LaneLayout<L> {
     /// Number of narrow elements per register.
     pub lanes: NonZeroU32,
     /// Number of complete groups along each axis.
-    pub groups: LatticeShape,
+    pub groups: bounds::Axes,
     /// Original work displaced by the mixed-width schedule.
     pub removed: crate::ir::operations::OperationMatrix,
     /// Work including all conversions and widening instructions.
@@ -682,7 +683,7 @@ pub struct LaneLayout<L> {
 /// Reports the same admission and derivative errors as [`optimize_runtime`].
 pub fn optimize_columns(
     term: Term<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     lanes: NonZeroU32,
 ) -> Result<ColumnProgram, OptimizationError> {
     RowSearch::new(term, shape).extract(Some(lanes))
@@ -695,14 +696,14 @@ pub struct RowSearch<'a> {
     input: BoundTerm<'a>,
     model: &'a SearchModel,
     oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     ordinary: Option<Arc<(ExprArena, ExprId)>>,
 }
 
 impl<'a> RowSearch<'a> {
     /// Keep the result local to this exact expression and its captures.
     #[must_use]
-    pub fn new(term: Term<'a>, shape: LatticeShape) -> Self {
+    pub fn new(term: Term<'a>, shape: bounds::Axes) -> Self {
         Self {
             input: BoundTerm::new(term),
             shape,
@@ -715,7 +716,7 @@ impl<'a> RowSearch<'a> {
     /// Search a finished [`Kernel`], deriving both the term and its cached
     /// canonical form from the same IR value when the kernel is flat.
     #[must_use]
-    pub fn for_kernel(kernel: &'a Kernel, shape: LatticeShape) -> Self {
+    pub fn for_kernel(kernel: &'a Kernel, shape: bounds::Axes) -> Self {
         Self {
             input: BoundTerm::from_kernel(kernel),
             shape,
@@ -777,7 +778,7 @@ impl<'a> RowSearch<'a> {
 
     /// The shape used for extraction and emission.
     #[must_use]
-    pub fn shape(&self) -> LatticeShape {
+    pub fn shape(&self) -> bounds::Axes {
         self.shape
     }
 
@@ -912,7 +913,7 @@ fn product_trips(term: Term<'_>) -> Option<u64> {
 
 fn products(
     input: BoundTerm<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     lanes: NonZeroU32,
     model: &SearchModel,
 ) -> Result<ColumnProgram, OptimizationError> {
@@ -949,7 +950,7 @@ fn products(
 fn optimize_runtime_uncached(
     arena: &ExprArena,
     root: ExprId,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> Result<(ExprArena, ExprId), OptimizationError> {
     Program::of(arena.term(root)).optimize(Run::new(shape, saturate_fresh))
 }
@@ -1425,7 +1426,7 @@ impl Job<'_> {
 /// many workers share the units.
 #[derive(Clone, Copy)]
 struct Run<'a> {
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: &'a SearchModel,
     oracle: Option<&'a dyn tiles::invocation::LinkOracle>,
     saturate: Saturate,
@@ -1454,7 +1455,7 @@ impl<'a> Run<'a> {
     /// A run with as many workers as the host has threads — one where the
     /// host cannot say, which costs time and nothing else, since the worker
     /// count cannot reach the result ([`Run::each`]).
-    fn new(shape: LatticeShape, saturate: Saturate) -> Self {
+    fn new(shape: bounds::Axes, saturate: Saturate) -> Self {
         Self {
             shape,
             model: SearchModel::production(),
@@ -1598,7 +1599,7 @@ struct SaturationFacts {
 /// The runtime tier's optimizer: production policy over the runtime
 /// vocabulary's rules, priced against `shape`.
 #[must_use]
-pub fn runtime_optimizer(shape: LatticeShape) -> Optimizer {
+pub fn runtime_optimizer(shape: bounds::Axes) -> Optimizer {
     Optimizer::production_with_rules(RuleSet::runtime()).for_lattice(shape)
 }
 
@@ -1628,7 +1629,7 @@ pub struct RuntimeObservation {
 #[cfg(feature = "native-api")]
 pub fn observe_runtime_with_search(
     term: Term<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: &SearchModel,
 ) -> Result<RuntimeObservation, Declined> {
     let leaves = BTreeMap::new();
@@ -2089,7 +2090,7 @@ impl Job<'_> {
     #[cfg(feature = "native-api")]
     fn observe(
         &self,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &SearchModel,
     ) -> Result<RuntimeObservation, Declined> {
         let sat_start = std::time::Instant::now();
@@ -2167,7 +2168,7 @@ mod tests {
     #[test]
     fn ordinary_row_extraction_is_shared_across_tiers_only_within_one_job() {
         let field = Kernel::x().sin().add(&Kernel::y().cos());
-        let shape = LatticeShape::new([64, 8]);
+        let shape = bounds::fixed([64, 8]);
         let mut job = RowSearch::new(field.term(), shape);
         let first = job.extract(None).expect("ordinary rows");
         for width in [4, 8, 16] {
@@ -2177,7 +2178,7 @@ mod tests {
             assert!(next.product.is_none());
             assert!(Arc::ptr_eq(&first.term, &next.term));
         }
-        let mut narrower = RowSearch::new(field.term(), LatticeShape::new([32, 8]));
+        let mut narrower = RowSearch::new(field.term(), bounds::fixed([32, 8]));
         let other = narrower.extract(None).expect("different extent");
         assert!(!Arc::ptr_eq(&first.term, &other.term));
     }
@@ -2196,7 +2197,7 @@ mod tests {
             batch.iter().map(|row| row.score).collect()
         });
         let field = Kernel::x().sin().add(&Kernel::y().cos());
-        let mut job = RowSearch::new(field.term(), LatticeShape::new([64, 8])).with_search(&model);
+        let mut job = RowSearch::new(field.term(), bounds::fixed([64, 8])).with_search(&model);
         for _ in 0..2 {
             job.extract(None).expect("ordinary rows");
             assert!(
@@ -2241,7 +2242,7 @@ mod tests {
 
     #[test]
     fn saturation_cache_enforces_lru_count_and_byte_budget_while_keeping_latest() {
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
         let opt = runtime_optimizer(shape);
         let sat_key = opt.saturation_key().expect("runtime optimizer cacheable");
         let make_key = |id: u8| (vec![id; 16], None, sat_key.clone());
@@ -2289,7 +2290,7 @@ mod tests {
 
     #[test]
     fn saturation_cache_count_limit_evicts_oldest_and_preserves_live_handles() {
-        let shape = LatticeShape::new([32, 32]);
+        let shape = bounds::fixed([32, 32]);
         let opt = runtime_optimizer(shape);
         let sat_key = opt.saturation_key().expect("runtime optimizer cacheable");
         let make_key = |id: u8| (vec![id; 8], None, sat_key.clone());
@@ -2329,7 +2330,7 @@ mod tests {
                     leaves: &leaves,
                     alternatives: &[],
                 };
-                let mut optimizer = runtime_optimizer(LatticeShape::new([16, 16]));
+                let mut optimizer = runtime_optimizer(bounds::fixed([16, 16]));
                 job.execute_with_definitions(&mut optimizer, &[])
             })
             .expect("an admitted term")
@@ -2378,7 +2379,7 @@ mod tests {
         let (a1, r1) = build_arena();
         let cold_start = std::time::Instant::now();
         let arc1 =
-            optimize_runtime(a1.term(r1), crate::ir::LatticeShape::POINT).expect("must optimize");
+            optimize_runtime(a1.term(r1), crate::ir::bounds::POINT).expect("must optimize");
         let opt1 = &arc1.0;
         let cold = cold_start.elapsed();
 
@@ -2387,7 +2388,7 @@ mod tests {
         let (a2, r2) = build_arena();
         let warm_start = std::time::Instant::now();
         let arc2 =
-            optimize_runtime(a2.term(r2), crate::ir::LatticeShape::POINT).expect("must optimize");
+            optimize_runtime(a2.term(r2), crate::ir::bounds::POINT).expect("must optimize");
         let opt2 = &arc2.0;
         let warm = warm_start.elapsed();
 
@@ -2442,7 +2443,7 @@ mod tests {
         let ga = a.push_gather(buf_a, x, y);
         let root = a.push_binary(OpKind::Add, gb, ga);
 
-        let out = optimize_runtime(a.term(root), crate::ir::LatticeShape::POINT)
+        let out = optimize_runtime(a.term(root), crate::ir::bounds::POINT)
             .expect("buffer kernel must optimize");
         let input: Vec<_> = a.buffers().iter().map(|d| d.id).collect();
         let output: Vec<_> = out.0.buffers().iter().map(|d| d.id).collect();
@@ -2456,7 +2457,7 @@ mod tests {
     /// the same shape optimizes. Asked twice, because a decline is memoized.
     #[test]
     fn a_shift_by_no_literal_count_is_declined_and_a_valid_one_optimizes() {
-        let shape = crate::ir::LatticeShape::POINT;
+        let shape = crate::ir::bounds::POINT;
         for op in [OpKind::Shl, OpKind::Shr, OpKind::Sar] {
             let shifted_by = |count: &dyn Fn(&mut ExprArena) -> ExprId| {
                 let mut a = ExprArena::new();
@@ -2528,7 +2529,7 @@ mod tests {
             (a, root)
         }
 
-        let shape = crate::ir::LatticeShape::new([8, 2]);
+        let shape = crate::ir::bounds::fixed([8, 2]);
         let (first, first_root) = composition(1.5);
         let (second, second_root) = composition(-2.0);
         let out1 = optimize_runtime(first.term(first_root), shape).expect("optimizes");
@@ -2606,7 +2607,7 @@ mod tests {
     #[test]
     fn a_lone_named_body_optimizes_to_the_body_s_own_term() {
         let body = busy_body(0.5);
-        let shape = LatticeShape::new([16, 16]);
+        let shape = bounds::fixed([16, 16]);
         let direct = optimize_runtime(body.term(), shape).expect("the body optimizes");
         let named = body.by_ref();
         let linked = optimize_runtime(named.term(), shape).expect("the named body optimizes");
@@ -2644,7 +2645,7 @@ mod tests {
     #[test]
     fn the_worker_count_does_not_reach_the_program() {
         let program = several_units();
-        let shape = LatticeShape::new([16, 16]);
+        let shape = bounds::fixed([16, 16]);
         let run = |workers: usize| {
             Program::of(program.term())
                 .optimize(Run {
@@ -2729,7 +2730,7 @@ mod tests {
         let unit = around.push_ref(crate::ir::KernelStore::intern(&open));
         let x = around.push_var(0);
         let root = around.push_binary(OpKind::Add, unit, x);
-        let _refused = optimize_runtime(around.term(root), LatticeShape::POINT);
+        let _refused = optimize_runtime(around.term(root), bounds::POINT);
     }
 
     /// Whether some fold reachable from `root` has a body that reaches
@@ -2770,7 +2771,7 @@ mod tests {
             .add(&Kernel::constant(1.5))
             .sqrt();
         let program = Kernel::sum_over(8, |i| unit.by_ref().mul(i));
-        let (out, out_root) = &*optimize_runtime(program.term(), LatticeShape::new([16, 16]))
+        let (out, out_root) = &*optimize_runtime(program.term(), bounds::fixed([16, 16]))
             .expect("the program optimizes");
         assert!(
             !a_fold_reads(out, *out_root, 0),
@@ -2792,7 +2793,7 @@ mod tests {
         let folds = Kernel::x().mul(&Kernel::constant(0.0)).add(&Kernel::y());
         let program = declines.by_ref().add(&folds.by_ref());
         assert_eq!(
-            optimize_runtime(program.term(), LatticeShape::POINT).err(),
+            optimize_runtime(program.term(), bounds::POINT).err(),
             Some(OptimizationError::Admission {
                 unit: Some(declined_key),
                 reason: Declined::Op(OpKind::Tuple),
@@ -2997,7 +2998,7 @@ mod congruence_gap_probe {
 
     /// Run `Optimizer::production()` under rule order `order`, and extract.
     /// That is the production budget with `RuleSet::production()`, priced at
-    /// `LatticeShape::POINT`. It is not what `optimize_runtime` runs: the
+    /// `bounds::POINT`. It is not what `optimize_runtime` runs: the
     /// runtime tier ([`runtime_optimizer`]) adds the compiled fusions and the
     /// fold rules to that rule set and prices at the lattice's shape, so its
     /// stop reasons and costs can differ from the ones measured here. Every
@@ -3093,7 +3094,7 @@ mod congruence_gap_probe {
             &closure_graph,
             root_class_closed,
             &model,
-            LatticeShape::POINT,
+            bounds::POINT,
         );
         let (extracted_after, extracted_after_root) = dag_after.to_arena(closure_graph.as_frozen());
         let cost_after = arena_static_cost(&model, &extracted_after, extracted_after_root);
@@ -4430,7 +4431,7 @@ mod production_equivalence {
             // The production entry point itself, uncached — a static cache
             // would make the second kernel with an equal arena report the
             // first one's answer rather than recomputing it.
-            let line = match optimize_runtime_uncached(&arena, root, LatticeShape::POINT) {
+            let line = match optimize_runtime_uncached(&arena, root, bounds::POINT) {
                 Ok((opt, opt_root)) => digest(&opt, opt_root),
                 // A decline is a real production outcome and must stay the same
                 // outcome across the change, so it is a row, not a skip.
@@ -4458,7 +4459,7 @@ mod production_equivalence {
             leaves: &leaves,
             alternatives: &[],
         };
-        let mut opt = runtime_optimizer(LatticeShape::POINT);
+        let mut opt = runtime_optimizer(bounds::POINT);
         let obtained = saturate_fresh(&job, &mut opt).expect("admitted");
 
         // Include an unreachable node in `extracted`: `ExprArena::relink` would
@@ -4491,7 +4492,7 @@ mod production_equivalence {
 
     #[test]
     fn for_kernel_binds_canonical_cache_key_in_both_orders() {
-        let shape = LatticeShape::new([16, 16]);
+        let shape = bounds::fixed([16, 16]);
         let canonical_of =
             |optimized: &(ExprArena, ExprId)| optimized.0.term(optimized.1).canonical();
 
@@ -4599,9 +4600,9 @@ mod production_equivalence {
         ];
         let models = [SearchModel::production(), &SearchModel::default()];
         let shapes = [
-            LatticeShape::POINT,
-            LatticeShape::new([16, 16]),
-            LatticeShape::new([64, 64]),
+            bounds::POINT,
+            bounds::fixed([16, 16]),
+            bounds::fixed([64, 64]),
         ];
 
         for (label, term) in cases {

@@ -66,7 +66,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::ir::{ExprArena, ExprId, LatticeShape};
+use crate::ir::{ExprArena, ExprId, bounds};
 
 use crate::search::arena_corpus::{category_of, load_arena_dump, median, percentile};
 use crate::search::egraph::and_or::{AndOrGraph, Candidate, Child, Live};
@@ -1055,7 +1055,7 @@ fn measure(subject: Subject<'_>, limits: SearchLimits) -> Measured {
     // so the A/B is against the thing being replaced rather than against a
     // remembered number; `shared_arm` is the sharing-aware objective (#1116).
     let (tree_arm, shared_arm): (ExtractedDAG, ExtractedDAG) =
-        extract_dag_objectives(&egraph, root_class, &model, LatticeShape::POINT);
+        extract_dag_objectives(&egraph, root_class, &model, bounds::POINT);
     let dag = tree_arm;
     let greedy_choices = dag.choices.clone();
     let greedy_dag = inst.dag_cost(&greedy_choices).unwrap_or_else(|| {
@@ -1094,10 +1094,10 @@ fn measure(subject: Subject<'_>, limits: SearchLimits) -> Measured {
     let mut scoped_ns: Vec<f64> = Vec::with_capacity(TIMING_REPS);
     for _ in 0..TIMING_REPS {
         let t0 = Instant::now();
-        let a = extract_dag_tree_arm(&egraph, root_class, &model, LatticeShape::POINT);
+        let a = extract_dag_tree_arm(&egraph, root_class, &model, bounds::POINT);
         tree_ns.push(t0.elapsed().as_secs_f64() * 1e9);
         let t1 = Instant::now();
-        let b = extract_dag_scoped(&egraph, root_class, &model, LatticeShape::POINT);
+        let b = extract_dag_scoped(&egraph, root_class, &model, bounds::POINT);
         scoped_ns.push(t1.elapsed().as_secs_f64() * 1e9);
         // Keep the optimizer from eliding either call.
         assert!(
@@ -1107,7 +1107,7 @@ fn measure(subject: Subject<'_>, limits: SearchLimits) -> Measured {
     }
     let tree_arm_ns = median(&mut tree_ns);
     let scoped_ns = median(&mut scoped_ns);
-    let production = extract_dag_scoped(&egraph, root_class, &model, LatticeShape::POINT);
+    let production = extract_dag_scoped(&egraph, root_class, &model, bounds::POINT);
     let production_dag = inst
         .dag_cost(&production.choices)
         .expect("extract_dag_scoped returns a well-founded choice function");
@@ -2738,7 +2738,7 @@ mod self_check {
         });
 
         let inst = Instance::build(&egraph, sum, &model);
-        let greedy = extract_dag_scoped(&egraph, sum, &model, LatticeShape::POINT);
+        let greedy = extract_dag_scoped(&egraph, sum, &model, bounds::POINT);
         let greedy_cost = inst
             .dag_cost(&greedy.choices)
             .expect("greedy choice is a term");
@@ -2902,7 +2902,7 @@ mod self_check {
         let add = egraph.add(ENode::apply(OpKind::Add, &[x, one]));
         let inst = Instance::build(&egraph, add, &model);
         let treeopt = tree_optimal_choices(&inst).expect("root reachable");
-        let dp = extract_dag_scoped(&egraph, add, &model, LatticeShape::POINT);
+        let dp = extract_dag_scoped(&egraph, add, &model, bounds::POINT);
         assert_eq!(
             inst.tree_cost(&treeopt),
             Some(dp.total_cost),

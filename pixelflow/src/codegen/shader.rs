@@ -2,7 +2,7 @@
 pub(super) use super::emit::shader::{Sort, Syntax, clamped_2d_index, literal};
 use super::pass::Pass;
 use super::schedule::{Native, Rows};
-use crate::ir::{LatticeShape, passes::LoweringTarget};
+use crate::ir::{bounds, passes::LoweringTarget};
 
 /// Addresses and output placement belong to one invocation.
 pub(crate) trait Bindings {
@@ -42,7 +42,7 @@ pub(crate) enum Destination {
 
 /// Per-threadgroup ISA configuration for [`emit`].
 pub(crate) struct WideSpec {
-    pub shape: LatticeShape,
+    pub shape: bounds::Axes,
     pub lanes: core::num::NonZeroU32,
     pub tg_base: u64,
     pub want: Sort,

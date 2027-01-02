@@ -7,6 +7,7 @@
 //! variance, signature, and cost-matrix metadata so analysis and extraction
 //! remain sound without an IR body.
 
+use crate::ir::Traversal as _;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -15,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 
 use crate::ir::kind::OpMap;
-use crate::ir::{Kernel, KernelKey, KernelRef, KernelStore, LatticeShape};
+use crate::ir::{Kernel, KernelKey, KernelRef, KernelStore, bounds};
 use crate::search::runtime::tiles::invocation::{
     LinkOracle, Protocol, RefContract, RefCut, RefFactorization,
 };
@@ -80,7 +81,7 @@ impl Contract {
 impl LinkedUnit {
     /// Instantiate an independently bindable word entry without decoding
     /// source IR. The symbol is shared, argument identities are per instance.
-    pub fn word_kernel(&self) -> Result<Kernel<crate::Word>, LinkerError> {
+    pub fn word_kernel(&self) -> Result<Kernel<crate::ir::Word>, LinkerError> {
         self.import(super::RangeSort::Int)
     }
 
@@ -232,7 +233,7 @@ pub struct CompiledSlot<'a> {
     /// Source kernel implemented by the linked code.
     pub kernel: &'a Kernel,
     /// Lattice shape the linked code was compiled at.
-    pub shape: LatticeShape,
+    pub shape: bounds::Axes,
     /// Expected [`crate::codegen::jit_cache::key_digest`] for `(kernel, shape)`.
     pub digest: u64,
 }
@@ -243,11 +244,9 @@ pub struct CompiledSlot<'a> {
 /// The target supplies its native tiers or SIMD module and its device program.
 #[derive(Clone, Copy, Debug)]
 pub struct StaticUnitDesc {
-    /// The tile shape `[width, height]` the code's loops run over.
-    pub extent: [u32; 2],
     /// Stable 64-bit `v1alpha4` [`PortableKey`] digest.
     pub portable_key: u64,
-    /// The compile cache's key digest for that unit at `extent`.
+    /// Digest of the kernel and its schedule ABI.
     pub cache_digest: u64,
     /// `v1alpha4` [`ExternalKernelDesc::flags`] bitmask.
     pub flags: u32,
@@ -259,8 +258,6 @@ pub struct StaticUnitDesc {
     pub metadata: &'static [u8],
     /// Build-time linked native tiers for the current target (`__static_tiers!`).
     pub tiers: crate::codegen::aot::LinkedTiers,
-    /// Private row entries. Their ABI appends two schedule coordinates.
-    pub spans: &'static [(u32, crate::codegen::aot::LinkedTiers)],
 }
 
 /// Header fields and `.pixelflow` metadata bytes for validating a build-time
@@ -281,11 +278,11 @@ struct RegistryState {
     compiled: HashMap<CacheKey, (Option<PortableKey>, Arc<CompiledKernel>)>,
     // A body-free image cannot reconstruct a process-local CacheKey until
     // the caller supplies its actual arguments and the complete term.
-    spans: HashMap<PortableKey, Vec<(LatticeShape, Arc<CompiledKernel>)>>,
+    spans: HashMap<PortableKey, Vec<(bounds::Axes, Arc<CompiledKernel>)>>,
     // A device installation outlives individual argument bindings. Each
     // definition has distinct plane and surface entries, independent of extent.
     devices: HashMap<PortableKey, (usize, crate::codegen::aot::LinkedTiers)>,
-    images: HashMap<(u64, LatticeShape), HashMap<PortableKey, Arc<CompiledKernel>>>,
+    images: HashMap<(u64, bounds::Axes), HashMap<PortableKey, Arc<CompiledKernel>>>,
 }
 
 /// Thread-safe dynamic link registry holding [`Contract`]s, optional IR bodies
@@ -442,7 +439,7 @@ impl LinkRegistry {
     pub fn lookup_compiled_kernel(
         &self,
         kernel: &Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Option<Arc<CompiledKernel>> {
         let signature = plan(kernel, shape);
         let key = &signature.key;
@@ -475,7 +472,7 @@ impl LinkRegistry {
     pub(crate) fn spans(
         &self,
         kernel: &Kernel,
-    ) -> Option<Vec<(LatticeShape, Arc<CompiledKernel>)>> {
+    ) -> Option<Vec<(bounds::Axes, Arc<CompiledKernel>)>> {
         let state = self.state.read().expect("LinkRegistry: lock poisoned");
         if let Some(owner) = state.imported_entry(kernel) {
             return state.spans.get(&owner).cloned();
@@ -524,7 +521,7 @@ impl LinkRegistry {
     pub(super) fn install_image(
         &self,
         owner: PortableKey,
-        key: (u64, LatticeShape),
+        key: (u64, bounds::Axes),
         code: Arc<CompiledKernel>,
     ) {
         let mut state = self.state.write().expect("LinkRegistry: lock poisoned");
@@ -532,7 +529,11 @@ impl LinkRegistry {
             state.by_portable.contains_key(&owner),
             "unregistered executable"
         );
-        state.images.entry(key).or_default().insert(owner, code);
+        if key.1.width_slot().is_some() {
+            state.spans.insert(owner, alloc::vec![(key.1, code)]);
+        } else {
+            state.images.entry(key).or_default().insert(owner, code);
+        }
     }
 
     /// Largest linked row entry for `kernel` whose whole rectangle fits within
@@ -657,14 +658,19 @@ impl LinkRegistry {
                 })?;
                 let kernel = Kernel::from_parts(arena, root);
 
-                // Validate cache_digest for every fixed-extent Collapse entry
+                // Validate cache_digest for every Collapse entry
                 // unconditionally before mutating the registry.
                 for native in &impls {
                     if native.abi != AbiKind::Collapse {
                         continue;
                     }
-                    if let ExtentSpec::Fixed(extent) = native.extent {
-                        let shape = LatticeShape::new(extent);
+                    {
+                        let shape = match native.extent {
+                            ExtentSpec::Fixed(extent) => bounds::fixed(extent),
+                            ExtentSpec::Dynamic => {
+                                bounds::scheduled(contract.signature.uniforms.len())
+                            }
+                        };
                         let expected_digest = crate::codegen::jit_cache::key_digest(&kernel, shape);
                         if meta.cache_digest != expected_digest {
                             return Err(LinkerError::InvalidNativeImpl(
@@ -679,7 +685,7 @@ impl LinkRegistry {
                     let ExtentSpec::Fixed(extent) = native.extent else {
                         continue;
                     };
-                    let shape = LatticeShape::new(extent);
+                    let shape = bounds::fixed(extent);
                     let Plan { buffers, key, .. } = plan(&kernel, shape);
                     // SAFETY: caller guarantees process-lifetime validated executable code.
                     let code = unsafe {
@@ -725,7 +731,7 @@ impl LinkRegistry {
     /// # Safety
     ///
     /// Every [`StaticUnitDesc`] in `units` must pair `.pixelflow` `metadata`
-    /// with `tiers` compiled from that exact kernel at `extent` (matching
+    /// with `tiers` compiled from that exact kernel with its schedule ABI (matching
     /// `tables`, `uniforms`, and `cache_digest`), with process-lifetime
     /// 4 KiB-aligned executable machine code.
     ///
@@ -741,7 +747,7 @@ impl LinkRegistry {
         let mut staged = Vec::with_capacity(units.len());
         let mut staged_refs = BTreeMap::new();
         for unit in units {
-            let extent = ExtentSpec::Fixed(unit.extent);
+            let extent = ExtentSpec::Dynamic;
             let impls = unit.tiers.implementations(extent)?;
             let meta = UnitMeta {
                 portable_key: unit.portable_key,
@@ -757,70 +763,37 @@ impl LinkRegistry {
         }
 
         let mut devices = Vec::new();
-        let mut spans = Vec::new();
         let mut images = Vec::new();
         let mut compiled_plan = Vec::new();
         let mut commit_batch = Vec::with_capacity(staged.len());
         for (unit, desc) in staged.into_iter().zip(units) {
             let owner = unit.contract.portable_key;
-            if !desc.spans.is_empty() {
-                if !desc
-                    .spans
-                    .iter()
-                    .map(|(width, _)| [*width, 1])
-                    .eq(crate::Manifold::span_shapes())
-                {
-                    return Err(LinkerError::InvalidNativeImpl("incomplete span schedule"));
-                }
-                let mut entries = Vec::with_capacity(desc.spans.len());
-                for &(width, tier) in desc.spans {
-                    let size = [width, 1];
-                    let code = if let Some(module) = tier.module()? {
-                        module
-                    } else {
-                        let impls = tier.implementations(ExtentSpec::Fixed(size))?;
-                        let native = crate::codegen::host_policy::select_host_collapse(&impls)
-                            .ok_or(LinkerError::InvalidNativeImpl("missing host span"))?;
-                        // SAFETY: the static descriptor supplies permanent code with
-                        // the entry's table layout and the three private schedule slots.
-                        unsafe {
-                            crate::codegen::host_policy::compiled_kernel_from_impl(
-                                native,
-                                unit.contract.signature.buffers.len(),
-                            )?
-                        }
-                    };
-                    entries.push((LatticeShape::new(size), Arc::new(code)));
-                }
-                spans.push((owner, entries));
-            }
             if desc.tiers.device.is_some() {
                 devices.push((owner, desc.tiers));
             }
-            if let Some(code) = desc.tiers.module()? {
-                images.push((
-                    owner,
-                    LatticeShape::new(desc.extent),
-                    desc.cache_digest,
-                    Arc::new(code),
+            let code = if let Some(module) = desc.tiers.module()? {
+                Some(module)
+            } else if let Some(native) =
+                crate::codegen::host_policy::select_host_collapse(&unit.impls)
+            {
+                // SAFETY: registration guarantees permanent storage and the
+                // declared table layout followed by the private schedule slots.
+                Some(unsafe {
+                    crate::codegen::host_policy::compiled_kernel_from_impl(
+                        native,
+                        unit.contract.signature.buffers.len(),
+                    )?
+                })
+            } else if unit.impls.is_empty() && desc.tiers.device.is_none() {
+                None // metadata-only definition
+            } else {
+                return Err(LinkerError::InvalidNativeImpl(
+                    "missing host collapse entry",
                 ));
-            }
-            if unit.body.is_none() {
-                for native in crate::codegen::host_policy::host_collapse_impls(&unit.impls) {
-                    // SAFETY: the descriptor guarantees permanent executable storage.
-                    let code = unsafe {
-                        crate::codegen::host_policy::compiled_kernel_from_impl(
-                            native,
-                            unit.contract.signature.buffers.len(),
-                        )
-                    }?;
-                    images.push((
-                        owner,
-                        LatticeShape::new(desc.extent),
-                        desc.cache_digest,
-                        Arc::new(code),
-                    ));
-                }
+            };
+            if let Some(code) = code {
+                let axes = bounds::scheduled(unit.contract.signature.uniforms.len());
+                images.push((owner, axes, desc.cache_digest, Arc::new(code)));
             }
             for (cache_key, code) in unit.compiled {
                 compiled_plan.push((owner, cache_key, code));
@@ -843,7 +816,6 @@ impl LinkRegistry {
                     (id, tiers)
                 });
             }
-            state.spans.extend(spans);
         }
         for (owner, shape, digest, code) in images {
             self.install_image(owner, (digest, shape), code);
@@ -1215,7 +1187,7 @@ mod tests {
         let registry = LinkRegistry::new();
         let param = crate::DiscreteParam::new([11, 3]);
         let frame = crate::Uniform::new(5.);
-        let count = crate::ScheduleParam::new(3);
+        let count = crate::ir::ScheduleParam::new(3);
         let kernel = param
             .nearest()
             .add(&frame.kernel())
@@ -1391,7 +1363,7 @@ mod tests {
         };
         let kernel = Kernel::x().add(&Kernel::y()).sin();
         let extent = [16, 16];
-        let shape = LatticeShape::new(extent);
+        let shape = bounds::fixed(extent);
         let contract = Contract::from_kernel(&kernel);
         let wire = crate::codegen::linker::encode_term(kernel.term());
         let metadata = crate::codegen::linker::encode_metadata(&UnitMetadata {
@@ -1517,7 +1489,7 @@ mod tests {
     fn unregister_clears_compiled_kernel_index() {
         let registry = LinkRegistry::new();
         let kernel = Kernel::x().mul(&Kernel::y()).add(&Kernel::constant(1.0));
-        let shape = LatticeShape::new([8, 4]);
+        let shape = bounds::fixed([8, 4]);
         let digest = crate::codegen::jit_cache::key_digest(&kernel, shape);
         let unit = registry
             .register_kernel(&kernel, Vec::new())
@@ -1568,18 +1540,13 @@ mod tests {
                 0
             };
         let valid = StaticUnitDesc {
-            extent: [16, 16],
             portable_key: contract.portable_key.bits(),
-            cache_digest: crate::codegen::jit_cache::key_digest(
-                &kernel,
-                LatticeShape::new([16, 16]),
-            ),
+            cache_digest: crate::codegen::jit_cache::key_digest(&kernel, bounds::fixed([16, 16])),
             flags,
             tables: 0,
             uniforms: 0,
             metadata,
             tiers: crate::codegen::aot::LinkedTiers::empty(),
-            spans: &[],
         };
 
         // SAFETY: `tiers` is empty and `metadata` is a valid `'static` `.pixelflow` payload.
@@ -1629,7 +1596,6 @@ mod tests {
             .into_boxed_slice(),
         );
         let missing_fact_flag = StaticUnitDesc {
-            extent: [16, 16],
             portable_key: factored_contract.portable_key.bits(),
             cache_digest: 0,
             flags: FLAG_HAS_COST_MATRIX,
@@ -1637,7 +1603,6 @@ mod tests {
             uniforms: 0,
             metadata: factored_meta,
             tiers: crate::codegen::aot::LinkedTiers::empty(),
-            spans: &[],
         };
         // SAFETY: `tiers` is empty; testing missing FLAG_HAS_FACTORIZATION.
         assert!(matches!(
@@ -1670,7 +1635,7 @@ mod tests {
         assert!(x_cut.ops[crate::ir::OpKind::Sin] >= 1);
         assert!(x_cut.ops[crate::ir::OpKind::Cos] >= 1);
 
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
         let costs = crate::search::egraph::CostModel::latency_prior();
         let factored = ref_contract.factored_work([Variance::X, Variance::Y], shape, &costs);
 

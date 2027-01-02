@@ -1,7 +1,8 @@
 //! Cross-compile packed pixel kernels. Targets share the authored kernel,
 //! canonical argument order and contiguous, read-only f32 table image.
 pub(crate) mod wasm;
-use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, Uniform};
+use crate::ir::Traversal as _;
+use crate::ir::{ExprArena, ExprId, Kernel, bounds, Uniform};
 pub(crate) use wasm::SimdProfile;
 pub use wasm::{cost_model, cost_vector, search_model};
 type Error = Box<dyn std::error::Error>;
@@ -9,7 +10,7 @@ type Error = Box<dyn std::error::Error>;
 /// A browser program with its linked input data.
 pub struct Graph {
     kernel: Kernel,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     profile: SimdProfile,
     /// Read-only tables in little-endian order.
     pub tables: Vec<u8>,
@@ -79,7 +80,7 @@ impl crate::codegen::backend::Backend for Browser {
     fn extract_rows(
         &self,
         kernel: &Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
     ) -> Result<alloc::sync::Arc<(ExprArena, ExprId)>, Error> {
         let lanes = core::num::NonZeroU32::new(wasm::LANES).expect("SIMD lanes");
@@ -92,7 +93,7 @@ impl crate::codegen::backend::Backend for Browser {
         &self,
         arena: &ExprArena,
         root: ExprId,
-        _shape: LatticeShape,
+        _shape: bounds::Axes,
     ) -> Result<Self::Program, Error> {
         let mut words = 0u32;
         let mut tables = Vec::new();
@@ -138,7 +139,7 @@ impl SimdProfile {
         if extent.contains(&0) {
             return Err("empty browser lattice".into());
         }
-        let shape = LatticeShape::new(extent);
+        let shape = bounds::fixed(extent);
         let plan = &kernel.link_signature().expanded;
         let slots = slots(&plan.uniforms, args)?;
         crate::ir::OpenArguments::none_beyond(&plan.uniforms, args)?;
@@ -170,7 +171,7 @@ impl SimdProfile {
         self,
         arena: &ExprArena,
         root: ExprId,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<Vec<u8>, Error> {
         self.executable_with_schedule(arena.term(root), shape, self.search_model())
     }
@@ -178,7 +179,7 @@ impl SimdProfile {
     pub(crate) fn executable_with_schedule(
         self,
         term: crate::ir::Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
     ) -> Result<Vec<u8>, Error> {
         let tables = term
@@ -218,7 +219,7 @@ pub(crate) fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Res
 /// Emit the JIT entry for a table directory, sample origin and row stride,
 /// targeting the active host's Wasm SIMD profile (portable SIMD128 on native
 /// build hosts, or Relaxed SIMD when confirmed by the browser probe).
-pub fn executable(arena: &ExprArena, root: ExprId, shape: LatticeShape) -> Result<Vec<u8>, Error> {
+pub fn executable(arena: &ExprArena, root: ExprId, shape: bounds::Axes) -> Result<Vec<u8>, Error> {
     let profile = host_profile();
     profile.executable_with_schedule(arena.term(root), shape, profile.search_model())
 }
@@ -277,7 +278,7 @@ mod tests {
         let gain = Uniform::new(2.);
         let k = crate::codegen::linker::nested(gain);
         use crate::codegen::backend::Backend;
-        let shape = LatticeShape::new([16, 2]);
+        let shape = bounds::fixed([16, 2]);
         let profile = SimdProfile::Baseline;
         let model = crate::codegen::linker::held(profile.search_model());
         let graph = Browser(profile)
@@ -432,7 +433,7 @@ mod tests {
     fn nested_select_skips_unreachable_tables() {
         let (a, root) = nested_select();
         let (a, root) = shift_arena(&a, root);
-        let bytes = executable(&a, root, LatticeShape::new([4, 1])).unwrap();
+        let bytes = executable(&a, root, bounds::fixed([4, 1])).unwrap();
         run_simd(
             &bytes,
             r#"
@@ -493,7 +494,7 @@ mod tests {
             };
             let root = a.push_binary(Op::Add, first, second);
             let (sa, sroot) = shift_arena(&a, root);
-            let bytes = executable(&sa, sroot, LatticeShape::new([4, 1])).unwrap();
+            let bytes = executable(&sa, sroot, bounds::fixed([4, 1])).unwrap();
             run_simd(
                 &bytes,
                 r#"
@@ -533,7 +534,7 @@ mod tests {
         let y = arena.push_var(1);
         let root = arena.push_gather(table, x, y);
         let (arena, root) = shift_arena(&arena, root);
-        let bytes = executable(&arena, root, LatticeShape::new([7, 2])).unwrap();
+        let bytes = executable(&arena, root, bounds::fixed([7, 2])).unwrap();
         let script = r#"
             const assert = require("node:assert/strict");
             const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
@@ -594,7 +595,7 @@ mod tests {
             (OpKind::Sar, &[0xFD, 0xAC, 0x01]),
         ] {
             let (a, root) = on_two_tables(op);
-            let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+            let module = executable(&a, root, bounds::fixed([16, 1])).unwrap();
             assert!(
                 module.windows(encoding.len()).any(|code| code == encoding),
                 "{op:?}"
@@ -621,7 +622,7 @@ mod tests {
             (OpKind::Sar, "a >> 5"),
         ] {
             let (a, root) = on_two_tables(op);
-            let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+            let module = executable(&a, root, bounds::fixed([16, 1])).unwrap();
             let script = r#"
                 const assert = require("node:assert/strict");
                 const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
@@ -661,7 +662,7 @@ mod tests {
                 [kids[0], kids[1]].map(|kid| a.id_of(kid))
             };
             let root = a.push_ternary(op, m0, m1, x);
-            let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+            let module = executable(&a, root, bounds::fixed([16, 1])).unwrap();
             let script = r#"
                 const assert = require("node:assert/strict");
                 const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
@@ -722,7 +723,7 @@ mod tests {
                 a.push_unary(OpKind::Bits, word)
             });
             let root = a.push_ternary(OpKind::BitMatOr, m0, m1, operand);
-            executable(&a, root, LatticeShape::new([16, 4])).unwrap()
+            executable(&a, root, bounds::fixed([16, 4])).unwrap()
         };
         const SWIZZLE: [u8; 2] = [0xFD, 0x0E];
         let invariant = build(1);
@@ -754,7 +755,7 @@ mod tests {
             a.push_unary(OpKind::Bits, word)
         });
         let root = a.push_ternary(OpKind::BitMatOr, m0, m1, operand);
-        let module = executable(&a, root, LatticeShape::new([16, 4])).unwrap();
+        let module = executable(&a, root, bounds::fixed([16, 4])).unwrap();
         let script = r#"
             const assert = require("node:assert/strict");
             const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
@@ -825,7 +826,7 @@ mod tests {
         ] {
             let mut a = ExprArena::new();
             let root = a.splice_term(fold.bits().into_kernel().term());
-            let module = executable(&a, root, LatticeShape::new([16, 1])).unwrap();
+            let module = executable(&a, root, bounds::fixed([16, 1])).unwrap();
             let script = r#"
                 const assert = require("node:assert/strict");
                 const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
@@ -876,7 +877,7 @@ mod tests {
     #[test]
     fn a_table_op_is_its_simd128_instruction() {
         let holds = |a: &ExprArena, root, encoding: &[u8]| {
-            let module = executable(a, root, LatticeShape::new([16, 1])).unwrap();
+            let module = executable(a, root, bounds::fixed([16, 1])).unwrap();
             module.windows(encoding.len()).any(|code| code == encoding)
         };
         let (a, found, counted) = looked_up_then_counted(&Kernel::y());
@@ -893,7 +894,7 @@ mod tests {
             let (a, found, counted) = looked_up_then_counted(&row);
             for (root, oracle) in [(found, "found"), (counted, "bits(found)")] {
                 let (sa, sroot) = shift_arena(&a, root);
-                let module = executable(&sa, sroot, LatticeShape::new([16, 1])).unwrap();
+                let module = executable(&sa, sroot, bounds::fixed([16, 1])).unwrap();
                 let script = r#"
                     const assert = require("node:assert/strict");
                     const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});
@@ -1003,7 +1004,7 @@ mod tests {
         // Put the gather exclusively in the false arm so `open_arm(_, _, IfArm::False)`
         // runs, and use partial width 7 so `store()` emits a 3-lane tail.
         let root = a.push_ternary(OpKind::If, cond, y, gather);
-        let module = executable(&a, root, LatticeShape::new([7, 1])).unwrap();
+        let module = executable(&a, root, bounds::fixed([7, 1])).unwrap();
 
         const V128_LOAD32_LANE: [u8; 2] = [0xFD, 0x56];
         const I32X4_REPLACE_LANE: [u8; 2] = [0xFD, 0x1C];
@@ -1046,7 +1047,7 @@ mod tests {
     #[test]
     fn relaxed_profile_emits_relaxed_opcodes_and_baseline_emits_none() {
         let (a, root) = relaxed_feature_arena();
-        let shape = LatticeShape::new([7, 1]);
+        let shape = bounds::fixed([7, 1]);
         let baseline = SimdProfile::Baseline.executable(&a, root, shape).unwrap();
         let relaxed = SimdProfile::Relaxed.executable(&a, root, shape).unwrap();
 
@@ -1134,7 +1135,7 @@ mod tests {
     fn host_profile_defaults_to_baseline_on_native_and_probe_flag_switches_emission() {
         assert_eq!(host_profile(), SimdProfile::Baseline);
         let (a, root) = relaxed_feature_arena();
-        let shape = LatticeShape::new([7, 1]);
+        let shape = bounds::fixed([7, 1]);
         const RELAXED_MADD: [u8; 3] = [0xFD, 0x85, 0x02];
         let from_zero = SimdProfile::from_probe_flag(0)
             .executable(&a, root, shape)
@@ -1166,7 +1167,7 @@ mod tests {
         let mask_word = a.push_unary(OpKind::Bits, tm);
         let root = a.push_ternary(OpKind::If, mask_word, ta, tb);
         let relaxed = SimdProfile::Relaxed
-            .executable(&a, root, LatticeShape::new([8, 1]))
+            .executable(&a, root, bounds::fixed([8, 1]))
             .unwrap();
         const RELAXED_LANESELECT: [u8; 3] = [0xFD, 0x8B, 0x02];
         const BASELINE_BITSELECT: [u8; 2] = [0xFD, 0x52];
@@ -1180,7 +1181,7 @@ mod tests {
         let (a, root) = relaxed_feature_arena();
         for profile in SimdProfile::ALL {
             let module = profile
-                .executable(&a, root, LatticeShape::new([7, 2]))
+                .executable(&a, root, bounds::fixed([7, 2]))
                 .unwrap();
             let script = r#"
                 const assert = require("node:assert/strict");
@@ -1236,7 +1237,7 @@ mod tests {
         let root = a.push_ternary(OpKind::If, mask_word, ta, tb);
         for profile in SimdProfile::ALL {
             let module = profile
-                .executable(&a, root, LatticeShape::new([7, 1]))
+                .executable(&a, root, bounds::fixed([7, 1]))
                 .unwrap();
             let script = r#"
                 const assert = require("node:assert/strict");
@@ -1323,10 +1324,10 @@ mod tests {
         let root = a.push_ternary(OpKind::NegMulAdd, x, y, c);
 
         let baseline = SimdProfile::Baseline
-            .executable(&a, root, LatticeShape::new([4, 1]))
+            .executable(&a, root, bounds::fixed([4, 1]))
             .expect("baseline wasm");
         let relaxed = SimdProfile::Relaxed
-            .executable(&a, root, LatticeShape::new([4, 1]))
+            .executable(&a, root, bounds::fixed([4, 1]))
             .expect("relaxed wasm");
 
         // `f32x4.relaxed_nmadd` is SIMD opcode `0x106` -> `0xFD 0x86 0x02` in LEB128.
@@ -1365,7 +1366,7 @@ mod tests {
             let y = a.push_var(1);
             let root = a.push_binary(OpKind::AbsDiff, x, y);
             let module = profile
-                .executable(&a, root, LatticeShape::new([4, 1]))
+                .executable(&a, root, bounds::fixed([4, 1]))
                 .expect("wasm");
             assert!(count(&module, &F32X4_SUB) >= 1 && count(&module, &F32X4_ABS) >= 1);
 
@@ -1377,7 +1378,7 @@ mod tests {
                 let [seven, nine] = [7.0, 9.0].map(|v| a.push_const(v));
                 let root = a.push_ternary(OpKind::If, mask, seven, nine);
                 let module = profile
-                    .executable(&a, root, LatticeShape::new([4, 1]))
+                    .executable(&a, root, bounds::fixed([4, 1]))
                     .expect("wasm");
                 assert!(count(&module, &F32X4_ABS) >= 2, "{op:?}: two magnitudes");
                 assert!(count(&module, &relation) >= 1, "{op:?}: its relation");
@@ -1417,7 +1418,7 @@ mod tests {
 
         for profile in SimdProfile::ALL {
             let module = profile
-                .executable(&a, root, LatticeShape::new([4, 2]))
+                .executable(&a, root, bounds::fixed([4, 2]))
                 .expect("wasm");
             let script = r#"
                 const assert = require("node:assert/strict");
@@ -1454,7 +1455,7 @@ mod tests {
 
         for profile in SimdProfile::ALL {
             let module = profile
-                .executable(&a, root, LatticeShape::new([4, 2]))
+                .executable(&a, root, bounds::fixed([4, 2]))
                 .expect("wasm");
             let script = r#"
                 const assert = require("node:assert/strict");
@@ -1497,7 +1498,7 @@ mod tests {
         let root = a.push_binary(OpKind::Atan2, ty, tx);
         for profile in SimdProfile::ALL {
             let module = profile
-                .executable(&a, root, LatticeShape::new([8, 1]))
+                .executable(&a, root, bounds::fixed([8, 1]))
                 .unwrap();
             let script = r#"
                 const assert = require("node:assert/strict");

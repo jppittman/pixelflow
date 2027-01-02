@@ -24,7 +24,7 @@ use crate::codegen::linker::{
     link_shared_object, load_shared_object, write_object,
 };
 use crate::ir::operations::OperationMatrix;
-use crate::ir::{ExprArena, Kernel, LatticeShape, OpKind, Variance};
+use crate::ir::{ExprArena, Kernel, bounds, OpKind, Variance};
 use crate::search::egraph::decision::SearchModel;
 use crate::search::egraph::{CostModel, DEFAULT_UNKNOWN_TRIPS};
 use crate::search::runtime::tiles::ApplicationSearch;
@@ -153,7 +153,7 @@ fn dylib_cost_matrix_round_trips_identically_with_operation_matrix_including_fol
 #[test]
 fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
     let extent = [16u32, 4u32];
-    let shape = LatticeShape::new(extent);
+    let shape = bounds::fixed(extent);
     let target = host_target();
 
     let heavy = Kernel::sum_over(8, |i| Kernel::x().mul(i).sin());
@@ -293,7 +293,7 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
 #[test]
 fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
     let extent = [16u32, 4u32];
-    let shape = LatticeShape::new(extent);
+    let shape = bounds::fixed(extent);
     let target = host_target();
 
     let callee = Kernel::x().add(&Kernel::y()).sin();

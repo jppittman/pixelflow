@@ -215,10 +215,7 @@ fn a_uniform_argument_is_bound_per_call() {
         "default cx = 1"
     );
 
-    let program = Manifold::compile(
-        &k.at([Kernel::constant(5.0), Kernel::constant(0.0)]),
-        [1, 1],
-    );
+    let program = pixelflow_core::Lattice::new([1, 1]).compile(&k.at([Kernel::constant(5.0), Kernel::constant(0.0)]));
     let mut block = program.block();
     block.set_declared([3.0, 2.0]).expect("cx and r");
     let moved = program.with_uniforms(&block).eval();

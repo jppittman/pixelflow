@@ -58,7 +58,7 @@ impl<'m> FrameImages<'m> {
     pub(crate) fn linearized(
         &self,
         kernel: &Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         lin: Linearize,
     ) -> Result<Linked, CompileError> {
         let build = |effective: &SearchModel| -> Result<Arc<CompiledKernel>, CompileError> {
@@ -73,7 +73,7 @@ impl<'m> FrameImages<'m> {
             let (mut arena, root) = arena.relink(root, &abi.buffers, &abi.uniforms);
             let root = crate::codegen::program::contramap_linear_to_2d(&mut arena, root, lin.width);
             let result =
-                Cpu.scheduled_emit(arena.term(root), LatticeShape::new([lin.len, 1]), effective)?;
+                Cpu.scheduled_emit(arena.term(root), bounds::fixed([lin.len, 1]), effective)?;
             Ok(Arc::new(result.code))
         };
         if let Some(model) = self.model {
@@ -147,7 +147,7 @@ impl<'m> FrameImages<'m> {
     ///
     /// # Errors
     /// Returns the search or emission error for a selected fresh build.
-    pub fn rows(&self, k: &Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
+    pub fn rows(&self, k: &Kernel, shape: bounds::Axes) -> Result<Linked, CompileError> {
         self.entry(k, shape, Stage::Rows)
     }
 
@@ -163,7 +163,7 @@ impl<'m> FrameImages<'m> {
     pub fn profile_extracted(
         &self,
         selected: crate::ir::Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<emit::CompileResult, CompileError> {
         Cpu.scheduled_emit(selected, shape, self.model())
     }
@@ -173,11 +173,11 @@ impl<'m> FrameImages<'m> {
     ///
     /// # Errors
     /// Returns a target emission error.
-    pub fn extracted(&self, k: &Kernel, shape: LatticeShape) -> Result<Linked, CompileError> {
+    pub fn extracted(&self, k: &Kernel, shape: bounds::Axes) -> Result<Linked, CompileError> {
         self.entry(k, shape, Stage::Extracted)
     }
 
-    fn entry(&self, k: &Kernel, shape: LatticeShape, stage: Stage) -> Result<Linked, CompileError> {
+    fn entry(&self, k: &Kernel, shape: bounds::Axes, stage: Stage) -> Result<Linked, CompileError> {
         let id = (stage, plan(k, shape).key);
         let local = self.built.borrow().get(&id).cloned();
         let aot = match stage {
@@ -268,7 +268,7 @@ mod tests {
         let expression = |u: &Uniform| Kernel::x().mul(&u.kernel()).add(&Kernel::constant(49.125));
         let first = expression(&a);
         let second = expression(&b);
-        let shape = LatticeShape::new([91, 13]);
+        let shape = bounds::fixed([91, 13]);
         let seen = Arc::new(Mutex::new(BTreeSet::new()));
         let log = seen.clone();
         let model = SearchModel::default().observe(move |o| {
@@ -290,7 +290,7 @@ mod tests {
         assert!(visits.contains("calls.materialize") && visits.contains("calls.reuse"));
         assert!(!visits.contains("costs.extraction.ready"));
         assert!(!visits.contains("allocation.vector_reserve"));
-        let different_shape = images.rows(&second, LatticeShape::new([91, 12])).unwrap();
+        let different_shape = images.rows(&second, bounds::fixed([91, 12])).unwrap();
         assert!(!Arc::ptr_eq(&rows.kernel, &different_shape.kernel));
         let another_trial = FrameImages::new(Some(&model)).rows(&first, shape).unwrap();
         assert!(!Arc::ptr_eq(&rows.kernel, &another_trial.kernel));
@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn toggling_one_cost_changes_the_warm_jit_decision_and_does_not_poison_the_slot() {
         let k = Kernel::x().add(&Kernel::constant(75.25)).sin();
-        let shape = LatticeShape::new([83, 9]);
+        let shape = bounds::fixed([83, 9]);
         let cached = compile(&k, shape).unwrap();
         let selected = compile_extracted(&k, shape).unwrap();
         let mut policy = SearchModel::default();

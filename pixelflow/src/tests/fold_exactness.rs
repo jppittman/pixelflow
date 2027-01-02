@@ -92,7 +92,7 @@ fn cancel(a: &mut ExprArena) -> ExprId {
 
 fn opt_root(a: &ExprArena, root: ExprId) -> ExprData {
     let out =
-        crate::search::runtime::optimize_runtime(a.term(root), crate::ir::LatticeShape::POINT)
+        crate::search::runtime::optimize_runtime(a.term(root), crate::ir::bounds::POINT)
             .expect("pure arithmetic must optimize");
     out.0.at(out.1).get().clone()
 }

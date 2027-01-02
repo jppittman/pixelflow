@@ -1,7 +1,7 @@
 //! Behavioral regression tests for co-ranging sibling reductions (`noise::fbm`,
 //! `Map::curl`, `sdf::aa`, and disjoint-body independent siblings).
 
-use pixelflow_core::{Kernel, Lattice, Manifold};
+use pixelflow_core::{Kernel, Lattice};
 use pixelflow_graphics::coord::Map;
 use pixelflow_graphics::noise;
 use pixelflow_graphics::sdf;
@@ -53,7 +53,7 @@ fn disjoint_siblings_kernel() -> Kernel {
 }
 
 fn eval_field(kernel: &Kernel) -> Vec<f32> {
-    let program = Manifold::compile(kernel, [W, H]);
+    let program = pixelflow_core::Lattice::new([W, H]).compile(kernel);
     Lattice::frame(W as usize, H as usize)
         .collapse(&program)
         .buffer()

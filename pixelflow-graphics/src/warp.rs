@@ -177,7 +177,7 @@ impl Warp {
     /// Radial zoom-punch centered at `[cx, cy]` in `[x, y]` space.
     #[must_use]
     pub fn punch([x, y]: [&Kernel; 2], [cx, cy]: [&Kernel; 2], amount: &Kernel) -> Self {
-        Self::from_offset(punch_offset(amount.clone()).at(x.sub(cx), y.sub(cy)))
+        Self::from_offset(punch_offset(amount.clone()).at([x.sub(cx), y.sub(cy)]))
     }
 
     /// Compact radial shockwave ring centered at `[cx, cy]` in `[x, y]` space.
@@ -197,7 +197,7 @@ impl Warp {
             "invalid shockwave half_width {half_width}"
         );
         Self::from_offset(
-            shock_offset(radius.clone(), gain.clone(), half_width).at(x.sub(cx), y.sub(cy)),
+            shock_offset(radius.clone(), gain.clone(), half_width).at([x.sub(cx), y.sub(cy)]),
         )
     }
 
@@ -211,7 +211,7 @@ impl Warp {
         pinch: &Kernel,
     ) -> Self {
         Self::from_offset(
-            swirl_offset(radius.clone(), twist.clone(), pinch.clone()).at(x.sub(cx), y.sub(cy)),
+            swirl_offset(radius.clone(), twist.clone(), pinch.clone()).at([x.sub(cx), y.sub(cy)]),
         )
     }
 

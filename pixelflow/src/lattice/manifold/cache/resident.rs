@@ -2,7 +2,7 @@
 //! The same closed expression can fill different input slots in successive
 //! schedules. Keep the slot local. Share only a matching physical plane.
 //! Weak references let the last owner reclaim it without a global flush.
-use super::{Arc, Kernel, LatticeShape, Plane, Reuse, Source, jit_cache, std};
+use super::{Arc, Kernel, bounds, Plane, Reuse, Source, jit_cache, std};
 use crate::search::egraph::decision::SearchModel;
 use alloc::{collections::VecDeque, sync::Weak, vec::Vec};
 
@@ -77,7 +77,7 @@ fn matches(prior: &Kernel, next: &Kernel, grid: [u32; 2], model: &SearchModel) -
 fn bucket(body: &Kernel, grid: [u32; 2]) -> u64 {
     use core::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    jit_cache::key_digest(body, LatticeShape::new(grid)).hash(&mut h);
+    jit_cache::key_digest(body, bounds::fixed(grid)).hash(&mut h);
     let sig = &body.link_signature().expanded;
     for u in &sig.uniforms {
         u.default.map(f32::to_bits).hash(&mut h);

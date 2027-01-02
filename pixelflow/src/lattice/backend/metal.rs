@@ -1,6 +1,7 @@
+pub(crate) mod device;
 use super::*;
-use crate::codegen::metal::{Plane, Program, Staged, Surface};
-use crate::ir::LatticeShape;
+use crate::ir::bounds;
+use crate::lattice::backend::metal::device::{Plane, Program, Staged, Surface};
 use crate::{
     DiscreteParam,
     lattice::quotient::{ProductBackend, Rates, Stages},
@@ -40,25 +41,15 @@ impl LatticeBackend for Metal {
             return plan.collapse(&[]);
         }
         Ok(Evaluated::new(
-            self.compile(kernel, extent)?.into_plane()?,
+            self.real(kernel, extent)?.into_plane()?,
             extent,
         ))
     }
 
     type Real = Result<crate::Manifold<Metal, f32>, Box<dyn core::error::Error>>;
 
-    fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real {
-        Program::indices(kernel, LatticeShape::new(extent))
-    }
-}
-
-impl Lattice<Metal> {
-    /// Prepare packed BGRA output for a platform-owned texture.
-    pub fn compile_surface(
-        &self,
-        kernel: &Kernel<crate::Word>,
-    ) -> Result<crate::Manifold<Metal, Surface>, Box<dyn core::error::Error>> {
-        Program::bgra(&kernel.expression(), self.extent)
+    fn real(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real {
+        Program::indices(kernel, bounds::fixed(extent))
     }
 }
 
@@ -76,7 +67,7 @@ impl ProductBackend for Metal {
     };
 
     fn stage(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Staged, Error> {
-        Staged::compile(kernel, LatticeShape::new(extent))
+        Staged::compile(kernel, bounds::fixed(extent))
     }
 }
 

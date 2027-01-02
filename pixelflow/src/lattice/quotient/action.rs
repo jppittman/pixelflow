@@ -3,7 +3,7 @@
 use super::{Pricing, ProductField, Schedule, Source, Stages, Use, quotient};
 use crate::ir::Fold;
 use crate::search::egraph::quotient::polynomial::Polynomial;
-use crate::{Kernel as K, Lattice, LatticeKernel};
+use crate::{Kernel as K, Lattice, Real, lattice::backend::Lower};
 use alloc::vec;
 
 /// A cyclic action by endomorphisms of a componentwise commutative monoid.
@@ -139,18 +139,19 @@ impl Residue {
     }
 }
 
+type Reduction<A> = K<Real, 2, Weighted<A>>;
 impl<A: Action> Weighted<A> {
     /// Construct a weighted reduction without sampling the input.
-    pub fn new(value: K, index: &K, action: A) -> Result<Self, &'static str> {
+    pub fn new(value: K, index: &K, action: A) -> Result<Reduction<A>, &'static str> {
         if !(1..=Fold::EXACT_BOUND).contains(&u64::from(action.components())) {
             return Err("component count outside the exact index domain");
         }
         let exponent = Polynomial::new(index, action.period())?;
-        Ok(Self {
+        Ok(K::from_body(Self {
             value,
             exponent,
             action,
-        })
+        }))
     }
 
     fn validate(&self, [n, c]: [u32; 2]) {
@@ -233,14 +234,23 @@ impl<A: Action> ProductField for Weighted<A> {
     }
 }
 
-impl<A: Action, B: super::BakeProduct> LatticeKernel<B> for Weighted<A> {
+impl<A: Action> ProductField for Reduction<A> {
+    fn direct(&self, extent: [u32; 2]) -> K {
+        self.inner.direct(extent)
+    }
+    fn schedule(&self, extent: [u32; 2], pricing: Pricing<'_>) -> Schedule {
+        self.inner.schedule(extent, pricing)
+    }
+}
+
+impl<A: Action, B: super::BakeProduct> Lower<Real, Weighted<A>> for B {
     type Program = Result<Stages<B::Program>, B::Error>;
     type Table = B::Baked;
-    fn prepare(&self, grid: &Lattice<B>) -> Self::Program {
-        grid.prepared(self, Use::Prepared)
+    fn lower(grid: &Lattice<B>, field: &Weighted<A>) -> Self::Program {
+        grid.prepared(field, Use::Prepared)
     }
-    fn tabulate(&self, grid: &Lattice<B>) -> Self::Table {
-        B::bake_product(grid.prepared(self, Use::Once))
+    fn evaluate(grid: &Lattice<B>, field: &Weighted<A>) -> Self::Table {
+        B::bake_product(grid.prepared(field, Use::Once))
     }
 }
 #[cfg(test)]

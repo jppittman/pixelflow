@@ -78,7 +78,8 @@ impl Manifold {
         let [w, h] = self.extent;
         if self.state.codes.parameters != 0
             // Imported entries have already been scheduled by the AOT linker.
-            || self.state.codes.resident.iter().any(|(shape,_)|shape.width_slot().is_none())
+            || kernel.is_extracted()
+            || matches!(kernel.root().get(), crate::ir::ExprData::Ref(k) if k.import().is_some())
         {
             return self;
         }
@@ -172,25 +173,8 @@ impl Manifold {
         if tables.size().0 == 0 {
             return None;
         }
-        let residual = if self.has_spans() {
-            Self::spans(&field, self.extent)
-        } else if self.state.codes.resident.is_empty() {
-            Self::compile_output(&field, self.extent, "index residual")
-        } else {
-            // Compile the selected residual, without recursively planning another one.
-            let shapes = self
-                .state
-                .codes
-                .resident
-                .iter()
-                .map(|(shape, _)| shape.extent());
-            Self::regions_with(
-                &field,
-                self.extent,
-                shapes,
-                crate::codegen::jit_cache::compile,
-            )
-        };
+        // The residual uses the same schedule ABI without planning itself again.
+        let residual = Self::spans(&field, self.extent);
         Some(Indexed::new(tables, residual, &params))
     }
 
@@ -287,7 +271,7 @@ mod tests {
         let out = grid.collapse(&code);
         assert!(snapshot.get().is_some());
         assert_eq!(out.buffer(), grid.bake(&field).buffer());
-        let direct = Manifold::compile_output(&field, [64, 32], "reference");
+        let direct = Manifold::spans(&field, [64, 32]);
         for value in [0.25, 1.5] {
             let bind = |p: &Manifold| {
                 let mut block = p.block();
@@ -317,7 +301,7 @@ mod tests {
             (named.clone(), plain.clone()),
             (named.add(&Kernel::x()), plain.add(&Kernel::x())),
         ] {
-            let want = grid.collapse(&Manifold::compile_output(&reference, [64, 32], "reference"));
+            let want = grid.collapse(&Manifold::spans(&reference, [64, 32]));
             for got in [grid.collapse(&grid.compile(&field)), grid.bake(&field)] {
                 for (got, want) in got.buffer().iter().zip(want.buffer()) {
                     assert!((got - want).abs() < 0.001, "{got} vs {want}");

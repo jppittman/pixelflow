@@ -18,7 +18,7 @@ fn sharing_the_test_preserves_all_true_mixed_and_all_false_samples() {
     let times = a.push_binary(OpKind::Mul, x, y);
     let right = a.push_ternary(OpKind::If, mask, times, x);
     let root = a.push_binary(OpKind::Add, left, right);
-    let shape = LatticeShape::new([67, 5]);
+    let shape = bounds::fixed([67, 5]);
     let mut programs = Vec::new();
     for price in [0, 1] {
         let events = Arc::new(Mutex::new(Vec::new()));

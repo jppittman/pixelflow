@@ -14,6 +14,7 @@
 //! - Fast hardcoded costs (`CostModel`)
 //! - Custom domain-specific cost models
 
+use crate::ir::Traversal as _;
 use super::node::ENode;
 use crate::ir::kind::OpMap;
 use crate::ir::{Fold, FoldHeader, OpKind, PlatformCostVector};
@@ -73,7 +74,7 @@ pub trait CostFunction {
     /// Number of visits to a node at this variance. The default keeps
     /// the ordinary scalar row ordering. Scheduled prices can express
     /// either sweep without changing the kernel's coordinate identities.
-    fn evaluations(&self, shape: crate::ir::LatticeShape, variance: crate::ir::Variance) -> u64 {
+    fn evaluations(&self, shape: crate::ir::bounds::Axes, variance: crate::ir::Variance) -> u64 {
         shape.evals(variance)
     }
 
@@ -626,7 +627,7 @@ impl OracleCostModel<'_> {
 }
 
 impl CostFunction for OracleCostModel<'_> {
-    fn evaluations(&self, shape: crate::ir::LatticeShape, variance: crate::ir::Variance) -> u64 {
+    fn evaluations(&self, shape: crate::ir::bounds::Axes, variance: crate::ir::Variance) -> u64 {
         self.base.evaluations(shape, variance)
     }
 

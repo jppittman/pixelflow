@@ -1,6 +1,6 @@
 //! A table of square kernels, each computed by the first reader that needs it.
 use super::super::{Vec, std};
-use super::{Arc, Claim, Kernel, Manifold, PIXEL_CENTER, Patch, PlaneRegion, Tiles};
+use super::{Arc, Claim, Kernel, PIXEL_CENTER, Patch, PlaneRegion, Tiles};
 use crate::lattice::EXACT_F32_INDEX;
 use crate::{FastMathGuard, IndexRange};
 use std::sync::{Mutex, MutexGuard};
@@ -205,7 +205,7 @@ impl TileTable {
         let _guard = unsafe { FastMathGuard::new() };
         let center = Kernel::constant(PIXEL_CENTER);
         let centered = build().at([Kernel::x().add(&center), Kernel::y().add(&center)]);
-        let program = Manifold::compile(&centered, [self.side as u32; 2]);
+        let program = crate::Lattice::new([self.side as u32; 2]).compile(&centered);
         let mut samples = alloc::vec![0.; self.side * self.side];
         let region = PlaneRegion::from(IndexRange::new(0, 0, self.side, self.side));
         program.collapse_rows(region, &mut samples);

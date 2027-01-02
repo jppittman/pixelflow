@@ -19,7 +19,7 @@ pub mod uniform_strip;
 pub(crate) mod work;
 use super::{Frozen, Job, Run, runtime_optimizer, saturated_for};
 use crate::ir::{
-    Dag, ExprArena, ExprData, ExprId, LatticeShape, Lit, Node, OpKind, SideTable, Term,
+    Dag, ExprArena, ExprData, ExprId, bounds, Lit, Node, OpKind, SideTable, Term,
     arena::{UniformDecl, UniformIdentity},
     variance,
 };
@@ -223,7 +223,7 @@ impl TileProgram {
         let Self { arena, root, axes } = self;
         let work = Box::new(work::Inventory::new(costs, ref_ops).tile_work(&arena, root));
         let cost = work
-            .price(Frequencies::rows(LatticeShape::new(tiling.tile)))
+            .price(Frequencies::rows(bounds::fixed(tiling.tile)))
             .checked_mul(u128::from(tiling.calls()))
             .expect("full tile traversal exceeds u128");
         TilePlan {
@@ -269,7 +269,7 @@ pub fn discover_with_search(
     );
     let t = a.term(root);
     let selected = t.has_precision().then(|| {
-        super::optimize_runtime_with_search(t, LatticeShape::new(extent), model)
+        super::optimize_runtime_with_search(t, bounds::fixed(extent), model)
             .expect("tile precision extraction")
     });
     let source = selected
@@ -307,7 +307,7 @@ fn flat(
     };
     let extract = |tile| {
         job.optimize(
-            Run::new(LatticeShape::new(tile), saturated_for).with_search(model),
+            Run::new(bounds::fixed(tile), saturated_for).with_search(model),
             None,
         )
     };

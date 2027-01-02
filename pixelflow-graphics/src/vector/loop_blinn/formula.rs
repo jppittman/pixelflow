@@ -162,7 +162,7 @@ mod staged {
             Self(Kernel::constant(0.0))
         }
 
-        fn at(&self, value: &Kernel, _unused: &Kernel) -> Self {
+        fn at(&self, [value, _]: [&Kernel; 2]) -> Self {
             Self(value.clone())
         }
     }
@@ -767,7 +767,7 @@ mod tests {
     use super::*;
     use crate::vector::loop_blinn::{PIECE_ROW_COLS, Piece, piece_row, row_at};
     use crate::vector::monotone::MonotoneQuad;
-    use pixelflow_core::{DiscreteManifold, Lattice, Manifold};
+    use pixelflow_core::{DiscreteManifold, Lattice};
 
     #[test]
     fn wrappers_preserve_table_backed_open_binder_without_minting_uniforms() {
@@ -785,7 +785,7 @@ mod tests {
             "piece_term minted unexpected uniforms: {:?}",
             area.uniforms()
         );
-        let compiled = Manifold::compile(&area, [4, 4]);
+        let compiled = pixelflow_core::Lattice::new([4, 4]).compile(&area);
         assert!(
             compiled.uniforms().is_empty(),
             "compiled piece_term fold minted unexpected uniforms: {:?}",
@@ -825,7 +825,7 @@ mod tests {
                 "{label}: pullback wrapper minted unexpected uniforms: {:?}",
                 masked.uniforms()
             );
-            let compiled = Manifold::compile(&masked, [6, 6]);
+            let compiled = pixelflow_core::Lattice::new([6, 6]).compile(&masked);
             assert!(
                 compiled.uniforms().is_empty(),
                 "{label}: compiled pullback fold minted unexpected uniforms: {:?}",

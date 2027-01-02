@@ -11,7 +11,7 @@
 
 use crate::codegen::pipeline::compile;
 use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena};
-use crate::ir::{LatticeShape, OpKind};
+use crate::ir::{bounds, OpKind};
 
 /// One slot past the scaled immediate's last: 4,096.
 const BUFFERS: usize = 4097;
@@ -36,7 +36,7 @@ fn a_context_slot_past_imm12_loads() {
     let last = a.push_buffer(buffers[BUFFERS - 1]);
     let gathered = a.push_binary(OpKind::RawGather, last, x);
     let root = a.push_binary(OpKind::Add, gathered, y);
-    let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
+    let shape = bounds::fixed([WIDTH as u32, ROWS as u32]);
     let code = compile(&a, root, shape).expect("a kernel reading slot 4,096 compiles");
 
     // The buffers a wrapped slot would read are all zero, so a kernel that

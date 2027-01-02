@@ -23,6 +23,8 @@
 //! therefore shared. One end of an interval is the difference between a rule
 //! that fires and a rule nobody can afford.
 
+#[cfg(test)]
+use crate::ir::Traversal as _;
 use core::ops::Range;
 
 use crate::ir::arena::{REDUCE_BINDER_BASE, REDUCE_BINDERS};
@@ -1384,7 +1386,7 @@ mod tests {
 
     #[test]
     fn index_precision_excludes_the_latch_and_accounts_for_stride() {
-        let [x, y] = crate::ir::LatticeShape::new([960, 540]).indices();
+        let [x, y] = crate::ir::bounds::fixed([960, 540]).indices();
         assert_eq!((x.bounds(), y.bounds()), (Some([0, 959]), Some([0, 539])));
         assert_eq!((x.bits(), y.bits()), (10, 10));
         let batch = IndexDomain::new(0..960, 4);

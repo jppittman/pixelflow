@@ -24,7 +24,7 @@
 use crate::codegen::jit_cache;
 use crate::codegen::jit_cache::FrameImages;
 use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
-use crate::ir::{Kernel, LatticeShape, OpKind};
+use crate::ir::{Kernel, bounds, OpKind};
 
 /// Lanes per row: deliberately not a multiple of any tier's batch, so every
 /// row ends in a remainder.
@@ -117,7 +117,7 @@ fn run(path: Path, cmp: Cmp, arms: Arms, pairs: &[(f32, f32)]) -> Vec<f32> {
     let b_data: Vec<f32> = padded.iter().map(|p| p.1).collect();
     let ids = [BufferIdentity::mint(), BufferIdentity::mint()];
     let (arena, root) = build(cmp, arms, rows, ids);
-    let shape = LatticeShape::new([WIDTH as u32, rows as u32]);
+    let shape = bounds::fixed([WIDTH as u32, rows as u32]);
     let mut out = vec![f32::NAN; rows * WIDTH];
     let origin = [0.0f32, 0.0];
     let no_uniforms: [f32; 0] = [];

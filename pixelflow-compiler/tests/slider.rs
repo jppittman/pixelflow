@@ -77,7 +77,7 @@ macro_rules! sliders {
         fn a_public_record_can_be_projected_on_either_side_of_collapse() {
             use pixelflow_core::{Kernel, Lattice};
             let grid = Lattice::index(5);
-            let track = slider().at(Kernel::constant(2.).sub(&Kernel::x()), 0.);
+            let track = slider().at([Kernel::from(Kernel::constant(2.).sub(&Kernel::x())), Kernel::from(0.)]);
             let program = grid.compile(&track);
             let table = grid.collapse(&program);
             let again = grid.bake(&table.kernel());
@@ -141,7 +141,7 @@ macro_rules! sliders {
         fn adjacent_thresholds_choose_one_whole_contact() {
             use pixelflow_core::Kernel;
             let grid = pixelflow_core::Lattice::index(19);
-            let field = boundary(72.).at(Kernel::constant(18.).sub(&Kernel::x()), 0.);
+            let field = boundary(72.).at([Kernel::from(Kernel::constant(18.).sub(&Kernel::x())), Kernel::from(0.)]);
             let program = grid.compile(&field);
             let mut block = program.block();
             for t in [72_f32.next_down(), 72., 72_f32.next_up()] {
@@ -203,7 +203,7 @@ fn a_pointer_batch_samples_the_placed_slider_without_a_frame() {
     let x = DiscreteParam::new(pointers.extent);
     let y = DiscreteParam::new(pointers.extent);
     let center = Kernel::input(10.);
-    let track = slider().at(x.nearest().sub(&center.clone()), y.nearest());
+    let track = slider().at([x.nearest().sub(&center.clone()), y.nearest()]);
     let program = pointers.compile(&track);
     let xs = x.snapshot(Arc::new(vec![9., 10., 11.]));
     let ys = y.snapshot(Arc::new(vec![0., 2., 0.]));
@@ -417,17 +417,17 @@ fn a_host_choice_and_a_warp_use_captured_and_supplied_tables_together() {
     let grid = Lattice::index(5);
     let x = DiscreteParam::new(grid.extent);
     let y = DiscreteParam::new(grid.extent);
-    let bg = grid.bake(&axes().at(4., 5.)).kernel();
-    let fg = axes().at(x.nearest(), y.nearest());
+    let bg = grid.bake(&axes().at([Kernel::from(4.), Kernel::from(5.)])).kernel();
+    let fg = axes().at([x.nearest(), y.nearest()]);
     let mask = Kernel::x().lt(&Kernel::constant(2.));
-    let chosen = RecordKernel::select(&mask, &fg, &bg);
+    let chosen = RecordKernel::select_record(&mask, &fg, &bg);
     let program = grid.compile(&chosen);
     let xs = x.snapshot(Arc::new(vec![1.; 5]));
     let ys = y.snapshot(Arc::new(vec![2.; 5]));
     let table = grid.collapse(&program.with_inputs(&[ys, xs.clone()]));
     assert_eq!(table.project(Pair::A).buffer(), [1., 1., 4., 4., 4.]);
     assert_eq!(table.project(Pair::B).buffer(), [2., 2., 5., 5., 5.]);
-    let shared = grid.compile(&axes().at(x.nearest(), x.nearest()));
+    let shared = grid.compile(&axes().at([x.nearest(), x.nearest()]));
     let table = grid.collapse(&shared.with_inputs(&[xs]));
     assert_eq!(table.project(Pair::A).buffer(), [1.; 5]);
     assert_eq!(table.project(Pair::B).buffer(), [1.; 5]);
@@ -463,7 +463,7 @@ fn a_prepared_record_has_one_extent() {
 fn missing_inputs_name_the_field_before_collapse() {
     let grid = Lattice::index(4);
     let open = pixelflow_core::DiscreteParam::new(grid.extent);
-    let _table = grid.bake(&axes().at(1., open.nearest()));
+    let _table = grid.bake(&axes().at([Kernel::from(1.), Kernel::from(open.nearest())]));
 }
 
 #[test]

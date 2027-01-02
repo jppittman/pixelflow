@@ -325,8 +325,8 @@ impl From<ScheduleParam> for ScheduleRange {
 }
 
 /// A composed expression fragment: the front-end value.
-pub struct Kernel<T = Real, const N: usize = 2> {
-    inner: Arc<KernelData>,
+pub struct Kernel<T = Real, const N: usize = 2, Body = Arc<KernelData>> {
+    pub(crate) inner: Body,
     result: core::marker::PhantomData<fn() -> T>,
 }
 
@@ -364,21 +364,53 @@ impl<T: Refinement> Kernel<T> {
     }
 }
 
-impl<T, const N: usize> Kernel<T, N> {
-    /// Precompose this kernel with one field per input. A spatial map
-    /// substitutes the axes, a formal map binds the authored ports.
+/// Storage algebra for a result. Refinements retain their type up to lowering.
+#[doc(hidden)]
+pub trait Output {
+    type Algebra;
+}
+impl Output for Real {
+    type Algebra = Real;
+}
+impl Output for Word {
+    type Algebra = Word;
+}
+impl<T: Refinement> Output for T {
+    type Algebra = Real;
+}
+
+impl<T, const N: usize, D> Kernel<T, N, D> {
+    pub(crate) fn from_body(inner: D) -> Self {
+        Self {
+            inner,
+            result: core::marker::PhantomData,
+        }
+    }
+}
+
+/// Precomposition acts pointwise on products.
+#[doc(hidden)]
+pub trait Pullback<const N: usize> {
+    fn precompose(&self, args: [Kernel; N]) -> Self;
+}
+impl<T, const N: usize, D: Pullback<N>> Kernel<T, N, D> {
+    /// Substitute one actual per domain coordinate. The result contract is preserved.
     #[must_use]
-    pub fn at(&self, inputs: [impl Into<Kernel>; N]) -> Kernel<T> {
-        let args = inputs.map(Into::into);
+    pub fn at(&self, inputs: [impl Into<Kernel>; N]) -> Kernel<T, 2, D> {
+        Kernel::from_body(self.inner.precompose(inputs.map(Into::into)))
+    }
+}
+impl<const N: usize> Pullback<N> for Arc<KernelData> {
+    fn precompose(&self, args: [Kernel; N]) -> Self {
         let field = Kernel::<Real> {
-            inner: self.inner.clone(),
+            inner: self.clone(),
             result: core::marker::PhantomData,
         };
-        let Some(ports) = &self.inner.ports else {
+        let Some(ports) = &self.ports else {
             let [x, y] = args.as_slice() else {
                 unreachable!("coordinate domain")
             };
-            return field.pullback(x, y).typed();
+            return field.pullback(x, y).inner;
         };
         let mut dst = ExprArena::new();
         let mut tables = field.inner.buffers.clone();
@@ -403,11 +435,11 @@ impl<T, const N: usize> Kernel<T, N> {
             }
         });
         let root = ports.apply(&mut dst, &actual);
-        Kernel::from_parts_carrying(dst, root, tables).typed()
+        Kernel::from_parts_carrying(dst, root, tables).inner
     }
 }
 
-impl<T, const N: usize> Clone for Kernel<T, N> {
+impl<T, const N: usize, Body: Clone> Clone for Kernel<T, N, Body> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -425,7 +457,7 @@ impl<T> Kernel<T> {
         self,
         fields: &[Kernel],
         axes: [ScheduleParam; D],
-        tables: &[crate::DiscreteParam],
+        tables: &[super::discrete::DiscreteParam],
     ) -> Self {
         assert!(D <= 2, "a frame has at most two axes");
         let mut field = self.expression();
@@ -578,7 +610,8 @@ pub(crate) struct ArgumentLayout {
     pub(crate) tables: Vec<usize>,
 }
 
-struct KernelData {
+#[doc(hidden)]
+pub struct KernelData {
     arguments: Option<Arc<ArgumentLayout>>,
     ports: Option<alloc::boxed::Box<crate::ir::variance::Residual<ExprArena>>>,
     signature: std::sync::OnceLock<alloc::boxed::Box<LinkSignature>>,
@@ -608,6 +641,8 @@ enum Built {
     /// A graph built in one piece — a leaf, a closed fold, a warp, an adopted
     /// arena — held in the kernel's layout.
     Piece,
+    /// A linked extraction can go straight to scheduling and emission.
+    Extracted,
     /// One result of a graph shared by several outputs. Only demanded
     /// projections acquire a scalar layout.
     Projection(Arc<Rooted<ExprData>>, usize),
@@ -721,7 +756,7 @@ impl KernelHeapMeasure {
                 }
             }
             match &data.built {
-                Built::Piece => {}
+                Built::Piece | Built::Extracted => {}
                 Built::Projection(rooted, _) => {
                     let rptr = Arc::as_ptr(rooted) as usize;
                     if self.seen_rooted.insert(rptr) {
@@ -759,7 +794,7 @@ fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprDat
             continue;
         }
         let id = match &kernel.inner.built {
-            Built::Piece | Built::Projection(..) => {
+            Built::Piece | Built::Extracted | Built::Projection(..) => {
                 splice(&mut b, &mut slots, kernel.root(), &kernel.inner.env)
             }
             Built::Apply(op, operands) if expanded => {
@@ -848,6 +883,18 @@ impl Terms for Values {
 }
 
 impl Kernel {
+    pub(crate) fn from_extraction(arena: ExprArena, root: ExprId) -> Self {
+        let mut result = Self::from_parts(arena, root);
+        Arc::get_mut(&mut result.inner)
+            .expect("new extraction")
+            .built = Built::Extracted;
+        result
+    }
+
+    pub(crate) fn is_extracted(&self) -> bool {
+        matches!(self.inner.built, Built::Extracted)
+    }
+
     fn wrap(
         rooted: Rooted<ExprData>,
         env: Environment,
@@ -925,7 +972,7 @@ impl<T> Kernel<T> {
                 builder.finish(&[root])
             }
             Built::Apply(op, operands) => lay_out(*op, operands, &data.env),
-            Built::Piece => unreachable!("a piece is built with its graph"),
+            Built::Piece | Built::Extracted => unreachable!("a piece is built with its graph"),
         })
     }
 
@@ -2243,6 +2290,7 @@ impl Kernel {
         merge_buffer_data(&mut buffers, bindings);
         let data = &*self.inner;
         let (term, layout) = match &data.built {
+            Built::Extracted => (Built::Extracted, Memo::built(self.layout().clone())),
             Built::Piece => (Built::Piece, Memo::built(self.layout().clone())),
             Built::Projection(graph, index) => {
                 (Built::Projection(Arc::clone(graph), *index), Memo::empty())
@@ -2322,7 +2370,7 @@ impl Kernel {
 
     /// The tabulations this kernel carries, by the [`BufferIdentity`] each
     /// was seeded under ([`Kernel::with_buffer_data`]) — every buffer a
-    /// consumer (`Manifold::compile`) can bind without gathering a binding
+    /// consumer (`Lattice::compile`) can bind without gathering a binding
     /// separately from the kernel that reads it.
     pub fn buffer_data(&self) -> impl Iterator<Item = (BufferIdentity, &Arc<[f32]>)> {
         self.inner.buffers.iter().map(|(id, data)| (*id, data))

@@ -38,7 +38,7 @@
 //! as a wrong total even though the monoid is commutative.
 
 use crate::codegen::lattice::compile;
-use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, OpKind};
+use crate::ir::{ExprArena, ExprId, Kernel, bounds, OpKind};
 use crate::search::egraph::native::{
     CostFunction, CostModel, CostNode, RuleSet, Saturation, SaturationConfig, Vocabulary, extract,
     fold_rules, insert,
@@ -66,7 +66,7 @@ impl CostFunction for LoopsCostMore {
 /// Compile a lattice-invariant kernel (no X/Y dependence) at a single-point
 /// lattice and read the value it computes.
 fn eval_point(arena: &ExprArena, root: ExprId) -> f32 {
-    let jit = compile(arena, root, LatticeShape::POINT).expect("JIT compile");
+    let jit = compile(arena, root, bounds::POINT).expect("JIT compile");
     let mut out = [0.0f32; 1];
     let origin = [0.0f32, 0.0f32];
     // SAFETY: this arena declares no buffers and no uniform (a pure
@@ -195,7 +195,7 @@ fn price_exact_index_forms_without_changing_the_reduction_value() {
             [Bound::Lit(lo), Bound::Lit(hi)],
             body,
         );
-        let (g, w) = seed_with_witness(a.term(r), &runtime_optimizer(LatticeShape::POINT)).unwrap();
+        let (g, w) = seed_with_witness(a.term(r), &runtime_optimizer(bounds::POINT)).unwrap();
         let mut costs = CostModel::latency_prior();
         costs.set_cost(OpKind::Exp2, 1000);
         costs.set_cost(OpKind::Mul, 1000);

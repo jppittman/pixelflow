@@ -1,6 +1,4 @@
-use pixelflow_core::{
-    DiscreteParam, IndexRange, Kernel as K, Lattice, Manifold, lattice::quotient::Quotient,
-};
+use pixelflow_core::{DiscreteParam, IndexRange, Kernel as K, Lattice};
 use std::{sync::Arc, time::Instant};
 fn main() {
     for n in [
@@ -11,7 +9,10 @@ fn main() {
         let x = K::x();
         let k = K::sum_over(n as u32, |i| i.lt(&x).select(p.nearest().at(i, &y), &y));
         let t = Instant::now();
-        let plan = Quotient::compile(&k, n).expect("factor");
+        let plan = Lattice::new([u32::try_from(n).unwrap(), 1])
+            .prepare_product(&k)
+            .unwrap()
+            .expect("factor");
         let prep = t.elapsed();
         let values: Vec<_> = (0..n).map(|i| (i % 13) as f32 - 6.).collect();
         let mut total = 0.;
@@ -34,7 +35,9 @@ fn main() {
         times.sort_by(f64::total_cmp);
         let mut direct = vec![];
         if n <= 16384 {
-            let original = Manifold::compile(&k, [n as u32, 1]).with_inputs(&args);
+            let original = pixelflow_core::Lattice::new([n as u32, 1])
+                .compile(&k)
+                .with_inputs(&args);
             let mut dst = vec![0.; n];
             for _ in 0..5 {
                 let t = Instant::now();

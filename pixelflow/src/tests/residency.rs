@@ -6,7 +6,7 @@
 
 use crate::codegen::emit::{CompileResult, CompiledKernel};
 use crate::codegen::lattice::compile;
-use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
+use crate::ir::{ExprArena, ExprId, bounds, OpKind};
 
 /// `build`'s kernel over the lattice coordinates `x` and `y`, compiled at one
 /// point.
@@ -22,7 +22,7 @@ fn compiled(build: impl FnOnce(&mut ExprArena, ExprId, ExprId) -> ExprId) -> Com
     });
     let [x, y] = [a.push_uniform(ux), a.push_uniform(uy)];
     let root = build(&mut a, x, y);
-    compile(&a, root, LatticeShape::POINT).expect("the kernel compiles")
+    compile(&a, root, bounds::POINT).expect("the kernel compiles")
 }
 
 /// The one sample of a kernel compiled at one point, with `(x, y)` bound as uniforms.

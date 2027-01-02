@@ -603,7 +603,7 @@ pub struct CellGridKernels<S = CellGridSlots> {
 /// # Panics
 ///
 /// Panics on a degenerate shape: zero cells or an empty atlas. Buffers too
-/// large to index exactly in `f32` are refused by [`Manifold::compile`],
+/// large to index exactly in `f32` are refused by [`Lattice::compile`],
 /// which sees every declared buffer's real extents rather than this shape's
 /// idea of them. Metric preconditions are [`CellGridMetrics`]'s, checked
 /// where a metric is written.
@@ -698,7 +698,7 @@ impl CellGridProgram {
         let sy = Kernel::y().add(&band_y.clone()).add(&half);
         let channels = core::array::from_fn(|c| {
             let masked = in_grid.select(&channels[c], Kernel::constant(default_bg[c]));
-            Manifold::compile(&masked.at([sx.clone(), sy.clone()]), extent)
+            pixelflow_core::Lattice::new(extent).compile(&masked.at([sx.clone(), sy.clone()]))
         });
         Self {
             shape,
@@ -844,7 +844,8 @@ mod tests {
     #[should_panic(expected = "no value was given for `cell_grid.")]
     fn a_grid_without_its_metrics_is_refused() {
         let channels = TINY_SHAPE.channel_kernels().channels;
-        let program = Manifold::compile(&channels[0], [TINY_SHAPE.frame_w, TINY_SHAPE.frame_h]);
+        let program = pixelflow_core::Lattice::new([TINY_SHAPE.frame_w, TINY_SHAPE.frame_h])
+            .compile(&channels[0]);
         let _bound = program.with_uniforms(&program.block());
     }
 
@@ -1548,7 +1549,7 @@ mod tests {
                 let masked = in_grid
                     .select(channel, k(default_bg[c]))
                     .at([Kernel::x().add(&half), Kernel::y().add(&half)]);
-                let manifold = Manifold::compile(&masked, [frame_w, frame_h]);
+                let manifold = pixelflow_core::Lattice::new([frame_w, frame_h]).compile(&masked);
                 let mut block = manifold.block();
                 slots.write(&mut block, &metrics).expect("same slots");
                 let mut want = vec![0.0f32; w * h];

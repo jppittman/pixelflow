@@ -90,7 +90,7 @@ impl<P: Pixel> PackedManifold<P> {
     /// # Panics
     ///
     /// Panics if `P` has no packed RGBA form, on a degenerate extent, or for
-    /// anything [`Manifold::compile`] refuses — too many buffer slots, a buffer
+    /// anything [`pixelflow_core::Lattice::compile`] refuses — too many buffer slots, a buffer
     /// past exact `f32` indexing, or a compile failure.
     #[must_use]
     pub fn compile(color: &Rgba, extent: [u32; 2]) -> Self {
@@ -110,35 +110,6 @@ impl<P: Pixel> PackedManifold<P> {
                 .expect("compile packed field"),
             _pixel: PhantomData,
         }
-    }
-
-    /// Compile a colour into resident power-of-two row spans up to `max_span`
-    /// so any frame width and height can be rendered by rescheduling spans
-    /// without recompiling.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `P` has no packed RGBA form, `max_span` is zero, or compilation fails.
-    #[must_use]
-    pub fn compile_resizable(color: &Rgba, max_span: u32) -> Self {
-        let shifts = packed_shifts_of::<P>("PackedManifold::compile_resizable");
-        Self::compile_field_resizable(&packed_kernel(color, shifts), max_span)
-    }
-
-    /// Compile a previously packed field into resident power-of-two row spans
-    /// up to `max_span` for zero-recompile resizing.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `P` has no packed RGBA form, `max_span` is zero, or compilation fails.
-    #[must_use]
-    pub fn compile_field_resizable(field: &Kernel<Word>, max_span: u32) -> Self {
-        let _ = packed_shifts_of::<P>("PackedManifold::compile_field_resizable");
-        assert!(
-            max_span > 0,
-            "PackedManifold::compile_field_resizable: empty max_span"
-        );
-        Self::compile_field(field, [max_span, 1])
     }
 
     /// This program reading `param` from `table` in every frame.

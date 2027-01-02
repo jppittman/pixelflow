@@ -44,7 +44,7 @@ pub use lit::Lit;
 pub mod operations;
 pub mod variance;
 
-pub use variance::{LatticeShape, Variance};
+pub use variance::{bounds, Traversal, Variance};
 
 pub mod arena;
 pub mod requirement;
@@ -110,7 +110,9 @@ pub use term::Term;
 pub mod optimize;
 pub use optimize::{Identity, Optimize, Rewritten, Then};
 
+pub(crate) mod discrete;
 pub mod kernel;
+pub mod record;
 pub use arena::BindingStage;
 pub(crate) use kernel::Uniform;
 pub use kernel::{

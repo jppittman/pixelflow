@@ -78,7 +78,7 @@ fn bind_table() -> (DiscreteArgument, Kernel) {
 /// independent of X/Y here — the reduce binder is the only varying index —
 /// so a 1x1 lattice is enough to pull the one value out.
 fn collapse_scalar(kernel: &Kernel, binding: DiscreteArgument) -> f32 {
-    let program = Manifold::compile(kernel, [1, 1]);
+    let program = pixelflow_core::Lattice::new([1, 1]).compile(kernel);
     let bound = program.with_inputs(&[binding]);
     let out = Lattice::frame(1, 1).collapse(&bound);
     out.buffer()[0]
@@ -232,7 +232,7 @@ fn a_second_composition_at_a_second_shape_reads_its_own_table() {
         let kernel = Kernel::sum_over(TABLE_ROWS as u32, |i| {
             table.at([&Kernel::constant(col as f32), i]).mul(i)
         });
-        let program = Manifold::compile(&kernel, [3, 2]);
+        let program = pixelflow_core::Lattice::new([3, 2]).compile(&kernel);
         let bound = program.with_inputs(&[binding]);
         let out = Lattice::frame(3, 2).collapse(&bound);
         let want = host_column_weighted_sum(col);

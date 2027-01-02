@@ -1744,7 +1744,7 @@ mod tests {
     fn grid_origin_reaches_load_contiguous_through_full_schedule_pipeline() {
         use crate::codegen::pass::Pass;
         use crate::codegen::schedule::schedule_for_batches;
-        use crate::ir::LatticeShape;
+        use crate::ir::bounds;
         use crate::ir::arena::{BufferDecl, BufferIdentity};
         use crate::ir::kind::OpSet;
 
@@ -1773,7 +1773,7 @@ mod tests {
                 }
                 let root = a.push_gather(buf, x, y);
                 let scoped = schedule_for_batches(
-                    LatticeShape::new(shape),
+                    bounds::fixed(shape),
                     4,
                     OpSet::EMPTY,
                     crate::codegen::platform_search_model(),

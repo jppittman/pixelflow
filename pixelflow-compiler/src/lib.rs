@@ -261,7 +261,7 @@ use proc_macro::TokenStream;
 ///
 /// ```no_run
 /// use pixelflow_compiler::kernel;
-/// use pixelflow_core::{Lattice, Manifold};
+/// use pixelflow_core::{Lattice};
 ///
 /// kernel! {
 ///     /// An axis-aligned box: a record.
@@ -282,7 +282,7 @@ use proc_macro::TokenStream;
 /// let b = Bounds { x0: 8.0, y0: 8.0, x1: 40.0, y1: 40.0 };
 /// let once = lattice.bake(&rings(4, b, 1.0, 0.0));            // one call, baked
 ///
-/// let program = Manifold::compile(&rings(4, b, 1.0, 0.0), lattice.extent);
+/// let program = pixelflow_core::Lattice::new(lattice.extent).compile(&rings(4, b, 1.0, 0.0));
 /// let mut block = program.block();
 /// RingsArgs { count: 4, b, fg: 0.5, bg: 0.25 }.write_into(&mut block)?;
 /// let again = lattice.collapse(&program.with_uniforms(&block));

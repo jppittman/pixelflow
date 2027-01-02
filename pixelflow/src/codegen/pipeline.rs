@@ -1,6 +1,7 @@
 //! The native driver composes the portable schedule with instruction
 //! selection, register allocation and assembly for the host ISA.
 
+use crate::ir::Traversal as _;
 use crate::codegen::emit::{self, CompileResult};
 use crate::codegen::isa::{self, Target};
 use crate::codegen::jit_cache::grid::Grid;
@@ -13,7 +14,7 @@ use crate::codegen::{
         rows::{Prepared, RowBody},
     },
 };
-use crate::ir::{ExprArena, ExprId, LatticeShape, Term};
+use crate::ir::{ExprArena, ExprId, bounds, Term};
 use crate::search::{representation::JointKey, runtime::ProductFold};
 /// Legalization of a collapse of a lattice of `shape` on a target of
 /// `lanes` lanes, which has an instruction for the optional ops in `native`:
@@ -22,7 +23,7 @@ use crate::search::{representation::JointKey, runtime::ProductFold};
 /// legalization (`crate::ir::passes`'s module doc for why).
 #[cfg(test)]
 pub(crate) fn legalization<'a>(
-    shape: LatticeShape,
+    shape: bounds::Axes,
     lanes: u32,
     native: impl Into<crate::codegen::schedule::Native>,
 ) -> impl Pass<Input = Term<'a>, Output = crate::codegen::program::Factored> {
@@ -69,7 +70,7 @@ pub(crate) fn legalization<'a>(
 /// mask names no count.
 pub(crate) fn compile_term(
     term: Term<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> Result<CompileResult, CompileError> {
     compile_term_with_schedule(term, shape, isa::target().search_model())
 }
@@ -78,7 +79,7 @@ impl crate::codegen::jit_cache::Cpu {
     pub(crate) fn scheduled_rows(
         &self,
         kernel: &crate::ir::Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
     ) -> Result<CompileResult, CompileError> {
         compile_rows_with_schedule(kernel, shape, model)
@@ -87,7 +88,7 @@ impl crate::codegen::jit_cache::Cpu {
     pub(crate) fn scheduled_emit(
         &self,
         term: Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
     ) -> Result<CompileResult, CompileError> {
         compile_term_with_schedule(term, shape, model)
@@ -96,7 +97,7 @@ impl crate::codegen::jit_cache::Cpu {
     pub(crate) fn compile_rows(
         &self,
         kernel: &crate::ir::Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<CompileResult, CompileError> {
         let link = &kernel.link_signature().expanded;
         let mut search = crate::search::runtime::RowSearch::for_kernel(kernel, shape);
@@ -137,7 +138,7 @@ pub(crate) fn rows_machine(
 /// The extent and coordinate preconditions of [compile_term] apply.
 pub fn compile_rows_with_schedule(
     kernel: &crate::ir::Kernel,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: &crate::search::egraph::decision::SearchModel,
 ) -> Result<CompileResult, CompileError> {
     ScheduledRows { kernel, model }.compile(shape, RowScope::General)
@@ -162,7 +163,7 @@ impl ScheduledRows<'_> {
 
     fn compile(
         self,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         scope: RowScope<'_>,
     ) -> Result<CompileResult, CompileError> {
         let Self { kernel, model } = self;
@@ -183,7 +184,7 @@ struct LatticeEntry<'a> {
 impl LatticeEntry<'_> {
     fn compile(
         self,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
         scope: RowScope<'_>,
     ) -> Result<CompileResult, CompileError> {
@@ -208,7 +209,7 @@ impl LatticeEntry<'_> {
 /// traffic for diagnostics. All entries perform production row selection.
 pub mod lattice {
     use super::{
-        CompileError, CompileResult, ExprArena, ExprId, LatticeEntry, LatticeShape, RowScope, Term,
+        CompileError, CompileResult, ExprArena, ExprId, LatticeEntry, bounds, RowScope, Term,
         isa,
     };
     use crate::search::egraph::decision::SearchModel;
@@ -220,7 +221,7 @@ pub mod lattice {
     pub fn compile(
         a: &ExprArena,
         r: ExprId,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<CompileResult, CompileError> {
         compile_term(a.term(r), shape)
     }
@@ -231,7 +232,7 @@ pub mod lattice {
     /// Propagates search, legalization and emission failures.
     pub fn compile_term(
         term: Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<CompileResult, CompileError> {
         compile_term_with_schedule(term, shape, isa::target().search_model())
     }
@@ -242,7 +243,7 @@ pub mod lattice {
     /// Propagates search, legalization and emission failures.
     pub fn compile_term_with_schedule(
         term: Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &SearchModel,
     ) -> Result<CompileResult, CompileError> {
         let abi = crate::codegen::backend::Slots {
@@ -265,7 +266,7 @@ enum RowScope<'a> {
     Grid(Grid, &'a mut Option<JointKey>),
 }
 
-fn row_target(target: Target, shape: LatticeShape) -> crate::search::runtime::RowTarget {
+fn row_target(target: Target, shape: bounds::Axes) -> crate::search::runtime::RowTarget {
     let lanes = emit::lanes(target.isa());
     crate::search::runtime::RowTarget {
         lanes,
@@ -310,7 +311,7 @@ impl<'m> RowEmitter<'m> {
             key,
         } = selection;
         if let Some(key) = key {
-            let producer = LatticeShape::new([key.keys(), 1]);
+            let producer = bounds::fixed([key.keys(), 1]);
             let (_, storage) = bound.expect("a joint key requires a bound grid");
             *storage = Some(key);
             return self.emit_rows(&program, producer, link);
@@ -328,7 +329,7 @@ impl<'m> RowEmitter<'m> {
     fn emit_rows(
         self,
         program: &crate::search::runtime::ColumnProgram,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         link: crate::codegen::backend::Slots<'_>,
     ) -> Result<(emit::Machine, usize), CompileError> {
         let term = crate::codegen::backend::linked(&program.term, link);
@@ -348,7 +349,7 @@ impl<'m> RowEmitter<'m> {
 /// The extent and coordinate preconditions of [compile_term] apply.
 pub(crate) fn compile_term_with_schedule(
     term: Term<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: &crate::search::egraph::decision::SearchModel,
 ) -> Result<CompileResult, CompileError> {
     let (machine, tables) = RowEmitter {
@@ -365,7 +366,7 @@ impl<'m> RowEmitter<'m> {
     fn machine(
         self,
         term: Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         product: Option<ProductFold>,
     ) -> Result<(emit::Machine, usize), CompileError> {
         self.compiler(shape)
@@ -377,7 +378,7 @@ impl<'m> RowEmitter<'m> {
             .emit(self.target)
     }
 
-    fn compiler(self, shape: LatticeShape) -> Rows<'m> {
+    fn compiler(self, shape: bounds::Axes) -> Rows<'m> {
         Rows {
             target: row_target(self.target, shape),
             model: self.model,
@@ -399,7 +400,7 @@ impl<'m> RowEmitter<'m> {
 pub(crate) fn compile(
     arena: &ExprArena,
     root: ExprId,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> Result<CompileResult, CompileError> {
     compile_term(arena.term(root), shape)
 }
@@ -435,7 +436,7 @@ pub(crate) mod tests {
             atomic::{AtomicUsize, Ordering},
         };
         let field = Kernel::x().sin().add(&Kernel::y().cos());
-        let shape = LatticeShape::new([64, 8]);
+        let shape = bounds::fixed([64, 8]);
         let visits = Arc::new(AtomicUsize::new(0));
         let count = visits.clone();
         let model = crate::codegen::platform_search_model()
@@ -470,7 +471,7 @@ pub(crate) mod tests {
 
     /// The stages that make a schedule, at a width a test chooses: everything
     /// a compile runs before scoping.
-    pub(crate) fn schedule_for(term: Term<'_>, shape: LatticeShape, lanes: u32) -> Lowered {
+    pub(crate) fn schedule_for(term: Term<'_>, shape: bounds::Axes, lanes: u32) -> Lowered {
         let schedule = legalization(shape, lanes, OpSet::EMPTY)
             .then(Lower(crate::codegen::program::XorLayout::Rows));
         schedule.run(term).expect("legalize")
@@ -480,7 +481,7 @@ pub(crate) mod tests {
     /// rows of eight at four lanes, so the column fold is one fold and
     /// nothing is left over to strip-mine (a width that is not a multiple of
     /// the lanes makes a main fold and a remainder that share one store).
-    const TWO_BATCHES: LatticeShape = LatticeShape::new([8, 2]);
+    const TWO_BATCHES: bounds::Axes = bounds::fixed([8, 2]);
     const FOUR_LANES: u32 = 4;
 
     /// The scoped schedule of `kernel` at `TWO_BATCHES` and `FOUR_LANES`.
@@ -697,7 +698,7 @@ pub(crate) mod tests {
             arena: legalized,
             root: new_root,
             ..
-        } = legalization(LatticeShape::new([4, 1]), FOUR_LANES, OpSet::EMPTY)
+        } = legalization(bounds::fixed([4, 1]), FOUR_LANES, OpSet::EMPTY)
             .run(a.term(root))
             .expect("legalize");
         // The arena holds the kernel's two folds and no loop of the lattice's.
@@ -750,7 +751,7 @@ pub(crate) mod tests {
             arena: legalized,
             root: new_root,
             ..
-        } = legalization(LatticeShape::new([4, 2]), FOUR_LANES, OpSet::EMPTY)
+        } = legalization(bounds::fixed([4, 2]), FOUR_LANES, OpSet::EMPTY)
             .run(a.term(root))
             .expect("legalize");
 
@@ -828,7 +829,7 @@ pub(crate) mod tests {
             "an unguarded second consumer must fail guard coverage"
         );
 
-        let lowered = schedule_for(a.term(root), LatticeShape::new([4, 2]), FOUR_LANES);
+        let lowered = schedule_for(a.term(root), bounds::fixed([4, 2]), FOUR_LANES);
         let scoped = Nest.run(lowered).expect("the schedule nests");
         let schedule: Vec<&Def> = core::iter::once(&scoped.body)
             .map(|region| &region.schedule)
@@ -865,7 +866,7 @@ pub(crate) mod tests {
         let x = a.push_var(0);
         let z = a.push_var(2);
         let root = a.push_binary(crate::ir::OpKind::Add, x, z);
-        let _refused = super::compile(&a, root, LatticeShape::new([4, 4]));
+        let _refused = super::compile(&a, root, bounds::fixed([4, 4]));
     }
 
     #[test]
@@ -882,7 +883,7 @@ pub(crate) mod tests {
         let ctx = [core::ptr::null()];
         for width in [64, 67] {
             const H: usize = 5;
-            let shape = LatticeShape::new([width, H as u32]);
+            let shape = bounds::fixed([width, H as u32]);
             let lowered = schedule_for(arena.term(root), shape, 4);
             assert_eq!(
                 lowered.traversal.order,
@@ -990,7 +991,7 @@ pub(crate) mod tests {
         let right = a.push_ternary(OpKind::If, inside, high, root);
         let siblings = a.push_binary(OpKind::Add, left, right);
         let scoped = schedule_for_batches(
-            LatticeShape::new([64, 3]),
+            bounds::fixed([64, 3]),
             4,
             OpSet::EMPTY,
             crate::codegen::platform_search_model(),
@@ -1007,7 +1008,7 @@ pub(crate) mod tests {
     }
 
     fn check_product(kernel: crate::ir::Kernel) {
-        let shape = LatticeShape::new([64, 3]);
+        let shape = bounds::fixed([64, 3]);
         let selected = crate::search::runtime::optimize_columns(
             kernel.term(),
             shape,
@@ -1086,7 +1087,7 @@ pub(crate) mod tests {
             read.add(&i.sqrt())
         });
 
-        let shape = LatticeShape::new([64, 3]);
+        let shape = bounds::fixed([64, 3]);
         let lanes = core::num::NonZeroU32::new(FOUR_LANES).expect("four");
         let native = OpSet::EMPTY.with(OpKind::Lookup);
         let kept = |kernel: &Kernel| {
@@ -1279,7 +1280,7 @@ pub(crate) mod tests {
         let y = a.push_var(1);
         let root = a.push_gather(buf, x, y);
         let kernel = Kernel::from_parts(a, root);
-        let shape = LatticeShape::new([w, h]);
+        let shape = bounds::fixed([w, h]);
         let neon = isa::Isa::Neon.guaranteed();
 
         for origin in [[0.0f32, 0.0], [0.5, 0.5]] {

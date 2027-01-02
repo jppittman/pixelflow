@@ -811,13 +811,13 @@ mod tests {
         let grid = [21, 18];
         let identity = producer(&body, grid, [21., 18.]);
         let scaled = producer(&body, grid, [42., 9.]);
-        let a = crate::codegen::jit_cache::compile(&identity, crate::ir::LatticeShape::new(grid))
+        let a = crate::codegen::jit_cache::compile(&identity, crate::ir::bounds::fixed(grid))
             .expect("unit spacing");
-        let b = crate::codegen::jit_cache::compile(&scaled, crate::ir::LatticeShape::new(grid))
+        let b = crate::codegen::jit_cache::compile(&scaled, crate::ir::bounds::fixed(grid))
             .expect("two spacings");
         assert!(alloc::sync::Arc::ptr_eq(&a.kernel, &b.kernel));
-        let first = crate::Manifold::compile(&identity, grid);
-        let second = crate::Manifold::compile(&scaled, grid);
+        let first = crate::Lattice::new(grid).compile(&identity);
+        let second = crate::Lattice::new(grid).compile(&scaled);
         let mut out1 = vec![0.; 21 * 18];
         let mut out2 = vec![0.; 21 * 18];
         first.collapse_rows(PlaneRegion::new(21, 18), &mut out1);
@@ -839,7 +839,7 @@ mod tests {
         let original = a.kernel().sub(&b.kernel());
         let (fixed, _) = Plan::discover(&original).deferred_frame([1, 1], &[a.kernel()]);
         assert_eq!(fixed.uniforms(), &[a.decl()]);
-        let m = crate::Manifold::compile(&fixed, [1, 1]);
+        let m = crate::Lattice::new([1, 1]).compile(&fixed);
         let mut args = m.block();
         args.set(a, 5.).expect("bind varying input");
         assert_eq!(m.with_uniforms(&args).eval(), 3.);
@@ -859,7 +859,7 @@ mod tests {
         assert!(scene.buffers().is_empty());
         assert_eq!(scene.uniforms(), &[time.decl()]);
         assert!(matches!(*scene.root(), ExprData::Var(0)));
-        let program = crate::Manifold::compile(&scene, [2, 3]);
+        let program = crate::Lattice::new([2, 3]).compile(&scene);
         let mut args = program.block();
         args.set_declared([8.])
             .expect("preserve the scene arguments");
@@ -891,7 +891,7 @@ mod tests {
             "specialization must preserve the updated call and its independent sibling"
         );
         assert_eq!(frame.linked().uniforms(), &[a.decl()]);
-        let program = crate::Manifold::compile(&frame, [5, 3]);
+        let program = crate::Lattice::new([5, 3]).compile(&frame);
         let mut args = program.block();
         args.set(a, 6.).expect("bind live input from a reference");
         let mut out = [0.; 15];
@@ -954,7 +954,7 @@ mod tests {
         let eager = plan.pixel_program(size);
         let lattice = Lattice::new(size);
         let programs = [
-            lattice.compile_samples(&f),
+            lattice.compile(&crate::lattice::backend::sample_centers(&f)),
             lattice.compile(&eager),
             lattice.compile(&open).with_cache(&cache),
         ];
@@ -1072,8 +1072,8 @@ mod tests {
         );
         let lattice = Lattice::new(size);
         let programs = [
-            lattice.compile_samples(&field),
-            lattice.compile_samples(&open).with_cache(&cache),
+            lattice.compile(&crate::lattice::backend::sample_centers(&field)),
+            lattice.compile(&crate::lattice::backend::sample_centers(&open)).with_cache(&cache),
         ];
         for v in [0., 4., -2.] {
             let [a, b] = programs.each_ref().map(|p| {
@@ -1381,7 +1381,7 @@ mod tests {
         let lattice = Lattice::new(extent);
         let render = |k: &Kernel, centered: bool, t: f32| {
             let program = if centered {
-                lattice.compile_samples(k)
+                lattice.compile(&crate::lattice::backend::sample_centers(k))
             } else {
                 lattice.compile(k)
             };
@@ -1419,7 +1419,7 @@ mod tests {
         let lattice = Lattice::new(EXTENT);
         let render = |k: &Kernel, centered: bool, t: f32| {
             let program = if centered {
-                lattice.compile_samples(k)
+                lattice.compile(&crate::lattice::backend::sample_centers(k))
             } else {
                 lattice.compile(k)
             };
@@ -1447,7 +1447,7 @@ mod tests {
         let (open, decisions) = Plan::discover(&k).deferred_pixels(extent);
         let cache = decisions.prepare_shared();
         assert_eq!(cache.resident(), 0);
-        let program = crate::Manifold::compile(&open, extent).with_cache(&cache);
+        let program = crate::Lattice::new(extent).compile(&open).with_cache(&cache);
         let result = program.eval();
         assert!(result.is_finite());
         assert_eq!(cache.resident(), 1);

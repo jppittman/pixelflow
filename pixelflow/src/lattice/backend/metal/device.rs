@@ -1,13 +1,11 @@
 //! Opt-in, synchronous Metal tabulation of scalar kernels on macOS.
 //! The grid covers either single samples or complete vertical runs within tiles.
-use super::{
-    backend::Backend,
-    msl::{Destination, Input, Linked, Metal, Sampling, metal_search_model},
-    shader::Sort,
+use crate::codegen::internal::{
+    Backend, Destination, Input, Linked, Metal, Sampling, Sort, metal_search_model,
 };
-pub use crate::codegen::metal_cost::{cost_model, cost_vector};
-
-use crate::ir::{Kernel, LatticeShape, arena::BufferDecl};
+pub use crate::codegen::internal::{cost_model, cost_vector};
+use crate::ir::Traversal as _;
+use crate::ir::{Kernel, arena::BufferDecl, bounds};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     ptr::NonNull,
@@ -204,7 +202,7 @@ pub struct Staged<T = f32> {
 }
 impl Staged {
     /// Prepare exactly the unbound tables as plane parameters.
-    pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    pub fn compile(kernel: &Kernel, shape: bounds::Axes) -> Result<Self, Error> {
         Self::link(kernel, shape, Metal::indices())
     }
 
@@ -230,7 +228,7 @@ impl Staged<u32> {
 }
 
 impl<T> Staged<T> {
-    fn link(kernel: &Kernel, shape: LatticeShape, target: Metal) -> Result<Self, Error> {
+    fn link(kernel: &Kernel, shape: bounds::Axes, target: Metal) -> Result<Self, Error> {
         let mut slots = vec![];
         let program = Program::link(
             kernel,
@@ -273,14 +271,14 @@ mod resident {
         type State<T> = State<T>;
 
         fn prepare_word(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
-            let mut program = Program::words(kernel, LatticeShape::new(extent))?;
+            let mut program = Program::words(kernel, bounds::fixed(extent))?;
             program.state.surface = Some(Box::new(Program::bgra(kernel, extent)?));
             Ok(program)
         }
 
         fn bake_words(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Self::Words, Error> {
             // A completed plane never needs a presentation pipeline.
-            Self::words(Program::words(kernel, LatticeShape::new(extent))?)
+            Self::words(Program::words(kernel, bounds::fixed(extent))?)
         }
 
         type Words = crate::lattice::Evaluated;
@@ -302,7 +300,7 @@ impl Program {
     }
 
     /// Compile a real-valued kernel. Unsupported operations and inputs are errors.
-    pub(crate) fn indices(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    pub(crate) fn indices(kernel: &Kernel, shape: bounds::Axes) -> Result<Self, Error> {
         Self::build(kernel, shape, Metal::indices())
     }
 }
@@ -377,14 +375,14 @@ impl Program<u32> {
         Self::words(&kernel, product.shape())
     }
 
-    pub(crate) fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    pub(crate) fn words(kernel: &Kernel, shape: bounds::Axes) -> Result<Self, Error> {
         Self::build(kernel, shape, Metal::words())
     }
 
     #[cfg(feature = "schedule-experiment")]
     fn priced_pixels(
         kernel: &Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         prices: Prices<'_>,
     ) -> Result<Self, Error> {
         Self::link(
@@ -414,7 +412,7 @@ impl Program<Surface> {
     pub(crate) fn bgra(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
         Self::build(
             kernel,
-            LatticeShape::new(extent),
+            bounds::fixed(extent),
             Metal {
                 sort: Sort::Word,
                 destination: Destination::Texture,
@@ -453,7 +451,7 @@ impl<T> Program<T> {
         }
         Ok(())
     }
-    fn build(kernel: &Kernel, shape: LatticeShape, metal: Metal) -> Result<Self, Error> {
+    fn build(kernel: &Kernel, shape: bounds::Axes, metal: Metal) -> Result<Self, Error> {
         Self::link(
             kernel,
             shape,
@@ -465,7 +463,7 @@ impl<T> Program<T> {
 
     fn link(
         kernel: &Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         metal: Metal,
         slots: Option<&mut Vec<(usize, BufferDecl)>>,
         prices: Prices<'_>,
@@ -491,7 +489,8 @@ impl<T> Program<T> {
         let pipeline = if let Some((id, (source, tile, lanes))) = image {
             Pipeline::install(id, (source.to_owned(), (tile, lanes)))?
         } else {
-            let (source, grid) = linked.compile_with_search(kernel, shape, prices.frame)?;
+            let (source, grid) =
+                linked.compile_with_search(kernel, crate::codegen::internal::TILE, prices.frame)?;
             Pipeline::install(0, (source, grid.dispatch_geometry()))?
         };
         for (slot, binding) in linked.inputs.iter().enumerate() {
@@ -647,11 +646,11 @@ impl Pipeline {
 /// Four initial dispatches per arm are excluded from the measurements.
 #[cfg(feature = "schedule-experiment")]
 pub fn profile_runs(
-    trial: crate::codegen::metal_bench::Trial<'_>,
+    trial: crate::lattice::backend::metal_bench::Trial<'_>,
     models: [&SearchModel; 2],
-) -> Result<crate::codegen::metal_bench::RunPair, Error> {
+) -> Result<crate::lattice::backend::metal_bench::RunPair, Error> {
     let batch = measure(trial, models.map(Prices::run_only), |ids| ids[1] == 0)?;
-    Ok(crate::codegen::metal_bench::RunPair {
+    Ok(crate::lattice::backend::metal_bench::RunPair {
         samples: batch.samples,
         identical: batch.ids[1] == 0,
         changed_outputs: batch.changed[1],
@@ -662,24 +661,24 @@ pub fn profile_runs(
 /// Full frames remain legal. The caller decides cancellation from identities.
 #[cfg(feature = "schedule-experiment")]
 pub fn profile_schedules<const N: usize>(
-    trial: crate::codegen::metal_bench::Trial<'_>,
+    trial: crate::lattice::backend::metal_bench::Trial<'_>,
     models: [&SearchModel; N],
     cancel: impl FnOnce([usize; N]) -> bool,
-) -> Result<crate::codegen::metal_bench::ScheduleBatch<N>, Error> {
+) -> Result<crate::lattice::backend::metal_bench::ScheduleBatch<N>, Error> {
     measure(trial, models.map(|m| Prices { frame: m }), cancel)
 }
 
 #[cfg(feature = "schedule-experiment")]
 fn measure<const N: usize>(
-    crate::codegen::metal_bench::Trial {
+    crate::lattice::backend::metal_bench::Trial {
         kernel,
         shape,
         seed,
         rounds,
-    }: crate::codegen::metal_bench::Trial<'_>,
+    }: crate::lattice::backend::metal_bench::Trial<'_>,
     prices: [Prices<'_>; N],
     cancel: impl FnOnce([usize; N]) -> bool,
-) -> Result<crate::codegen::metal_bench::ScheduleBatch<N>, Error> {
+) -> Result<crate::lattice::backend::metal_bench::ScheduleBatch<N>, Error> {
     if !matches!(N, 2 | 4) || rounds == 0 {
         return Err("Metal timing needs two or four arms and at least one round".into());
     }
@@ -741,7 +740,7 @@ fn measure<const N: usize>(
             }
         }
     }
-    Ok(crate::codegen::metal_bench::ScheduleBatch {
+    Ok(crate::lattice::backend::metal_bench::ScheduleBatch {
         ids,
         changed,
         samples,
@@ -751,7 +750,7 @@ fn measure<const N: usize>(
 /// Verify the chosen dispatch against the frame and time both on a fixed input.
 /// Reports GPU timestamps and synchronous wall times in alternating order.
 #[cfg(feature = "schedule-experiment")]
-pub fn compare_pixels(name: &str, kernel: &Kernel, shape: LatticeShape) -> Result<(), Error> {
+pub fn compare_pixels(name: &str, kernel: &Kernel, shape: bounds::Axes) -> Result<(), Error> {
     use std::time::Instant;
     let centered = crate::lattice::backend::sample_centers(kernel);
     let mut baseline = Program::words(&centered, shape)?;
@@ -796,7 +795,7 @@ fn nested_definitions_rebind_and_warp() {
     let frame = crate::codegen::linker::held(metal_search_model());
     let mut gpu = Program::<f32>::link(
         &k,
-        LatticeShape::new([16, 2]),
+        bounds::fixed([16, 2]),
         Metal::indices(),
         None,
         Prices { frame: &frame },

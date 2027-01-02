@@ -3,7 +3,7 @@
 
 use super::emit::CallContext;
 use crate::codegen::CompileError;
-use crate::ir::{ExprArena, ExprId, LatticeShape};
+use crate::ir::{ExprArena, ExprId, bounds};
 use crate::search::egraph::decision::SearchModel;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,7 +22,7 @@ impl crate::codegen::jit_cache::Cpu {
     pub(crate) fn scheduled_rows(
         &self,
         kernel: &crate::ir::Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &SearchModel,
     ) -> Result<CompileResult, CompileError> {
         let abi = &kernel.link_signature().expanded;
@@ -36,7 +36,7 @@ impl crate::codegen::jit_cache::Cpu {
     pub(crate) fn scheduled_emit(
         &self,
         term: crate::ir::Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &SearchModel,
     ) -> Result<CompileResult, CompileError> {
         emit_module(term, shape, model)
@@ -45,7 +45,7 @@ impl crate::codegen::jit_cache::Cpu {
     pub(crate) fn compile_rows(
         &self,
         kernel: &crate::ir::Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<CompileResult, CompileError> {
         use crate::codegen::backend::Backend;
         self.compile(kernel, shape)
@@ -55,7 +55,7 @@ impl crate::codegen::jit_cache::Cpu {
 pub(crate) fn compile(
     arena: &ExprArena,
     root: ExprId,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> Result<CompileResult, CompileError> {
     emit_module(
         arena.term(root),
@@ -85,7 +85,7 @@ pub fn emission_count() -> usize {
 
 fn emit_module(
     term: crate::ir::Term<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: &SearchModel,
 ) -> Result<CompileResult, CompileError> {
     EMISSIONS.fetch_add(1, Ordering::Relaxed);

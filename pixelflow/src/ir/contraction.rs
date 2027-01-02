@@ -1,8 +1,9 @@
 //! A contraction retains its type and output domain until a schedule is chosen.
 //! Its canonical term is an ordinary bounded reduction. In particular a
 //! contraction can itself be an operand without an intermediate buffer.
+use crate::ir::Traversal as _;
 use crate::ir::{
-    BitMatrix, Cost, ExprArena, Int, Kernel, KnownRange, LatticeShape, Monoid, Word,
+    BitMatrix, Cost, ExprArena, Int, Kernel, KnownRange, bounds, Monoid, Word,
     arena::BufferDecl,
 };
 use core::marker::PhantomData;
@@ -198,7 +199,7 @@ pub fn inner_product<A: Algebra>(
 /// Output lattice and the number of shared indices.
 #[derive(Clone, Copy, Debug)]
 pub struct Domain {
-    pub shape: LatticeShape,
+    pub shape: bounds::Axes,
     pub inner: u32,
 }
 
@@ -206,7 +207,7 @@ pub struct Domain {
 /// repricing or expanding the reduction never reruns an operand builder.
 pub struct Contraction<A: Algebra> {
     kernel: Kernel,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     inner: u32,
     algebra: PhantomData<A>,
 }
@@ -227,7 +228,7 @@ impl<A: Algebra> Contraction<A> {
     ) -> Self {
         Self::contract(
             Domain {
-                shape: LatticeShape::new([n, m]),
+                shape: bounds::fixed([n, m]),
                 inner: k,
             },
             |i| left(&Kernel::y().floor(), i),
@@ -285,7 +286,7 @@ impl<A: Algebra> Contraction<A> {
     }
 
     #[must_use]
-    pub fn shape(&self) -> LatticeShape {
+    pub fn shape(&self) -> bounds::Axes {
         self.shape
     }
     #[must_use]

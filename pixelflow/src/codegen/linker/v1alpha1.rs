@@ -295,7 +295,7 @@ impl AbiKind {
 pub enum ExtentSpec {
     /// Specialized for a fixed `[width, height]` lattice extent.
     Fixed([u32; 2]),
-    /// Runtime-dynamic extent passed via `ctx` (reserved).
+    /// The collapse context appends the X and Y origins and active span length.
     Dynamic,
 }
 

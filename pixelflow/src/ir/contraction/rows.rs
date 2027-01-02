@@ -1,6 +1,6 @@
 //! Packed GF(2) row contraction. Storage is independent of traversal.
 use super::{Contraction, Gf2, read};
-use crate::ir::{Int, Kernel, LatticeShape, Word, arena::BufferDecl};
+use crate::ir::{Int, Kernel, bounds, Word, arena::BufferDecl};
 
 /// `A[m,k] B[k,n]` over GF(2). One word holds 32 consecutive columns,
 /// least significant bit first. No row padding or implicit tail bits.
@@ -49,8 +49,8 @@ impl PackedRows {
 
     /// One sample per output word.
     #[must_use]
-    pub fn shape(self) -> LatticeShape {
-        LatticeShape::new([self.right.width, self.left.height])
+    pub fn shape(self) -> bounds::Axes {
+        bounds::fixed([self.right.width, self.left.height])
     }
 
     /// Portable word expression. A selected bit broadcasts to a full mask.

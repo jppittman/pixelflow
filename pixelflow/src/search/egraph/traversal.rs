@@ -1,6 +1,7 @@
 //! An ordered collection is a fold with [] as identity and concatenation
 //! as combiner. Split its body into adjacent pairs. Push pairing down
 //! pointwise operators and commute pairs of equal-domain folds.
+use crate::ir::Traversal as _;
 use super::fold_rules::{HeadNode, HeadRef, Plan};
 use super::{
     EClassId as Id, EGraph, ENode as N, FrozenGraph, Rewrite, RewriteAction, RootShapes, Saturation,
@@ -584,7 +585,7 @@ mod tests {
     }
     #[test]
     fn symbolic_collection_extracts_for_the_lattice() {
-        use crate::ir::{ExprArena, LatticeShape, OpKind};
+        use crate::ir::{ExprArena, bounds, OpKind};
         let mut a = ExprArena::new();
         let x = a.push_var(0);
         let idx = Binder::from_slot(0).unwrap();
@@ -595,7 +596,7 @@ mod tests {
         let at = |w, h| {
             crate::search::runtime::optimize_columns(
                 a.term(f),
-                LatticeShape::new([w, h]),
+                bounds::fixed([w, h]),
                 core::num::NonZeroU32::new(4).unwrap(),
             )
             .unwrap()
@@ -615,7 +616,7 @@ mod tests {
             ..product::Weights::ZERO
         };
         let repriced =
-            crate::search::runtime::RowSearch::new(a.term(f), LatticeShape::new([64, 32]))
+            crate::search::runtime::RowSearch::new(a.term(f), bounds::fixed([64, 32]))
                 .with_search(&policy)
                 .extract(core::num::NonZeroU32::new(4))
                 .unwrap();

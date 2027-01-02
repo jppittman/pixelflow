@@ -2,7 +2,7 @@
 use alloc::borrow::Cow;
 
 use crate::codegen::CompileError;
-use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, key::Canonical};
+use crate::ir::{ExprArena, ExprId, Kernel, bounds, key::Canonical};
 
 pub(crate) trait Backend {
     type Program;
@@ -14,25 +14,25 @@ pub(crate) trait Backend {
     fn extract_rows(
         &self,
         kernel: &Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
     ) -> Result<alloc::sync::Arc<(ExprArena, ExprId)>, Self::Error>;
     fn emit(
         &self,
         arena: &ExprArena,
         root: ExprId,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<Self::Program, Self::Error>;
 
     // Optimize named units before linking. Extraction can reorder slots, so
     // restore the canonical ABI shared by the caller and the compiled code.
-    fn compile(&self, kernel: &Kernel, shape: LatticeShape) -> Result<Self::Program, Self::Error> {
+    fn compile(&self, kernel: &Kernel, shape: bounds::Axes) -> Result<Self::Program, Self::Error> {
         self.compile_with_search(kernel, shape, self.search_model())
     }
     fn compile_with_search(
         &self,
         kernel: &Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
     ) -> Result<Self::Program, Self::Error> {
         let optimized = self.extract_rows(kernel, shape, model)?;
@@ -62,7 +62,9 @@ pub(crate) fn linked<'a, 'b>(
     link: impl Into<Slots<'b>>,
 ) -> Cow<'a, (ExprArena, ExprId)> {
     let link = link.into();
-    if link.buffers.is_empty() && link.uniforms.is_empty() {
+    // Extraction can leave dead declarations even when the caller has
+    // no inputs. They would displace the private schedule slots.
+    if term.0.buffers() == link.buffers && term.0.uniforms() == link.uniforms {
         return Cow::Borrowed(term);
     }
     let (arena, root) = term;

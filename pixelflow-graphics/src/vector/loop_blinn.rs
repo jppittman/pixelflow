@@ -1005,7 +1005,7 @@ mod tests {
         let reference = {
             let table = DiscreteManifold::new(real.to_vec(), PIECE_ROW_COLS, 1).kernel();
             let area = Kernel::sum_over(1, |i| piece_term(&row_at(&table, i)));
-            let bound = Manifold::compile(&area, [4, 4]);
+            let bound = pixelflow_core::Lattice::new([4, 4]).compile(&area);
             Lattice::frame(4, 4).collapse(&bound).into_buffer()
         };
         assert!(
@@ -1021,7 +1021,7 @@ mod tests {
         let table = DiscreteManifold::new(rows, PIECE_ROW_COLS, 4).kernel();
         let count = ScheduleParam::new(1);
         let area = Kernel::sum_schedule(count, |i| piece_term(&row_at(&table, i)));
-        let bound = Manifold::compile(&area, [4, 4]);
+        let bound = pixelflow_core::Lattice::new([4, 4]).compile(&area);
         let actual = Lattice::frame(4, 4).collapse(&bound).into_buffer();
         assert_eq!(
             reference, actual,

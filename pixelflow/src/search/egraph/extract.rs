@@ -4,6 +4,8 @@
 //! the "best" one according to a cost model and materialises it as an
 //! [`crate::ir::ExprArena`].
 
+#[cfg(test)]
+use crate::ir::Traversal as _;
 mod fixed_point;
 mod grouped;
 mod progress;
@@ -18,7 +20,7 @@ use super::decision::{self, Site};
 use super::graph::{EGraph, FrozenGraph};
 use super::node::{EClassId, ENode};
 use super::provenance::ENodeId;
-use crate::ir::{ExprArena, ExprId, LatticeShape, Lit, OpKind, Variance};
+use crate::ir::{ExprArena, ExprId, bounds, Lit, OpKind, Variance};
 use alloc::collections::BinaryHeap;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
@@ -745,11 +747,11 @@ impl Selection {
     /// The price of the term, in both shapes that matter.
     ///
     /// Prices *this* term and minimizes nothing: no node is reconsidered. A
-    /// node's op cost is weighted by [`LatticeShape::evals`] of the variance
+    /// node's op cost is weighted by [`Traversal::evals`] of the variance
     /// of the form chosen below it, so a subexpression that depends on
     /// nothing is priced once per call and an X-dependent one once per
     /// sample. Leaves are free (`CostModel::node_op_cost`), so under
-    /// [`LatticeShape::POINT`] `ChoiceCost::dag` equals the latency-prior
+    /// [`bounds::POINT`] `ChoiceCost::dag` equals the latency-prior
     /// cost of the arena [`Self::to_arena`] builds from the same term, **when
     /// the term holds no fold**: a fold's body is a scope paid `trips` times
     /// ([`Self::dag_price`]), which the arena's node count does not see.
@@ -1032,7 +1034,7 @@ pub struct ExtractedDAG {
     /// which is what the emitted kernel pays. The term materializes as one
     /// arena node per reachable e-class and codegen let-binds the shared
     /// ones, so under
-    /// [`LatticeShape::POINT`] this equals the latency-prior cost of that
+    /// [`bounds::POINT`] this equals the latency-prior cost of that
     /// arena — the property every measurement in this repo assumes when it
     /// re-costs the materialized arena instead of reading a field here.
     ///
@@ -1280,9 +1282,9 @@ impl ChoiceCost {
     }
 }
 
-/// The production extraction of `root`, priced at [`LatticeShape::POINT`].
+/// The production extraction of `root`, priced at [`bounds::POINT`].
 pub fn extract_dag<C: CostFunction>(egraph: &EGraph, root: EClassId, costs: &C) -> ExtractedDAG {
-    extract_dag_scoped(egraph, root, costs, LatticeShape::POINT)
+    extract_dag_scoped(egraph, root, costs, bounds::POINT)
 }
 
 /// Materialize the native extraction at point extent and return its tree cost.
@@ -1300,7 +1302,7 @@ pub fn extract<C: CostFunction>(
 /// [`extract_dag`], pricing each node by how often the lattice evaluates it.
 ///
 /// The cost of a program is not the cost of its text but of its execution:
-/// a node's op cost is multiplied by [`LatticeShape::evals`] of the variance
+/// a node's op cost is multiplied by [`Traversal::evals`] of the variance
 /// of the form chosen for it, so a subexpression that depends on nothing (a
 /// uniform's arithmetic) is priced once per call, one that depends only on Y
 /// once per row, and one that touches X once per sample. Every extent is
@@ -1315,7 +1317,7 @@ pub fn extract<C: CostFunction>(
 /// which loop-invariant code motion after the fact can only discover, never
 /// choose between.
 ///
-/// [`LatticeShape::POINT`] weights everything by one, so `extract_dag`'s
+/// [`bounds::POINT`] weights everything by one, so `extract_dag`'s
 /// behavior is unchanged.
 ///
 /// # The objective (#1116)
@@ -1346,7 +1348,7 @@ pub fn extract_dag_scoped<C: CostFunction>(
     egraph: &EGraph,
     root: EClassId,
     costs: &C,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> ExtractedDAG {
     extract_dag_over(
         Frozen::new(egraph.as_frozen(), root).problem(),
@@ -1461,7 +1463,7 @@ pub const SHARED_DAG_PASS_BYTE_BUDGET: usize = 256 << 20;
 /// each node by how often it is evaluated.
 pub(crate) struct Pricing<'a, C> {
     pub(crate) costs: &'a C,
-    pub(crate) shape: LatticeShape,
+    pub(crate) shape: bounds::Axes,
 }
 
 impl<C: CostFunction> Pricing<'_, C> {
@@ -1534,7 +1536,7 @@ pub(crate) fn extract_dag_objectives<C: CostFunction>(
     egraph: &EGraph,
     root: EClassId,
     costs: &C,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> (ExtractedDAG, ExtractedDAG) {
     (
         extract_dag_tree_arm(egraph, root, costs, shape),
@@ -1549,7 +1551,7 @@ pub(crate) fn extract_dag_tree_arm<C: CostFunction>(
     egraph: &EGraph,
     root: EClassId,
     costs: &C,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> ExtractedDAG {
     let frozen = Frozen::new(egraph.as_frozen(), root);
     let mut dp = Dp::production(costs, shape);
@@ -1573,7 +1575,7 @@ pub(crate) fn extract_dag_shared_arm<C: CostFunction>(
     egraph: &EGraph,
     root: EClassId,
     costs: &C,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> ExtractedDAG {
     let frozen = Frozen::new(egraph.as_frozen(), root);
     let mut dp = Dp::production(costs, shape);
@@ -1880,7 +1882,7 @@ enum Scoped {
 pub(crate) struct Dp<'a, C, T, R> {
     progress: Progress,
     costs: &'a C,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     ties: T,
     rec: R,
 }
@@ -1888,14 +1890,14 @@ pub(crate) struct Dp<'a, C, T, R> {
 #[cfg(test)]
 impl<'a, C: CostFunction> Dp<'a, C, Insertion, ()> {
     /// Production's instance: ties to insertion order, nothing recorded.
-    pub(crate) fn production(costs: &'a C, shape: LatticeShape) -> Self {
+    pub(crate) fn production(costs: &'a C, shape: bounds::Axes) -> Self {
         Self::new(costs, shape, Insertion, ())
     }
 }
 
 impl<'a, C: CostFunction, T, R> Dp<'a, C, T, R> {
     /// The same DP under a chosen tie-break, writing to `rec`.
-    pub(crate) fn new(costs: &'a C, shape: LatticeShape, ties: T, rec: R) -> Self {
+    pub(crate) fn new(costs: &'a C, shape: bounds::Axes, ties: T, rec: R) -> Self {
         Self {
             progress: Progress::default(),
             costs,
@@ -3301,12 +3303,12 @@ mod tests {
         };
 
         assert_eq!(
-            chosen(LatticeShape::POINT),
+            chosen(bounds::POINT),
             OpKind::MulAdd,
             "with no lattice the fused form is one instruction against two"
         );
         assert_eq!(
-            chosen(LatticeShape::new([256, 256])),
+            chosen(bounds::fixed([256, 256])),
             OpKind::Add,
             "over a frame the fused form pays for Z at every sample"
         );
@@ -3342,7 +3344,7 @@ mod tests {
 
         let full = shared_dag_dp_pass(
             Frozen::new(egraph.as_frozen(), root).problem(),
-            &mut Dp::production(&costs, LatticeShape::POINT),
+            &mut Dp::production(&costs, bounds::POINT),
             usize::MAX,
         );
         let full_choices = full
@@ -3364,7 +3366,7 @@ mod tests {
         let budget = full.stats.reach_bytes / 2;
         let cut = shared_dag_dp_pass(
             Frozen::new(egraph.as_frozen(), root).problem(),
-            &mut Dp::production(&costs, LatticeShape::POINT),
+            &mut Dp::production(&costs, bounds::POINT),
             budget,
         );
         assert!(
@@ -3380,7 +3382,7 @@ mod tests {
 
         // Under the production budget this chain fits, and the report says
         // which term came back and what it cost to know.
-        let scoped = extract_dag_scoped(&egraph, root, &costs, LatticeShape::POINT);
+        let scoped = extract_dag_scoped(&egraph, root, &costs, bounds::POINT);
         let stats = scoped
             .report
             .shared_pass
@@ -3391,7 +3393,7 @@ mod tests {
             "fixture must fit the production budget for this half of the test"
         );
         assert_ne!(scoped.report.objective, ExtractionObjective::TreeOnly);
-        let shared = extract_dag_shared_arm(&egraph, root, &costs, LatticeShape::POINT);
+        let shared = extract_dag_shared_arm(&egraph, root, &costs, bounds::POINT);
         assert_eq!(shared.choices, full_choices);
     }
 
@@ -3466,7 +3468,7 @@ mod tests {
         egraph: &EGraph,
         root: EClassId,
         costs: &C,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> DenseReference {
         const BITS: usize = usize::BITS as usize;
         let num_classes = egraph.num_classes();
@@ -3696,7 +3698,7 @@ mod tests {
         );
 
         let costs = CostModel::latency_prior();
-        let mut dp = Dp::new(&costs, LatticeShape::POINT, Insertion, Prices::default());
+        let mut dp = Dp::new(&costs, bounds::POINT, Insertion, Prices::default());
         let choices =
             tree_dp_pass(Frozen::new(egraph.as_frozen(), merged).problem(), &mut dp).choices;
         let priced = dp.into_recorder().0;
@@ -3785,9 +3787,9 @@ mod tests {
         let (egraph, class) = both_twins();
         let class = egraph.find(class);
         let frozen = Frozen::new(egraph.as_frozen(), class);
-        let mut tree = Dp::new(&costs, LatticeShape::POINT, Insertion, Prices::default());
+        let mut tree = Dp::new(&costs, bounds::POINT, Insertion, Prices::default());
         tree_dp_pass(frozen.problem(), &mut tree);
-        let mut shared = Dp::new(&costs, LatticeShape::POINT, Insertion, Prices::default());
+        let mut shared = Dp::new(&costs, bounds::POINT, Insertion, Prices::default());
         shared_dag_dp_pass(frozen.problem(), &mut shared, usize::MAX)
             .outcome
             .expect("unbounded");
@@ -3927,8 +3929,8 @@ mod tests {
     fn the_dp_map_is_well_founded() {
         let costs = CostModel::latency_prior();
         for (nodes, shape) in [
-            (64, LatticeShape::POINT),
-            (256, LatticeShape::new([32, 32])),
+            (64, bounds::POINT),
+            (256, bounds::fixed([32, 32])),
         ] {
             let (egraph, root) = saturated_sdf_egraph(nodes);
             let tree = tree_dp_pass(
@@ -3969,8 +3971,8 @@ mod tests {
         use crate::search::egraph::witness::{Ties, extract_under};
         let costs = CostModel::latency_prior();
         for (nodes, shape) in [
-            (64, LatticeShape::POINT),
-            (256, LatticeShape::new([32, 32])),
+            (64, bounds::POINT),
+            (256, bounds::fixed([32, 32])),
         ] {
             let (egraph, root) = saturated_sdf_egraph(nodes);
             let production = extract_dag_scoped(&egraph, root, &costs, shape);
@@ -4004,7 +4006,7 @@ mod tests {
             eg.rebuild();
             let root = eg.find(root);
             let picked = |ties| {
-                let (choices, _) = extract_under(&eg, root, &costs, LatticeShape::POINT, ties);
+                let (choices, _) = extract_under(&eg, root, &costs, bounds::POINT, ties);
                 *eg.nodes(root)
                     .nth(choices[root.index()].expect("the root is chosen"))
                     .expect("the choice indexes the root's class")
@@ -4046,10 +4048,10 @@ mod tests {
     #[test]
     fn settlement_order_is_pinned() {
         let costs = CostModel::latency_prior();
-        let observed: Vec<(usize, LatticeShape, [u64; 3])> = [
-            (64, LatticeShape::POINT),
-            (256, LatticeShape::POINT),
-            (256, LatticeShape::new([32, 32])),
+        let observed: Vec<(usize, bounds::Axes, [u64; 3])> = [
+            (64, bounds::POINT),
+            (256, bounds::POINT),
+            (256, bounds::fixed([32, 32])),
         ]
         .into_iter()
         .map(|(nodes, shape)| {
@@ -4096,7 +4098,7 @@ mod tests {
             let root = egraph.union(serial, balanced);
             egraph.rebuild();
 
-            for shape in [LatticeShape::POINT, LatticeShape::new([32, 32])] {
+            for shape in [bounds::POINT, bounds::fixed([32, 32])] {
                 let dag = extract_dag_scoped(&egraph, root, &costs, shape);
                 let (arena, arena_root) = dag.to_arena(egraph.as_frozen());
 
@@ -4110,7 +4112,7 @@ mod tests {
                     dag.critical_path,
                     "{op:?} at {shape:?}: CostModel::critical_path_cost must match ExtractedDAG::critical_path"
                 );
-                if shape == LatticeShape::POINT {
+                if shape == bounds::POINT {
                     assert_eq!(dag.dag_cost, 3 * op_cost as u64);
                     assert_eq!(dag.total_cost, 3 * op_cost as u64);
                 }
@@ -4230,8 +4232,8 @@ mod tests {
         let root = egraph.find(unfactored);
 
         let costs = CostModel::latency_prior();
-        let (tree1, shared1) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
-        let (tree2, shared2) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
+        let (tree1, shared1) = extract_dag_objectives(&egraph, root, &costs, bounds::POINT);
+        let (tree2, shared2) = extract_dag_objectives(&egraph, root, &costs, bounds::POINT);
         assert_eq!(choice_digest(&tree1.choices), choice_digest(&tree2.choices));
         assert_eq!(
             choice_digest(&shared1.choices),
@@ -4251,9 +4253,9 @@ mod tests {
     fn shared_pass_matches_the_dense_reference_on_a_saturated_graph() {
         let costs = CostModel::latency_prior();
         for (nodes, shape) in [
-            (64, LatticeShape::POINT),
-            (256, LatticeShape::POINT),
-            (256, LatticeShape::new([32, 32])),
+            (64, bounds::POINT),
+            (256, bounds::POINT),
+            (256, bounds::fixed([32, 32])),
         ] {
             let (egraph, root) = saturated_sdf_egraph(nodes);
             assert!(
@@ -4925,7 +4927,7 @@ mod tests {
             "fixture defused by the cost table: mul {mul} + sin {sin} vs ln {ln}"
         );
 
-        let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
+        let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, bounds::POINT);
         assert_eq!(
             tree.dag_cost, ln as u64,
             "the tree objective charges the shared Sin twice and takes the Ln"
@@ -4952,7 +4954,7 @@ mod tests {
             ("shared_sin", shared_sin_egraph()),
             ("sharing_vs_flat", sharing_vs_flat_egraph()),
         ] {
-            let (tree, _) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
+            let (tree, _) = extract_dag_objectives(&egraph, root, &costs, bounds::POINT);
             let chosen = extract_dag(&egraph, root, &costs);
             assert!(
                 chosen.dag_cost <= tree.dag_cost,
@@ -4973,7 +4975,7 @@ mod tests {
         let b = egraph.add(ENode::apply(OpKind::Sqrt, &[a]));
         egraph.rebuild();
         let costs = CostModel::latency_prior();
-        let (tree, shared) = extract_dag_objectives(&egraph, b, &costs, LatticeShape::POINT);
+        let (tree, shared) = extract_dag_objectives(&egraph, b, &costs, bounds::POINT);
         assert_eq!(tree.dag_cost, shared.dag_cost);
         assert_eq!(tree.total_cost, shared.total_cost);
         assert_eq!(tree.choices, shared.choices);
@@ -5197,7 +5199,7 @@ mod tests {
         let costs = CostModel::latency_prior();
         for nodes in [64usize, 256, 1024, 4096] {
             let (egraph, root) = saturated_sdf_egraph(nodes);
-            for shape in [LatticeShape::POINT, LatticeShape::new([256, 256])] {
+            for shape in [bounds::POINT, bounds::fixed([256, 256])] {
                 let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, shape);
                 for (label, dag) in [("tree arm", &tree), ("shared arm", &shared)] {
                     let audit = dag.report.audit;
@@ -5231,7 +5233,7 @@ mod tests {
         let costs = CostModel::latency_prior();
         for nodes in [64usize, 256, 1024, 4096] {
             let (egraph, root) = saturated_sdf_egraph(nodes);
-            for shape in [LatticeShape::POINT, LatticeShape::new([256, 256])] {
+            for shape in [bounds::POINT, bounds::fixed([256, 256])] {
                 let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, shape);
                 let scoped = extract_dag_scoped(&egraph, root, &costs, shape);
                 assert_eq!(
@@ -5278,7 +5280,7 @@ mod tests {
     fn the_tree_arms_objective_is_astronomical_on_a_real_sized_graph() {
         let costs = CostModel::latency_prior();
         let (egraph, root) = saturated_sdf_egraph(256);
-        let tree = extract_dag_tree_arm(&egraph, root, &costs, LatticeShape::POINT);
+        let tree = extract_dag_tree_arm(&egraph, root, &costs, bounds::POINT);
         let audit = tree.report.audit;
         assert_eq!(audit.scale, CostScale::Tree);
         assert!(
@@ -5309,7 +5311,7 @@ mod tests {
         let root = egraph.add(ENode::apply(OpKind::Mul, &[s, s]));
         egraph.rebuild();
         let costs = CostModel::latency_prior();
-        let shape = LatticeShape::POINT;
+        let shape = bounds::POINT;
         let dp = shared_dag_dp_pass(
             Frozen::new(egraph.as_frozen(), root).problem(),
             &mut Dp::production(&costs, shape),
@@ -5364,7 +5366,7 @@ mod tests {
         let root = egraph.add(ENode::apply(OpKind::Add, &[m, s]));
         egraph.rebuild();
         let costs = CostModel::latency_prior();
-        let mut dp = Dp::new(&costs, LatticeShape::POINT, Insertion, Prices::default());
+        let mut dp = Dp::new(&costs, bounds::POINT, Insertion, Prices::default());
         shared_dag_dp_pass(
             Frozen::new(egraph.as_frozen(), root).problem(),
             &mut dp,
@@ -5445,7 +5447,7 @@ mod tests {
         egraph.rebuild();
 
         let costs = CostModel::latency_prior();
-        let mut dp = Dp::new(&costs, LatticeShape::POINT, Insertion, Prices::default());
+        let mut dp = Dp::new(&costs, bounds::POINT, Insertion, Prices::default());
         shared_dag_dp_pass(
             Frozen::new(egraph.as_frozen(), root).problem(),
             &mut dp,
@@ -5500,7 +5502,7 @@ mod tests {
         let saturated_root_cost = |egraph: &EGraph, root| {
             shared_dag_dp_pass(
                 Frozen::new(egraph.as_frozen(), root).problem(),
-                &mut Dp::production(&Prohibitive, LatticeShape::POINT),
+                &mut Dp::production(&Prohibitive, bounds::POINT),
                 usize::MAX,
             )
             .outcome
@@ -5534,7 +5536,7 @@ mod tests {
         const CHAIN: usize = 2_000;
         let (egraph, root) = add_chain(CHAIN);
         let costs = CostModel::latency_prior();
-        let shape = LatticeShape::POINT;
+        let shape = bounds::POINT;
         let full = shared_dag_dp_pass(
             Frozen::new(egraph.as_frozen(), root).problem(),
             &mut Dp::production(&costs, shape),
@@ -5615,7 +5617,7 @@ mod tests {
         }
         assert!(blind > 0, "premise: the DFS order is blind on this fixture");
 
-        for shape in [LatticeShape::POINT, LatticeShape::new([1920, 1080])] {
+        for shape in [bounds::POINT, bounds::fixed([1920, 1080])] {
             let dag = extract_dag_scoped(&egraph, root, &costs, shape);
             let audit = dag.report.audit;
             assert_eq!(
@@ -5716,7 +5718,7 @@ mod tests {
         let (egraph, root, p) = fold_beside_its_subterm(Reader::Beside);
         let expected = p.add + p.header + 40 * p.body + p.sin;
         let tree_cost = p.add + p.header + 40 * (p.sin + p.body) + p.sin;
-        for shape in [LatticeShape::POINT] {
+        for shape in [bounds::POINT] {
             let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, shape);
             for (label, dag) in [("tree arm", &tree), ("shared arm", &shared)] {
                 assert_eq!(dag.dag_cost, expected, "{label}");
@@ -5766,7 +5768,7 @@ mod tests {
                 // The sine varies with i only, so it runs three times.
                 prices.fold_cost(outer, 3, add + sine + prices.fold_cost(inner, 5, mul))
             };
-            let dag = extract_dag_shared_arm(&g, root, &prices, LatticeShape::POINT);
+            let dag = extract_dag_shared_arm(&g, root, &prices, bounds::POINT);
             assert_eq!(dag.dag_cost, expected);
         }
     }
@@ -5792,7 +5794,7 @@ mod tests {
             [zero, body],
         ));
         graph.rebuild();
-        let shape = LatticeShape::new([9, 7]);
+        let shape = bounds::fixed([9, 7]);
         let dag = extract_dag_shared_arm(&graph, root, &costs, shape);
         let step = (costs.cost(OpKind::Add) + costs.cost(OpKind::Mul)) as u64;
         assert_eq!(
@@ -5820,7 +5822,7 @@ mod tests {
             + costs.cost(OpKind::If)
             + (costs.cost(OpKind::Sin) + costs.cost(OpKind::Cos)).div_ceil(2);
 
-        let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, LatticeShape::POINT);
+        let (tree, shared) = extract_dag_objectives(&egraph, root, &costs, bounds::POINT);
         for (label, dag) in [("tree arm", &tree), ("shared arm", &shared)] {
             assert_eq!(dag.dag_cost, expected as u64, "{label}");
             let audit = dag.report.audit;
@@ -5853,7 +5855,7 @@ mod tests {
             + costs.cost(OpKind::Lt)
             + costs.cost(OpKind::If)
             + (mul + mul).div_ceil(2);
-        let dag = extract_dag_scoped(&egraph, root, &costs, LatticeShape::POINT);
+        let dag = extract_dag_scoped(&egraph, root, &costs, bounds::POINT);
         assert_eq!(dag.dag_cost, expected as u64);
         let audit = dag.report.audit;
         assert_eq!(audit.claimed, audit.scale.of(dag.cost()));

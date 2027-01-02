@@ -123,7 +123,7 @@ fn all_packed_boolean_residuals_on_four_atoms_preserve_the_full_domain() {
 
 #[test]
 fn typed_word_cut_changes_the_shared_extracted_program_when_xor_is_repriced() {
-    use crate::ir::{Kernel, LatticeShape, Word};
+    use crate::ir::{Kernel, bounds, Word};
     use crate::search::egraph::CostModel;
     use crate::search::runtime::{runtime_optimizer, seed_with_witness};
 
@@ -138,7 +138,7 @@ fn typed_word_cut_changes_the_shared_extracted_program_when_xor_is_repriced() {
         .and(&c)
         .or(&a.or(&b).or(&c).xor(&invert))
         .into_kernel();
-    let shape = LatticeShape::new([64, 64]);
+    let shape = bounds::fixed([64, 64]);
     let optimizer = runtime_optimizer(shape);
     let (graph, source) = seed_with_witness(original.term(), &optimizer).expect("word kernel");
     let choose = |xor| {

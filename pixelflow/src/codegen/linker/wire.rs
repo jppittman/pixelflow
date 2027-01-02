@@ -1577,7 +1577,7 @@ mod tests {
     #[test]
     fn jit_cache_and_wire_distinguish_narrow_and_wide_domains_in_both_orders() {
         use crate::ir::arena::Admits;
-        use crate::ir::{Kernel, LatticeShape};
+        use crate::ir::{Kernel, bounds};
 
         let build_branch = |admits: Admits| -> Kernel {
             let mut a = ExprArena::new();
@@ -1601,7 +1601,7 @@ mod tests {
                 decode_bytes(&wire.to_bytes(), no_refs).expect("wire roundtrip");
             assert!(decoded_arena.uniforms()[0].id.admit(u_val).is_ok());
             let decoded_k = Kernel::from_parts(decoded_arena, decoded_root);
-            let shape = LatticeShape::new([32, 8]);
+            let shape = bounds::fixed([32, 8]);
             let compiled = crate::codegen::jit_cache::compile(&decoded_k, shape).expect("compile");
             let mut out = vec![0.0f32; 32 * 8];
             let uniforms = [u_val];

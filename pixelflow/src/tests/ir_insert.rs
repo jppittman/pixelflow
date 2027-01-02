@@ -220,7 +220,7 @@ fn a_reference_is_declined_by_every_vocabulary() {
 fn the_runtime_pipeline_optimizes_a_named_body() {
     let body = Kernel::x().mul(&Kernel::constant(0.0)).add(&Kernel::y());
     let named = body.by_ref();
-    let optimized = optimize_runtime(named.term(), crate::ir::LatticeShape::POINT)
+    let optimized = optimize_runtime(named.term(), crate::ir::bounds::POINT)
         .expect("a named kernel must optimize, not bail");
     let (opt, opt_root) = &*optimized;
     // X·0 + Y folds to Y, which it could not do without seeing the body.

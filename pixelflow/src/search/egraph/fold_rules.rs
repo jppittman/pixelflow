@@ -3051,7 +3051,7 @@ mod production_shape_tests {
     /// **The same fold, priced at a real lattice.**
     ///
     /// Every other extraction test in this crate runs at
-    /// [`LatticeShape::POINT`], where `evals` is 1 for every node and a
+    /// [`bounds::POINT`], where `evals` is 1 for every node and a
     /// node's weighted cost is just its op cost. A frame makes the weights
     /// differ by orders of magnitude between scopes, and `extract_dag_scoped`
     /// audits the DP's claim against the recomputed price of the term it
@@ -3063,7 +3063,7 @@ mod production_shape_tests {
     /// nothing here did.
     #[test]
     fn a_table_reading_fold_prices_consistently_at_a_frame() {
-        use crate::ir::LatticeShape;
+        use crate::ir::bounds;
         use crate::search::egraph::extract::extract_dag_scoped;
 
         let mut a = ExprArena::new();
@@ -3090,9 +3090,9 @@ mod production_shape_tests {
         // The audit inside is the assertion: it is a `debug_assert`, and it
         // panics when the objective and the price come apart.
         for shape in [
-            LatticeShape::POINT,
-            LatticeShape::new([16, 16]),
-            LatticeShape::new([256, 256]),
+            bounds::POINT,
+            bounds::fixed([16, 16]),
+            bounds::fixed([256, 256]),
         ] {
             let _ = extract_dag_scoped(&eg, class, &CostModel::latency_prior(), shape);
         }

@@ -2,8 +2,9 @@
 //! names denote the same logical call. Only the sampling contract can lower
 //! the indirect name to a filtered read, after selection. A filtered value
 //! never enters an arithmetic equality, rewrite, or saturation cache.
+use crate::ir::Traversal as _;
 use super::{ENode, Frozen, Pricing, Work as _, extract_dag_over};
-use crate::ir::{ExprArena, ExprData, ExprId, KernelKey, KernelStore, LatticeShape, Term};
+use crate::ir::{ExprArena, ExprData, ExprId, KernelKey, KernelStore, bounds, Term};
 use crate::search::egraph::{
     CostFunction, CostNode, Declined, EGraph, Vocabulary,
     decision::{Extraction, SearchModel},
@@ -98,7 +99,7 @@ impl Edges {
         });
         Self(Some((costs, scopes)))
     }
-    pub(crate) fn on(&self, shape: LatticeShape, n: Node<'_, ExprData>) -> i128 {
+    pub(crate) fn on(&self, shape: bounds::Axes, n: Node<'_, ExprData>) -> i128 {
         let Some((costs, scopes)) = &self.0 else {
             return 0;
         };
@@ -138,7 +139,7 @@ impl Applications<'_> {
     pub(crate) fn select(
         self,
         caller: Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         search: &SearchModel,
     ) -> Result<BTreeSet<KernelKey>, Declined> {
         let Self {
@@ -352,7 +353,7 @@ impl Applications<'_> {
                 problem,
                 &Pricing {
                     costs: &charges,
-                    shape: LatticeShape::POINT,
+                    shape: bounds::POINT,
                 },
             );
             let refs: BTreeSet<_> = picked
@@ -409,7 +410,7 @@ impl Applications<'_> {
 // floor, bounds and a linear address. Ask the ordinary IR lowering for
 // that work. Stop at operands already priced by the shared extractor.
 // Keep RawGather on the backend side of the vocabulary boundary.
-fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> u64 {
+fn physical_read(read: Term<'_>, shape: bounds::Axes, model: &SearchModel) -> u64 {
     let mut a = ExprArena::new();
     let id = a.splice_term(read);
     let root = crate::ir::passes::expand_gather(&mut a, id);
@@ -449,7 +450,7 @@ fn physical_read(read: Term<'_>, shape: LatticeShape, model: &SearchModel) -> u6
 /// its frequency and amortized setup. Reapplying the lattice would square
 /// the number of reads.
 struct Physical<'a> {
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: &'a SearchModel,
     reads: BTreeMap<KernelKey, (u64, i128, u64)>,
     pinned: BTreeMap<KernelKey, (u64, i128)>,
@@ -459,7 +460,7 @@ struct Physical<'a> {
     gathers: BTreeMap<ENode, u64>,
 }
 impl<'a> Physical<'a> {
-    fn new(model: &'a SearchModel, shape: LatticeShape) -> Self {
+    fn new(model: &'a SearchModel, shape: bounds::Axes) -> Self {
         Self {
             shape,
             model,
@@ -491,7 +492,7 @@ impl crate::search::runtime::tiles::FramePrices<'_> {
         tables: &BTreeSet<BufferDecl>,
     ) -> Result<super::Quote, Declined> {
         let model = self.model;
-        let shape = LatticeShape::new(self.extent);
+        let shape = bounds::fixed(self.extent);
         let frames = self.frames;
         let (entry, nodes) = crate::search::egraph::insert::storage_classes(term, graph)?;
         let mut prices = Physical::new(model, shape);
@@ -635,13 +636,13 @@ impl Refresh {
     ) {
         let mut a = ExprArena::new();
         let root = a.splice_term(body.term());
-        let work = Work::new(&a, LatticeShape::POINT, &model.costs);
+        let work = Work::new(&a, bounds::POINT, &model.costs);
         let edges = Edges::new(&a, model);
         for &(grid, n) in regions {
             if n == 0 || grid.contains(&0) {
                 continue;
             }
-            let shape = LatticeShape::new(grid);
+            let shape = bounds::fixed(grid);
             for node in a.at(root).descendants() {
                 self.build.producer = work
                     .on(shape, node)
@@ -864,7 +865,7 @@ pub(crate) fn frame(
     let mut graph = EGraph::new();
     let (entry, classes) =
         crate::search::egraph::insert::storage_classes(arena.term(root), &mut graph)?;
-    let shape = LatticeShape::new(extent);
+    let shape = bounds::fixed(extent);
     let work = Work::new(arena, shape, &model.costs);
     let mut prices = Physical::new(model, shape);
     // Count the paths crossing the cut. An operand with an outside
@@ -932,7 +933,7 @@ pub(crate) fn frame(
             )
         } else {
             let grid = scope.project_coordinates(extent, 1);
-            let small = LatticeShape::new(grid);
+            let small = bounds::fixed(grid);
             let stores = u128::from(grid[0]) * u128::from(grid[1]);
             let (producer, adjustment) = n
                 .descendants_in(&mut scratch)
@@ -1248,7 +1249,7 @@ mod coordinate_storage_tests {
         let key = a.push_ternary(OpKind::MulAdd, y, step, x);
         let zero = a.push_const(0.);
         let g = a.push_gather(buf, key, zero);
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
         let mut m = SearchModel::default();
         let price = |model: &SearchModel| physical_read(a.term(g), shape, model);
         let base = price(&m);
@@ -1279,7 +1280,7 @@ mod coordinate_storage_tests {
         let x = a.push_var(0);
         let zero = a.push_const(0.);
         let g = a.push_gather(buf, x, zero);
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
         let mut m = SearchModel::default();
         let base: u64 = physical_read(a.term(g), shape, &m);
         for op in [OpKind::Floor, OpKind::RawGather] {

@@ -222,7 +222,7 @@ impl Decisions {
         params: &[Uniform],
         compile: impl Fn(
             &Kernel,
-            crate::ir::LatticeShape,
+            crate::ir::bounds::Axes,
         )
             -> Result<crate::codegen::jit_cache::Linked, crate::codegen::CompileError>,
     ) -> Tables {
@@ -597,8 +597,8 @@ mod tests {
             }
         }
         assert!(residual.root().free_index().is_none());
-        let code = Manifold::compile(&residual, [64, 12]).with_inputs(&first);
-        let expected = Manifold::compile(&input, [64, 12]);
+        let code = crate::Lattice::new([64, 12]).compile(&residual).with_inputs(&first);
+        let expected = crate::Lattice::new([64, 12]).compile(&input);
         let mut got_buf = vec![0.; 64 * 12];
         let mut want_buf = vec![0.; 64 * 12];
         code.collapse_rows(PlaneRegion::new(64, 12), &mut got_buf);
@@ -729,10 +729,9 @@ mod tests {
             },
         );
         let half = Kernel::constant(0.5);
-        let direct = Manifold::compile_output(
+        let direct = Manifold::spans(
             &field.at([Kernel::x().add(&half), Kernel::y().add(&half)]),
             shape,
-            "reference",
         );
         let mut model = SearchModel::default();
         for expected in [2, 1] {
@@ -743,7 +742,7 @@ mod tests {
                 assert_eq!(tables.size().1, 8 * (64 + 32));
             }
             let residual_centered = residual.at([Kernel::x().add(&half), Kernel::y().add(&half)]);
-            let code = Manifold::compile_regions(&residual_centered, shape, []);
+            let code = crate::Lattice::new(shape).compile(&residual_centered);
             for value in [0., 0.25] {
                 let inputs = tables.bind(&[value]);
                 let actual = code.with_inputs(&inputs);
@@ -882,8 +881,8 @@ mod tests {
         assert_eq!(tables.size(), (1, 4));
         let tiny = core::hint::black_box(-f32::from_bits(1));
         let args = tables.bind(&[tiny]);
-        let inline = Manifold::compile(&field, [32, 4]);
-        let indexed = Manifold::compile(&residual, [32, 4]).with_inputs(&args);
+        let inline = crate::Lattice::new([32, 4]).compile(&field);
+        let indexed = crate::Lattice::new([32, 4]).compile(&residual).with_inputs(&args);
         let at = |m: &Manifold| {
             let mut block = m.block();
             block.set(u, tiny).expect("bind guard");
@@ -971,7 +970,7 @@ fn updated_cells_keep_in_flight_frames_and_reuse_unchanged_growth() {
     let (field, d) = choices.bake(field);
     let mut tables = Tables::compile_with_search(&field, &d, &params);
     let mut program = tables.attach(
-        Manifold::compile_regions(&field, shape, []),
+        crate::Lattice::new(shape).compile(&field),
         &d.prepare_shared_with_search(),
     );
     let mut bind = |motion_value: f32, g: f32| {

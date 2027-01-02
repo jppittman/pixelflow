@@ -476,7 +476,7 @@ mod uniforms {
         let (k, _) = circle();
         let lattice = Lattice::frame(37, 5);
         let baked = lattice.bake(&k);
-        let program = Manifold::compile(&k, lattice.extent);
+        let program = crate::Lattice::new(lattice.extent).compile(&k);
         assert_eq!(program.uniforms().len(), 3);
         let blocked = lattice.collapse(&program.with_uniforms(&program.block()));
         let (a, b) = (baked.buffer(), blocked.buffer());
@@ -494,8 +494,8 @@ mod uniforms {
         let (k1, [cx, cy, r]) = circle();
         let (k2, _) = circle();
         let extent = [16, 4];
-        let p1 = Manifold::compile(&k1, extent);
-        let shape = crate::ir::LatticeShape::new(extent);
+        let p1 = crate::Lattice::new(extent).compile(&k1);
+        let shape = crate::ir::bounds::fixed(extent);
         let compiled = |k: &Kernel| {
             crate::codegen::jit_cache::compile(k, shape)
                 .expect("compile")
@@ -529,7 +529,7 @@ mod uniforms {
     #[test]
     fn a_handle_that_is_not_an_argument_is_an_error() {
         let (k, [cx, ..]) = circle();
-        let program = Manifold::compile(&k, [4, 4]);
+        let program = crate::Lattice::new([4, 4]).compile(&k);
         let mut block = program.block();
         let stranger = Uniform::new(0.0);
         assert!(matches!(
@@ -554,8 +554,8 @@ mod uniforms {
     fn a_block_from_another_program_is_refused() {
         let (k1, _) = circle();
         let (k2, _) = circle();
-        let p1 = Manifold::compile(&k1, [4, 4]);
-        let p2 = Manifold::compile(&k2, [4, 4]);
+        let p1 = crate::Lattice::new([4, 4]).compile(&k1);
+        let p2 = crate::Lattice::new([4, 4]).compile(&k2);
         let _refused = p1.with_uniforms(&p2.block());
     }
 
@@ -573,7 +573,7 @@ mod uniforms {
         let k = under.select(Kernel::constant(-1.0), &background);
         let (w, h) = (9usize, 3usize);
         let lattice = Lattice::frame(w, h);
-        let program = Manifold::compile(&k, lattice.extent);
+        let program = crate::Lattice::new(lattice.extent).compile(&k);
 
         let frame_at = |col: f32| {
             let mut block = program.block();
@@ -611,7 +611,7 @@ mod uniforms {
         let scale = Uniform::new(10.0);
         // `b` is declared first (the receiver's arena) and read second.
         let k = read(b).add(&read(a).mul(&scale.kernel()));
-        let program = Manifold::compile(&k, [4, 1]);
+        let program = crate::Lattice::new([4, 1]).compile(&k);
         let bound = program.with_inputs(&[
             a.snapshot(Arc::new(vec![1.; 4])),
             b.snapshot(Arc::new(vec![2.; 4])),
@@ -648,7 +648,7 @@ mod uniforms_link_and_oracle {
             2,
             "the table names the phantom — that is the shape being tested"
         );
-        let program = Manifold::compile(&moving, [4, 1]);
+        let program = crate::Lattice::new([4, 1]).compile(&moving);
         assert_eq!(
             program.uniforms(),
             &[cx.decl()],
@@ -760,11 +760,7 @@ fn shared_shading_respects_overlaps_mixed_batches_and_tail() {
 fn resident_row_respects_nonzero_origins_and_partial_tails() {
     use crate::{Kernel, Manifold, PlaneRegion, Uniform};
     let ox = Uniform::new(0.0);
-    let line = Manifold::compile_regions(
-        &Kernel::x().add(&ox.kernel()).mul(&Kernel::constant(2.)),
-        [4, 1],
-        [[1, 1], [2, 1]],
-    );
+    let line = crate::Lattice::new([4, 1]).compile(&Kernel::x().add(&ox.kernel()).mul(&Kernel::constant(2.)));
     let mut out = [-1.; 8];
     let mut block = line.block();
     block.set(ox, 3.0).unwrap();
@@ -846,7 +842,7 @@ fn dense_bake_preserves_global_indices_across_worker_boundaries() {
 fn borrowed_ranges_and_owned_bakes_share_global_indices() {
     let field = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(100_000.)));
     let width = 65_539;
-    let program = Manifold::compile(&field, [width as u32, 3]);
+    let program = crate::Lattice::new([width as u32, 3]).compile(&field);
     let mut out = alloc::vec![-1.; width * 3 + 2];
     Lattice::from_buffer(
         crate::IndexRange::new(0, 0, width, 3),

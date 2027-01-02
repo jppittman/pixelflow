@@ -1,6 +1,6 @@
 //! Build-local linked terms. Slot identities belong to the receiving program.
 //! Encoded and decoded through [`crate::codegen::linker::wire`] (`v1alpha4`).
-use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape};
+use crate::ir::{ExprArena, ExprId, Kernel, bounds};
 use alloc::{sync::Arc, vec::Vec};
 
 pub(super) fn word(out: &mut Vec<u8>, n: usize) {
@@ -29,7 +29,7 @@ pub(super) fn read(input: &mut &[u8], a: ExprArena) -> Kernel {
         crate::codegen::linker::LinkRegistry::global().resolve_ref(pk)
     })
     .expect("invalid archived term wire IR");
-    Kernel::from_parts(a, root)
+    Kernel::from_extraction(a, root)
 }
 
 pub(super) fn bind(body: &Kernel, input: &mut &[u8]) -> Kernel {
@@ -54,7 +54,7 @@ pub(super) fn bind(body: &Kernel, input: &mut &[u8]) -> Kernel {
 
 // Use the same target as native row compilation for obligations stored
 // in a build-local image. Preserve existing policy on unconstrained fields.
-pub(super) fn rows(body: &Kernel, shape: LatticeShape) -> Arc<(ExprArena, ExprId)> {
+pub(super) fn rows(body: &Kernel, shape: bounds::Axes) -> Arc<(ExprArena, ExprId)> {
     if body.term().has_precision() {
         crate::codegen::jit_cache::optimize_precision_rows(body.term(), shape)
             .expect("extract constrained field")
@@ -67,7 +67,7 @@ pub(super) fn rows(body: &Kernel, shape: LatticeShape) -> Arc<(ExprArena, ExprId
 /// `body` extracted at `extent`, reading the slots `body` declares.
 pub(super) fn extract(body: &Kernel, extent: [u32; 2]) -> (ExprArena, ExprId) {
     let slots = &body.link_signature().expanded;
-    let extracted = rows(body, LatticeShape::new(extent));
+    let extracted = rows(body, bounds::fixed(extent));
     let (arena, root) = extracted.as_ref();
     arena.relink(*root, &slots.buffers, &slots.uniforms)
 }

@@ -46,7 +46,7 @@ fn rectangular_gf2_and_boolean_products() {
                 .canonical()
                 .clone()
         };
-        let shape = LatticeShape::new([(N / 4) as u32, (M / 8) as u32]);
+        let shape = bounds::fixed([(N / 4) as u32, (M / 8) as u32]);
         let linked = jit_cache::compile(&product, shape).unwrap();
         let mut ctx: Vec<_> = linked
             .buffers
@@ -88,12 +88,12 @@ fn rectangular_gf2_and_boolean_products() {
 }
 
 use crate::ir::{
-    Cost, Int, Kernel, LatticeShape, Word,
+    Cost, Int, Kernel, bounds, Word,
     contraction::{Algebra, MinPlus, Real, Wrapping},
 };
 
 fn check_point<A: Algebra>(product: &Contraction<A>, expected: u32) {
-    assert_eq!(product.shape(), LatticeShape::POINT);
+    assert_eq!(product.shape(), bounds::POINT);
     let linked = jit_cache::compile(product.canonical(), product.shape()).unwrap();
     assert!(linked.buffers.is_empty() && linked.uniforms.is_empty());
     let origin = [0f32; 2];
@@ -110,7 +110,7 @@ fn check_point<A: Algebra>(product: &Contraction<A>, expected: u32) {
 fn nested_binders_and_odd_extents_compile_through_the_fold_pipeline() {
     let p = Contraction::<Wrapping>::contract(
         crate::ir::contraction::Domain {
-            shape: LatticeShape::POINT,
+            shape: bounds::POINT,
             inner: 19,
         },
         |k| {
@@ -130,7 +130,7 @@ fn algebra_controls_multiply_and_identity() {
     check_point(&p, 110f32.to_bits());
     let empty = Contraction::<MinPlus>::contract(
         crate::ir::contraction::Domain {
-            shape: LatticeShape::POINT,
+            shape: bounds::POINT,
             inner: 0,
         },
         |_| unreachable!(),
@@ -139,7 +139,7 @@ fn algebra_controls_multiply_and_identity() {
     check_point(&empty, u32::MAX);
     let min = Contraction::<MinPlus>::contract(
         crate::ir::contraction::Domain {
-            shape: LatticeShape::POINT,
+            shape: bounds::POINT,
             inner: 11,
         },
         |k| k.trunc_to_int().cost(),
@@ -150,7 +150,7 @@ fn algebra_controls_multiply_and_identity() {
     check_point(
         &Contraction::<Gf2>::contract(
             crate::ir::contraction::Domain {
-                shape: LatticeShape::POINT,
+                shape: bounds::POINT,
                 inner: 18,
             },
             operand,
@@ -161,7 +161,7 @@ fn algebra_controls_multiply_and_identity() {
     check_point(
         &Contraction::<Boolean>::contract(
             crate::ir::contraction::Domain {
-                shape: LatticeShape::POINT,
+                shape: bounds::POINT,
                 inner: 18,
             },
             operand,
@@ -218,14 +218,14 @@ fn procedural_matmul_composes_without_a_buffer() {
 #[test]
 fn byte_dot_product_contractions_match_exact_arithmetic() {
     use crate::ir::contraction::{Domain, DotSigned, DotUnsigned, DotUnsignedSigned};
-    use crate::ir::{Kernel, LatticeShape, Word};
+    use crate::ir::{Kernel, bounds, Word};
 
     let a_word: u32 = 0xFF80_7F01;
     let b_word: u32 = 0xFE81_80FF;
     let inner = 7u32;
 
     let domain = Domain {
-        shape: LatticeShape::POINT,
+        shape: bounds::POINT,
         inner,
     };
     let lhs = |_: &Kernel| Kernel::<Word>::word(a_word);
@@ -484,11 +484,11 @@ fn real_matmul_lowers_to_2d_outer_product_tile_and_matches_oracle() {
 #[test]
 fn non_associative_fold_over_horner_and_porter_duff_match_oracle() {
     use crate::codegen::jit_cache;
-    use crate::ir::{Kernel, LatticeShape};
+    use crate::ir::{Kernel, bounds};
 
     const W: usize = 16;
     const H: usize = 4;
-    let shape = LatticeShape::new([W as u32, H as u32]);
+    let shape = bounds::fixed([W as u32, H as u32]);
 
     // 1. Horner's rule: p(x, y) = foldl (|acc, k| acc * (x * 0.0625) + (k + 1) + y * 0.125) 0.0 [0..12)
     // Non-associative in `acc`, and fuses `acc * t + c` into `MulAdd`.
@@ -601,7 +601,7 @@ fn word_domain_contractions_match_exact_semiring_arithmetic() {
     let left = fill_u32(M * K);
     let right = fill_u32(K * N);
 
-    let run = |kernel: &Kernel, shape: LatticeShape| -> Vec<u32> {
+    let run = |kernel: &Kernel, shape: bounds::Axes| -> Vec<u32> {
         let linked = jit_cache::compile(kernel, shape).unwrap();
         let mut ctx: Vec<_> = linked
             .buffers
@@ -721,7 +721,7 @@ fn multi_fold_and_guarded_layers_match_reference() {
         shade.add(&one_minus_a.mul(acc))
     });
 
-    let shape = LatticeShape::new([W as u32, H as u32]);
+    let shape = bounds::fixed([W as u32, H as u32]);
     let linked = jit_cache::compile(&layer_b, shape).unwrap();
     let origin = [0f32; 2];
     let ctx = [coeffs.as_ptr(), origin.as_ptr(), origin.as_ptr()];

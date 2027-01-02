@@ -32,7 +32,7 @@ macro_rules! suite {
         #[test]
         fn a_line_and_a_dial_share_one_binding_and_keep_their_local_coordinates() {
             let grid = Lattice::index(5);
-            let line = settings(0.25).at(Kernel::x().sub(&2.0.into()), -1.);
+            let line = settings(0.25).at([Kernel::from(Kernel::x().sub(&2.0.into())), Kernel::from(-1.)]);
             let prepared = grid.compile(&line);
             assert_eq!(prepared.uniforms().len(), 1);
             let before = grid.collapse(&prepared);

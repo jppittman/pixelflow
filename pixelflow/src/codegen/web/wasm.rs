@@ -1,5 +1,6 @@
 //! SIMD128 instructions over typed locals. Branches and loop-carried values
 //! arrive in structured order from the common instruction selector.
+use crate::ir::Traversal as _;
 use crate::codegen::{
     CompileError,
     pass::Pass,
@@ -9,7 +10,7 @@ use crate::codegen::{
 };
 use crate::ir::kind::{OpKind, OpSet};
 use crate::ir::passes::LoweringTarget;
-use crate::ir::{LatticeShape, Term};
+use crate::ir::{bounds, Term};
 use wasm_encoder::{Instruction::*, *};
 
 type Error = Box<dyn std::error::Error>;
@@ -1167,7 +1168,7 @@ const ENTRY: &str = "collapse";
 
 pub(super) fn pixels(
     term: Term<'_>,
-    lattice: LatticeShape,
+    lattice: bounds::Axes,
     tables: &[(u32, u32)],
     target: Target,
     model: &crate::search::egraph::decision::SearchModel,
@@ -1230,7 +1231,7 @@ pub(super) fn pixels(
         if matches!(abi, Abi::Directory) {
             lattice
         } else {
-            LatticeShape::new(shape)
+            bounds::fixed(shape)
         },
     )?;
     assert_eq!(
@@ -1385,7 +1386,7 @@ mod tests {
                 };
                 let bytes = pixels(
                     a.term(root),
-                    LatticeShape::new([8, 2]),
+                    bounds::fixed([8, 2]),
                     &[],
                     Target { abi, profile },
                     &model,
@@ -1594,7 +1595,7 @@ mod tests {
                 linear_row_slot: None,
             };
             crate::codegen::schedule::schedule_for_batches(
-                LatticeShape::new([width, 1]),
+                bounds::fixed([width, 1]),
                 LANES,
                 Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
                 profile.search_model(),
@@ -1643,7 +1644,7 @@ mod tests {
                 linear_row_slot: None,
             };
             crate::codegen::schedule::schedule_for_batches(
-                LatticeShape::new([7, 2]),
+                bounds::fixed([7, 2]),
                 LANES,
                 Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
                 profile.search_model(),
@@ -1700,7 +1701,7 @@ mod tests {
                 linear_row_slot: None,
             };
             crate::codegen::schedule::schedule_for_batches(
-                LatticeShape::new([4, 1]),
+                bounds::fixed([4, 1]),
                 LANES,
                 Native::from(Simd::NATIVE).with_lowering(LoweringTarget::WASM),
                 profile.search_model(),

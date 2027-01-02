@@ -539,7 +539,7 @@ mod tests {
     use crate::codegen::isa::Isa;
     use crate::codegen::pass::Pass;
     use crate::codegen::program::{BinaryOp, CompareOp};
-    use crate::ir::{ExprArena, LatticeShape, OpKind};
+    use crate::ir::{ExprArena, bounds, OpKind};
 
     #[derive(Copy, Clone)]
     struct Numbered(u8);
@@ -804,7 +804,7 @@ mod tests {
         let target = Isa::Avx2.guaranteed();
 
         // Compare + If -> vblendvps (and no vandnps).
-        let shape = LatticeShape::new([8, 8]);
+        let shape = bounds::fixed([8, 8]);
         let mut a = ExprArena::new();
         let (x, y) = (a.push_var(0), a.push_var(1));
         let cond = a.push_binary(OpKind::Lt, x, y);

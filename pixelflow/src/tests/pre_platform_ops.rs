@@ -5,7 +5,7 @@
 use crate::codegen::emit::CompiledKernel;
 use crate::codegen::jit_cache::FrameImages;
 use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
-use crate::ir::{Kernel, LatticeShape, Lit, Monoid, OpKind, Uniform};
+use crate::ir::{Kernel, bounds, Lit, Monoid, OpKind, Uniform};
 
 fn eval_point(jit: &CompiledKernel, block: &[f32]) -> f32 {
     let mut out = [0.0f32; 1];
@@ -81,7 +81,7 @@ fn neg_mul_add_rounds_once_unspilled_and_spilled() {
     let root = a.push_ternary(OpKind::NegMulAdd, x, y, z);
 
     let result = FrameImages::new(None)
-        .profile_extracted(a.term(root), LatticeShape::POINT)
+        .profile_extracted(a.term(root), bounds::POINT)
         .expect("compile unspilled NegMulAdd");
     assert_bits(
         "unspilled NegMulAdd",
@@ -121,7 +121,7 @@ fn neg_mul_add_rounds_once_unspilled_and_spilled() {
     let root = a.push_ternary(OpKind::NegMulAdd, ma, mb, addend);
 
     let result = FrameImages::new(None)
-        .profile_extracted(a.term(root), LatticeShape::POINT)
+        .profile_extracted(a.term(root), bounds::POINT)
         .expect("compile spilled NegMulAdd");
     assert_bits(
         "spilled NegMulAdd",
@@ -137,7 +137,7 @@ fn neg_fma_fusion_compiles_sub_mul_to_single_rounding_jit() {
     let u = Uniform::new(0.0);
     let k = u.kernel().sub(&ux.kernel().mul(&uy.kernel()));
     let compiled =
-        crate::codegen::jit_cache::compile(&k, LatticeShape::POINT).expect("compile c - x * y");
+        crate::codegen::jit_cache::compile(&k, bounds::POINT).expect("compile c - x * y");
     let mut block = [0.0f32; 3];
     for (slot, d) in compiled.uniforms.iter().enumerate() {
         if d.id == ux.identity() {
@@ -174,7 +174,7 @@ fn mixed_polarity_demand_union_executes_bitornot_bit_exact() {
     let root = a.push_binary(OpKind::Add, first, second);
 
     let result = FrameImages::new(None)
-        .profile_extracted(a.term(root), LatticeShape::new([19, 1]))
+        .profile_extracted(a.term(root), bounds::fixed([19, 1]))
         .expect("compile BitOrNot demand union");
     let out = eval_grid(&result.code, [19, 1], &[&table], &[]);
     for col in 0..19 {
@@ -201,7 +201,7 @@ fn product_fold_false_arm_executes_bitandnot_bit_exact() {
         outer_cond.select(Kernel::constant(0.0), inner)
     });
     let extent = [16usize, 2];
-    let compiled = crate::codegen::jit_cache::compile(&k, LatticeShape::new([16, 2]))
+    let compiled = crate::codegen::jit_cache::compile(&k, bounds::fixed([16, 2]))
         .expect("compile product fold with nested false arms");
     let out = eval_grid(&compiled.kernel, extent, &[], &[]);
     for row in 0..2 {
@@ -248,7 +248,7 @@ fn gather_boundary_clamping_and_fractional_origin_remain_sound() {
     let root = a.push_gather(buf, sx, sy);
 
     let result = FrameImages::new(None)
-        .profile_extracted(a.term(root), LatticeShape::new([10, 3]))
+        .profile_extracted(a.term(root), bounds::fixed([10, 3]))
         .expect("compile 2D gather");
 
     for origin in [
@@ -292,7 +292,7 @@ fn compile_grid_emits_and_executes_load_contiguous_from_kernel() {
     let y = a.push_var(1);
     let root = a.push_gather(buf, x, y);
     let kernel = Kernel::from_parts(a, root);
-    let shape = LatticeShape::new([w as u32, h as u32]);
+    let shape = bounds::fixed([w as u32, h as u32]);
     let model = crate::codegen::platform_search_model();
 
     // Exact integer `[0, 0]` and pixel-center `[0.5, 0.5]` grids execute exact.
@@ -377,7 +377,7 @@ fn grid_read_keeps_shared_fractional_samples_and_partial_stores() {
         let tables = [table.as_ptr()];
         for x0 in [0., 0.5, 1.5] {
             let grid = Grid {
-                shape: LatticeShape::new([WIDTH as u32, HEIGHT as u32]),
+                shape: bounds::fixed([WIDTH as u32, HEIGHT as u32]),
                 origin: [x0, 0.],
             };
             let linked = compile_grid(&kernel, grid, crate::codegen::platform_search_model())

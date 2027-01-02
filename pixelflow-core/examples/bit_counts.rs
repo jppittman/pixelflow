@@ -13,7 +13,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use pixelflow_core::{IndexRange, Int, Kernel, Lattice, Manifold, Word, WordParam};
+use pixelflow_core::{IndexRange, Int, Kernel, Lattice, Word, WordParam};
 
 const WIDTH: usize = 512;
 const HEIGHT: usize = 8;
@@ -86,7 +86,7 @@ fn main() {
         },
     ] {
         let kernel = table.capture(case.kernel.bits().into_kernel(), &words);
-        let manifold = Manifold::compile(&kernel, [WIDTH as u32, HEIGHT as u32]);
+        let manifold = pixelflow_core::Lattice::new([WIDTH as u32, HEIGHT as u32]).compile(&kernel);
         let mut out = vec![0u32; WIDTH * HEIGHT];
         let collapse = |out: &mut Vec<u32>| {
             Lattice::from_buffer(IndexRange::new(0, 0, WIDTH, HEIGHT), out).collapse(&manifold);

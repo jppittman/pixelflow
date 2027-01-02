@@ -3,7 +3,7 @@
 #![deny(warnings)]
 
 use pixelflow_compiler::kernel;
-use pixelflow_core::{Kernel, Lattice, Manifold, WrongArguments};
+use pixelflow_core::{Kernel, Lattice, WrongArguments};
 
 kernel! {
     const REST: f32 = 1.0;
@@ -111,7 +111,7 @@ fn nothing_is_nearest_to_nan() {
 
 #[test]
 fn args_carry_the_types_and_rebind() {
-    let program = Manifold::compile(&named(Pulse::of(1.0), 0.0), [1, 1]);
+    let program = pixelflow_core::Lattice::new([1, 1]).compile(&named(Pulse::of(1.0), 0.0));
     let mut block = program.block();
     NamedArgs {
         block: Pulse::of(2.0),
@@ -173,7 +173,7 @@ fn a_write_by_position_is_held_to_the_range() {
         height: Height::of(1.0),
         glow: 4.0,
     };
-    let program = Manifold::compile(&posed(pose), [1, 1]);
+    let program = pixelflow_core::Lattice::new([1, 1]).compile(&posed(pose));
     let mut block = program.block();
     let refusal = block.set_declared([9.0, 0.0, 0.0]).expect_err("no `Pulse`");
     assert!(matches!(refusal, WrongArguments::Inadmissible(_)));
@@ -185,7 +185,7 @@ fn a_write_by_position_is_held_to_the_range() {
     );
     block.set_declared([2.0, -9.0, 9.0]).expect("each its own");
 
-    let program = Manifold::compile(&beside(Kernel::x(), Pulse::of(2.0)), [1, 1]);
+    let program = pixelflow_core::Lattice::new([1, 1]).compile(&beside(Kernel::x(), Pulse::of(2.0)));
     let refusal = program.block().set_declared([0.5]);
     assert!(matches!(refusal, Err(WrongArguments::Inadmissible(_))));
 }

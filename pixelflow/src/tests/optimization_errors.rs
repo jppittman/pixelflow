@@ -4,7 +4,7 @@
 use crate::codegen::CompileError;
 use crate::codegen::jit_cache;
 use crate::ir::optimize::{Optimize, Rewritten};
-use crate::ir::{ExprArena, Kernel, KernelStore, LatticeShape, OpKind};
+use crate::ir::{ExprArena, Kernel, KernelStore, bounds, OpKind};
 use crate::search::Saturate;
 use crate::search::egraph::decision::{SearchModel, size};
 use crate::search::egraph::native::{Budget, Optimizer};
@@ -18,7 +18,7 @@ fn an_optimizer_admission_failure_is_a_compile_error() {
     let root = arena.push_param(7);
     let kernel = Kernel::from_parts(arena, root);
 
-    let error = jit_cache::compile(&kernel, LatticeShape::POINT)
+    let error = jit_cache::compile(&kernel, bounds::POINT)
         .err()
         .expect("an unbound parameter is not an optimizable program");
 
@@ -45,7 +45,7 @@ fn a_refused_unit_is_named_by_the_compile_error() {
     let root = arena.push_binary(OpKind::Add, unit, x);
     let kernel = Kernel::from_parts(arena, root);
 
-    let error = jit_cache::compile(&kernel, LatticeShape::POINT)
+    let error = jit_cache::compile(&kernel, bounds::POINT)
         .err()
         .expect("the unit's unbound parameter must be reported");
 
@@ -94,7 +94,7 @@ fn an_over_cap_term_is_declined_by_saturate_instead_of_silently_skipping_rewrite
     let cap = 4;
     let domain = Domain {
         vocab: Vocabulary::Templates,
-        shape: LatticeShape::POINT,
+        shape: bounds::POINT,
     };
 
     let mut over_cap = Saturate::using(
@@ -133,7 +133,7 @@ fn an_over_cap_runtime_term_or_unit_fails_with_admission_over_cap() {
     let model = tight_cap_model(4);
     let (arena, root) = six_class_arena();
 
-    let outer_err = optimize_runtime_with_search(arena.term(root), LatticeShape::POINT, &model)
+    let outer_err = optimize_runtime_with_search(arena.term(root), bounds::POINT, &model)
         .err()
         .expect("a term over the class cap must not silently skip rewrites");
     assert_eq!(
@@ -150,7 +150,7 @@ fn an_over_cap_runtime_term_or_unit_fails_with_admission_over_cap() {
     let alias_root = alias.push_ref(referent);
 
     let unit_err =
-        optimize_runtime_with_search(alias.term(alias_root), LatticeShape::POINT, &model)
+        optimize_runtime_with_search(alias.term(alias_root), bounds::POINT, &model)
             .err()
             .expect("a named unit over the class cap must report its unit identity");
     assert_eq!(

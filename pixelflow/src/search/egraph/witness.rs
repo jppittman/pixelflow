@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{ExprData, LatticeShape, Node, ShiftCount, SideTable, Term};
+use crate::ir::{ExprData, bounds, Node, ShiftCount, SideTable, Term};
 
 use super::and_or::Frozen;
 use super::cost::CostFunction;
@@ -219,7 +219,7 @@ pub fn trace<C: CostFunction>(
     egraph: &EGraph,
     root: EClassId,
     costs: &C,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> StageTrace {
     let frozen = Frozen::new(egraph.as_frozen(), root);
     let mut passes = Vec::with_capacity(2);
@@ -273,7 +273,7 @@ pub fn extract_under<C: CostFunction>(
     egraph: &EGraph,
     root: EClassId,
     costs: &C,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     ties: Ties,
 ) -> (Vec<Option<usize>>, ChoiceCost) {
     match ties {
@@ -286,7 +286,7 @@ fn run_arms<C: CostFunction, T: TieBreak + Copy>(
     egraph: &EGraph,
     root: EClassId,
     costs: &C,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     ties: T,
 ) -> (Vec<Option<usize>>, ChoiceCost) {
     let frozen = Frozen::new(egraph.as_frozen(), root);
@@ -583,7 +583,7 @@ pub fn cost_if_well_founded<C: CostFunction>(
     root: EClassId,
     choices: &[Option<usize>],
     costs: &C,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> Option<ChoiceCost> {
     let term = Selection::of_map(egraph.as_frozen(), root, choices).ok()?;
     Some(term.price(egraph.as_frozen(), &Pricing { costs, shape }))
@@ -652,7 +652,7 @@ mod tests {
         g.union(add, mul);
         g.rebuild();
         let root = g.find(add);
-        let shape = LatticeShape::new([17, 5]);
+        let shape = bounds::fixed([17, 5]);
         let mut m = SearchModel::default();
         m.costs.set_cost(OpKind::Sin, 10);
         m.costs.set_cost(OpKind::Add, 1);

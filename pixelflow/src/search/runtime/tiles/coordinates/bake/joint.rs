@@ -1,7 +1,7 @@
 //! Restrict a sub-DAG to one representative per joint coordinate.
 //! Its live scalar inputs determine the table's lifetime.
 use super::*;
-use crate::ir::LatticeShape;
+use crate::ir::bounds;
 use crate::search::representation::{JointKey, JointSort};
 
 impl Domain<'_> {
@@ -10,7 +10,7 @@ impl Domain<'_> {
         a: &ExprArena,
         root: ExprId,
     ) -> (BTreeMap<ExprId, BakedOffer>, BTreeMap<ExprId, Projection>) {
-        let shape = LatticeShape::new(self.extent);
+        let shape = bounds::fixed(self.extent);
         let cuts = JointKey::boundaries(a.term(root), shape, self.varies);
         if cuts.is_empty() {
             return Default::default();

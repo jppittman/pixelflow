@@ -71,10 +71,10 @@ impl Surface {
             "invalid viewport scale"
         );
         let map = |p: Kernel, span: f32| p.sub(&(0.5 * span).into()).mul(&inverse.into());
-        self.clip(logical).at(
+        self.clip(logical).at([
             map(Kernel::x(), viewport.width()),
             map(Kernel::y(), viewport.height()),
-        )
+        ])
     }
 }
 

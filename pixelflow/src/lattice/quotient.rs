@@ -264,13 +264,6 @@ impl<P> Stages<P> {
 }
 
 impl Quotient {
-    /// Prepare a product for repeated execution without inspecting any samples.
-    #[must_use]
-    pub fn compile(k: &Kernel, width: usize) -> Option<Self> {
-        let Ok(plan) = Lattice::new([u32::try_from(width).ok()?, 1]).prepare_product(k);
-        plan
-    }
-
     /// Reprice the same legal alternatives for this target. Returns None if
     /// direct evaluation wins or the field has no certified factorization.
     #[must_use]
@@ -293,7 +286,8 @@ impl Quotient {
                 Ok::<_, Infallible>(stage.output.snapshot(Arc::new(out)))
             },
         );
-        out.into_table()
+        let ([w, h], data) = out.into_samples();
+        super::DiscreteManifold::new(data, w as usize, h as usize)
     }
 }
 

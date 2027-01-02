@@ -17,6 +17,7 @@
 //! Runs live on both `x86_64` and `aarch64` against independent Rust oracles;
 //! NEON machine-word checks compile explicitly for NEON on every host.
 
+use crate::ir::Traversal as _;
 use std::sync::OnceLock;
 
 use crate::codegen::aot;
@@ -24,9 +25,9 @@ use crate::codegen::lattice::{compile, compile_term};
 use crate::codegen::linker::IsaTag;
 use crate::ir::arena::{ExprArena, UniformDecl, UniformIdentity};
 use crate::ir::fold::{Binder, Bound, Monoid};
-use crate::ir::{Kernel, LatticeShape, OpKind};
+use crate::ir::{Kernel, bounds, OpKind};
 
-fn neon_text_words(kernel: &Kernel, shape: LatticeShape) -> Vec<u32> {
+fn neon_text_words(kernel: &Kernel, shape: bounds::Axes) -> Vec<u32> {
     let artifact = crate::Lattice::new(shape.extent())
         .on(aot::Targets)
         .compile(kernel)
@@ -46,7 +47,7 @@ fn neon_text_words(kernel: &Kernel, shape: LatticeShape) -> Vec<u32> {
 fn neon_text_words_arena(
     arena: &ExprArena,
     root: crate::ir::ExprId,
-    shape: LatticeShape,
+    shape: bounds::Axes,
 ) -> Vec<u32> {
     neon_text_words(&Kernel::from_parts(arena.clone(), root), shape)
 }
@@ -89,7 +90,7 @@ fn gt_nan_is_true() -> bool {
         let t = a.push_const(1.0);
         let f = a.push_const(-1.0);
         let root = a.push_ternary(OpKind::If, cmp, t, f);
-        let compiled = compile(&a, root, LatticeShape::new([4, 1])).expect("compile Gt probe");
+        let compiled = compile(&a, root, bounds::fixed([4, 1])).expect("compile Gt probe");
         let block = [f32::NAN];
         let mut out = [0.0f32; 4];
         let ctx = [block.as_ptr()];
@@ -169,7 +170,7 @@ fn transcendentals_execute_accurately_and_use_indexed_element_packs_on_neon() {
     {
         let compiled = compile_term(
             kernel.term(),
-            LatticeShape::new([WIDTH as u32, ROWS as u32]),
+            bounds::fixed([WIDTH as u32, ROWS as u32]),
         )
         .unwrap_or_else(|e| panic!("compile {name}: {e:?}"));
 
@@ -191,7 +192,7 @@ fn transcendentals_execute_accurately_and_use_indexed_element_packs_on_neon() {
         }
 
         {
-            let words = neon_text_words(&kernel, LatticeShape::new([WIDTH as u32, ROWS as u32]));
+            let words = neon_text_words(&kernel, bounds::fixed([WIDTH as u32, ROWS as u32]));
             let elem_ops = words
                 .iter()
                 .filter(|&&w| {
@@ -264,7 +265,7 @@ fn ten_coeff_high_pressure_exercises_all_four_pack_lanes_dedup_and_high_regs() {
         acc = a.push_binary(OpKind::Add, acc, u_node);
     }
 
-    let compiled = compile(&a, acc, LatticeShape::new([WIDTH as u32, ROWS as u32]))
+    let compiled = compile(&a, acc, bounds::fixed([WIDTH as u32, ROWS as u32]))
         .expect("compile 10-coeff high-pressure kernel");
 
     let mut out = vec![f32::NAN; WIDTH * ROWS];
@@ -297,7 +298,7 @@ fn ten_coeff_high_pressure_exercises_all_four_pack_lanes_dedup_and_high_regs() {
     }
 
     {
-        let words = neon_text_words_arena(&a, acc, LatticeShape::new([WIDTH as u32, ROWS as u32]));
+        let words = neon_text_words_arena(&a, acc, bounds::fixed([WIDTH as u32, ROWS as u32]));
         let elem_words: Vec<u32> = words
             .iter()
             .copied()
@@ -381,7 +382,7 @@ fn neg_mul_add_packs_into_fmls_elem_across_all_four_lanes_and_high_regs() {
         acc = a.push_binary(OpKind::Add, acc, u_node);
     }
 
-    let compiled = compile(&a, acc, LatticeShape::new([WIDTH as u32, ROWS as u32]))
+    let compiled = compile(&a, acc, bounds::fixed([WIDTH as u32, ROWS as u32]))
         .expect("compile 10-coeff NegMulAdd kernel");
 
     let mut out = vec![f32::NAN; WIDTH * ROWS];
@@ -415,7 +416,7 @@ fn neg_mul_add_packs_into_fmls_elem_across_all_four_lanes_and_high_regs() {
     }
 
     {
-        let words = neon_text_words_arena(&a, acc, LatticeShape::new([WIDTH as u32, ROWS as u32]));
+        let words = neon_text_words_arena(&a, acc, bounds::fixed([WIDTH as u32, ROWS as u32]));
         let fmls_words: Vec<u32> = words
             .iter()
             .copied()
@@ -527,7 +528,7 @@ fn compare_zero_both_orders_and_all_edge_values_match_oracle() {
             let neg_one = a.push_const(-1.0);
             let root = a.push_ternary(OpKind::If, cmp, one, neg_one);
 
-            let compiled = compile(&a, root, LatticeShape::new([4, 1]))
+            let compiled = compile(&a, root, bounds::fixed([4, 1]))
                 .unwrap_or_else(|e| panic!("compile {op:?} lhs={zero_on_lhs}: {e:?}"));
 
             let origin = [0.0f32, 0.0];
@@ -554,7 +555,7 @@ fn compare_zero_both_orders_and_all_edge_values_match_oracle() {
             }
 
             {
-                let words = neon_text_words_arena(&a, root, LatticeShape::new([4, 1]));
+                let words = neon_text_words_arena(&a, root, bounds::fixed([4, 1]));
                 let expected = if zero_on_lhs {
                     lhs_zero_op
                 } else {
@@ -592,7 +593,7 @@ fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
         let ay = a.push_unary(OpKind::Abs, dy);
         let root = a.push_binary(OpKind::Add, ax, ay);
 
-        let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]))
+        let compiled = compile(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]))
             .expect("compile manhattan sdf");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [core::ptr::null::<f32>()];
@@ -613,7 +614,7 @@ fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
 
         {
             let words =
-                neon_text_words_arena(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
+                neon_text_words_arena(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]));
             let fabd = words
                 .iter()
                 .filter(|&&w| (w & !THREE_REG_MASK) == FABD_OP)
@@ -637,7 +638,7 @@ fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
         let d2 = a.push_binary(OpKind::Mul, d, two);
         let root = a.push_binary(OpKind::Add, ad, d2);
 
-        let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]))
+        let compiled = compile(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]))
             .expect("compile shared sub");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [core::ptr::null::<f32>()];
@@ -659,7 +660,7 @@ fn fabd_fuses_single_local_sub_and_never_duplicates_shared_sub() {
 
         {
             let words =
-                neon_text_words_arena(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
+                neon_text_words_arena(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]));
             let fabd = words
                 .iter()
                 .filter(|&&w| (w & !THREE_REG_MASK) == FABD_OP)
@@ -696,7 +697,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
         let sx = Kernel::x().add(&Kernel::constant(-7.25));
         let sy = Kernel::y().add(&Kernel::constant(-1.75));
         let k = sx.add(&sy).atan2(&sx.sub(&sy));
-        let compiled = compile_term(k.term(), LatticeShape::new([WIDTH as u32, ROWS as u32]))
+        let compiled = compile_term(k.term(), bounds::fixed([WIDTH as u32, ROWS as u32]))
             .expect("compile atan2");
 
         let mut out = vec![f32::NAN; WIDTH * ROWS];
@@ -719,7 +720,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
         }
 
         {
-            let words = neon_text_words(&k, LatticeShape::new([WIDTH as u32, ROWS as u32]));
+            let words = neon_text_words(&k, bounds::fixed([WIDTH as u32, ROWS as u32]));
             let fac = words
                 .iter()
                 .filter(|&&w| {
@@ -789,7 +790,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
                     let f = a.push_const(-1.0);
                     let root = a.push_ternary(OpKind::If, cmp, t, f);
 
-                    let compiled = compile(&a, root, LatticeShape::new([4, 1])).expect("compile");
+                    let compiled = compile(&a, root, bounds::fixed([4, 1])).expect("compile");
                     let origin = [0.0f32, 0.0];
                     for &v in &test_vals {
                         let u_val = [v];
@@ -811,7 +812,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
                     }
 
                     {
-                        let words = neon_text_words_arena(&a, root, LatticeShape::new([4, 1]));
+                        let words = neon_text_words_arena(&a, root, bounds::fixed([4, 1]));
                         let fac = words
                             .iter()
                             .filter(|&&w| {
@@ -852,7 +853,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
         let diff = a.push_binary(OpKind::Sub, ax, ay);
         let root = a.push_ternary(OpKind::If, cmp, sum, diff);
 
-        let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]))
+        let compiled = compile(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]))
             .expect("compile shared abs");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [core::ptr::null::<f32>()];
@@ -871,7 +872,7 @@ fn atan2_and_absolute_compares_fuse_facgt_facge_and_preserve_shared_abs() {
 
         {
             let words =
-                neon_text_words_arena(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
+                neon_text_words_arena(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]));
             let fac = words
                 .iter()
                 .filter(|&&w| {
@@ -947,7 +948,7 @@ fn const_pack_and_fusions_are_dominance_safe_across_arms_and_loops() {
     let body = a.push_ternary(OpKind::If, cond, t1, f_arm);
     let root = a.push_monoid_fold((Monoid::SUM, binder), [Bound::Lit(0), Bound::Lit(6)], body);
 
-    let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]))
+    let compiled = compile(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]))
         .expect("compile loop+arms");
 
     let mut out = vec![f32::NAN; WIDTH * ROWS];

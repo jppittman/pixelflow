@@ -233,7 +233,7 @@ fn factor_demand(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{ExprData, Kernel, LatticeShape};
+    use crate::ir::{ExprData, Kernel, bounds};
     use crate::search::egraph::{
         CostModel,
         extract::{Pricing, extract_dag_over},
@@ -266,7 +266,7 @@ mod tests {
             leaves: &BTreeMap::new(),
             alternatives: &[],
         };
-        let shape = LatticeShape::new([1920, 1080]);
+        let shape = bounds::fixed([1920, 1080]);
         let obtained = saturated_for(&job, &mut runtime_optimizer(shape)).unwrap();
         let problem = obtained.saturated.frozen.problem();
         let choose = |price| {
@@ -381,7 +381,7 @@ mod tests {
             alternatives: &[],
         };
         let build = |model: &SearchModel| {
-            let mut opt = runtime_optimizer(LatticeShape::POINT).model(model);
+            let mut opt = runtime_optimizer(bounds::POINT).model(model);
             saturated_for(&job, &mut opt).unwrap().saturated
         };
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -450,14 +450,14 @@ mod tests {
             alternatives: &[],
         };
         let obtained =
-            saturated_for(&job, &mut runtime_optimizer(LatticeShape::new([1, 64]))).unwrap();
+            saturated_for(&job, &mut runtime_optimizer(bounds::fixed([1, 64]))).unwrap();
         let problem = obtained.saturated.frozen.problem();
         let choose = |w| {
             let dag = extract_dag_over(
                 problem,
                 &Pricing {
                     costs: &CostModel::latency_prior(),
-                    shape: LatticeShape::new([w, 64]),
+                    shape: bounds::fixed([w, 64]),
                 },
             );
             let (a, r) = dag.to_arena(problem.egraph());

@@ -10,7 +10,7 @@
 //! and §12 step 0.
 
 use pixelflow::codegen::jit_cache;
-use pixelflow::ir::{LatticeShape, OpKind, operations::FoldSchedule};
+use pixelflow::ir::{OpKind, bounds, operations::FoldSchedule};
 use pixelflow::search::{
     egraph::CostModel,
     runtime::{
@@ -22,7 +22,7 @@ use pixelflow::search::{
         },
     },
 };
-use pixelflow::{DiscreteParam, IndexRange, Kernel, Lattice, Manifold};
+use pixelflow::{DiscreteParam, IndexRange, Kernel, Lattice};
 use std::sync::Arc;
 
 /// Every way this process can have asked for compilation: each lookup the
@@ -54,7 +54,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
 
     let before_build = compiler_requests();
     let mut image = Vec::new();
-    Lattice::export_row(&k, 64, &mut image);
+    Lattice::export(&k, &mut image);
     let after_export = compiler_requests();
     assert!(
         after_export[1] > before_build[1],
@@ -62,11 +62,11 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
          {before_build:?} -> {after_export:?}"
     );
 
-    let program = Lattice::compile_row(&k, 64, Some(&image));
+    let program = Lattice::new([64, 1]).compile(&Lattice::import(&k, &image));
     let after_link = compiler_requests();
     assert!(
         after_link[4] > after_export[4],
-        "compile_row must emit resident spans so the emission counter can witness a later compile: \
+        "compiling a linked extraction must emit resident spans so the emission counter can witness a later compile: \
          {after_export:?} -> {after_link:?}"
     );
     assert_eq!(
@@ -116,8 +116,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
             .trunc_to_int()
             .shl(8))
         .into_kernel();
-    let spans = (0..64u32.ilog2()).map(|s| [1 << s, 1]);
-    let packed_program = Manifold::compile_regions(&packed, [64, 1], spans);
+    let packed_program = pixelflow::Lattice::new([64, 1]).compile(&packed);
     let after_packed = compiler_requests();
     assert!(
         after_packed[4] > after_link[4],
@@ -198,9 +197,10 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
     let comparison =
         Comparison::compile(&strip_producer, &count, extent, &costs, &model).expect("comparison");
     let strip_param = DiscreteParam::new([extent[0], 1]);
-    let direct_prog = Manifold::compile(&full_field, extent);
-    let fill_prog = Manifold::compile(&strip_producer, [extent[0], 1]);
-    let consume_prog = Manifold::compile(&strip_param.nearest().mul(&Kernel::y()), extent);
+    let direct_prog = pixelflow::Lattice::new(extent).compile(&full_field);
+    let fill_prog = pixelflow::Lattice::new([extent[0], 1]).compile(&strip_producer);
+    let consume_prog =
+        pixelflow::Lattice::new(extent).compile(&strip_param.nearest().mul(&Kernel::y()));
 
     let after_poly_build = compiler_requests();
     assert!(
@@ -219,10 +219,10 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
         let rows = symbolic
             .bind(|id| (id == count.uniforms()[0].id).then_some(n_val as f32))
             .expect("bind polynomial");
-        let direct_work = Frequencies::rows(LatticeShape::new(extent))
+        let direct_work = Frequencies::rows(bounds::fixed(extent))
             .contract(rows)
             .expect("direct work");
-        let strip_work = Frequencies::projected(LatticeShape::new(extent))
+        let strip_work = Frequencies::projected(bounds::fixed(extent))
             .contract(rows)
             .expect("strip work");
         let scores = model.score(Inputs {

@@ -9,13 +9,14 @@
 //! Rust oracle; NEON-specific machine-word assertions compile explicitly for
 //! NEON on every host.
 
+use crate::ir::Traversal as _;
 use crate::codegen::aot;
 use crate::codegen::lattice::compile;
 use crate::codegen::linker::IsaTag;
 use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena, UniformDecl, UniformIdentity};
-use crate::ir::{Kernel, LatticeShape, Lit, OpKind};
+use crate::ir::{Kernel, bounds, Lit, OpKind};
 
-fn neon_text_words(arena: &ExprArena, root: crate::ir::ExprId, shape: LatticeShape) -> Vec<u32> {
+fn neon_text_words(arena: &ExprArena, root: crate::ir::ExprId, shape: bounds::Axes) -> Vec<u32> {
     let kernel = Kernel::from_parts(arena.clone(), root);
     let artifact = crate::Lattice::new(shape.extent())
         .on(aot::Targets)
@@ -77,7 +78,7 @@ fn mod_imm_constants_execute_bit_exact_and_skip_constant_pool_on_neon() {
         let root_bits = a.push_binary(OpKind::BitXor, x_bits, c);
         let root = a.push_unary(OpKind::Float, root_bits);
 
-        let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, 1]))
+        let compiled = compile(&a, root, bounds::fixed([WIDTH as u32, 1]))
             .unwrap_or_else(|e| panic!("compile {bits:#010x}: {e:?}"));
 
         let mut out = [0.0f32; WIDTH];
@@ -95,7 +96,7 @@ fn mod_imm_constants_execute_bit_exact_and_skip_constant_pool_on_neon() {
         }
 
         {
-            let words = neon_text_words(&a, root, LatticeShape::new([WIDTH as u32, 1]));
+            let words = neon_text_words(&a, root, bounds::fixed([WIDTH as u32, 1]));
             assert!(
                 words.iter().any(|&w| (w & !RD_MASK) == expected_word),
                 "constant {bits:#010x} did not emit expected ModImm {expected_word:#010x}; \
@@ -140,7 +141,7 @@ fn multi_batch_stores_preserve_layout_and_emit_stp_on_neon() {
 
     let mut saw_stp_post = false;
     for width in [1usize, 3, 4, 7, 8, 12, 15, 16, 20, 32, 33, 64] {
-        let compiled = compile(&a, root, LatticeShape::new([width as u32, ROWS as u32]))
+        let compiled = compile(&a, root, bounds::fixed([width as u32, ROWS as u32]))
             .unwrap_or_else(|e| panic!("compile width={width}: {e:?}"));
 
         let mut out = vec![f32::from_bits(SENTINEL); width * ROWS];
@@ -162,7 +163,7 @@ fn multi_batch_stores_preserve_layout_and_emit_stp_on_neon() {
         }
 
         if width >= 16 {
-            let words = neon_text_words(&a, root, LatticeShape::new([width as u32, ROWS as u32]));
+            let words = neon_text_words(&a, root, bounds::fixed([width as u32, ROWS as u32]));
             if words.iter().any(|&w| (w & STP_POST_MASK) == STP_POST_OP) {
                 saw_stp_post = true;
             }
@@ -205,7 +206,7 @@ fn uniform_offset_zero_and_page_aligned_use_ld1r_and_match_oracle() {
         let sum_xy = a.push_binary(OpKind::Add, x, y);
         let root = a.push_binary(OpKind::Add, sum_xy, u);
 
-        let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]))
+        let compiled = compile(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]))
             .unwrap_or_else(|e| panic!("compile slot={target_slot}: {e:?}"));
 
         let block: Vec<f32> = (0..=target_slot)
@@ -228,7 +229,7 @@ fn uniform_offset_zero_and_page_aligned_use_ld1r_and_match_oracle() {
         }
 
         if expect_ld1r {
-            let words = neon_text_words(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
+            let words = neon_text_words(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]));
             assert!(
                 words.iter().any(|&w| (w & LD1R_MASK) == LD1R_OP),
                 "slot={target_slot} expected LD1R in NEON text: {words:#010x?}"
@@ -279,7 +280,7 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
         let sample = a.push_gather(buf_id, idx, zero);
         let root = a.push_binary(OpKind::Add, sample, x);
 
-        let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]))
+        let compiled = compile(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]))
             .expect("compile broadcast");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [table.as_ptr(), core::ptr::null(), ORIGIN.as_ptr()];
@@ -300,7 +301,7 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
         {
             const LD1R_MASK: u32 = 0xFFFF_FC00;
             const LD1R_OP: u32 = 0x4D40_C800;
-            let words = neon_text_words(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
+            let words = neon_text_words(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]));
             assert!(
                 words.iter().any(|&w| (w & LD1R_MASK) == LD1R_OP),
                 "broadcast expected LD1R in NEON text: {words:#010x?}"
@@ -331,7 +332,7 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
         let x = a.push_var(0);
         let root = a.push_binary(OpKind::Add, sum, x);
 
-        let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, 1]))
+        let compiled = compile(&a, root, bounds::fixed([WIDTH as u32, 1]))
             .expect("compile fold broadcast");
         let mut out = vec![f32::NAN; WIDTH];
         let ctx = [table.as_ptr(), core::ptr::null(), ORIGIN.as_ptr()];
@@ -371,7 +372,7 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
         let idx_f = a.push_unary(OpKind::IntToFloat, wrapped);
         let root = a.push_gather(buf_id, idx_f, zero);
 
-        let compiled = compile(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]))
+        let compiled = compile(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]))
             .expect("compile gather");
         let mut out = vec![f32::NAN; WIDTH * ROWS];
         let ctx = [table.as_ptr(), core::ptr::null(), ORIGIN.as_ptr()];
@@ -400,7 +401,7 @@ fn broadcast_and_gather_execute_bit_exact_with_simd_loads_on_neon() {
             const ZIP1_4S_OP: u32 = 0x4E80_3800;
             const ZIP1_2D_OP: u32 = 0x4EC0_3800;
 
-            let words = neon_text_words(&a, root, LatticeShape::new([WIDTH as u32, ROWS as u32]));
+            let words = neon_text_words(&a, root, bounds::fixed([WIDTH as u32, ROWS as u32]));
 
             let ldr_s_count = words
                 .iter()

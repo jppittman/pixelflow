@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
+use crate::ir::{ExprArena, ExprId, bounds, OpKind};
 use crate::pipeline::global_refinement::ProductionBaseline;
 use crate::search::egraph::native::{
     EClassId, EGraph, ENode, PredictedRewrite, RewriteTarget, Saturation, Vocabulary, insert,
@@ -287,7 +287,7 @@ fn bootstrap_circuit_from_arena(
 pub fn run_unified_circuit_optimizer(
     arena: &ExprArena,
     root: ExprId,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     evaluator: &CircuitMatrixCircuitEval<'_>,
     cfg: UnifiedOptConfig,
 ) -> Option<(ExprArena, ExprId, UnifiedOptStats)> {
@@ -483,7 +483,7 @@ mod tests {
         let (out_a, _out_r, stats) = run_unified_circuit_optimizer(
             &a,
             root,
-            LatticeShape::new([64, 64]),
+            bounds::fixed([64, 64]),
             &ce,
             UnifiedOptConfig::default(),
         )

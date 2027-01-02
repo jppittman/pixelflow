@@ -5,7 +5,7 @@
 //!
 //! Which variables an expression depends on, as a bitset. This is the shared
 //! type used by both the e-graph's extractor (`pixelflow-search`, which prices
-//! a node by [`LatticeShape::evals`] of it) and codegen's loop placement
+//! a node by [`Traversal::evals`] of it) and codegen's loop placement
 //! (`pixelflow-codegen`'s `arena_to_schedule`, which carries each node's
 //! variance onto the def it lowers to, and `place_roots`, which places by it).
 //!
@@ -860,59 +860,36 @@ pub(crate) fn variance_from(arena: &ExprArena, root: ExprId) -> Variance {
     arena.at(root).variance()
 }
 
-/// The extents of the lattice a kernel is compiled for: samples per axis,
-/// `[x, y]`.
-///
-/// A kernel together with its lattice is a closed, finite, loop-free
-/// expression: every axis has a static extent, so the whole program is one
-/// straight-line DAG and a loop is only its run-length-encoded form. This is
-/// the compile-time half of `pixelflow_core::Lattice` — the same `extent`,
-/// with `origin` erased and nothing else erased. It is part of every compile
-/// cache key, so a lattice of a different size is a different kernel:
-/// resizing is recompilation, by decision
-/// (`docs/archive/plans/2026-09-01-loop-aware-codegen.md`).
-///
-/// An axis of extent 1 is a per-call constant; an axis of larger extent is a
-/// binder the emitted code loops over: `program::lattice::collapse` wraps the
-/// kernel in one fold per axis, and codegen emits each as a loop.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct LatticeShape([u32; crate::ir::arena::COORD_AXES], Option<u64>);
+/// Compiler loop domains. A dynamic bound references a schedule slot and
+/// carries a capacity for range analysis. Its current value belongs to the draw.
+pub mod bounds {
+    use crate::ir::fold::Bound;
+    pub type Axes = [Bound<(usize, u32)>; crate::ir::arena::COORD_AXES];
+    pub const POINT: Axes = fixed([1, 1]);
 
-impl LatticeShape {
-    /// No lattice: one batch of caller-supplied points per call. Nothing is a
-    /// binder.
-    pub const POINT: Self = Self([1; crate::ir::arena::COORD_AXES], None);
-
-    /// A lattice with these samples per axis.
-    #[inline]
-    #[must_use]
-    pub const fn new(extent: [u32; crate::ir::arena::COORD_AXES]) -> Self {
-        Self(extent, None)
+    /// A closed loop inside a kernel or a statically sized local tile.
+    pub const fn fixed([x, y]: [u32; 2]) -> Axes {
+        [Bound::Lit(x as u64), Bound::Lit(y as u64)]
     }
 
-    /// The domain bounds scheduling. The caller binds the active prefix.
-    pub(crate) fn span(capacity: u32, width_slot: usize) -> Self {
-        Self([capacity, 1], Some(width_slot as u64))
+    pub fn span(capacity: u32, width_slot: usize) -> Axes {
+        [Bound::Value((width_slot, capacity)), Bound::Lit(1)]
     }
 
-    pub(crate) fn width_slot(self) -> Option<u64> {
-        self.1
+    pub const SPAN_WORDS: usize = 4096 / size_of::<u32>();
+    /// The collapse ABI appends X, Y and the active count to the arguments.
+    pub fn scheduled(arguments: usize) -> Axes {
+        span(SPAN_WORDS as u32, arguments + crate::ir::arena::COORD_AXES)
     }
+}
 
-    /// Samples per axis, `[x, y]`.
-    #[inline]
-    #[must_use]
-    pub const fn extent(self) -> [u32; crate::ir::arena::COORD_AXES] {
-        self.0
-    }
-
-    /// One exact integer domain per lattice axis, before origin and warp.
-    #[must_use]
-    pub fn indices(self) -> [crate::ir::fold::IndexDomain; crate::ir::arena::COORD_AXES] {
-        self.0
+pub trait Traversal: Sized + Copy {
+    fn width_slot(self) -> Option<u64>;
+    fn extent(self) -> [u32; 2];
+    fn indices(self) -> [crate::ir::fold::IndexDomain; 2] {
+        self.extent()
             .map(|n| crate::ir::fold::IndexDomain::new(0..n.into(), 1))
     }
-
     /// How many times this lattice evaluates a value whose dependencies are
     /// `deps` — the weight its cost carries in the whole program.
     ///
@@ -934,7 +911,7 @@ impl LatticeShape {
     /// count is not in the weight at all.
     #[inline]
     #[must_use]
-    pub const fn evals(self, deps: Variance) -> u64 {
+    fn evals(self, deps: Variance) -> u64 {
         let innermost = if deps.depends_on_binder() {
             0
         } else {
@@ -947,10 +924,26 @@ impl LatticeShape {
         let mut count: u64 = 1;
         let mut axis = innermost;
         while axis < crate::ir::arena::COORD_AXES {
-            count *= self.0[axis] as u64;
+            count *= self.extent()[axis] as u64;
             axis += 1;
         }
         count
+    }
+}
+
+impl Traversal for bounds::Axes {
+    fn width_slot(self) -> Option<u64> {
+        match self[0] {
+            crate::ir::Bound::Value((slot, _)) => Some(slot as u64),
+            crate::ir::Bound::Lit(_) => None,
+        }
+    }
+
+    fn extent(self) -> [u32; 2] {
+        self.map(|axis| match axis {
+            crate::ir::Bound::Lit(n) => u32::try_from(n).expect("loop bound exceeds u32"),
+            crate::ir::Bound::Value((_, capacity)) => capacity,
+        })
     }
 }
 
@@ -1624,11 +1617,11 @@ mod tests {
 
 #[cfg(test)]
 mod lattice_shape_tests {
-    use super::{LatticeShape, Variance};
+    use super::{Traversal, Variance, bounds};
 
     #[test]
     fn evals_counts_the_iterations_of_the_innermost_binder_depended_on() {
-        let frame = LatticeShape::new([1920, 1080]);
+        let frame = bounds::fixed([1920, 1080]);
         // Per sample, per row, per call — the three scopes the collapse loop
         // already has, as numbers.
         assert_eq!(frame.evals(Variance::X), 1920 * 1080);
@@ -1641,7 +1634,7 @@ mod lattice_shape_tests {
         // No lattice: everything is evaluated exactly once, so weighting a
         // cost by `evals` leaves it unchanged.
         for deps in [Variance::CONST, Variance::X, Variance::COORDS] {
-            assert_eq!(LatticeShape::POINT.evals(deps), 1);
+            assert_eq!(bounds::POINT.evals(deps), 1);
         }
 
         // A reduction binder sits inside the coordinate nest, and this type

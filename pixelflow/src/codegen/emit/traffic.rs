@@ -368,11 +368,11 @@ mod tests {
         use crate::codegen::emit::{
             FileId, Isa, IsaBackend, Link, Physical, avx2::Avx2 as B, compile_on,
         };
-        use crate::ir::{Kernel, LatticeShape};
+        use crate::ir::{Kernel, bounds};
         use crate::search::egraph::decision::SearchModel;
         let kernel = Kernel::x().add(&Kernel::y().sqrt());
         let compile = |prices: &SearchModel| {
-            let shape = LatticeShape::new([256, 8]);
+            let shape = bounds::fixed([256, 8]);
             use crate::codegen::pass::Pass;
             let schedule = crate::codegen::schedule::schedule_for_batches(
                 shape,

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use pixelflow_core::DiscreteParam;
-use pixelflow_core::{DiscreteManifold, IndexRange, Kernel, Lattice, Manifold};
+use pixelflow_core::{DiscreteManifold, IndexRange, Kernel, Lattice};
 
 #[path = "support/allocations.rs"]
 mod allocations;
@@ -26,7 +26,7 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
         ("uniforms", &argument),
     ] {
         let buffer = DiscreteParam::new([4, 1]);
-        let program = Manifold::compile(&kernel(buffer, &lift(2.0), &lift(0.5)), [4, 2]);
+        let program = pixelflow_core::Lattice::new([4, 2]).compile(&kernel(buffer, &lift(2.0), &lift(0.5)));
         let data = Arc::new(vec![1.0f32, 2.0, 3.0, 4.0]);
         let mut out = vec![0.0f32; 8];
         let block = program.block();
@@ -53,7 +53,7 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
     rebinding_a_sole_holders_block_by_position_allocates_nothing();
 
     let ox = Kernel::input(0.0);
-    let program = Manifold::compile_regions(&Kernel::x().add(&ox.clone()), [512, 1], [[257, 1]]);
+    let program = pixelflow_core::Lattice::new([512, 1]).compile(&Kernel::x().add(&ox.clone()));
     let mut ub = program.block();
     ub.set(&ox, 17.0).unwrap();
     let bound = program.with_uniforms(&ub);
@@ -81,7 +81,7 @@ fn setting_a_sole_holders_block_allocates_nothing() {
         .nearest()
         .at([Kernel::x(), Kernel::constant(0.0)])
         .add(&cx.clone());
-    let program = Manifold::compile(&k, [4, 1]);
+    let program = pixelflow_core::Lattice::new([4, 1]).compile(&k);
     let mut block = program.block();
     let data = Arc::new(vec![1.0f32; 4]);
     let mut out = vec![0.0f32; 4];
@@ -111,7 +111,7 @@ fn rebinding_a_sole_holders_block_by_position_allocates_nothing() {
         .at([Kernel::x(), Kernel::constant(0.0)])
         .mul(&scale.clone())
         .add(&offset.clone());
-    let program = Manifold::compile(&k, [4, 1]);
+    let program = pixelflow_core::Lattice::new([4, 1]).compile(&k);
     let mut block = program.block();
     let data = Arc::new(vec![1.0f32; 4]);
     let mut out = vec![0.0f32; 4];
@@ -142,7 +142,7 @@ fn closed_tables_allocate_nothing() {
         .reduce(|a, b| a.add(&b))
         .unwrap()
         .mul(&gain.clone());
-    let program = Manifold::compile(&field, [17, 3]);
+    let program = pixelflow_core::Lattice::new([17, 3]).compile(&field);
     drop(field);
     let mut block = program.block();
 
@@ -164,7 +164,7 @@ fn mixed_tables_reuse_their_directory() {
     let params = [(); 6].map(|_| DiscreteParam::new([4, 1]));
     let fixed = DiscreteManifold::new(vec![10.; 4], 4, 1).kernel();
     let field = params.iter().fold(fixed, |sum, p| sum.add(&p.nearest()));
-    let mut program = Manifold::compile(&field, [4, 1]);
+    let mut program = pixelflow_core::Lattice::new([4, 1]).compile(&field);
     let values = |n: f32| params.map(|p| p.snapshot(Arc::new(vec![n; 4])));
     let first = values(1.);
     let second = values(2.);

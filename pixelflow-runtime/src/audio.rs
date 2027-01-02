@@ -133,7 +133,7 @@ impl AudioScene {
     #[must_use]
     pub fn export(&self) -> Vec<u8> {
         let mut image = Vec::new();
-        Lattice::export_row(&self.signal, BLOCK_SAMPLES as u32, &mut image);
+        Lattice::export(&self.signal, &mut image);
         image
     }
 
@@ -154,7 +154,7 @@ impl AudioScene {
     pub fn prepare(&self, rate: NonZeroU32) -> AudioTarget {
         let (grid, field) = self.signal();
         let signal = match self.image {
-            Some(image) => Lattice::compile_row(field, BLOCK_SAMPLES as u32, Some(image)),
+            Some(image) => grid.compile(&Lattice::import(field, image)),
             None => grid.compile(field),
         };
         let mut arguments = signal.block();

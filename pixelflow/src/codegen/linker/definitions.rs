@@ -1,7 +1,9 @@
 //! Resolve local definitions against one entry environment, in dependency order.
+#[cfg(test)]
+use crate::ir::Traversal as _;
 use super::LinkRegistry;
 use crate::codegen::error::CompileError;
-use crate::ir::{ExprData, KernelKey, LatticeShape, Term};
+use crate::ir::{ExprData, KernelKey, bounds, Term};
 use crate::ir::{Kernel, KernelRef, KernelStore};
 use crate::search::{
     egraph::decision::SearchModel,
@@ -51,7 +53,7 @@ impl Resolver {
         self,
         program: &mut crate::search::runtime::ColumnProgram,
         model: &SearchModel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<(), CompileError> {
         Selection {
             model,
@@ -82,7 +84,7 @@ impl Resolver {
 
 struct Selection<'a> {
     model: &'a SearchModel,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     definitions: BTreeMap<KernelKey, Option<KernelRef>>,
 }
 
@@ -166,7 +168,7 @@ impl Graph {
         for node in term.node().descendants() {
             match node.get() {
                 ExprData::Uniform(id)
-                    if term.uniform_decl(*id).id.stage() == crate::BindingStage::Schedule =>
+                    if term.uniform_decl(*id).id.stage() == crate::ir::arena::BindingStage::Schedule =>
                 {
                     stage = Stage::Scheduled;
                 }
@@ -221,7 +223,7 @@ pub(crate) mod tests {
 
     #[test]
     fn stage_follows_calls_but_does_not_leak_to_siblings() {
-        let count = crate::ScheduleParam::new(3);
+        let count = crate::ir::ScheduleParam::new(3);
         let leaf = Kernel::x().add(&Uniform::new(2.).kernel()).by_ref();
         let sum = Kernel::over_schedule(crate::ir::Monoid::SUM, count, |i| leaf.add(i)).by_ref();
         let parent = sum.add(&leaf).by_ref();
@@ -236,7 +238,7 @@ pub(crate) mod tests {
     fn nested_definitions_share_a_leaf() {
         let gain = Uniform::new(2.);
         let k = nested(gain);
-        let shape = LatticeShape::new([16, 2]);
+        let shape = bounds::fixed([16, 2]);
         let model = held(msl::metal_search_model());
         let (metal, _) = msl::Linked::new(&k, &msl::Metal::indices(), None)
             .unwrap()

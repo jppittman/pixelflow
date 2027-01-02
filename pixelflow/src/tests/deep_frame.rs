@@ -10,7 +10,7 @@
 //! the reach, and this test is about the frame past it.
 
 use crate::codegen::lattice::compile;
-use crate::ir::LatticeShape;
+use crate::ir::bounds;
 
 mod rows {
     include!("support/deep_frame.rs");
@@ -42,7 +42,7 @@ fn reference(terms: usize, x: f32, y: f32) -> f64 {
 #[test]
 fn a_spill_area_past_64_kib_holds_the_kernels_values() {
     let (arena, root) = rows::deep_frame(TERMS);
-    let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
+    let shape = bounds::fixed([WIDTH as u32, ROWS as u32]);
     let compiled = compile(&arena, root, shape).expect("a deep frame compiles");
 
     let mut out = vec![f32::NAN; ROWS * WIDTH];

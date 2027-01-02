@@ -5,8 +5,9 @@ use super::std::collections::HashSet;
 use super::{Directory, DiscreteArgument, Link, Manifold, UniformBlock};
 use crate::ir::arena::{BufferDecl, UniformDecl};
 use crate::ir::{Bindings, ExprArena, ExprData, Kernel, OpKind};
-use crate::lattice::record::Product;
-use crate::{Collapse, Cpu, Lattice, LatticeKernel, Record, RecordKernel, RecordTable};
+use crate::lattice::{backend::Lower, record::Product};
+type Fields<R> = Product<R, Kernel>;
+use crate::{Collapse, Cpu, Lattice, Record, RecordTable};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 
 #[derive(Clone)]
@@ -33,7 +34,7 @@ pub struct RecordManifold<R> {
 /// an earlier name or choose a different expansion for each result. Name
 /// a shared comparison *after* that substitution so each use gets the same
 /// optimization unit. A demand for one field never needs this walk.
-fn split<R: Record>(record: &RecordKernel<R>) -> RecordKernel<R> {
+fn split<R: Record>(record: &Fields<R>) -> Fields<R> {
     if record.outputs.len() == 1 {
         return record.clone();
     }
@@ -96,88 +97,81 @@ fn split<R: Record>(record: &RecordKernel<R>) -> RecordKernel<R> {
 
 // A record uses exactly the same output sharing and splitting at build time.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-impl<R: Record> LatticeKernel<crate::codegen::aot::Targets> for RecordKernel<R> {
+impl<R: Record> Lower<R, Fields<R>> for crate::codegen::aot::Targets {
     type Program =
         Result<Vec<crate::codegen::aot::Artifact>, alloc::boxed::Box<dyn std::error::Error>>;
     type Table = RecordTable<R>;
 
-    fn prepare(&self, grid: &Lattice<crate::codegen::aot::Targets>) -> Self::Program {
-        split(self)
+    fn lower(grid: &Lattice<crate::codegen::aot::Targets>, fields: &Fields<R>) -> Self::Program {
+        split(fields)
             .outputs
             .iter()
             .map(|(_, field)| grid.compile(field))
             .collect()
     }
 
-    fn tabulate(&self, grid: &Lattice<crate::codegen::aot::Targets>) -> Self::Table {
-        Lattice::new(grid.extent).bake(self)
+    fn evaluate(grid: &Lattice<crate::codegen::aot::Targets>, fields: &Fields<R>) -> Self::Table {
+        Cpu::evaluate(&Lattice::new(grid.extent), fields)
     }
 }
 
-impl<R: Record> LatticeKernel<Cpu> for RecordKernel<R> {
+impl<R: Record> Lower<R, Fields<R>> for Cpu {
     type Program = RecordManifold<R>;
     type Table = RecordTable<R>;
 
-    fn prepare(&self, grid: &Lattice) -> Self::Program {
-        self.prepare_with(grid, |_, kernel| grid.compile(kernel))
+    fn lower(grid: &Lattice, fields: &Fields<R>) -> Self::Program {
+        prepare_record(fields, grid)
     }
 
-    fn tabulate(&self, grid: &Lattice) -> Self::Table {
+    fn evaluate(grid: &Lattice, fields: &Fields<R>) -> Self::Table {
         if grid.is_empty() {
-            return self.map(|_, field| grid.bake(field));
+            return fields.map(|_, field| grid.bake(field));
         }
-        grid.collapse(&grid.compile(self))
+        grid.collapse(&prepare_record(fields, grid))
     }
 }
 
-impl<R: Record> RecordKernel<R> {
-    fn prepare_with(
-        &self,
-        grid: &Lattice,
-        prepare: impl FnMut(&'static str, &Kernel) -> Manifold,
-    ) -> RecordManifold<R> {
-        let extent = grid.extent;
-        let programs = split(self).map(prepare);
-        let mut seen = HashSet::new();
-        let declared: Vec<_> = self
-            .outputs
+fn prepare_record<R: Record>(fields: &Fields<R>, grid: &Lattice) -> RecordManifold<R> {
+    let extent = grid.extent;
+    let programs = split(fields).map(|_, k| grid.compile(k));
+    let mut seen = HashSet::new();
+    let declared: Vec<_> = fields
+        .outputs
+        .iter()
+        .flat_map(|(_, k)| k.uniforms())
+        .filter(|d| seen.insert(d.id))
+        .copied()
+        .collect();
+    seen.clear();
+    let live = programs
+        .outputs
+        .iter()
+        .flat_map(|(_, p)| p.uniforms())
+        .filter(|d| seen.insert(d.id))
+        .copied()
+        .collect();
+    let link = Arc::new(Link::new(live, &declared));
+    let planes = programs.map(|_, program| {
+        let offsets = program
+            .uniforms()
             .iter()
-            .flat_map(|(_, k)| k.uniforms())
-            .filter(|d| seen.insert(d.id))
-            .copied()
+            .map(|u| {
+                link.offset(u.id)
+                    .expect("record link must contain every live uniform")
+            })
             .collect();
-        seen.clear();
-        let live = programs
-            .outputs
-            .iter()
-            .flat_map(|(_, p)| p.uniforms())
-            .filter(|d| seen.insert(d.id))
-            .copied()
-            .collect();
-        let link = Arc::new(Link::new(live, &declared));
-        let planes = programs.map(|_, program| {
-            let offsets = program
-                .uniforms()
-                .iter()
-                .map(|u| {
-                    link.offset(u.id)
-                        .expect("record link must contain every live uniform")
-                })
-                .collect();
-            Plane {
-                program: program.clone(),
-                offsets,
-            }
-        });
-        let values = Bindings::new(&link.decls);
-        RecordManifold {
-            planes,
-            block: UniformBlock { values, link },
-            extent,
+        Plane {
+            program: program.clone(),
+            offsets,
         }
+    });
+    let values = Bindings::new(&link.decls);
+    RecordManifold {
+        planes,
+        block: UniformBlock { values, link },
+        extent,
     }
 }
-
 impl<R: Record> RecordManifold<R> {
     /// Extents shared by every plane.
     #[must_use]

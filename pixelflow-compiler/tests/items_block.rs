@@ -8,7 +8,7 @@
 //! binding times are `binding_times.rs`'s.
 
 use pixelflow_compiler::{kernel, kernel_raw};
-use pixelflow_core::{Kernel, Lattice, Manifold};
+use pixelflow_core::{Kernel, Lattice};
 
 #[path = "common/program.rs"]
 mod program;
@@ -70,10 +70,7 @@ fn an_entrys_parameters_are_uniforms_rebound_through_args() {
     assert_eq!(k.uniforms().len(), 2, "cx and cy");
     assert_eq!(bake(&k), 13.0, "default cx = 1");
 
-    let program = Manifold::compile(
-        &k.at([Kernel::constant(AT.0), Kernel::constant(AT.1)]),
-        [1, 1],
-    );
+    let program = pixelflow_core::Lattice::new([1, 1]).compile(&k.at([Kernel::constant(AT.0), Kernel::constant(AT.1)]));
     let mut block = program.block();
     Radius2Args { cx: 3.0, cy: 2.0 }
         .write_into(&mut block)
@@ -165,7 +162,7 @@ fn a_block_expands_where_no_prelude_is_in_scope() {
     assert_eq!(Lattice::eval_at(&kernel, x, 0.0), by_rust);
 
     let lattice = Lattice::frame(4, 2);
-    let program = Manifold::compile(&kernel, lattice.extent);
+    let program = pixelflow_core::Lattice::new(lattice.extent).compile(&kernel);
     let mut block = program.block();
     let args = SweptArgs {
         m: Mass { x: -1.0, w: 4.0 },
@@ -180,7 +177,7 @@ fn a_block_expands_where_no_prelude_is_in_scope() {
     // Σ_{i<4} (i·m.x + m.w), rebound from its `Args` at another count.
     let by_rust: f32 = (0..4).map(|i| (i as f32) * m.x + m.w).sum();
     assert_eq!(Lattice::eval_at(&counted(m, 4), x, 0.0), by_rust);
-    let program = Manifold::compile(&counted(m, 0), lattice.extent);
+    let program = pixelflow_core::Lattice::new(lattice.extent).compile(&counted(m, 0));
     let mut block = program.block();
     CountedArgs { m, n: 4 }
         .write_into(&mut block)
@@ -215,10 +212,7 @@ fn an_entry_named_by_a_digit_has_an_args_record() {
     assert_eq!(bake(&_2d(2.0)), 2.0);
     assert_eq!(bake(&__3(2.0)), 2.0);
 
-    let program = Manifold::compile(
-        &_1(2.0).at([Kernel::constant(AT.0), Kernel::constant(AT.1)]),
-        [1, 1],
-    );
+    let program = pixelflow_core::Lattice::new([1, 1]).compile(&_1(2.0).at([Kernel::constant(AT.0), Kernel::constant(AT.1)]));
     let mut block = program.block();
     _1Args { a: 4.0 }
         .write_into(&mut block)
@@ -267,10 +261,7 @@ mod typed_by_a_fragment {
         assert_eq!(bake(&closure(4.0)), 8.0 + 3.0);
 
         // Rebound from its `Args`, the program is the one built at those values.
-        let program = Manifold::compile(
-            &k.at([Kernel::constant(AT.0), Kernel::constant(AT.1)]),
-            [1, 1],
-        );
+        let program = pixelflow_core::Lattice::new([1, 1]).compile(&k.at([Kernel::constant(AT.0), Kernel::constant(AT.1)]));
         let mut block = program.block();
         SpelledArgs {
             n: 3,

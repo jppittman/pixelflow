@@ -21,7 +21,7 @@
 use crate::codegen::emit::CompileResult;
 use crate::codegen::pipeline::compile;
 use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
-use crate::ir::{LatticeShape, OpKind};
+use crate::ir::{bounds, OpKind};
 
 /// Buffer base addresses, each live across the column loop: more than the
 /// general file of any tier.
@@ -153,7 +153,7 @@ fn assert_values(out: &[f32], reference: impl Fn(f32, f32) -> f64) {
 #[test]
 fn a_kernel_wider_than_every_register_file_computes_its_values() {
     let (arena, root, tables) = kernel();
-    let shape = LatticeShape::new([width() as u32, ROWS as u32]);
+    let shape = bounds::fixed([width() as u32, ROWS as u32]);
     let result = compile(&arena, root, shape).expect("the kernel compiles");
     let out = run(&result, &tables);
     assert_values(&out, |x, y| reference(&tables, x, y));
@@ -230,7 +230,7 @@ fn predicate_reference(x: f32, y: f32) -> f64 {
 #[test]
 fn more_predicates_than_the_mask_file_holds_compute_their_values() {
     let (arena, root) = predicate_kernel();
-    let shape = LatticeShape::new([width() as u32, ROWS as u32]);
+    let shape = bounds::fixed([width() as u32, ROWS as u32]);
     let result = compile(&arena, root, shape).expect("the kernel compiles");
     let out = run(&result, &[]);
     assert_values(&out, predicate_reference);

@@ -50,10 +50,7 @@ fn render(m: &Manifold, out: &mut [f32]) {
 }
 fn compile(k: &Kernel) -> Manifold {
     let half = Kernel::constant(0.5);
-    Manifold::compile(
-        &k.at([Kernel::x().add(&half), Kernel::y().add(&half)]),
-        [N as u32; 2],
-    )
+    pixelflow_core::Lattice::new([N as u32; 2]).compile(&k.at([Kernel::x().add(&half), Kernel::y().add(&half)]))
 }
 const ROTATE: [f32; 4] = [0.48, 0.36, -0.36, 0.48];
 fn max_error(path: &Outline, output: &[f32]) -> f64 {

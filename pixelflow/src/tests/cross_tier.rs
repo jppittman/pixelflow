@@ -47,7 +47,7 @@
 use std::process::Command;
 
 use crate::codegen::jit_cache;
-use crate::ir::{Kernel, LatticeShape};
+use crate::ir::{Kernel, bounds};
 
 #[expect(dead_code, reason = "this test uses a subset of the shared kernels")]
 mod sibling_rows {
@@ -403,7 +403,7 @@ fn evaluate(kernel: &Kernel) -> Vec<f32> {
         Kernel::x().add(&Kernel::constant(ORIGIN[0])),
         Kernel::y().add(&Kernel::constant(ORIGIN[1])),
     ]);
-    let shape = LatticeShape::new([COLUMNS as u32, ROWS as u32]);
+    let shape = bounds::fixed([COLUMNS as u32, ROWS as u32]);
     let compiled = jit_cache::compile(&shifted, shape)
         .expect("a kernel in the table compiles")
         .kernel;

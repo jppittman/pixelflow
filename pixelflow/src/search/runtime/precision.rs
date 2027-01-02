@@ -79,9 +79,9 @@ impl MemberRates {
 
 /// Charge a partial final vector as a full issue. Mixed layouts
 /// replace only complete groups of these ordinary vectors.
-pub(super) fn batches(shape: LatticeShape, lanes: NonZeroU32) -> LatticeShape {
+pub(super) fn batches(shape: bounds::Axes, lanes: NonZeroU32) -> bounds::Axes {
     let [x, y] = shape.extent();
-    LatticeShape::new([x.div_ceil(lanes.get()), y])
+    bounds::fixed([x.div_ceil(lanes.get()), y])
 }
 
 // Only open the named ancestors of an obligation. Other calls still go
@@ -111,7 +111,7 @@ fn expose(term: Term<'_>) -> (ExprArena, ExprId) {
 }
 
 struct Problem<'a> {
-    shape: LatticeShape,
+    shape: bounds::Axes,
     target: RowTarget,
     // Intern the selected programs in one dictionary, without adding any
     // rules or unions. Every class here has exactly one implementation.
@@ -407,13 +407,13 @@ pub fn resolve_precision(
     if !field.term().has_precision() {
         return Ok(field.clone());
     }
-    let k = resolve_term(field.term(), LatticeShape::new(extent), model)?;
+    let k = resolve_term(field.term(), bounds::fixed(extent), model)?;
     Ok(k.with_reachable_buffers_from(field))
 }
 
 pub(super) fn resolve_term(
     term: Term<'_>,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     model: &SearchModel,
 ) -> Result<Kernel, OptimizationError> {
     model.resolve_for_lattice(term, shape, None)
@@ -433,7 +433,7 @@ pub fn resolve_frame_precision(
     }
     let selected = prices.model.resolve_for_lattice(
         field.term(),
-        LatticeShape::new(prices.extent),
+        bounds::fixed(prices.extent),
         Some(prices.frames),
     )?;
     Ok(selected.with_reachable_buffers_from(field))
@@ -443,7 +443,7 @@ impl SearchModel {
     fn resolve_for_lattice(
         &self,
         term: Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         frames: Option<NonZeroU32>,
     ) -> Result<Kernel, OptimizationError> {
         let mut bank = lookup::Bank::default();
@@ -514,7 +514,7 @@ mod tests {
             root,
             &Pricing {
                 costs: &model.costs,
-                shape: LatticeShape::new([16, 4]),
+                shape: bounds::fixed([16, 4]),
             },
         );
         assert_ne!(calls.load(Ordering::Relaxed), 0, "lost outer observer");

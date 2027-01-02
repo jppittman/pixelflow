@@ -2,9 +2,10 @@
 use crate::codegen::{
     backend::Backend,
     wgsl::{ArgsStorage, TableBindings, WgslCaps, WgslOptions},
-    wgsl_compute::{ComputeKind, ComputeSpec, RUN_ROWS, VerticalRuns},
+    wgsl_compute::{ComputeKind, ComputeSpec, VerticalRuns},
 };
-use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
+use crate::ir::Traversal as _;
+use crate::ir::{ExprArena, ExprId, Kernel, arena::BufferDecl, bounds};
 use std::sync::Arc;
 
 type Error = Box<dyn std::error::Error>;
@@ -14,7 +15,7 @@ const KIND_COMPUTE_REAL: u32 = 1;
 const KIND_COMPUTE_WORD: u32 = 2;
 const KIND_ARGS_STORAGE: u32 = 1 << 8;
 #[derive(Clone, Copy)]
-pub(super) enum Target {
+pub(crate) enum Target {
     Surface,
     Compute(ComputeKind),
 }
@@ -34,7 +35,7 @@ impl Backend for WebGpuCompiler<'_> {
     fn extract_rows(
         &self,
         kernel: &Kernel,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
     ) -> Result<alloc::sync::Arc<(ExprArena, ExprId)>, Error> {
         Ok(
@@ -50,7 +51,7 @@ impl Backend for WebGpuCompiler<'_> {
         &self,
         arena: &ExprArena,
         root: ExprId,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<Self::Program, Error> {
         let schedule_slots = match self.target {
             Target::Surface => 0,
@@ -93,25 +94,27 @@ impl Backend for WebGpuCompiler<'_> {
 }
 
 /// Device-independent result of a WebGPU compilation.
-pub(super) struct Shader {
-    pub(super) kind: u32,
-    pub(super) source: String,
-    pub(super) tables: Vec<Arc<[f32]>>,
-    pub(super) planes: usize,
-    pub(super) frame_words: u32,
-    pub(super) tile: [u32; 2],
-    pub(super) workgroups: [u32; 2],
+pub(crate) struct Shader {
+    pub(crate) kind: u32,
+    pub(crate) source: String,
+    pub(crate) tables: Vec<Arc<[f32]>>,
+    pub(crate) planes: usize,
+    pub(crate) frame_words: u32,
+    pub(crate) tile: [u32; 2],
+    pub(crate) workgroups: [u32; 2],
 }
 
 /// Device and lattice for which extraction is priced.
-pub(super) struct Compilation {
-    pub(super) shape: LatticeShape,
-    pub(super) target: Target,
-    pub(super) caps: WgslCaps,
+pub(crate) struct Compilation {
+    pub(crate) shape: bounds::Axes,
+    pub(crate) target: Target,
+    pub(crate) caps: WgslCaps,
 }
 
+/// Price one workgroup. The dispatch grid is bound separately.
+pub(crate) const TILE: bounds::Axes = bounds::fixed(crate::codegen::wgsl_compute::WORKGROUP);
 impl Compilation {
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         self,
         kernel: &Kernel,
         mut open: Option<&mut Vec<BufferDecl>>,
@@ -171,15 +174,11 @@ impl Compilation {
                 (VerticalRuns::Single, [0, 0], [0, 0])
             }
             Target::Compute(_) => {
-                let runs = if extent[1].is_multiple_of(RUN_ROWS) {
-                    VerticalRuns::Multi
-                } else {
-                    VerticalRuns::Single
-                };
+                let runs = VerticalRuns::Multi;
                 use crate::codegen::wgsl_compute::{bind_grid, plan_grid};
                 let tile = match image {
                     Some((_, _, tile)) => tile,
-                    None => plan_grid(extent, runs)?.tile(),
+                    None => plan_grid(TILE.extent(), runs)?.tile(),
                 };
                 (runs, tile, bind_grid(extent, tile)?)
             }
@@ -193,7 +192,7 @@ impl Compilation {
         };
         let (kind, source) = match image {
             Some((kind, source, _)) => (kind, source.to_owned()),
-            None => compiler.compile(kernel, shape)?,
+            None => compiler.compile(kernel, TILE)?,
         };
         Ok(Shader {
             kind,
@@ -208,14 +207,14 @@ impl Compilation {
 }
 
 /// Cross-compile with the portable WebGPU capabilities.
-pub(super) fn surface(kernel: &Kernel, shape: LatticeShape) -> Result<String, Error> {
+pub(crate) fn surface(kernel: &Kernel, shape: bounds::Axes) -> Result<String, Error> {
     portable(kernel, shape, Target::Surface).map(|(_, source, _)| source)
 }
 
 /// Emit a portable module using the baseline capabilities.
-pub(super) fn portable(
+pub(crate) fn portable(
     kernel: &Kernel,
-    shape: LatticeShape,
+    shape: bounds::Axes,
     target: Target,
 ) -> Result<(u32, String, [u32; 2]), Error> {
     let mut slots = Vec::new();

@@ -241,7 +241,7 @@ impl Map {
     /// Pull a [`RecordKernel`] back along this map (`r.at(&self.u, &self.v)`).
     #[must_use]
     pub fn apply_record<R: Record>(&self, r: &RecordKernel<R>) -> RecordKernel<R> {
-        r.at(&self.u, &self.v)
+        r.at([&self.u, &self.v])
     }
 
     /// Pull an [`Rgba`] paint field back along this map (`color.at(&self.u, &self.v)`).

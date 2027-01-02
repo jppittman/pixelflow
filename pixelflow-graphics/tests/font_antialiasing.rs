@@ -34,7 +34,7 @@ fn pointwise(glyph: &Glyph) -> PointSample {
     let uy = pixelflow_core::Kernel::input(0.0);
     let shifted = glyph.kernel().at([ux.clone(), uy.clone()]);
     PointSample {
-        program: Manifold::compile(&shifted, [1, 1]),
+        program: pixelflow_core::Lattice::new([1, 1]).compile(&shifted),
         ux,
         uy,
     }

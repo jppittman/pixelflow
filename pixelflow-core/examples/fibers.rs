@@ -26,7 +26,7 @@ fn main() {
             assert_eq!(v, expected as f32, "n={n} k={t}");
         }
         let mut dst = vec![0.; size];
-        let program = pixelflow_core::Manifold::compile(&k, [size as u32, 1]);
+        let program = pixelflow_core::Lattice::new([size as u32, 1]).compile(&k);
         let start = std::time::Instant::now();
         for _ in 0..100 {
             Lattice::from_buffer(pixelflow_core::IndexRange::new(0, 0, size, 1), &mut dst)

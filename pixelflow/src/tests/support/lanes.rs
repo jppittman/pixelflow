@@ -11,7 +11,7 @@ use crate::codegen::emit::CompiledKernel;
 use crate::codegen::jit_cache;
 use crate::codegen::jit_cache::FrameImages;
 use crate::ir::arena::{BufferDecl, BufferIdentity};
-use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, OpKind};
+use crate::ir::{ExprArena, ExprId, Kernel, bounds, OpKind};
 
 /// Lanes per row: deliberately not a multiple of any tier's batch, so every
 /// row ends in a remainder.
@@ -65,7 +65,7 @@ fn evaluate(
         .collect();
     let root = build(&mut arena, &gathers);
 
-    let shape = LatticeShape::new([WIDTH as u32, rows as u32]);
+    let shape = bounds::fixed([WIDTH as u32, rows as u32]);
     // Buffers in the order the kernel binds them, then the uniform block, then
     // the origin. The optimizing entry may reorder or drop buffers, so its
     // binding comes from the link, not from the declaration order.

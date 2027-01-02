@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use clap::Parser;
-use pixelflow::ir::variance::LatticeShape;
+use pixelflow::ir::variance::bounds;
 use pixelflow::ir::{ExprArena, ExprData, ExprId, Lit, Node, OpKind, SideTable};
 use pixelflow::pipeline::collapse_bench::{self, lanes};
 use pixelflow::pipeline::shader_bench::{NAMED_KERNEL_NAMES, SHADERTOY_KERNEL_NAMES, named_kernel};
@@ -670,7 +670,7 @@ fn measure(k: &Kernel, rules: &RuleSet) -> String {
     let (_, input_tree_cost) = tree_figures(&lowered, lowered_root, &costs);
     let input_dag_cost = dag_cost(&lhc, lhc_root, &costs);
     let mut optimizer = Optimizer::production()
-        .for_lattice(LatticeShape::new(k.extent))
+        .for_lattice(bounds::fixed(k.extent))
         .observe(Some(Box::new(KeepJournal)));
     let mut egraph = optimizer.egraph();
     let root_class = insert(lowered.term(lowered_root), &mut egraph, Vocabulary::Runtime)
@@ -764,7 +764,7 @@ fn measure(k: &Kernel, rules: &RuleSet) -> String {
         Err(None)
     } else {
         pixelflow::codegen::jit_cache::FrameImages::new(None)
-            .profile_extracted(emit_arena.term(emit_root), LatticeShape::new(k.extent))
+            .profile_extracted(emit_arena.term(emit_root), bounds::fixed(k.extent))
             .map_err(Some)
     };
     match emit_result {

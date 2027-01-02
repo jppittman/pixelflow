@@ -89,7 +89,7 @@ impl Picker {
     ) -> ([DiscreteParam; 2], RecordKernel<Reply>) {
         assert!(count > 0, "empty pointer batch");
         let axes = [(); 2].map(|_| DiscreteParam::new(Lattice::index(count).extent));
-        (axes, field.at(axes[0].nearest(), axes[1].nearest()))
+        (axes, field.at([axes[0].nearest(), axes[1].nearest()]))
     }
 
     fn new(field: &RecordKernel<Reply>, count: usize) -> Self {

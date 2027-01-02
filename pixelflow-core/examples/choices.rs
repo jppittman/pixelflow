@@ -1,4 +1,4 @@
-use pixelflow_core::{DiscreteParam, Kernel as K, lattice::quotient::Quotient};
+use pixelflow_core::{DiscreteParam, Kernel as K, Lattice};
 use std::{sync::Arc, time::Instant};
 fn main() {
     for n in [257usize, 4096, 65537, 262144] {
@@ -8,7 +8,10 @@ fn main() {
         let k = K::sum_over(n as u32, |i| i.lt(&x).select(p.nearest().at(i, &y), &y));
         {
             let t = Instant::now();
-            let plan = Quotient::compile(&k, n).expect("factor");
+            let plan = Lattice::new([u32::try_from(n).unwrap(), 1])
+                .prepare_product(&k)
+                .unwrap()
+                .expect("factor");
             let prep = t.elapsed();
             let values: Vec<_> = (0..n).map(|i| (i % 13) as f32 - 6.).collect();
             let mut total = 0.;

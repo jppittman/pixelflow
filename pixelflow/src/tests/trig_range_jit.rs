@@ -61,7 +61,7 @@ use crate::codegen::jit_cache;
 use crate::ir::Kernel;
 use crate::ir::passes::TRIG_DOMAIN;
 
-/// One point of a kernel compiled at [`crate::ir::LatticeShape::POINT`],
+/// One point of a kernel compiled at [`crate::ir::bounds::POINT`],
 /// read back through the origin block.
 fn eval_point(jit: &crate::codegen::emit::CompiledKernel, x: f32) -> f32 {
     let mut out = [0.0f32; 1];
@@ -279,7 +279,7 @@ fn sin_cos_tan_stay_in_range_inside_the_domain_and_are_nan_outside_it() {
     ] {
         let ux = crate::Uniform::new(0.0);
         let shifted = k.at([ux.kernel(), Kernel::constant(0.0)]);
-        let jit = jit_cache::compile(&shifted, crate::ir::LatticeShape::POINT)
+        let jit = jit_cache::compile(&shifted, crate::ir::bounds::POINT)
             .unwrap_or_else(|e| panic!("{name}: kernel failed to compile on this backend: {e}"))
             .kernel;
         let outputs = eval_points_1d(&jit, &samples);

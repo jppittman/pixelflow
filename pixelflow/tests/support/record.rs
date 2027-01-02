@@ -16,5 +16,5 @@ pub fn field() -> RecordKernel<Coordinates> {
     let y = a.push_var(1);
     let offset = a.push_const(43.);
     let x = a.push_binary(OpKind::Add, x, offset);
-    RecordKernel::from_parts(a, &[x, y, x])
+    RecordKernel::from_record(a, &[x, y, x])
 }

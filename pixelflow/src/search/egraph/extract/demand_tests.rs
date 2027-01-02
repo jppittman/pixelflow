@@ -26,7 +26,7 @@ fn repeated_guard_is_not_an_independent_coin_flip() {
         let inner = g.add(ENode::apply(OpKind::If, &[m, work, y]));
         let args = if active { [m, inner, y] } else { [m, y, inner] };
         let outer = g.add(ENode::apply(OpKind::If, &args));
-        let (tree, shared) = extract_dag_objectives(&g, outer, &costs(), LatticeShape::POINT);
+        let (tree, shared) = extract_dag_objectives(&g, outer, &costs(), bounds::POINT);
         // Shared pays the mask once. Tree pays its second use inside the outer arm.
         assert_eq!(tree.total_cost, if active { 53 } else { 3 });
         assert_eq!(shared.dag_cost, if active { 53 } else { 3 });
@@ -43,7 +43,7 @@ fn unconditional_reader_forgets_the_guard() {
     let inner = g.add(ENode::apply(OpKind::If, &[m, work, y]));
     let outer = g.add(ENode::apply(OpKind::If, &[m, inner, y]));
     let root = g.add(ENode::apply(OpKind::Add, &[outer, inner]));
-    let (tree, _) = extract_dag_objectives(&g, root, &costs(), LatticeShape::POINT);
+    let (tree, _) = extract_dag_objectives(&g, root, &costs(), bounds::POINT);
     assert_eq!(tree.total_cost, 1 + 52 + 2 + 26);
 }
 
@@ -65,7 +65,7 @@ fn late_finite_guard_beats_the_first_exit_from_a_cycle() {
     g.union(b, other_b);
     g.rebuild();
     let check = |costs: &CostModel| {
-        let (tree, shared) = extract_dag_objectives(&g, g.find(a), costs, LatticeShape::POINT);
+        let (tree, shared) = extract_dag_objectives(&g, g.find(a), costs, bounds::POINT);
         for answer in [tree, shared] {
             assert_eq!(answer.dag_cost, 52);
             assert_eq!(answer.total_cost, 52);
@@ -122,7 +122,7 @@ fn a_discounted_back_edge_cannot_purchase_recursion() {
     g.rebuild();
     let mut prices = costs();
     prices.set_cost(OpKind::Neg, 1);
-    let (tree, shared) = extract_dag_objectives(&g, g.find(root), &prices, LatticeShape::POINT);
+    let (tree, shared) = extract_dag_objectives(&g, g.find(root), &prices, bounds::POINT);
     for answer in [tree, shared] {
         assert_eq!(answer.dag_cost, 60);
         let (arena, id) = answer.to_arena(g.as_frozen());
@@ -160,7 +160,7 @@ fn a_second_improvement_reprices_the_first_winner() {
     prices.set_cost(OpKind::Neg, 20);
     prices.set_cost(OpKind::Max, 80);
     prices.set_cost(OpKind::Le, 1);
-    let (tree, shared) = extract_dag_objectives(&g, g.find(a), &prices, LatticeShape::POINT);
+    let (tree, shared) = extract_dag_objectives(&g, g.find(a), &prices, bounds::POINT);
     for answer in [tree, shared] {
         assert_eq!(answer.dag_cost, 28);
         assert_eq!(answer.total_cost, 28);
@@ -230,7 +230,7 @@ impl StageRecorder for CountEarlyExits {
 fn compare_refinements(g: &EGraph, root: EClassId, prices: &CostModel) -> usize {
     let frozen = Frozen::new(g.as_frozen(), g.find(root));
     let problem = frozen.problem();
-    let shape = LatticeShape::new([127, 31]);
+    let shape = bounds::fixed([127, 31]);
     let full = shared_dag_dp_pass(
         problem,
         &mut Dp::new(prices, shape, Insertion, RecordReaders),
@@ -394,7 +394,7 @@ fn unsigned_focus_can_reverse_operand_order_during_shared_refinement() {
             },
         );
         assert!(!model.costs.signed_work());
-        let tree = extract_dag_tree_arm(&graph, root, &model.costs, LatticeShape::POINT);
+        let tree = extract_dag_tree_arm(&graph, root, &model.costs, bounds::POINT);
         assert_eq!(tree.dag_cost, 161);
         let winner = extract_dag(&graph, root, &model.costs);
         assert_eq!(winner.report.objective, ExtractionObjective::Shared);
@@ -462,7 +462,7 @@ fn dominated_guard_early_exit_matches_full_walk() {
     let (graph, guarded, _, prices) = guarded_sites();
     let frozen = Frozen::new(graph.as_frozen(), graph.find(guarded));
     let problem = frozen.problem();
-    let shape = LatticeShape::new([127, 31]);
+    let shape = bounds::fixed([127, 31]);
     let full = shared_dag_dp_pass(
         problem,
         &mut Dp::new(&prices, shape, Insertion, RecordReaders),
@@ -493,7 +493,7 @@ fn recording_rejections_preserves_the_last_extraction_credit() {
         atomic::{AtomicUsize, Ordering},
     };
     let (graph, root, _, mut prices) = guarded_sites();
-    let shape = LatticeShape::new([127, 31]);
+    let shape = bounds::fixed([127, 31]);
     let frozen = Frozen::new(graph.as_frozen(), graph.find(root));
     let problem = frozen.problem();
     let run = |costs: &CostModel| extract_dag_over(problem, &Pricing { costs, shape });
@@ -572,7 +572,7 @@ fn rejected_swap_restores_facts_before_following_quote() {
         .collect(),
     );
 
-    let shape = LatticeShape::new([127, 31]);
+    let shape = bounds::fixed([127, 31]);
     let frozen = Frozen::new(graph.as_frozen(), graph.find(root));
     let problem = frozen.problem();
 

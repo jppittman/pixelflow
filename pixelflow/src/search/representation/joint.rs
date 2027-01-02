@@ -3,10 +3,11 @@
 //! (x+s*y,0). Any pure consumer of cuts with the same s inherits that
 //! equality. The producer evaluates the original DAG on a single row.
 
+use crate::ir::Traversal as _;
 use super::{IndexExpr, O, Term as Expr};
 use crate::ir::variance::{labels, live_children, uses_from};
 use crate::ir::{
-    Binder, ExprData, Fold, KnownRange, LatticeShape, Lit, SideTable, Term, arena::UniformDecl,
+    Binder, ExprData, Fold, KnownRange, bounds, Lit, SideTable, Term, arena::UniformDecl,
 };
 use std::collections::BTreeMap;
 
@@ -15,7 +16,7 @@ use std::collections::BTreeMap;
 /// offset `y * step`. Every offset in `0..keys` has at least one reader.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct JointKey {
-    shape: LatticeShape,
+    shape: bounds::Axes,
     step: u32,
     keys: u32,
 }
@@ -25,7 +26,7 @@ impl JointKey {
     /// row. Returns `None` without a common exact cut or overlapping rows.
     /// No equality is exported outside these two domains.
     #[must_use]
-    pub fn prove(term: Term<'_>, shape: LatticeShape, origin: [f32; 2]) -> Option<Self> {
+    pub fn prove(term: Term<'_>, shape: bounds::Axes, origin: [f32; 2]) -> Option<Self> {
         let [width, height] = shape.extent();
         // The dyadic form has one zero. A negative-zero seed may expose
         // different bits when a zero coordinate increment is elided.
@@ -45,13 +46,13 @@ impl JointKey {
         (slope(term, [grid, strip])? == step).then_some(key)
     }
 
-    fn strip(shape: LatticeShape, step: u32, origin: [f32; 2]) -> Option<(Self, Grid)> {
+    fn strip(shape: bounds::Axes, step: u32, origin: [f32; 2]) -> Option<(Self, Grid)> {
         let [width, height] = shape.extent();
         if step == 0 || step >= width || height < 2 {
             return None;
         }
         let keys = width.checked_add(step.checked_mul(height - 1)?)?;
-        let strip = Grid::new(LatticeShape::new([keys, 1]), origin)?;
+        let strip = Grid::new(bounds::fixed([keys, 1]), origin)?;
         Some((Self { shape, step, keys }, strip))
     }
 
@@ -60,7 +61,7 @@ impl JointKey {
     /// reader has the same key. No free index can escape its binder.
     pub(crate) fn boundaries<'a>(
         term: Term<'a>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         varies: &dyn Fn(&UniformDecl) -> bool,
     ) -> Vec<(Expr<'a>, Sort, Self)> {
         let [width, height] = shape.extent();
@@ -149,7 +150,7 @@ impl JointKey {
 
     /// Original consumer lattice.
     #[must_use]
-    pub fn shape(&self) -> LatticeShape {
+    pub fn shape(&self) -> bounds::Axes {
         self.shape
     }
 
@@ -172,7 +173,7 @@ type Form = IndexExpr<3>;
 struct Grid([Form; 2]);
 
 impl Grid {
-    fn new(shape: LatticeShape, origin: [f32; 2]) -> Option<Self> {
+    fn new(shape: bounds::Axes, origin: [f32; 2]) -> Option<Self> {
         let coord = |axis: usize| {
             let extent = u64::from(shape.extent()[axis]);
             if extent > Fold::EXACT_BOUND {
@@ -488,7 +489,7 @@ mod tests {
     use super::*;
     use crate::ir::{ExprArena, ExprId, Kernel, Uniform};
 
-    const SHAPE: LatticeShape = LatticeShape::new([8, 32]);
+    const SHAPE: bounds::Axes = bounds::fixed([8, 32]);
 
     fn cut(a: &mut ExprArena, scale: [f32; 2]) -> ExprId {
         let x = a.push_var(0);
@@ -562,7 +563,7 @@ mod tests {
         let mask = a.push_lit(Lit::Int(0xff00_0000_u32 as i32));
         let packed = a.push_binary(O::BitOr, red, mask);
         let out = a.push_unary(O::Float, packed);
-        let shape = LatticeShape::new([960, 540]);
+        let shape = bounds::fixed([960, 540]);
         let key = JointKey::prove(a.term(out), shape, [0.5, 0.5]).unwrap();
         assert_eq!(key.shape(), shape);
         assert_eq!(key.step(), 2);
@@ -640,7 +641,7 @@ mod tests {
             assert!(JointKey::prove(a.term(q), SHAPE, origin).is_none());
         }
         for extent in [[0, 2], [2, 1], [5, 0], [8, u32::MAX]] {
-            assert!(JointKey::prove(a.term(q), LatticeShape::new(extent), [0.; 2]).is_none());
+            assert!(JointKey::prove(a.term(q), bounds::fixed(extent), [0.; 2]).is_none());
         }
     }
 

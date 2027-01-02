@@ -1,8 +1,9 @@
 //! Choose the outer sweep of a batch-aligned rectangle. An independent
 //! store at every lattice point admits either order. Reduction binders
 //! inside the value keep their original order in both schedules.
+use crate::ir::Traversal as _;
 use super::{Frequencies, TileWork};
-use crate::ir::{ExprArena, ExprId, LatticeShape, OpKind};
+use crate::ir::{ExprArena, ExprId, bounds, OpKind};
 use crate::search::egraph::decision::{SearchModel, Site};
 
 crate::search::decision::features! {
@@ -84,7 +85,7 @@ impl SearchModel {
         &self,
         arena: &ExprArena,
         root: ExprId,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         lanes: u32,
     ) -> SweepOrder {
         assert_ne!(lanes, 0, "a sweep needs at least one lane");
@@ -168,7 +169,7 @@ mod tests {
                 capture.lock().unwrap().push((obs.site.row(), obs.score));
             }
         });
-        let choose = |m: &SearchModel| m.sweep_order(&arena, root, LatticeShape::new([24, 5]), 4);
+        let choose = |m: &SearchModel| m.sweep_order(&arena, root, bounds::fixed([24, 5]), 4);
         assert_eq!(choose(&model), SweepOrder::Columns);
         assert_eq!(
             *saved.lock().unwrap(),
@@ -203,7 +204,7 @@ mod tests {
         let model = SearchModel::from_cost_model(costs)
             .reweighted([(("sweep.columns", "mixed_path"), 64)])
             .unwrap();
-        let order = |root| model.sweep_order(&a, root, LatticeShape::new([32, 8]), 4);
+        let order = |root| model.sweep_order(&a, root, bounds::fixed([32, 8]), 4);
         assert_eq!(order(parallel), SweepOrder::Columns);
         assert_eq!(order(serial), SweepOrder::Rows);
     }
@@ -218,7 +219,7 @@ mod tests {
         let mut model = SearchModel::default();
         model.costs.set_cost(OpKind::Sin, 999);
         model.sweep.columns.stores = 0;
-        let choose = |id, shape| model.sweep_order(&a, id, LatticeShape::new(shape), 4);
+        let choose = |id, shape| model.sweep_order(&a, id, bounds::fixed(shape), 4);
         assert_eq!(choose(only_x, [8, 2]), SweepOrder::Columns);
         assert_eq!(choose(only_y, [8, 2]), SweepOrder::Rows);
         let reject = model.observe(|obs| {
@@ -229,14 +230,14 @@ mod tests {
         });
         for extent in [[1, 8], [9, 8], [8, 1]] {
             assert_eq!(
-                reject.sweep_order(&a, only_x, LatticeShape::new(extent), 4),
+                reject.sweep_order(&a, only_x, bounds::fixed(extent), 4),
                 SweepOrder::Rows
             );
         }
         let zero = SearchModel::from_cost_model(CostModel::zero());
         let zero = zero.reweighted([(("sweep.columns", "stores"), 0)]).unwrap();
         assert_eq!(
-            zero.sweep_order(&a, only_x, LatticeShape::new([8, 2]), 4),
+            zero.sweep_order(&a, only_x, bounds::fixed([8, 2]), 4),
             SweepOrder::Rows
         );
     }

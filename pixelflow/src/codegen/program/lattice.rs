@@ -27,8 +27,9 @@ use crate::codegen::error::CompileError;
 use crate::codegen::pass::Pass;
 use crate::codegen::program::Looping;
 use crate::ir::ExprData;
-use crate::ir::LatticeShape;
+use crate::ir::Traversal as _;
 use crate::ir::arena::{COORD_AXES, ExprArena, ExprId};
+use crate::ir::bounds;
 use crate::ir::fold::Binder;
 use crate::ir::kind::OpKind;
 use crate::ir::variance::Variance;
@@ -175,7 +176,7 @@ pub(crate) fn contramap_linear_to_2d(arena: &mut ExprArena, root: ExprId, width:
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Domain {
     /// Samples per axis, `[w, h]`: the two outer folds' trip counts.
-    pub(crate) shape: LatticeShape,
+    pub(crate) shape: bounds::Axes,
 }
 
 /// How the CPU walks a lattice: the binders its row, column and lane loops
@@ -411,14 +412,28 @@ fn bind(
     let l = arena.push_var(lane.var());
     let j = arena.push_var(row.var());
 
-    let x = arena.push_binary(OpKind::Add, l, i);
-    let y = j;
-
-    let x = if mode == Coordinates::Callee {
+    let (x, y) = if mode == Coordinates::Callee {
         assert_eq!(domain.shape.extent(), [lanes, 1]);
-        l
+        (l, j)
+    } else if let Some(count_slot) = domain.shape.width_slot() {
+        // Origin belongs to the traversal. Bind it after extraction so the
+        // optimizer always sees the authored expression and its original ABI.
+        let [x0, y0] = core::array::from_fn(|_| {
+            let id = arena.declare_uniform(crate::ir::ScheduleParam::new(0).decl());
+            arena.push_uniform(id)
+        });
+        assert_eq!(
+            arena.uniforms().len() as u64,
+            count_slot,
+            "schedule ABI mismatch"
+        );
+        let lane = arena.push_binary(OpKind::Add, x0, l);
+        (
+            arena.push_binary(OpKind::Add, lane, i),
+            arena.push_binary(OpKind::Add, y0, j),
+        )
     } else {
-        x
+        (arena.push_binary(OpKind::Add, l, i), j)
     };
     let body = arena.substitute_vars_with(root, &[(0, x), (1, y)]);
     // An unused coordinate may be outside the call's loop scope. Project
@@ -501,7 +516,7 @@ mod tests {
 
     fn domain(extent: [u32; 2]) -> Domain {
         Domain {
-            shape: LatticeShape::new(extent),
+            shape: bounds::fixed(extent),
         }
     }
 

@@ -12,7 +12,7 @@
 use crate::codegen::jit_cache;
 use crate::ir::{ExprArena, Kernel, Lit};
 
-/// One point of a kernel compiled at [`crate::ir::LatticeShape::POINT`] with
+/// One point of a kernel compiled at [`crate::ir::bounds::POINT`] with
 /// `(X, Y)` bound to two explicit uniforms.
 struct PointJit {
     code: std::sync::Arc<crate::codegen::emit::CompiledKernel>,
@@ -25,7 +25,7 @@ impl PointJit {
         let ux = crate::Uniform::new(0.0);
         let uy = crate::Uniform::new(0.0);
         let shifted = k.at([ux.kernel(), uy.kernel()]);
-        let linked = jit_cache::compile(&shifted, crate::ir::LatticeShape::POINT)?;
+        let linked = jit_cache::compile(&shifted, crate::ir::bounds::POINT)?;
         let x_slot = linked.uniforms.iter().position(|d| d.id == ux.identity());
         let y_slot = linked.uniforms.iter().position(|d| d.id == uy.identity());
         Ok(Self {
@@ -53,7 +53,7 @@ impl PointJit {
         let ey = shifted.push_uniform(uy);
         let sroot = shifted.substitute_vars_with(root, &[(0, ex), (1, ey)]);
         let code =
-            crate::codegen::pipeline::compile(&shifted, sroot, crate::ir::LatticeShape::POINT)?
+            crate::codegen::pipeline::compile(&shifted, sroot, crate::ir::bounds::POINT)?
                 .code;
         Ok(Self {
             code: std::sync::Arc::new(code),
@@ -481,7 +481,7 @@ fn shift_of_x(op: crate::ir::OpKind, count: f32) -> (crate::ir::ExprArena, crate
 
 fn compile_shift(op: crate::ir::OpKind, count: f32) -> bool {
     let (a, root) = shift_of_x(op, count);
-    crate::codegen::pipeline::compile(&a, root, crate::ir::LatticeShape::POINT).is_ok()
+    crate::codegen::pipeline::compile(&a, root, crate::ir::bounds::POINT).is_ok()
 }
 
 /// A shift count is refused where the `Const` narrows to the encoder's `u8`,
@@ -560,7 +560,7 @@ fn jit_compile_shift(
     let c = count(&mut a);
     let root = a.push_binary(crate::ir::OpKind::Shl, x, c);
     let kernel = Kernel::from_parts(a, root);
-    jit_cache::compile(&kernel, crate::ir::LatticeShape::POINT)
+    jit_cache::compile(&kernel, crate::ir::bounds::POINT)
         .err()
         .expect("a count that is no ShiftCount does not compile")
 }

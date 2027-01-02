@@ -106,19 +106,6 @@ pub fn compile_platform_packed(color: &Rgba, frame: [u32; 2]) -> PackedManifold 
     compile_packed_for::<PlatformPixel>(color, frame)
 }
 
-/// Compile a color field into resident power-of-two row spans up to `max_span`
-/// so window resizes reschedule without recompiling.
-#[must_use]
-pub fn compile_packed_resizable_for<P: Pixel>(color: &Rgba, max_span: u32) -> PackedManifold<P> {
-    PackedManifold::<P>::compile_resizable(color, max_span)
-}
-
-/// [`compile_packed_resizable_for`] with THIS platform's pixel byte order.
-#[must_use]
-pub fn compile_platform_packed_resizable(color: &Rgba, max_span: u32) -> PackedManifold {
-    compile_packed_resizable_for::<PlatformPixel>(color, max_span)
-}
-
 /// A solid colour as a packed scene for the pixel format `P`: four constant
 /// channel kernels over a `frame[0] × frame[1]` lattice, nothing bound.
 ///

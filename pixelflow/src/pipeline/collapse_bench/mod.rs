@@ -56,7 +56,7 @@ use std::sync::Arc;
 use crate::codegen::emit::CompileResult;
 use crate::codegen::emit::CompiledKernel;
 use crate::codegen::jit_cache::FrameImages;
-use crate::ir::LatticeShape;
+use crate::ir::bounds;
 use crate::ir::arena::{ExprArena, ExprId};
 
 use crate::pipeline::jit_bench::{LocalNs, SentinelContext};
@@ -122,7 +122,7 @@ pub fn tier() -> &'static str {
 /// which kernels the two sides of a comparison share.
 #[must_use]
 pub fn compile_as_baked(arena: &ExprArena, root: ExprId, extent: [u32; 2]) -> CompileResult {
-    let shape = LatticeShape::new(extent);
+    let shape = bounds::fixed(extent);
     let optimized = crate::search::runtime::optimize_runtime(arena.term(root), shape)
         .unwrap_or_else(|declined| {
             panic!("corpus kernel: the optimizer declined it: {declined:?}")

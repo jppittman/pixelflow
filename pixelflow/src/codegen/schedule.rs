@@ -1,4 +1,5 @@
 //! From a term to a guarded loop nest at the target vector width.
+use crate::ir::Traversal as _;
 mod product;
 pub(crate) mod rows;
 use crate::codegen::error::CompileError;
@@ -7,7 +8,7 @@ use crate::codegen::program::{
     Batches, Collapse, Domain, Factored, Layout, Lowered, Nest, Own, arena_to_schedule,
 };
 use crate::codegen::program::{Flow, ScopedSchedule};
-use crate::ir::LatticeShape;
+use crate::ir::bounds;
 use crate::ir::arena::{ExprArena, ExprId};
 use crate::ir::kind::{OpKind, OpSet};
 use crate::ir::{ExprData, Node, Term};
@@ -380,7 +381,7 @@ impl Pass for HoistAffine {
 }
 
 pub(crate) fn legalization_for<'a, 'm>(
-    shape: LatticeShape,
+    shape: bounds::Axes,
     lanes: u32,
     native: impl Into<Native>,
     batches: Batches<'m>,
@@ -465,7 +466,7 @@ impl core::ops::Deref for Ready {
 }
 
 pub(crate) fn schedule_for_batches(
-    shape: LatticeShape,
+    shape: bounds::Axes,
     lanes: u32,
     native: impl Into<Native>,
     model: &SearchModel,
@@ -481,7 +482,7 @@ pub(crate) fn schedule_for_batches(
 }
 
 pub(crate) struct Schedule<'m> {
-    shape: LatticeShape,
+    shape: bounds::Axes,
     lanes: u32,
     native: Native,
     model: &'m SearchModel,
@@ -541,7 +542,7 @@ impl<'a> Pass for Schedule<'a> {
 #[cfg(test)]
 mod hoist_affine_tests {
     use crate::ir::fold::Monoid;
-    use crate::ir::{Kernel, LatticeShape};
+    use crate::ir::{Kernel, bounds};
 
     #[test]
     fn reduce_with_splittable_sum_and_affine_sibling_hoists_and_matches_oracle() {
@@ -556,7 +557,7 @@ mod hoist_affine_tests {
         let sibling = Kernel::x().add(&Kernel::y().add(&Kernel::constant(10.0)));
         let combined = red.add(&sibling);
 
-        let shape = LatticeShape::new([8, 4]);
+        let shape = bounds::fixed([8, 4]);
         let compiled =
             crate::codegen::jit_cache::compile(&combined, shape).expect("compile combined kernel");
         let mut out = vec![0.0f32; 8 * 4];
@@ -592,9 +593,9 @@ mod hoist_affine_tests {
         let t = Kernel::x().add(&ox.kernel()).mul(&Kernel::constant(0.013));
         let kernel = t.sin().add(&t.add(&Kernel::constant(0.7)).cos());
 
-        let full_compiled = crate::codegen::jit_cache::compile(&kernel, LatticeShape::new([16, 1]))
+        let full_compiled = crate::codegen::jit_cache::compile(&kernel, bounds::fixed([16, 1]))
             .expect("compile full");
-        let chunk_compiled = crate::codegen::jit_cache::compile(&kernel, LatticeShape::new([8, 1]))
+        let chunk_compiled = crate::codegen::jit_cache::compile(&kernel, bounds::fixed([8, 1]))
             .expect("compile chunk");
 
         let mut full = vec![0.0f32; 16];

@@ -14,7 +14,7 @@
 //! `exp(x)` is `exp2(x·log2 e)`, which reaches the clamp at `x ≈ ±87.34`.
 
 use crate::codegen::jit_cache;
-use crate::ir::{Kernel, LatticeShape};
+use crate::ir::{Kernel, bounds};
 
 /// `exp2` clamps its argument at ±126; this sweep runs through both boundaries.
 const EXP2_SWEEP: [f32; 12] = [
@@ -27,7 +27,7 @@ const EXP_SWEEP: [f32; 12] = [
     -1e6, -200.0, -127.0, -90.0, -88.0, 0.0, 87.0, 88.0, 90.0, 127.0, 200.0, 1e6,
 ];
 
-/// One point of a kernel compiled at [`LatticeShape::POINT`], read back through
+/// One point of a kernel compiled at [`bounds::POINT`], read back through
 /// the origin block.
 fn eval_point(jit: &crate::codegen::emit::CompiledKernel, x: f32) -> f32 {
     let mut out = [0.0f32; 1];
@@ -43,7 +43,7 @@ fn eval_point(jit: &crate::codegen::emit::CompiledKernel, x: f32) -> f32 {
 }
 
 fn check_finite_and_monotone(name: &str, k: &Kernel, sweep: &[f32]) {
-    let jit = jit_cache::compile(k, LatticeShape::POINT)
+    let jit = jit_cache::compile(k, bounds::POINT)
         .unwrap_or_else(|e| panic!("{name}: kernel failed to compile on this backend: {e}"))
         .kernel;
     let mut previous = f32::NEG_INFINITY;

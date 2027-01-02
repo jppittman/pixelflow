@@ -8,7 +8,7 @@
 use super::{
     BenchError, BenchProgram, BenchSession, LocalNs, SentinelContext, SessionNs, nanos_now,
 };
-use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape};
+use crate::ir::{ExprArena, ExprId, Kernel, bounds};
 use crate::search::egraph::decision::SearchModel;
 
 /// Diagnostics for one candidate against the source on this lattice.
@@ -94,14 +94,14 @@ impl LatticeTiming {
 /// Common output domain and interleave order for one comparison.
 #[derive(Debug, Clone, Copy)]
 pub struct Trial {
-    pub shape: LatticeShape,
+    pub shape: bounds::Axes,
     pub seed: u64,
     pub rounds: usize,
 }
 
 #[derive(Debug)]
 pub struct LatticeRun {
-    pub shape: LatticeShape,
+    pub shape: bounds::Axes,
     pub timings: Vec<LatticeTiming>,
     pub reps: usize,
     pub source_nonfinite: usize,
@@ -156,7 +156,7 @@ impl BenchSession {
     pub fn interleave_lattice<'a>(
         &mut self,
         variants: impl IntoIterator<Item = (&'a ExprArena, ExprId)>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         seed: u64,
         rounds: usize,
     ) -> Result<LatticeRun, BenchError> {
@@ -245,7 +245,7 @@ impl BenchSession {
 
     fn prepare_portfolio<'a>(
         variants: impl IntoIterator<Item = (&'a ExprArena, ExprId, &'a SearchModel)>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
     ) -> Result<Vec<BenchProgram>, BenchError> {
         use crate::codegen::jit_cache::FrameImages;
         let mut variants = variants.into_iter().peekable();
@@ -586,7 +586,7 @@ mod tests {
         });
         let mut a = ExprArena::new();
         let root = a.splice_term(k.term());
-        let shape = LatticeShape::new([64, 3]);
+        let shape = bounds::fixed([64, 3]);
         let stock = crate::codegen::platform_search_model();
         let no_carry = stock
             .reweighted([(("allocation.vector_reserve", "fixed"), 32)])
@@ -634,7 +634,7 @@ mod tests {
                 case.arena.term(case.root),
                 [stock, trial],
                 super::Trial {
-                    shape: LatticeShape::new(case.extent),
+                    shape: bounds::fixed(case.extent),
                     seed: 47,
                     rounds: 4,
                 },
@@ -696,7 +696,7 @@ mod tests {
         let run = BenchSession::new()
             .interleave_lattice(
                 [(&source, root), (&candidate, r)],
-                LatticeShape::new([64, 8]),
+                bounds::fixed([64, 8]),
                 1,
                 4,
             )
@@ -714,7 +714,7 @@ mod tests {
         let run = session
             .interleave_lattice(
                 [(&a, x), (&a, y), (&a, x)],
-                LatticeShape::new([64, 8]),
+                bounds::fixed([64, 8]),
                 33,
                 8,
             )

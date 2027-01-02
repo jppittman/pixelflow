@@ -1,13 +1,13 @@
 use super::{Borrowed, Collapse, Kernel, LatticeBackend};
 use crate::lattice::quotient::{ProductBackend, Rates};
-use crate::{Cpu, DiscreteManifold, IndexRange, Lattice, Manifold, lattice::manifold};
+use crate::{Cpu, DiscreteManifold, IndexRange, Lattice, Manifold};
 use alloc::{vec, vec::Vec};
 impl ProductBackend for Cpu {
     type Program = Manifold;
     type Error = core::convert::Infallible;
     const RATES: Rates = super::PRODUCT_RATES;
     fn stage(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Manifold, Self::Error> {
-        Ok(Manifold::compile_output(kernel, extent, "product stage"))
+        Ok(Manifold::spans(kernel, extent))
     }
 }
 
@@ -29,7 +29,7 @@ impl LatticeBackend for Cpu {
 
     type Real = Manifold;
 
-    fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Manifold {
+    fn real(&self, kernel: &Kernel, extent: [u32; 2]) -> Manifold {
         Manifold::spans(kernel, extent).scheduled(kernel)
     }
 }
@@ -83,7 +83,7 @@ impl Lattice {
         // uniforms so symbolic derivatives `dwrt(_, X)` / `dwrt(_, Y)` still
         // see `∂/∂X (X + ux) = 1`.
         let shifted = kernel.at([Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel())]);
-        let m = manifold::Manifold::compile(&shifted, [1, 1]);
+        let m = crate::Lattice::new([1, 1]).compile(&shifted);
         let mut block = m.block();
         block.set(ux, x).ok();
         block.set(uy, y).ok();
@@ -114,9 +114,12 @@ impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
         // SAFETY: the guard restores the calling thread's previous mode.
         let _guard = unsafe { crate::FastMathGuard::new() };
         if self.has_spans() {
-            let region = crate::PlaneRegion::new(range.x0().checked_add(range.width()).expect("X overflow"),range.y0().checked_add(range.rows()).expect("Y overflow"));
-            if let Some(bound)=self.projected_on(region) {
-                Lattice::from_buffer(range,words).collapse(bound);
+            let region = crate::PlaneRegion::new(
+                range.x0().checked_add(range.width()).expect("X overflow"),
+                range.y0().checked_add(range.rows()).expect("Y overflow"),
+            );
+            if let Some(bound) = self.projected_on(region) {
+                Lattice::from_buffer(range, words).collapse(bound);
                 return;
             }
         }
@@ -168,7 +171,7 @@ impl Lattice {
     fn bake_cpu(&self, kernel: &crate::ir::Kernel) -> DiscreteManifold {
         if self.is_empty() {
             // No samples, so no code: there is no lattice for the JIT to
-            // specialize to, and `Manifold::compile` refuses the degenerate
+            // specialize to, and `Lattice::compile` refuses the degenerate
             // extent rather than emitting a loop that runs zero times.
             let [ex, ey] = self.extent.map(|e| e as usize);
             return DiscreteManifold::new(Vec::new(), ex, ey);
@@ -212,7 +215,7 @@ impl IndexRange {
         } else {
             kernel
         };
-        let bound = Manifold::compile(target, [self.width() as u32, self.rows() as u32]);
+        let bound = crate::Lattice::new([self.width() as u32, self.rows() as u32]).compile(target);
         IndexRange::new(0, 0, self.width(), self.rows()).tabulate(&bound)
     }
 

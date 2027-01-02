@@ -1,6 +1,8 @@
 //! A work estimate can carry one signed correction beside the physical
 //! prior. The stock instantiation stores only u64. Both use identical
 //! dependency, sharing, scope and fixed-point logic.
+#[cfg(test)]
+use crate::ir::Traversal as _;
 use super::*;
 use crate::search::runtime::interactions::encode;
 
@@ -234,7 +236,7 @@ mod tests {
                 frozen.problem(),
                 &Pricing {
                     costs: &model.costs,
-                    shape: LatticeShape::POINT,
+                    shape: bounds::POINT,
                 },
                 Insertion,
                 || (),
@@ -299,7 +301,7 @@ mod tests {
             (encode((OpKind::Abs, OpKind::Add, 0)), 2),
             (encode((OpKind::Abs, OpKind::Add, 1)), 3),
         ]));
-        let shape = LatticeShape::new([32, 8]);
+        let shape = bounds::fixed([32, 8]);
         let selected = extract_dag_over(
             p,
             &Pricing {

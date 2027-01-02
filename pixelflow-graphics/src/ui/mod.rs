@@ -149,7 +149,7 @@ impl Surface {
             reply,
             controls: vec![control],
         }
-        .at(Kernel::x().mul(&(2. / size.width()).into()), Kernel::y())
+        .at([Kernel::x().mul(&(2. / size.width()).into()), Kernel::y()])
         .clip(size)
     }
 
@@ -183,17 +183,17 @@ impl Surface {
     }
 
     /// Pull the entire material back through a coordinate map.
-    pub fn at(&self, x: impl Into<Kernel>, y: impl Into<Kernel>) -> Self {
+    pub fn at(&self, [x,y]: [impl Into<Kernel>; 2]) -> Self {
         let (x, y) = (x.into(), y.into());
         let mut controls = self.controls.clone();
         for control in &mut controls {
             if let Some(drag) = &mut control.drag {
-                *drag = drag.at(&x, &y);
+                *drag = drag.at([&x, &y]);
             }
         }
         Self {
             color: self.color.at(&x, &y),
-            reply: self.reply.at(&x, &y),
+            reply: self.reply.at([&x, &y]),
             controls,
         }
     }
@@ -201,7 +201,7 @@ impl Surface {
     /// Put the local origin at a point in the parent.
     pub fn center(&self, x: f32, y: f32) -> Self {
         assert!(x.is_finite() && y.is_finite(), "invalid control center");
-        self.at(Kernel::x().sub(&x.into()), Kernel::y().sub(&y.into()))
+        self.at([Kernel::x().sub(&x.into()), Kernel::y().sub(&y.into())])
     }
 
     /// Choose one whole surface per point. The arms contribute independent
@@ -209,7 +209,7 @@ impl Surface {
     pub fn select(&self, mask: &Kernel, other: &Self) -> Self {
         Self {
             color: self.color.select(mask, &other.color),
-            reply: RecordKernel::select(mask, &self.reply, &other.reply),
+            reply: RecordKernel::select_record(mask, &self.reply, &other.reply),
             controls: self.combined(other),
         }
     }
@@ -224,7 +224,7 @@ impl Surface {
     /// margins still pass through wherever the original surface did.
     /// Disabled controls leave the focus order and lose their shortcuts.
     pub fn disabled(mut self) -> Self {
-        self.reply = RecordKernel::select(&self.claims(), &fields::block(), &fields::pass());
+        self.reply = RecordKernel::select_record(&self.claims(), &fields::block(), &fields::pass());
         self.controls.clear();
         self
     }
@@ -233,7 +233,7 @@ impl Surface {
     pub fn over(&self, background: &Self) -> Self {
         Self {
             color: self.color.over(&background.color),
-            reply: RecordKernel::select(&self.claims(), &self.reply, &background.reply),
+            reply: RecordKernel::select_record(&self.claims(), &self.reply, &background.reply),
             controls: self.combined(background),
         }
     }

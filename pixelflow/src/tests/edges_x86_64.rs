@@ -15,7 +15,7 @@
 
 use crate::codegen::emit::CompiledKernel;
 use crate::codegen::jit_cache::FrameImages;
-use crate::ir::{Kernel, LatticeShape};
+use crate::ir::{Kernel, bounds};
 
 const NAN: f32 = f32::NAN;
 
@@ -27,7 +27,7 @@ fn compiled(k: &Kernel) -> (CompiledKernel, [crate::ir::Uniform; 2]) {
         .at([Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel())])
         .linked();
     let code = FrameImages::new(None)
-        .profile_extracted(shifted.term(), LatticeShape::POINT)
+        .profile_extracted(shifted.term(), bounds::POINT)
         .expect("the kernel compiles")
         .code;
     (code, [ux, uy])

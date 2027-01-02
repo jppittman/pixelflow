@@ -45,30 +45,7 @@ mod isa;
 pub mod jit_cache;
 pub mod linker;
 
-pub(crate) mod internal {
-    pub use super::linker::factored;
-    pub use super::program::{DensePlan, Linearize, TailPadding, dense_plan};
-
-    pub trait FrameImagesInternal {
-        fn compile_linearized(
-            &self,
-            kernel: &crate::ir::Kernel,
-            shape: crate::ir::LatticeShape,
-            lin: Linearize,
-        ) -> Result<super::jit_cache::Linked, super::CompileError>;
-    }
-
-    impl FrameImagesInternal for super::jit_cache::FrameImages<'_> {
-        fn compile_linearized(
-            &self,
-            kernel: &crate::ir::Kernel,
-            shape: crate::ir::LatticeShape,
-            lin: Linearize,
-        ) -> Result<super::jit_cache::Linked, super::CompileError> {
-            self.linearized(kernel, shape, lin)
-        }
-    }
-}
+pub(crate) mod internal;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use isa::platform_cost_model;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -259,8 +236,6 @@ pub static PLATFORM_COST_MODEL: std::sync::LazyLock<&'static crate::search::egra
 /// Crate-private: the sole way to read the active platform's lane count inside `pixelflow-codegen`.
 pub(crate) static PLATFORM_LANES: std::sync::LazyLock<core::num::NonZeroU32> =
     std::sync::LazyLock::new(host_policy::platform_lanes);
-#[cfg(all(feature = "metal", target_os = "macos"))]
-pub mod metal;
 mod metal_cost;
 mod msl;
 // AArch64 has a single emission tier, NEON.
@@ -303,85 +278,8 @@ mod program;
 mod schedule;
 mod selection;
 mod shader;
-#[cfg(target_arch = "wasm32")]
-#[path = "webgpu/device.rs"]
-pub mod webgpu;
 #[path = "webgpu/mod.rs"]
 mod wgsl_program;
-
-/// Device comparison entry point for the opt-in schedule benchmarks.
-#[cfg(all(feature = "metal", feature = "schedule-experiment"))]
-pub mod metal_bench {
-    /// Fixed workload and randomization shared by all arms in a comparison.
-    #[derive(Clone, Copy)]
-    pub struct Trial<'a> {
-        /// Expression compiled in each arm.
-        pub kernel: &'a crate::ir::Kernel,
-        /// Common output domain.
-        pub shape: crate::ir::LatticeShape,
-        /// Reproducible interleave order.
-        pub seed: u64,
-        /// Number of timed rounds.
-        pub rounds: usize,
-    }
-
-    /// Timed GPU comparisons at fixed input, with the incumbent first.
-    pub struct RunPair {
-        /// GPU nanoseconds per output. Empty when both schedules coincide.
-        pub samples: [Vec<f64>; 2],
-        /// The same tile and run height on the same kernel.
-        pub identical: bool,
-        /// Number of unequal packed words across the full output grid.
-        pub changed_outputs: usize,
-    }
-
-    /// Programs compiled from a single Metal kernel and each trial's full model.
-    pub struct ScheduleBatch<const N: usize> {
-        /// First identical MSL program and dispatch on this input.
-        pub ids: [usize; N],
-        /// GPU nanoseconds per output, empty for a cancelled comparison.
-        pub samples: [Vec<f64>; N],
-        /// Number of unequal packed words relative to the first program.
-        pub changed: [usize; N],
-    }
-
-    #[cfg(target_os = "macos")] // cfg-encapsulation: native benchmark entry
-    use crate::codegen::metal as device;
-
-    #[cfg(not(target_os = "macos"))] // cfg-encapsulation: unsupported benchmark target
-    mod device {
-        use crate::ir::{Kernel, LatticeShape};
-        use crate::search::egraph::decision::SearchModel;
-
-        /// Report missing device support when a benchmark explicitly requests Metal.
-        pub fn compare_pixels(
-            _name: &str,
-            _kernel: &Kernel,
-            _shape: LatticeShape,
-        ) -> Result<(), Box<dyn std::error::Error>> {
-            Err("the Metal schedule benchmark requires macOS".into())
-        }
-
-        /// Report missing device support when a benchmark explicitly requests Metal.
-        pub fn profile_schedules<const N: usize>(
-            _trial: super::Trial<'_>,
-            _models: [&SearchModel; N],
-            _cancel: impl FnOnce([usize; N]) -> bool,
-        ) -> Result<super::ScheduleBatch<N>, Box<dyn std::error::Error>> {
-            Err("the Metal schedule benchmark requires macOS".into())
-        }
-
-        /// Report missing device support when a benchmark explicitly requests Metal.
-        pub fn profile_runs(
-            _trial: super::Trial<'_>,
-            _models: [&SearchModel; 2],
-        ) -> Result<super::RunPair, Box<dyn std::error::Error>> {
-            Err("the Metal schedule benchmark requires macOS".into())
-        }
-    }
-
-    pub use device::{compare_pixels, profile_runs, profile_schedules};
-}
 
 pub mod web;
 

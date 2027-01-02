@@ -1,7 +1,7 @@
 //! One shader dialect for pixel centers and integer lattice coordinates.
 use crate::codegen::shader::{Bindings, Sort, Syntax, WideSpec, emit};
 use crate::ir::kind::{OpKind, OpSet};
-use crate::ir::{ExprArena, ExprId, LatticeShape};
+use crate::ir::{ExprArena, ExprId, bounds};
 
 /// Guaranteed WebGPU minimum `maxUniformBufferBindingSize` (64 KiB) in `f32` scalars.
 pub(super) const MAX_UNIFORM_FLOATS: usize = 65_536 / 4;
@@ -172,7 +172,7 @@ impl WgslOptions {
         let super::shader::Module { definitions, body } = emit(
             mapped.term(mapped_root),
             WideSpec {
-                shape: LatticeShape::new([1, 1]),
+                shape: bounds::fixed([1, 1]),
                 lanes: core::num::NonZeroU32::MIN,
                 tg_base,
                 want: Sort::Word,

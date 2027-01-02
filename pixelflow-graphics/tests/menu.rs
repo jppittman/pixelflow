@@ -130,7 +130,7 @@ fn entry_placement_carries_the_slider_and_capture_outside_the_clip() {
 fn a_reused_pointer_program_follows_bound_geometry_and_ignores_unused_axes() {
     let center = Kernel::input(20.);
     let slider = Style::default().slider(A, Size::new(16., 4.), 0.5);
-    let moved = slider.at(Kernel::x().sub(&center.clone()), Kernel::y());
+    let moved = slider.at([Kernel::x().sub(&center.clone()), Kernel::y()]);
     let mut pick = moved.pointers(2);
     let points = [[20., 0.], [2., 0.]];
     assert_eq!(pick.sample(&points), [Hit::Slider(A, 0.5), Hit::Pass]);

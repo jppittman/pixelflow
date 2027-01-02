@@ -17,7 +17,7 @@ use crate::codegen::linker::{
 };
 use crate::ir::arena::{ExprArena, UniformDecl, UniformIdentity};
 use crate::ir::kind::OpKind;
-use crate::ir::{Kernel, KernelStore, LatticeShape};
+use crate::ir::{Kernel, KernelStore, bounds};
 
 fn host_target() -> ObjectTarget {
     ObjectTarget {
@@ -97,7 +97,7 @@ fn make_uniform_kernel() -> Kernel {
 #[test]
 fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     let extent = [16u32, 8u32];
-    let shape = LatticeShape::new(extent);
+    let shape = bounds::fixed(extent);
     let width = extent[0] as usize;
     let height = extent[1] as usize;
 
@@ -131,10 +131,10 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     let isolated_loaded =
         unsafe { load_shared_object(&dylib_path, &isolated) }.expect("load into isolated registry");
     assert_eq!(isolated_loaded.len(), 1);
-    assert!(isolated.lookup_compiled_kernel(&kernel, shape).is_some());
+    assert!(isolated.spans(&kernel).is_some());
     assert!(
         LinkRegistry::global()
-            .lookup_compiled_kernel(&kernel, shape)
+            .spans(&kernel)
             .is_none(),
         "isolated LinkRegistry::new() must not pollute LinkRegistry::global()"
     );
@@ -159,17 +159,16 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
     let uniforms = [2.25f32, -1.75f32];
     let ctx = [uniforms.as_ptr()];
 
-    let linked_cached = jit_cache::compile(&kernel, shape).expect("jit_cache::compile");
+    let linked = crate::Lattice::new(extent).compile(&kernel);
+    let mut block = linked.block();
+    block.set_declared(uniforms).unwrap();
     let mut out_cached = vec![0.0f32; width * height];
-    // SAFETY: `ctx` holds `[uniforms]` and `out_cached` has `width * height` elements.
-    unsafe {
-        linked_cached
-            .kernel
-            .call(ctx.as_ptr(), out_cached.as_mut_ptr());
-    }
+    linked.with_uniforms(&block).collapse_rows(crate::PlaneRegion::new(width,height), &mut out_cached);
+    assert_eq!(linked.resident_entries().next().unwrap().as_bytes(),
+        registry.spans(&kernel).unwrap()[0].1.as_bytes());
 
     // Compare against a freshly JIT-compiled baseline at `[width, height + 1]`.
-    let baseline_shape = LatticeShape::new([extent[0], extent[1] + 1]);
+    let baseline_shape = bounds::fixed([extent[0], extent[1] + 1]);
     let jit_baseline = jit_cache::compile(&kernel, baseline_shape).expect("jit_cache::compile");
     let mut out_jit = vec![0.0f32; width * (height + 1)];
     // SAFETY: `ctx` and `out_jit` satisfy `CompiledKernel::call` bounds for `baseline_shape`.
@@ -306,7 +305,7 @@ fn linker_rebinds_a_schedule_over_a_compiled_child() {
 #[test]
 fn version_mismatch_and_opaque_unit_behavior() {
     let extent = [8u32, 4u32];
-    let shape = LatticeShape::new(extent);
+    let shape = bounds::fixed(extent);
     let width = extent[0] as usize;
     let height = extent[1] as usize;
     let _pitch = width;
@@ -382,11 +381,11 @@ fn version_mismatch_and_opaque_unit_behavior() {
     assert!(resolved.body().is_none());
 
     let resident = registry
-        .lookup_compiled_kernel(&kernel, shape)
-        .expect("linked program");
+        .spans(&kernel)
+        .expect("linked program").pop().unwrap().1;
     assert!(
         registry
-            .lookup_compiled_kernel(&kernel, LatticeShape::new([9, 4]))
+            .lookup_compiled_kernel(&kernel, bounds::fixed([9, 4]))
             .is_none()
     );
     let global = LinkRegistry::global();

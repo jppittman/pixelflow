@@ -493,7 +493,7 @@ mod tests {
     {
         fn kinds(self, target: Target) -> Vec<crate::ir::OpKind> {
             use crate::ir::optimize::Optimize;
-            use crate::ir::{ExprArena, ExprData, LatticeShape};
+            use crate::ir::{ExprArena, ExprData, bounds};
 
             let mut source = ExprArena::new();
             let root = (self.kernel)(&mut source);
@@ -504,7 +504,7 @@ mod tests {
             let root = (self.around)(&mut expanded, root);
             let optimized = crate::search::runtime::optimize_runtime_with_search(
                 expanded.term(root),
-                LatticeShape::new([64, 64]),
+                bounds::fixed([64, 64]),
                 target.search_model(),
             )
             .unwrap_or_else(|e| panic!("{target}: {e:?}"));

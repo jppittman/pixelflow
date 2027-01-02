@@ -3,7 +3,7 @@
 //! Three objects and one verb, and nothing else is an evaluation API:
 //!
 //! ```text
-//! Kernel ──Manifold::compile(extent)──▶ Manifold
+//! Kernel ──Lattice::compile(&kernel)──▶ Manifold
 //!        ──Lattice::collapse──▶ DiscreteManifold
 //! ```
 //!
@@ -11,14 +11,11 @@
 //!   language's vocabulary — `Kernel::x()`, arithmetic, `.at`, `.select`,
 //!   `.sqrt`, `over`, `dx`/`dy` — or by the `kernel!` macro, which is the same
 //!   value with closure syntax. It carries no code and no shape.
-//! - A **[`Manifold`]** is a kernel *compiled at a lattice's shape*: the thing
-//!   that can be sampled over a domain, specialized on the extents it was
-//!   compiled for, held behind the global compile cache. It has no `eval` and
-//!   is not batch-shaped.
-//! - A **[`Lattice`]** is the domain: an extent, and nothing else. The shape
-//!   is data, not a type — a frame and an index range are one `Lattice` with
-//!   different extents. A coordinate frame is never part of it; where one is
-//!   needed it is a contramap on the kernel instead.
+//! - A **[`Manifold`]** holds a compiled kernel and the arguments for a draw.
+//!   Cloning a manifold shares the executable.
+//! - A **[`Lattice`]** chooses the backend and supplies the traversal bounds.
+//!   Width and height are schedule parameters. Coordinate transformations
+//!   are contramaps on the kernel.
 //! - **[`Lattice::collapse`]** is the verb: tabulate a bound manifold over a
 //!   lattice into a [`DiscreteManifold`], the buffer that *is* a manifold by
 //!   the representable-functor law `index(collapse(f)) = f`.
@@ -93,7 +90,7 @@ pub use pixelflow::{
 pub use pixelflow::BilinearSampler;
 pub use pixelflow::lattice::exports::*;
 pub use pixelflow::{
-    Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, LatticeKernel, Record, RecordField,
+    Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, Record, RecordField,
     RecordKernel, RecordTable,
 };
 

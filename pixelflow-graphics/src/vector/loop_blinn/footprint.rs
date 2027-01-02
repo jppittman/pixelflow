@@ -107,10 +107,10 @@ pub fn coverage_with(
 mod tests {
     use super::*;
     use crate::vector::loop_blinn::glyph;
-    use pixelflow_core::{Lattice, Manifold};
+    use pixelflow_core::{Lattice};
 
     fn bake(kernel: &Kernel, width: usize, height: usize) -> Vec<f32> {
-        let compiled = Manifold::compile(kernel, [width as u32, height as u32]);
+        let compiled = pixelflow_core::Lattice::new([width as u32, height as u32]).compile(kernel);
         Lattice::frame(width, height)
             .collapse(&compiled)
             .into_buffer()

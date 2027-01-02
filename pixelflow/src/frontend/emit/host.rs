@@ -181,7 +181,7 @@ pub(super) fn kernel_from(
 
         Value::Record(_, fields) => {
             let roots = fields.iter();
-            emitted!(::pixelflow_core::RecordKernel::from_parts(__arena, &[#(#roots),*]))
+            emitted!(::pixelflow_core::RecordKernel::from_record(__arena, &[#(#roots),*]))
         }
     }
 }

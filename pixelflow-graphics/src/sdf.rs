@@ -56,7 +56,7 @@ pub fn segment_frame(
     [ax, ay]: [&Kernel; 2],
     [bx, by]: [&Kernel; 2],
 ) -> ([Kernel; 2], Kernel) {
-    let frame = fields::segment(ax.clone(), ay.clone(), bx.clone(), by.clone()).at(x, y);
+    let frame = fields::segment(ax.clone(), ay.clone(), bx.clone(), by.clone()).at([x, y]);
     (
         [
             frame.project(fields::Segment::ALONG),

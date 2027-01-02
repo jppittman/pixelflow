@@ -17,7 +17,7 @@
 
 use crate::codegen::lattice::compile;
 use crate::ir::arena::ExprArena;
-use crate::ir::{LatticeShape, OpKind};
+use crate::ir::{bounds, OpKind};
 
 /// Non-multiple of 4, 8, and 16 so every vector width exercises both full
 /// batches and a partial tail.
@@ -42,7 +42,7 @@ fn kernel() -> (ExprArena, crate::ir::arena::ExprId) {
 #[test]
 fn one_call_fills_the_plane() {
     let (arena, root) = kernel();
-    let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
+    let shape = bounds::fixed([WIDTH as u32, ROWS as u32]);
     let code = compile(&arena, root, shape).expect("the smoke kernel must compile");
 
     const UNWRITTEN: f32 = -1000.0;

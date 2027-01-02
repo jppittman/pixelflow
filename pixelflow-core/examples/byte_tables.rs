@@ -58,14 +58,8 @@ fn main() {
         .xor(&tables.lookup(&high, &x.shr(4)));
     let bits = product.popcount();
 
-    let products = Manifold::compile(
-        &input.capture(product.into_kernel(), &data),
-        [WORDS as u32, COEFFICIENTS as u32],
-    );
-    let counts = Manifold::compile(
-        &input.capture(bits.bits().into_kernel(), &data),
-        [WORDS as u32, COEFFICIENTS as u32],
-    );
+    let products = pixelflow_core::Lattice::new([WORDS as u32, COEFFICIENTS as u32]).compile(&input.capture(product.into_kernel(), &data));
+    let counts = pixelflow_core::Lattice::new([WORDS as u32, COEFFICIENTS as u32]).compile(&input.capture(bits.bits().into_kernel(), &data));
 
     let mut values = WordValues::new(&[0; 8 * COEFFICIENTS]);
     for coefficients in [[1u8, 2, 3], [0x53, 0xca, 0x1b]] {

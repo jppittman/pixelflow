@@ -21,9 +21,9 @@ impl Placement for Cpu {
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-use crate::codegen::metal::Plane;
+use crate::lattice::backend::metal::device::Plane;
 #[cfg(target_arch = "wasm32")]
-use crate::codegen::webgpu::Plane;
+use crate::lattice::backend::webgpu::device::Plane;
 
 #[cfg(any(all(feature = "metal", target_os = "macos"), target_arch = "wasm32"))]
 mod device {
@@ -179,55 +179,40 @@ pub trait LatticeBackend: Storage {
     type Real;
 
     /// Prepare an index-sampled field.
-    fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real;
+    fn real(&self, kernel: &Kernel, extent: [u32; 2]) -> Self::Real;
 }
 
-/// A result shape that a backend can prepare and tabulate.
-/// Projecting a record to a scalar keeps the backend's existing ABI.
-pub trait LatticeKernel<B> {
-    /// Prepared demand, including backend-specific errors.
+use crate::ir::kernel::{KernelData, Output, Real, Word};
+type Expression = alloc::sync::Arc<KernelData>;
+
+/// Private backend lowering. Applications supply a typed Kernel to the lattice.
+pub trait Lower<R, D>: Sized {
     type Program;
-    /// Tabulation, including backend-specific errors.
     type Table;
-    /// Prepare this demand without running it.
-    fn prepare(&self, grid: &Lattice<B>) -> Self::Program;
-    /// Tabulate at the default bindings.
-    fn tabulate(&self, grid: &Lattice<B>) -> Self::Table;
+    fn lower(grid: &Lattice<Self>, body: &D) -> Self::Program;
+    fn evaluate(grid: &Lattice<Self>, body: &D) -> Self::Table;
 }
 
-impl<B: LatticeBackend> LatticeKernel<B> for Kernel {
+impl<B: LatticeBackend> Lower<Real, Expression> for B {
     type Program = B::Real;
     type Table = B::Baked;
-
-    fn prepare(&self, grid: &Lattice<B>) -> Self::Program {
-        grid.backend.compile(self, grid.extent)
+    fn lower(grid: &Lattice<Self>, body: &Expression) -> Self::Program {
+        grid.backend
+            .real(&Kernel::from_body(body.clone()), grid.extent)
     }
-
-    fn tabulate(&self, grid: &Lattice<B>) -> Self::Table {
-        grid.backend.bake(self, grid.extent)
-    }
-}
-
-impl<B: LatticeBackend, R: crate::Refinement> LatticeKernel<B> for Kernel<R> {
-    type Program = B::Real;
-    type Table = B::Baked;
-
-    fn prepare(&self, grid: &Lattice<B>) -> Self::Program {
-        grid.backend.compile(&self.expression(), grid.extent)
-    }
-
-    fn tabulate(&self, grid: &Lattice<B>) -> Self::Table {
-        grid.backend.bake(&self.expression(), grid.extent)
+    fn evaluate(grid: &Lattice<Self>, body: &Expression) -> Self::Table {
+        grid.backend
+            .bake(&Kernel::from_body(body.clone()), grid.extent)
     }
 }
 
-/// Exclusive CPU storage for a dense rectangular restriction of the index domain.
+/// Exclusive CPU storage for a rectangular restriction.
 pub struct Borrowed<'a, T = f32> {
     range: crate::IndexRange,
     words: &'a mut [T],
 }
 
-/// A prepared CPU demand with its arguments supplied.
+/// Execute a prepared demand.
 pub trait Collapse<B = crate::Cpu> {
     /// The table with this demand's result shape.
     type Table;
@@ -240,13 +225,19 @@ impl<B> Lattice<B> {
     /// return a discrete manifold. Metal lattices return a fallible shared plane.
     /// No intermediate fields need to be materialized.
     #[must_use]
-    pub fn bake<K: LatticeKernel<B>>(&self, kernel: &K) -> K::Table {
-        kernel.tabulate(self)
+    pub fn bake<T: Output, D>(&self, kernel: &Kernel<T, 2, D>) -> B::Table
+    where
+        B: Lower<T::Algebra, D>,
+    {
+        B::evaluate(self, &kernel.inner)
     }
 
-    /// Specialize the entire field without sampling it.
-    pub fn compile<K: LatticeKernel<B>>(&self, kernel: &K) -> K::Program {
-        kernel.prepare(self)
+    /// Compile the composed kernel for this lattice's backend.
+    pub fn compile<T: Output, D>(&self, kernel: &Kernel<T, 2, D>) -> B::Program
+    where
+        B: Lower<T::Algebra, D>,
+    {
+        B::lower(self, &kernel.inner)
     }
 }
 
@@ -257,33 +248,28 @@ impl<B: LatticeBackend> Lattice<B> {
     pub fn bake_pixels(&self, field: &Kernel) -> B::Baked {
         self.bake(&sample_centers(field))
     }
-
-    /// Prepare a scalar field with the same coordinates as [Self::bake_pixels].
-    /// Discrete arguments can be supplied before each collapse.
-    #[must_use]
-    pub fn compile_samples(&self, field: &Kernel) -> B::Real {
-        self.compile(&sample_centers(field))
-    }
 }
 
 type WordResult<T> = Result<T, Box<dyn core::error::Error>>;
 
-impl<B: LatticeBackend> LatticeKernel<B> for crate::Kernel<crate::Word> {
+impl<B: LatticeBackend> Lower<Word, Expression> for B {
     type Program = WordResult<crate::Manifold<B>>;
     type Table = WordResult<B::Words>;
 
-    fn prepare(&self, grid: &Lattice<B>) -> Self::Program {
+    fn lower(grid: &Lattice<B>, body: &Expression) -> Self::Program {
         if grid.extent.contains(&0) {
             return Err("empty word lattice".into());
         }
-        grid.backend.prepare_word(&self.expression(), grid.extent)
+        grid.backend
+            .prepare_word(&Kernel::from_body(body.clone()), grid.extent)
     }
 
-    fn tabulate(&self, grid: &Lattice<B>) -> Self::Table {
+    fn evaluate(grid: &Lattice<B>, body: &Expression) -> Self::Table {
         if grid.extent.contains(&0) {
             return Err("empty word lattice".into());
         }
-        grid.backend.bake_words(&self.expression(), grid.extent)
+        grid.backend
+            .bake_words(&Kernel::from_body(body.clone()), grid.extent)
     }
 }
 
@@ -303,11 +289,11 @@ mod cpu_wasi;
 #[cfg(target_arch = "wasm32")]
 use cpu_wasi::PRODUCT_RATES;
 #[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal;
+pub(crate) mod metal;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub use metal::Metal;
 #[cfg(target_arch = "wasm32")]
-mod webgpu;
+pub(crate) mod webgpu;
 #[cfg(target_arch = "wasm32")]
 pub use webgpu::WebGpu;
 
@@ -324,4 +310,78 @@ mod tests {
         assert_eq!(b.buffer()[0].to_bits(), 0x7fc12345);
         assert_eq!(b.buffer()[1].to_bits(), 0x80000000);
     }
+}
+
+/// Device comparison entry point for the opt-in schedule benchmarks.
+#[cfg(all(feature = "metal", feature = "schedule-experiment"))]
+pub mod metal_bench {
+    /// Fixed workload and randomization shared by all arms in a comparison.
+    #[derive(Clone, Copy)]
+    pub struct Trial<'a> {
+        /// Expression compiled in each arm.
+        pub kernel: &'a crate::ir::Kernel,
+        /// Common output domain.
+        pub shape: crate::ir::bounds::Axes,
+        /// Reproducible interleave order.
+        pub seed: u64,
+        /// Number of timed rounds.
+        pub rounds: usize,
+    }
+
+    /// Timed GPU comparisons at fixed input, with the incumbent first.
+    pub struct RunPair {
+        /// GPU nanoseconds per output. Empty when both schedules coincide.
+        pub samples: [Vec<f64>; 2],
+        /// The same tile and run height on the same kernel.
+        pub identical: bool,
+        /// Number of unequal packed words across the full output grid.
+        pub changed_outputs: usize,
+    }
+
+    /// Programs compiled from a single Metal kernel and each trial's full model.
+    pub struct ScheduleBatch<const N: usize> {
+        /// First identical MSL program and dispatch on this input.
+        pub ids: [usize; N],
+        /// GPU nanoseconds per output, empty for a cancelled comparison.
+        pub samples: [Vec<f64>; N],
+        /// Number of unequal packed words relative to the first program.
+        pub changed: [usize; N],
+    }
+
+    #[cfg(target_os = "macos")] // cfg-encapsulation: native benchmark entry
+    use crate::lattice::backend::metal::device;
+
+    #[cfg(not(target_os = "macos"))] // cfg-encapsulation: unsupported benchmark target
+    mod device {
+        use crate::ir::{Kernel, bounds};
+        use crate::search::egraph::decision::SearchModel;
+
+        /// Report missing device support when a benchmark explicitly requests Metal.
+        pub fn compare_pixels(
+            _name: &str,
+            _kernel: &Kernel,
+            _shape: bounds::Axes,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Err("the Metal schedule benchmark requires macOS".into())
+        }
+
+        /// Report missing device support when a benchmark explicitly requests Metal.
+        pub fn profile_schedules<const N: usize>(
+            _trial: super::Trial<'_>,
+            _models: [&SearchModel; N],
+            _cancel: impl FnOnce([usize; N]) -> bool,
+        ) -> Result<super::ScheduleBatch<N>, Box<dyn std::error::Error>> {
+            Err("the Metal schedule benchmark requires macOS".into())
+        }
+
+        /// Report missing device support when a benchmark explicitly requests Metal.
+        pub fn profile_runs(
+            _trial: super::Trial<'_>,
+            _models: [&SearchModel; 2],
+        ) -> Result<super::RunPair, Box<dyn std::error::Error>> {
+            Err("the Metal schedule benchmark requires macOS".into())
+        }
+    }
+
+    pub use device::{compare_pixels, profile_runs, profile_schedules};
 }

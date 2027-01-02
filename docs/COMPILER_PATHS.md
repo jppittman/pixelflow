@@ -85,11 +85,19 @@ counts. Bind ordinary arguments per frame. Count first-use compilation
 on each worker, even on a cache hit. An unchanged miss count cannot prove
 that execution reused prepared code.
 
+[`Lattice::compile`](../pixelflow/src/lattice/backend/mod.rs) lowers one typed
+`Kernel`. AOT and JIT use the same [loop bounds](../pixelflow/src/ir/variance.rs).
+On CPU and Wasm the collapse entry takes two origins and an active count
+after its arguments. [Traversal binding](../pixelflow/src/codegen/program/lattice.rs)
+introduces the origins after extraction. GPU dispatch binds the active
+dimensions to the resident program. The [resize regression](../pixelflow/tests/linked_resize.rs)
+exercises linked kernels without a source body.
+
 ## Where requests already meet
 
 | Entry points | Common work | Why a distinction remains |
 | --- | --- | --- |
-| [Native JIT](../pixelflow/src/codegen/jit_cache.rs) and [AOT](../pixelflow/src/codegen/aot.rs) | The [native driver](../pixelflow/src/codegen/pipeline.rs) uses [RowSearch](../pixelflow/src/search/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. Machine code still depends on ISA and shape. |
+| [Native JIT](../pixelflow/src/codegen/jit_cache.rs) and [AOT](../pixelflow/src/codegen/aot.rs) | The [native driver](../pixelflow/src/codegen/pipeline.rs) uses [RowSearch](../pixelflow/src/search/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. The ISA and local tile layout determine the code. Active frame dimensions are schedule arguments. |
 | [Certified choices before frame placement](../pixelflow/src/lattice/materialize.rs) | Frame and row selection lower open derivatives before choosing a representation. Frame placement prices [direct and sampled implementations](compiler/2026-12-25-bounded-transfer-tables.md) per shared site at the actual extent, then plans storage for the winner. [Transfer coordinates](compiler/2026-12-25-bounded-transfer-tables.md#discovering-coordinates-from-the-dag) from the source and derivative DAGs enter that same comparison. Selected splicing skips rejected subgraphs within each trial. [Static discovery](../pixelflow/src/search/runtime/tiles/frontier.rs) has no extent and uses a single sample. | Keep unrelated names available for placement. A linked copy serves only to price the candidate. Resolve any new choices introduced by a lookup before quoting it. Product discovery leaves unresolved fields to row selection. |
 | [Bounded nonlinear coordinates](compiler/2026-12-26-bounded-labels.md) | The default CPU frame extractor can share one closed table across different moving maps. [Grouped read trials](../pixelflow/src/search/egraph/extract/grouped.rs) price simultaneous substitutions through the whole root. |
 | [Joint coordinate classes](compiler/2026-12-25-joint-coordinate-classes.md) | A closed grid can emit one immutable row over a joint integer key. The [CPU frame extractor](../pixelflow/src/search/egraph/extract/storage.rs) also prices closed subexpressions against direct work and spatial planes. | Prove every variable path, including intermediate values on the extended producer. Compare pitched output and change just the read price in coverage tests. |

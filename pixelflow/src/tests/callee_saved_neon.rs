@@ -17,7 +17,7 @@ use crate::codegen::emit::CompiledKernel;
 use crate::codegen::jit_cache;
 use crate::codegen::lattice::compile;
 use crate::ir::arena::{ExprArena, ExprId, UniformDecl, UniformIdentity};
-use crate::ir::{Kernel, LatticeShape, OpKind, Uniform};
+use crate::ir::{Kernel, bounds, OpKind, Uniform};
 use core::arch::asm;
 
 mod rows {
@@ -240,7 +240,7 @@ fn pressure_arena(n: usize) -> (ExprArena, ExprId, Vec<f32>) {
 #[test]
 fn low_pressure_standalone_kernel_touches_no_callee_saved_registers() {
     let (arena, root, uniforms) = pressure_arena(8);
-    let shape = LatticeShape::new([12, 2]);
+    let shape = bounds::fixed([12, 2]);
     let compiled = compile(&arena, root, shape).expect("low-pressure compile");
 
     let words = text_words(&compiled);
@@ -285,7 +285,7 @@ fn medium_pressure_standalone_kernels_lazily_save_and_preserve_d8_through_d15() 
 
     for n in 18usize..=32 {
         let (arena, root, uniforms) = pressure_arena(n);
-        let shape = LatticeShape::new([4, 2]);
+        let shape = bounds::fixed([4, 2]);
         let compiled = compile(&arena, root, shape).expect("medium-pressure compile");
 
         let words = text_words(&compiled);
@@ -348,7 +348,7 @@ fn deep_frame_standalone_kernel_preserves_callee_saved_registers_across_spills()
     const ORIGIN: [f32; 2] = [0.0, 0.0];
 
     let (arena, root) = rows::deep_frame(TERMS);
-    let shape = LatticeShape::new([WIDTH as u32, ROWS as u32]);
+    let shape = bounds::fixed([WIDTH as u32, ROWS as u32]);
     let compiled = compile(&arena, root, shape).expect("deep-frame compile");
 
     let words = text_words(&compiled);
@@ -407,7 +407,7 @@ fn linked_caller_kernel_preserves_all_callee_saved_registers() {
             Kernel::from(&x),
         ])
         .add(&x);
-    let shape = LatticeShape::new([16, 2]);
+    let shape = bounds::fixed([16, 2]);
     let link = jit_cache::compile(&caller, shape).expect("linked caller compile");
 
     let block = [5.0_f32];

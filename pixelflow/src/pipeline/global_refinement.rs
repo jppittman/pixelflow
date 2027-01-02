@@ -36,7 +36,7 @@ use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use crate::ir::arena::UniformDecl;
-use crate::ir::{ExprArena, ExprId, LatticeShape, Lit};
+use crate::ir::{ExprArena, ExprId, bounds, Lit};
 use crate::search::egraph::native::{
     Declined, EClassId, EGraph, ENode, ENodeId, InsertedWitness, Optimized, Optimizer,
     RewriteTarget, RuleIdx, Saturation,
@@ -191,14 +191,14 @@ impl ProductionBaseline {
     /// The active backend's production optimizer, including the runtime rules,
     /// lattice frequencies, operation prices and target search decisions.
     #[must_use]
-    pub fn optimizer(shape: LatticeShape) -> Optimizer {
+    pub fn optimizer(shape: bounds::Axes) -> Optimizer {
         crate::search::runtime::runtime_optimizer(shape)
             .model(crate::codegen::platform_search_model())
     }
 
     /// Split [`Optimizer::run`] at its timing boundary, keeping the lattice
     /// and production objective for the entire run.
-    pub fn measure(source: crate::ir::Term<'_>, shape: LatticeShape) -> Result<Self, Declined> {
+    pub fn measure(source: crate::ir::Term<'_>, shape: bounds::Axes) -> Result<Self, Declined> {
         Self::measure_with_search(source, shape, crate::codegen::platform_search_model())
     }
 
@@ -211,7 +211,7 @@ impl ProductionBaseline {
     /// Returns the admission error for terms outside the flat runtime vocabulary.
     pub fn measure_with_search(
         source: crate::ir::Term<'_>,
-        shape: LatticeShape,
+        shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
     ) -> Result<Self, Declined> {
         let obs = crate::search::runtime::observe_runtime_with_search(source, shape, model)?;
@@ -2353,7 +2353,7 @@ pub fn run_sequential_refinement(
 pub struct ProgramSpec<'a> {
     pub arena: &'a ExprArena,
     pub root: ExprId,
-    pub shape: LatticeShape,
+    pub shape: bounds::Axes,
 }
 
 /// **Schedule 3 — Interleaved Expansion + Global Refinement**:
@@ -2440,7 +2440,7 @@ mod tests {
     fn timed_production_matches_runtime_extraction() {
         use crate::ir::{Kernel, Monoid};
         use crate::pipeline::shader_bench::{SHADERTOY_KERNEL_NAMES, named_shadertoy_kernel};
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
         let fold = Kernel::over(Monoid::SUM, 0..4, |index| Kernel::x().add(index));
         for (name, kernel) in SHADERTOY_KERNEL_NAMES
             .into_iter()
@@ -2492,7 +2492,7 @@ mod tests {
             crate::codegen::platform_search_model(),
             crate::search::egraph::decision::SearchModel::production(),
         ];
-        let shapes = [LatticeShape::new([16, 16]), LatticeShape::new([64, 64])];
+        let shapes = [bounds::fixed([16, 16]), bounds::fixed([64, 64])];
         for name in SHADERTOY_KERNEL_NAMES.into_iter().take(3) {
             let kernel = named_shadertoy_kernel(name).expect("fixture");
             let source = kernel.term();
@@ -2529,7 +2529,7 @@ mod tests {
         let rhs = source.push_uniform(a);
         let root = source.push_binary(OpKind::Sub, lhs, rhs);
         let term = source.term(root);
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
         let selected = ProductionBaseline::measure(term, shape).expect("production baseline");
         let runtime = crate::search::runtime::optimize_runtime_with_search(
             term,
@@ -2552,7 +2552,7 @@ mod tests {
         );
     }
 
-    fn checked_baseline(kernel: &crate::ir::Kernel, shape: LatticeShape) -> ProductionBaseline {
+    fn checked_baseline(kernel: &crate::ir::Kernel, shape: bounds::Axes) -> ProductionBaseline {
         let source = kernel.term();
         let baseline = ProductionBaseline::measure(source, shape).unwrap();
         let mut opt = ProductionBaseline::optimizer(shape);
@@ -2592,7 +2592,7 @@ mod tests {
 
         let kernel = crate::pipeline::shader_bench::named_shadertoy_kernel("kaleidoscope_fold")
             .expect("missing shader");
-        let shape = LatticeShape::new([64, 64]);
+        let shape = bounds::fixed([64, 64]);
         checked_baseline(&kernel, shape);
 
         // X + 2Y can fuse at a point. At frame extent the two Y terms
@@ -2897,7 +2897,7 @@ mod tests {
         let t1 = a.push_binary(OpKind::Mul, s, c_half);
         let t2 = a.push_binary(OpKind::Mul, s, c_quarter);
         let root = a.push_binary(OpKind::Add, t1, t2);
-        let mut opt = Optimizer::production().for_lattice(LatticeShape::new([64, 64]));
+        let mut opt = Optimizer::production().for_lattice(bounds::fixed([64, 64]));
         let mut eg = opt.egraph();
         let ins = insert_with_witness(a.term(root), &mut eg, Vocabulary::Runtime).unwrap();
         let rc = ins.root;
@@ -2947,7 +2947,7 @@ mod tests {
         let sum = a.push_binary(OpKind::Add, t1, t2);
         let root = a.push_binary(OpKind::Add, sum, xx);
 
-        let mut opt = Optimizer::production().for_lattice(LatticeShape::new([64, 64]));
+        let mut opt = Optimizer::production().for_lattice(bounds::fixed([64, 64]));
         let mut eg = opt.egraph();
         let ins = insert_with_witness(a.term(root), &mut eg, Vocabulary::Runtime).unwrap();
         let rc = ins.root;
@@ -3214,7 +3214,7 @@ mod tests {
         let y_mul_1 = a.push_binary(OpKind::Mul, y, c1);
         let root = a.push_binary(OpKind::Add, x_plus_0, y_mul_1);
 
-        let mut opt = Optimizer::production().for_lattice(LatticeShape::new([16, 16]));
+        let mut opt = Optimizer::production().for_lattice(bounds::fixed([16, 16]));
         let mut eg = opt.egraph();
         let ins = insert_with_witness(a.term(root), &mut eg, Vocabulary::Runtime).unwrap();
         let rc = ins.root;
@@ -3262,7 +3262,7 @@ mod tests {
         // Verify emitted arena matches source on a real 2D 16x16 lattice.
         let (out_a, out_r) = r_inc.try_materialize_once().unwrap();
         assert_eq!(r_inc.counters.materializations, 1);
-        let shape = LatticeShape::new([16, 16]);
+        let shape = bounds::fixed([16, 16]);
         let ck_src = crate::codegen::jit_cache::FrameImages::new(None)
             .profile_extracted(a.term(root), shape)
             .unwrap();
@@ -3493,7 +3493,7 @@ mod tests {
             ProgramSpec {
                 arena: &a2,
                 root: root2,
-                shape: LatticeShape::new([16, 16]),
+                shape: bounds::fixed([16, 16]),
             },
             &ce,
             InterleavedConfig {
@@ -3525,7 +3525,7 @@ mod tests {
             ProgramSpec {
                 arena: &a2,
                 root: root2,
-                shape: LatticeShape::new([16, 16]),
+                shape: bounds::fixed([16, 16]),
             },
             &ce,
             InterleavedConfig {

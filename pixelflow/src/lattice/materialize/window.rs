@@ -171,7 +171,7 @@ impl Window {
 
     pub(crate) fn visit(
         &self,
-        region: crate::PlaneRegion,
+        region: IndexRange,
         values: &[f32],
         extent: [usize; 2],
         mut request: impl FnMut(IndexRange),
@@ -189,7 +189,7 @@ impl Window {
     #[inline(never)]
     fn evaluate<const N: usize>(
         &self,
-        region: crate::PlaneRegion,
+        region: IndexRange,
         values: &[f32],
         extent: [usize; 2],
         request: impl FnMut(IndexRange),
@@ -287,7 +287,7 @@ impl Evaluation<'_> {
 
     fn visit(
         &mut self,
-        region: crate::PlaneRegion,
+        region: IndexRange,
         values: &[f32],
         extent: [usize; 2],
         mut request: impl FnMut(IndexRange),
@@ -297,12 +297,7 @@ impl Evaluation<'_> {
         if self.plan.reads.is_empty() || self.bind(values).is_none() {
             return request(full);
         }
-        self.split(
-            origin,
-            extent,
-            IndexRange::new(0, 0, region.width, region.rows),
-            &mut request,
-        );
+        self.split(origin, extent, region, &mut request);
     }
 
     // Reject whole distant bands first. Split oblique images before

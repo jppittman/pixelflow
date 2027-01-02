@@ -1187,7 +1187,7 @@ mod tests {
     fn compiled_avx512_emits_kxorw_for_mask_bitxor() {
         use crate::codegen::isa::Isa;
         use crate::codegen::pass::Pass;
-        use crate::ir::{ExprArena, LatticeShape, OpKind};
+        use crate::ir::{ExprArena, bounds, OpKind};
 
         let mut a = ExprArena::new();
         let (x, y) = (a.push_var(0), a.push_var(1));
@@ -1199,7 +1199,7 @@ mod tests {
 
         let target = Isa::Avx512.guaranteed();
         let schedule = crate::codegen::schedule::schedule_for_batches(
-            LatticeShape::new([16, 8]),
+            bounds::fixed([16, 8]),
             16,
             super::super::native_schedule(target),
             target.search_model(),

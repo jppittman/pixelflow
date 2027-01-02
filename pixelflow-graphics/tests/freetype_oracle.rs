@@ -11,7 +11,7 @@
 //! agreed on by our raw arena, our goldens and our corpus, and was found only
 //! by asking a different rasterizer.
 //!
-//! **What it covers, exactly.** It bakes the glyph through `Manifold::compile` —
+//! **What it covers, exactly.** It bakes the glyph through `Lattice::compile` —
 //! the shipped path, optimizer and JIT included — and compares the machine
 //! code's own answer against FreeType. So this is an external bound on the
 //! pixels a frame actually draws, with nothing standing in for them. It used
@@ -153,7 +153,7 @@ fn draw_glyph(font: &Font, ch: char, size: u32) -> Vec<f32> {
         pixelflow_core::Kernel::x().add(&half),
         pixelflow_core::Kernel::y().add(&half),
     );
-    let bound = pixelflow_core::Manifold::compile(&centered, [side, side]);
+    let bound = pixelflow_core::Lattice::new([side, side]).compile(&centered);
     let mut out = vec![0.0f32; (side * side) as usize];
     pixelflow_core::Lattice::from_buffer(
         pixelflow_core::IndexRange::new(0, 0, side as usize, side as usize),
