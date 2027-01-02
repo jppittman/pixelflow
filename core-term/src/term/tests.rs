@@ -1454,7 +1454,7 @@ mod ansi_resize_tests {
     use super::*;
 
     #[test]
-    fn a_csi_8_resize_sequence_sets_the_terminal_dimensions() {
+    fn ansi_resize_sets_terminal_dimensions() {
         let mut emu = create_test_emulator(80, 24);
         assert_eq!(
             emu.get_render_snapshot()
@@ -1480,7 +1480,7 @@ mod ansi_resize_tests {
     }
 
     #[test]
-    fn a_csi_8_resize_sequence_is_reflected_in_the_next_snapshot_dimensions() {
+    fn ansi_resize_updates_snapshot_dimensions() {
         let mut emu = create_test_emulator(80, 24);
 
         let resize_command = AnsiCommand::Csi(CsiCommand::WindowManipulation {
@@ -1499,7 +1499,7 @@ mod ansi_resize_tests {
     }
 
     #[test]
-    fn a_csi_8_resize_sequence_with_zero_rows_is_ignored() {
+    fn ansi_resize_with_zero_rows_ignored() {
         let mut emu = create_test_emulator(80, 24);
 
         let resize_command = AnsiCommand::Csi(CsiCommand::WindowManipulation {
@@ -1519,7 +1519,7 @@ mod ansi_resize_tests {
     }
 
     #[test]
-    fn a_csi_8_resize_sequence_with_zero_cols_is_ignored() {
+    fn ansi_resize_with_zero_cols_ignored() {
         let mut emu = create_test_emulator(80, 24);
 
         let resize_command = AnsiCommand::Csi(CsiCommand::WindowManipulation {
@@ -1539,7 +1539,7 @@ mod ansi_resize_tests {
     }
 
     #[test]
-    fn a_csi_8_resize_sequence_with_missing_params_is_ignored() {
+    fn ansi_resize_with_missing_params_ignored() {
         let mut emu = create_test_emulator(80, 24);
 
         let resize_command = AnsiCommand::Csi(CsiCommand::WindowManipulation {
