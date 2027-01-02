@@ -213,6 +213,13 @@
       "n": 2,
       "mean": -0.011042350032307515,
       "sd": 0.004075532920047429
+    },
+    {
+      "head": "940c2602dda6cf61c24e643e8c730aa16ace8b09",
+      "base": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "n": 1,
+      "mean": 0.015831465216680662,
+      "sd": null
     }
   ],
   "[\"core-term\", \"build_scene\", \"terminal_render_2000x960/1_threads\"]": [
@@ -257,6 +264,13 @@
       "n": 3,
       "mean": -0.002222106181790782,
       "sd": 0.0198678662607711
+    },
+    {
+      "head": "940c2602dda6cf61c24e643e8c730aa16ace8b09",
+      "base": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "n": 1,
+      "mean": -0.00035421388204274183,
+      "sd": null
     }
   ],
   "[\"pixelflow-graphics\", \"frame_bake\", \"packed_vs_four_plane_2560x1584/packed_kernel_direct_write\"]": [
@@ -301,6 +315,13 @@
       "n": 3,
       "mean": -0.0015413761872003163,
       "sd": 0.038550852585818605
+    },
+    {
+      "head": "940c2602dda6cf61c24e643e8c730aa16ace8b09",
+      "base": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "n": 1,
+      "mean": 0.004765599754411219,
+      "sd": null
     }
   ],
   "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_map_size_10\"]": [
@@ -330,6 +351,13 @@
       "base": "0214b4081714c7bc8898b396dfe8710a3c04fe48",
       "n": 1,
       "mean": 0.0,
+      "sd": null
+    },
+    {
+      "head": "940c2602dda6cf61c24e643e8c730aa16ace8b09",
+      "base": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "n": 1,
+      "mean": -0.05406722127027582,
       "sd": null
     }
   ],
@@ -382,6 +410,13 @@
       "n": 3,
       "mean": -0.0030658808566620867,
       "sd": 0.017995679778351013
+    },
+    {
+      "head": "940c2602dda6cf61c24e643e8c730aa16ace8b09",
+      "base": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "n": 1,
+      "mean": -0.003537720634639192,
+      "sd": null
     }
   ],
   "[\"pixelflow-graphics\", \"frame_bake\", \"packed_kernel_hot_loop\"]": [
@@ -426,6 +461,13 @@
       "n": 3,
       "mean": 0.007245388009451607,
       "sd": 0.043328829048861595
+    },
+    {
+      "head": "940c2602dda6cf61c24e643e8c730aa16ace8b09",
+      "base": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "n": 1,
+      "mean": 0.0021727040729353332,
+      "sd": null
     }
   ],
   "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_map_size_100\"]": [
@@ -448,6 +490,13 @@
       "base": "c7d18a52fd9a2b5b7b1630c98e52699929322031",
       "n": 1,
       "mean": 0.0,
+      "sd": null
+    },
+    {
+      "head": "940c2602dda6cf61c24e643e8c730aa16ace8b09",
+      "base": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "n": 1,
+      "mean": -0.05406722127027582,
       "sd": null
     }
   ],
@@ -559,6 +608,31 @@
       "base": "0214b4081714c7bc8898b396dfe8710a3c04fe48",
       "n": 1,
       "mean": -0.005776560539710745,
+      "sd": null
+    },
+    {
+      "head": "940c2602dda6cf61c24e643e8c730aa16ace8b09",
+      "base": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "n": 1,
+      "mean": -0.07386261014825454,
+      "sd": null
+    }
+  ],
+  "[\"core-term\", \"ansi_parser\", \"vtebench_scenarios/alt_screen_random_write\"]": [
+    {
+      "head": "940c2602dda6cf61c24e643e8c730aa16ace8b09",
+      "base": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "n": 1,
+      "mean": -0.22767971980082313,
+      "sd": null
+    }
+  ],
+  "[\"pixelflow-graphics\", \"font_rendering\", \"pixelflow_caching/cache_warmup_alphabet\"]": [
+    {
+      "head": "940c2602dda6cf61c24e643e8c730aa16ace8b09",
+      "base": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "n": 1,
+      "mean": 0.11988484094616102,
       "sd": null
     }
   ]
