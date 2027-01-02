@@ -79,7 +79,10 @@ _layer_root = rule(
 
 def _facade_lib_rs_impl(ctx):
     lib_rel = _rel_to_pkg(ctx, ctx.file.lib_root)
-    out = ctx.actions.declare_file(lib_rel)
+    slash = lib_rel.rfind("/")
+    dir_prefix = lib_rel[:slash + 1] if slash >= 0 else ""
+    out_name = dir_prefix + ctx.attr.name + ".rs" if ctx.attr.strip_mods else lib_rel
+    out = ctx.actions.declare_file(out_name)
     args = ctx.actions.args()
     args.add("facade")
     args.add(ctx.file.lib_root)
