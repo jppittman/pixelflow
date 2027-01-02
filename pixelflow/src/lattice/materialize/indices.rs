@@ -320,36 +320,10 @@ impl Tables {
         code.with_cached_planes(cache, &inputs)
     }
 
-    /// Whether a frame argument is consumed by any index producer.
-    #[must_use]
-    #[expect(dead_code, reason = "unused since CellGrid extraction")]
-    pub fn reads(&self, arg: Uniform) -> bool {
-        self.0.iter().any(|p| p.args.iter().any(|(_, u)| *u == arg))
-    }
-
     /// Counts of entries and scalar elements across all producers.
     #[must_use]
     pub fn size(&self) -> (usize, usize) {
         (self.0.len(), self.0.iter().map(|p| p.samples.len).sum())
-    }
-
-    /// Supply the residual's live arguments alongside its projected tables.
-    /// A variant may discard an argument used by another variant.
-    ///
-    /// # Panics
-    /// Fails if a producer rejects its arguments. The residual checks for
-    /// missing or duplicate snapshots when applying the returned bindings.
-    #[must_use]
-    #[expect(dead_code, reason = "unused since CellGrid extraction")]
-    pub fn bind_with_inputs(
-        &mut self,
-        values: &[f32],
-        residual: &Manifold,
-        inputs: &[DiscreteArgument],
-    ) -> Vec<DiscreteArgument> {
-        let mut bound = self.bind(values);
-        bound.extend(residual.project_inputs(inputs));
-        bound
     }
 
     /// Fill each demanded table once. Earlier frames keep their snapshots.

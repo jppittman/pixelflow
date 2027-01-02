@@ -35,6 +35,20 @@ Method for methods on public types: a search by name for public items that the
 pipeline mentions and no other crate does. A method with a common name could be
 missed.
 
+## Update: the unreached items are deleted
+
+About 4,600 lines that no build reached are gone. The counts, table and list
+below are the state *before* that deletion.
+
+Two whole modules nothing calls are kept, as experiments whose removal has not
+been decided: `search/math/separation.rs` and
+`search/runtime/tiles/uniform_strip.rs`.
+
+`lib.rs` still expects `dead_code` and `unused_imports`. What is left is mostly
+reached only by tests or the pipeline. Item-level expectations do not work for
+all of it: some items are used only by the Metal backend, so an `expect` that
+holds on Linux is unfulfilled on macOS and the reverse.
+
 ## Unreached code the closing uncovered
 
 While the modules were public the compiler could not say what nothing called.

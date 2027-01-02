@@ -770,28 +770,6 @@ pub(crate) fn read_linear_checkpoint<T: LinearCheckpoint>(path: &Path) -> std::i
     Ok(meta)
 }
 
-pub(crate) fn linear_to_model(fields: &LinearCheckpointFields<'_>, kind: &str) -> Model {
-    assert_eq!(
-        fields.rule_names.len(),
-        fields.w_rule.len(),
-        "{kind}: rule_names and w_rule disagree in length"
-    );
-    assert_eq!(
-        fields.op_names.len(),
-        fields.w_op.len(),
-        "{kind}: op_names and w_op disagree in length"
-    );
-    Model {
-        bias: fields.bias,
-        w_rule: fields.w_rule.to_vec(),
-        w_op: fields.w_op.to_vec(),
-        w_budget: fields.w_budget,
-        w_match_class: fields.w_match_class,
-        w_neighborhood: fields.w_neighborhood,
-        w_expr_size: fields.w_expr_size,
-    }
-}
-
 pub(crate) fn linear_to_weights(fields: &LinearCheckpointFields<'_>, kind: &str) -> LinearWeights {
     assert_eq!(
         fields.rule_names.len(),
@@ -899,17 +877,6 @@ impl GuideCheckpoint {
     /// not match the weights in the file.
     pub fn read(path: &Path) -> std::io::Result<Self> {
         read_linear_checkpoint(path)
-    }
-
-    /// The trainer-side model these weights came from — the side of the skew
-    /// test that runs `Model::logit`.
-    ///
-    /// # Panics
-    ///
-    /// If `rule_names`/`op_names` disagree in length with `w_rule`/`w_op`.
-    #[must_use]
-    pub fn to_model(&self) -> Model {
-        linear_to_model(&self.linear_fields(), "guide checkpoint")
     }
 
     /// The deployed-side weights: `w_rule` re-keyed by [`RuleId`] and `w_op`

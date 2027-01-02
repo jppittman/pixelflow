@@ -155,36 +155,12 @@ pub enum Stat {
 }
 
 impl Stat {
-    /// Parse the `--stat` flag.
-    ///
-    /// # Errors
-    /// The name, if it is not one of the three.
-    pub fn parse(name: &str) -> Result<Self, String> {
-        match name {
-            "median" => Ok(Self::Median),
-            "min" => Ok(Self::Min),
-            "drift" => Ok(Self::DriftCorrected),
-            other => Err(format!(
-                "unknown statistic {other:?}: expected median, min or drift"
-            )),
-        }
-    }
-
     #[must_use]
     pub fn of(self, m: &Measurement) -> f64 {
         match self {
             Self::Median => m.ns_median,
             Self::Min => m.ns_min,
             Self::DriftCorrected => m.ns_median_drift_corrected,
-        }
-    }
-
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Median => "median",
-            Self::Min => "min",
-            Self::DriftCorrected => "drift-corrected median",
         }
     }
 }

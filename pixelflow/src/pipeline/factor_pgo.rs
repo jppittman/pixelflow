@@ -68,12 +68,6 @@ impl OpVocab {
         self.count
     }
 
-    /// Whether the vocabulary is empty (always false).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
     /// Dense index for `op`.
     #[inline]
     #[must_use]
@@ -254,36 +248,6 @@ impl FactorDag {
             })
             .sum()
     }
-
-    /// Sparse `(op_idx, count)` histogram for additive linear baselines.
-    #[must_use]
-    pub fn op_histogram(&self, vocab: &OpVocab) -> Vec<(usize, f32)> {
-        fn accum(dag: &FactorDag, vocab: &OpVocab, counts: &mut [f32]) {
-            for n in &dag.nodes {
-                match n.tag {
-                    NodeTag::Op(op) => counts[vocab.index(op)] += 1.0,
-                    NodeTag::Var(_) => counts[vocab.index(OpKind::Var)] += 1.0,
-                    NodeTag::Param(_) => counts[vocab.index(OpKind::Param)] += 1.0,
-                    NodeTag::Uniform(_) => counts[vocab.index(OpKind::Uniform)] += 1.0,
-                    NodeTag::Const(_) | NodeTag::Int(_) | NodeTag::Mask(_) => {
-                        counts[vocab.index(OpKind::Const)] += 1.0
-                    }
-                    NodeTag::Kernel(k) => {
-                        if let Some(sub) = dag.callees.get(&k) {
-                            accum(sub, vocab, counts);
-                        }
-                    }
-                }
-            }
-        }
-        let mut counts = vec![0.0f32; vocab.len()];
-        accum(self, vocab, &mut counts);
-        counts
-            .into_iter()
-            .enumerate()
-            .filter(|&(_, c)| c > 0.0)
-            .collect()
-    }
 }
 
 /// Returns true when the physical binary operation is symmetric in its two
@@ -315,37 +279,6 @@ fn raw_const_feats(c: f32) -> [f32; CONST_FEATS] {
 // ============================================================================
 // Pairwise Huber loss (scale-invariant log-speedup supervision)
 // ============================================================================
-
-/// Smooth Huber loss on `err = pred_diff - target_log_ratio` with threshold
-/// `delta`, returning `(loss, d_loss / d_pred_diff)`.
-#[inline]
-#[must_use]
-pub fn huber_loss_and_grad(pred_diff: f32, target: f32, delta: f32) -> (f32, f32) {
-    let err = pred_diff - target;
-    let abs_err = err.abs();
-    if abs_err <= delta {
-        (0.5 * err * err, err)
-    } else {
-        (delta * (abs_err - 0.5 * delta), delta * err.signum())
-    }
-}
-
-/// How long and how hard Adam descends.
-#[derive(Clone, Copy, Debug)]
-pub struct Adam {
-    /// Passes over the data.
-    pub epochs: usize,
-    pub lr: f32,
-    /// L2 pull of every weight toward zero.
-    pub weight_decay: f32,
-}
-
-/// Adam over mini-batches, in an order drawn from `seed`.
-#[derive(Clone, Copy, Debug)]
-pub struct MiniBatchAdam {
-    pub adam: Adam,
-    pub seed: u64,
-}
 
 /// One evaluation of a model: the graph it read and the activations it left,
 /// which is what backpropagation runs in reverse.
@@ -422,98 +355,6 @@ impl<'a> ConeEmbeddings<'a> {
 // Baseline: Learned linear per-op weights (`wᵀ counts`)
 // ============================================================================
 
-/// Additive per-op linear cost model trained on paired timings.
-///
-/// This is the fixed-schedule `vᵀ M w` baseline: it learns exact target-CPU
-/// op prices from data, but is structurally blind to associativity, critical
-/// path depth, and op-chaining.
-#[derive(Clone, Debug)]
-pub struct LearnedOpWeights {
-    weights: Vec<f32>,
-}
-
-impl LearnedOpWeights {
-    /// Initialize weights to zero.
-    #[must_use]
-    pub fn new(vocab: &OpVocab) -> Self {
-        Self {
-            weights: vec![0.0; vocab.len()],
-        }
-    }
-
-    /// Predict scalar cost for `dag`.
-    #[must_use]
-    pub fn predict(&self, dag: &FactorDag, vocab: &OpVocab) -> f32 {
-        dag.op_histogram(vocab)
-            .into_iter()
-            .map(|(i, c)| self.weights[i] * c)
-            .sum()
-    }
-
-    /// Fit weights on `(left_dag, right_dag, target_log_ratio)` pairs using
-    /// Adam + L2 regularization on pairwise Huber loss.
-    pub fn fit(&mut self, pairs: &[(&FactorDag, &FactorDag, f32)], vocab: &OpVocab, adam: Adam) {
-        let Adam {
-            epochs,
-            lr,
-            weight_decay: l2,
-        } = adam;
-        let n = self.weights.len();
-        let mut m = vec![0.0f32; n];
-        let mut v = vec![0.0f32; n];
-        let mut step = 0u32;
-
-        // Precompute difference histograms `h(right) - h(left)`.
-        let diffs: Vec<(Vec<(usize, f32)>, f32)> = pairs
-            .iter()
-            .map(|&(l, r, target)| {
-                let mut diff = vec![0.0f32; n];
-                for (i, c) in l.op_histogram(vocab) {
-                    diff[i] -= c;
-                }
-                for (i, c) in r.op_histogram(vocab) {
-                    diff[i] += c;
-                }
-                let sparse: Vec<(usize, f32)> = diff
-                    .into_iter()
-                    .enumerate()
-                    .filter(|&(_, d)| d.abs() > 0.0)
-                    .collect();
-                (sparse, target)
-            })
-            .collect();
-
-        if diffs.is_empty() {
-            return;
-        }
-        let inv_n = 1.0 / diffs.len() as f32;
-
-        for _ in 0..epochs {
-            let mut grad = vec![0.0f32; n];
-            for (sparse, target) in &diffs {
-                let pred_diff: f32 = sparse.iter().map(|&(i, d)| self.weights[i] * d).sum();
-                let (_, g) = huber_loss_and_grad(pred_diff, *target, 0.25);
-                for &(i, d) in sparse {
-                    grad[i] += g * d * inv_n;
-                }
-            }
-            step += 1;
-            let b1 = 0.9f32;
-            let b2 = 0.999f32;
-            let bc1 = 1.0 - b1.powi(step as i32);
-            let bc2 = 1.0 - b2.powi(step as i32);
-            for i in 0..n {
-                let gi = grad[i] + l2 * self.weights[i];
-                m[i] = b1 * m[i] + (1.0 - b1) * gi;
-                v[i] = b2 * v[i] + (1.0 - b2) * gi * gi;
-                let mh = m[i] / bc1;
-                let vh = v[i] / bc2;
-                self.weights[i] -= lr * mh / (vh.sqrt() + 1e-8);
-            }
-        }
-    }
-}
-
 // ============================================================================
 // Recursive DAG Factorization Encoder (Handoff III §5.2 + §7.1)
 // ============================================================================
@@ -554,14 +395,6 @@ impl Rng {
     pub fn next_f32(&mut self, scale: f32) -> f32 {
         let u = (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32);
         (u * 2.0 - 1.0) * scale
-    }
-
-    /// In-place Fisher-Yates shuffle.
-    pub fn shuffle<T>(&mut self, slice: &mut [T]) {
-        for i in (1..slice.len()).rev() {
-            let j = (self.next_u64() as usize) % (i + 1);
-            slice.swap(i, j);
-        }
     }
 }
 
@@ -655,49 +488,6 @@ impl EncoderGrads {
             w_r2: [0.0; READOUT_HIDDEN],
             b_r2: 0.0,
         }
-    }
-
-    /// Zero all accumulated gradients in place.
-    pub fn zero(&mut self) {
-        self.e_var = [[0.0; EMBED_DIM]; VAR_SLOTS];
-        self.w_const = [[0.0; CONST_FEATS]; EMBED_DIM];
-        self.b_const = [0.0; EMBED_DIM];
-        self.e_op.fill([0.0; EMBED_DIM]);
-        self.w_1 = [[0.0; EMBED_DIM]; EMBED_DIM];
-        self.w_2 = [[0.0; EMBED_DIM]; EMBED_DIM];
-        self.w_3 = [[0.0; EMBED_DIM]; EMBED_DIM];
-        self.w_sym = [[0.0; EMBED_DIM]; EMBED_DIM];
-        self.w_prod = [[0.0; EMBED_DIM]; EMBED_DIM];
-        self.w_r1 = [[0.0; 2 * EMBED_DIM]; READOUT_HIDDEN];
-        self.b_r1 = [0.0; READOUT_HIDDEN];
-        self.w_r2 = [0.0; READOUT_HIDDEN];
-        self.b_r2 = 0.0;
-    }
-
-    /// Scale all gradients by `s`.
-    pub fn scale(&mut self, s: f32) {
-        for v in self.as_flat_mut() {
-            *v *= s;
-        }
-    }
-
-    /// Visit every gradient scalar mutably in a fixed canonical order.
-    fn as_flat_mut(&mut self) -> impl Iterator<Item = &mut f32> {
-        self.e_var
-            .iter_mut()
-            .flatten()
-            .chain(self.w_const.iter_mut().flatten())
-            .chain(self.b_const.iter_mut())
-            .chain(self.e_op.iter_mut().flatten())
-            .chain(self.w_1.iter_mut().flatten())
-            .chain(self.w_2.iter_mut().flatten())
-            .chain(self.w_3.iter_mut().flatten())
-            .chain(self.w_sym.iter_mut().flatten())
-            .chain(self.w_prod.iter_mut().flatten())
-            .chain(self.w_r1.iter_mut().flatten())
-            .chain(self.b_r1.iter_mut())
-            .chain(self.w_r2.iter_mut())
-            .chain(std::iter::once(&mut self.b_r2))
     }
 
     /// Visit every gradient scalar immutably in the same canonical order.
@@ -819,12 +609,6 @@ impl RecursiveDagEncoder {
             w_r2,
             b_r2: 0.0,
         }
-    }
-
-    /// Total number of trainable scalar parameters.
-    #[must_use]
-    pub fn param_count(&self) -> usize {
-        self.as_flat().count()
     }
 
     fn as_flat_mut(&mut self) -> impl Iterator<Item = &mut f32> {
@@ -1246,79 +1030,6 @@ impl RecursiveDagEncoder {
             }
         }
     }
-
-    /// Train on paired `(left, right, ln(t_right / t_left))` measurements
-    /// using mini-batch Adam with weight decay and exact antisymmetry
-    /// augmentation.
-    pub fn fit_pairs(
-        &mut self,
-        pairs: &[(&FactorDag, &FactorDag, f32)],
-        vocab: &OpVocab,
-        schedule: MiniBatchAdam,
-    ) {
-        let MiniBatchAdam {
-            adam:
-                Adam {
-                    epochs,
-                    lr,
-                    weight_decay,
-                },
-            seed,
-        } = schedule;
-        if pairs.is_empty() {
-            return;
-        }
-        let pcount = self.param_count();
-        let mut m = vec![0.0f32; pcount];
-        let mut v = vec![0.0f32; pcount];
-        let mut grads = EncoderGrads::zeros(vocab.len());
-        let mut rng = Rng::new(seed);
-        let mut order: Vec<usize> = (0..pairs.len()).collect();
-        let batch_size = 16usize.min(pairs.len());
-        let mut step = 0u32;
-
-        for _ in 0..epochs {
-            rng.shuffle(&mut order);
-            for chunk in order.chunks(batch_size) {
-                grads.zero();
-                for &idx in chunk {
-                    let (left, right, target) = pairs[idx];
-                    let c_l = self.forward(left, vocab);
-                    let c_r = self.forward(right, vocab);
-                    let pred_diff = c_r.pred - c_l.pred;
-                    let (_, g) = huber_loss_and_grad(pred_diff, target, 0.25);
-                    for (graph, cache, d_pred) in [(right, &c_r, g), (left, &c_l, -g)] {
-                        let pass = ForwardPass {
-                            graph,
-                            vocab,
-                            cache,
-                        };
-                        self.backward(&pass, d_pred, &mut grads);
-                    }
-                }
-                grads.scale(1.0 / chunk.len() as f32);
-
-                step += 1;
-                let b1 = 0.9f32;
-                let b2 = 0.999f32;
-                let bc1 = 1.0 - b1.powi(step as i32);
-                let bc2 = 1.0 - b2.powi(step as i32);
-
-                for ((param, grad), (mi, vi)) in self
-                    .as_flat_mut()
-                    .zip(grads.as_flat())
-                    .zip(m.iter_mut().zip(v.iter_mut()))
-                {
-                    let g = grad + weight_decay * *param;
-                    *mi = b1 * *mi + (1.0 - b1) * g;
-                    *vi = b2 * *vi + (1.0 - b2) * g * g;
-                    let mh = *mi / bc1;
-                    let vh = *vi / bc2;
-                    *param -= lr * mh / (vh.sqrt() + 1e-8);
-                }
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -1560,47 +1271,6 @@ impl CircuitInputGrads {
         }
         s
     }
-
-    /// First-order Taylor estimate `⟨∇_A T̂, ΔA⟩ + ⟨∇_B T̂, ΔB⟩ + ⟨∇_C T̂, ΔC⟩`
-    /// for a sparse edge-rewiring rewrite where each tuple is `(i, j, delta)`
-    /// (`delta = +1.0` to add edge `j -> i`, `-1.0` to delete edge `j -> i`).
-    #[must_use]
-    pub fn estimate_edge_edits(
-        &self,
-        delta_a: &[(usize, usize, f32)],
-        delta_b: &[(usize, usize, f32)],
-        delta_c: &[(usize, usize, f32)],
-    ) -> f32 {
-        let mut s = 0.0f32;
-        for &(i, j, d) in delta_a {
-            s += d * self.grad_a(i, j);
-        }
-        for &(i, j, d) in delta_b {
-            s += d * self.grad_b(i, j);
-        }
-        for &(i, j, d) in delta_c {
-            s += d * self.grad_c(i, j);
-        }
-        s
-    }
-
-    /// First-order Taylor estimate `⟨∂T̂/∂e[i], e(new_tag) - e(old_tag)⟩` for
-    /// swapping node `i`'s operator or opaque callee kernel.
-    #[inline]
-    #[must_use]
-    pub fn estimate_node_swap(
-        &self,
-        i: usize,
-        old_bias: &[f32; EMBED_DIM],
-        new_bias: &[f32; EMBED_DIM],
-    ) -> f32 {
-        let mut s = 0.0f32;
-        let g = &self.d_node_bias[i];
-        for d in 0..EMBED_DIM {
-            s += g[d] * (new_bias[d] - old_bias[d]);
-        }
-        s
-    }
 }
 
 /// Statistics returned alongside an incremental delta evaluation.
@@ -1639,12 +1309,6 @@ impl CircuitCostModel {
             vocab,
             cache: RefCell::new(KernelSummaryCache::new()),
         }
-    }
-
-    /// Borrow the underlying evaluator.
-    #[must_use]
-    pub fn evaluator(&self) -> &CircuitMatrixEvaluator {
-        &self.evaluator
     }
 
     /// Number of cached callee kernel summaries.
@@ -1784,40 +1448,6 @@ impl CircuitGrads {
         }
     }
 
-    pub fn zero(&mut self) {
-        for v in self.as_flat_mut() {
-            *v = 0.0;
-        }
-    }
-
-    pub fn scale(&mut self, s: f32) {
-        for v in self.as_flat_mut() {
-            *v *= s;
-        }
-    }
-
-    fn as_flat_mut(&mut self) -> impl Iterator<Item = &mut f32> {
-        self.e_var
-            .iter_mut()
-            .flatten()
-            .chain(self.w_const.iter_mut().flatten())
-            .chain(self.b_const.iter_mut())
-            .chain(self.e_op.iter_mut().flatten())
-            .chain(self.w_a.iter_mut().flatten())
-            .chain(self.w_bc.iter_mut().flatten())
-            .chain(self.w_prod.iter_mut().flatten())
-            .chain(self.w_at.iter_mut().flatten())
-            .chain(self.w_bct.iter_mut().flatten())
-            .chain(self.w_call.iter_mut().flatten())
-            .chain(self.b_call.iter_mut())
-            .chain(self.w_lin_fwd.iter_mut())
-            .chain(self.w_lin_bwd.iter_mut())
-            .chain(self.w_r1.iter_mut().flatten())
-            .chain(self.b_r1.iter_mut())
-            .chain(self.w_r2.iter_mut())
-            .chain(std::iter::once(&mut self.b_r2))
-    }
-
     fn as_flat(&self) -> impl Iterator<Item = f32> + '_ {
         self.e_var
             .iter()
@@ -1922,12 +1552,6 @@ impl CircuitMatrixEvaluator {
             w_r2,
             b_r2: 0.0,
         }
-    }
-
-    /// Total trainable scalar parameters.
-    #[must_use]
-    pub fn param_count(&self) -> usize {
-        self.as_flat().count()
     }
 
     fn as_flat_mut(&mut self) -> impl Iterator<Item = &mut f32> {
@@ -2953,78 +2577,6 @@ impl CircuitMatrixEvaluator {
             }
         }
     }
-
-    /// Train on paired `(left, right, ln(t_right / t_left))` circuits using
-    /// mini-batch Adam with weight decay.
-    pub fn fit_pairs(
-        &mut self,
-        pairs: &[(&CircuitMatrices, &CircuitMatrices, f32)],
-        vocab: &OpVocab,
-        schedule: MiniBatchAdam,
-    ) {
-        let MiniBatchAdam {
-            adam:
-                Adam {
-                    epochs,
-                    lr,
-                    weight_decay,
-                },
-            seed,
-        } = schedule;
-        if pairs.is_empty() {
-            return;
-        }
-        let pcount = self.param_count();
-        let mut m = vec![0.0f32; pcount];
-        let mut v = vec![0.0f32; pcount];
-        let mut grads = CircuitGrads::zeros(vocab.len());
-        let mut rng = Rng::new(seed);
-        let mut order: Vec<usize> = (0..pairs.len()).collect();
-        let batch_size = 16usize.min(pairs.len());
-        let mut step = 0u32;
-
-        for _ in 0..epochs {
-            rng.shuffle(&mut order);
-            for chunk in order.chunks(batch_size) {
-                grads.zero();
-                for &idx in chunk {
-                    let (left, right, target) = pairs[idx];
-                    let c_l = self.forward(left, vocab);
-                    let c_r = self.forward(right, vocab);
-                    let pred_diff = c_r.pred - c_l.pred;
-                    let (_, g) = huber_loss_and_grad(pred_diff, target, 0.25);
-                    for (graph, cache, d_pred) in [(right, &c_r, g), (left, &c_l, -g)] {
-                        let pass = ForwardPass {
-                            graph,
-                            vocab,
-                            cache,
-                        };
-                        self.backward(&pass, d_pred, &mut grads);
-                    }
-                }
-                grads.scale(1.0 / chunk.len() as f32);
-
-                step += 1;
-                let b1 = 0.9f32;
-                let b2 = 0.999f32;
-                let bc1 = 1.0 - b1.powi(step as i32);
-                let bc2 = 1.0 - b2.powi(step as i32);
-
-                for ((param, grad), (mi, vi)) in self
-                    .as_flat_mut()
-                    .zip(grads.as_flat())
-                    .zip(m.iter_mut().zip(v.iter_mut()))
-                {
-                    let g = grad + weight_decay * *param;
-                    *mi = b1 * *mi + (1.0 - b1) * g;
-                    *vi = b2 * *vi + (1.0 - b2) * g * g;
-                    let mh = *mi / bc1;
-                    let vh = *vi / bc2;
-                    *param -= lr * mh / (vh.sqrt() + 1e-8);
-                }
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -3095,61 +2647,6 @@ pub const fn anf_from_truth_table_4(mut tt: u16) -> u16 {
     tt ^= (tt & 0x0F0F) << 4;
     tt ^= (tt & 0x00FF) << 8;
     tt
-}
-
-/// Unpack a 16-bit bitvector (truth table or canonical ANF) into a 16-float
-/// feature vector for the Experiment 2 semantic negative-control models.
-#[must_use]
-pub fn unpack_u16_features(bits: u16) -> [f32; 16] {
-    std::array::from_fn(|i| if (bits >> i) & 1 == 1 { 1.0 } else { 0.0 })
-}
-
-/// Linear predictor over 16-bit semantic features (used as the Experiment 2
-/// negative control for canonical ANF and truth-table representations).
-#[derive(Clone, Debug)]
-pub struct SemanticLinearModel {
-    weights: [f32; 16],
-}
-
-impl Default for SemanticLinearModel {
-    fn default() -> Self {
-        Self { weights: [0.0; 16] }
-    }
-}
-
-impl SemanticLinearModel {
-    #[must_use]
-    pub fn predict(&self, bits: u16) -> f32 {
-        let f = unpack_u16_features(bits);
-        f.iter().zip(self.weights.iter()).map(|(x, w)| x * w).sum()
-    }
-
-    pub fn fit(&mut self, pairs: &[(u16, u16, f32)], epochs: usize, lr: f32) {
-        if pairs.is_empty() {
-            return;
-        }
-        let inv_n = 1.0 / pairs.len() as f32;
-        for _ in 0..epochs {
-            let mut grad = [0.0f32; 16];
-            for &(l_bits, r_bits, target) in pairs {
-                let fl = unpack_u16_features(l_bits);
-                let fr = unpack_u16_features(r_bits);
-                let mut diff = [0.0f32; 16];
-                let mut pred = 0.0f32;
-                for i in 0..16 {
-                    diff[i] = fr[i] - fl[i];
-                    pred += self.weights[i] * diff[i];
-                }
-                let (_, g) = huber_loss_and_grad(pred, target, 0.25);
-                for i in 0..16 {
-                    grad[i] += g * diff[i] * inv_n;
-                }
-            }
-            for i in 0..16 {
-                self.weights[i] -= lr * grad[i];
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -3464,122 +2961,6 @@ pub fn generate_experiment1_corpus() -> Vec<FactorPair> {
 // ============================================================================
 // Evaluation metrics
 // ============================================================================
-
-/// Summary metrics for one model evaluated on a set of benchmarked pairs.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct EvalMetrics {
-    /// Total pairs evaluated.
-    pub total_pairs: usize,
-    /// Pairs with measured relative gap `>= min_rel_gap` (above noise floor).
-    pub decisive_pairs: usize,
-    /// Fraction of decisive pairs where the model picked the faster form.
-    pub accuracy: f64,
-    /// Speedup regret: `Σ(chosen_ns - best_ns) / Σ(best_ns)`.
-    pub regret: f64,
-    /// Pearson correlation between predicted diff and `ln(t_right / t_left)`.
-    pub pearson_r: f64,
-}
-
-/// Compute ranking accuracy, regret, and correlation from `(pred_diff, t_left, t_right)`
-/// tuples where `pred_diff = score(right) - score(left)` (lower score = faster).
-#[must_use]
-pub fn compute_metrics(samples: &[(f32, f64, f64)], min_rel_gap: f64) -> EvalMetrics {
-    let total_pairs = samples.len();
-    let mut decisive = 0usize;
-    let mut correct = 0usize;
-    let mut sum_chosen = 0.0f64;
-    let mut sum_best = 0.0f64;
-
-    let mut xs = Vec::with_capacity(total_pairs);
-    let mut ys = Vec::with_capacity(total_pairs);
-
-    for &(pred_diff, t_left, t_right) in samples {
-        let best = t_left.min(t_right);
-        let chosen = if pred_diff > 0.0 {
-            t_left
-        } else if pred_diff < 0.0 {
-            t_right
-        } else {
-            // Exact tie: expected value of a 50/50 coin flip.
-            0.5 * (t_left + t_right)
-        };
-        sum_chosen += chosen;
-        sum_best += best;
-
-        let rel_gap = (t_right - t_left).abs() / best.max(1e-12);
-        if rel_gap >= min_rel_gap {
-            decisive += 1;
-            let actual_left_faster = t_left < t_right;
-            if pred_diff == 0.0 {
-                // Ties count as 0.5? Keep integer count conservative: tie is wrong
-                // unless we track half-credit; let's count ties as 0.5 via f64 below.
-            } else if (pred_diff > 0.0) == actual_left_faster {
-                correct += 1;
-            }
-        }
-
-        xs.push(pred_diff as f64);
-        ys.push((t_right / t_left).ln());
-    }
-
-    // Recompute exact tie-aware accuracy (a tie gets 0.5 credit, matching a coin flip).
-    let mut acc_credit = 0.0f64;
-    for &(pred_diff, t_left, t_right) in samples {
-        let best = t_left.min(t_right);
-        let rel_gap = (t_right - t_left).abs() / best.max(1e-12);
-        if rel_gap >= min_rel_gap {
-            let actual_left_faster = t_left < t_right;
-            if pred_diff == 0.0 {
-                acc_credit += 0.5;
-            } else if (pred_diff > 0.0) == actual_left_faster {
-                acc_credit += 1.0;
-            }
-        }
-    }
-    let _ = correct;
-
-    let accuracy = if decisive > 0 {
-        acc_credit / decisive as f64
-    } else {
-        0.0
-    };
-    let regret = if sum_best > 0.0 {
-        (sum_chosen - sum_best) / sum_best
-    } else {
-        0.0
-    };
-
-    let pearson_r = pearson(&xs, &ys);
-
-    EvalMetrics {
-        total_pairs,
-        decisive_pairs: decisive,
-        accuracy,
-        regret,
-        pearson_r,
-    }
-}
-
-fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
-    if xs.len() < 2 {
-        return 0.0;
-    }
-    let n = xs.len() as f64;
-    let mx = xs.iter().sum::<f64>() / n;
-    let my = ys.iter().sum::<f64>() / n;
-    let mut num = 0.0;
-    let mut vx = 0.0;
-    let mut vy = 0.0;
-    for (&x, &y) in xs.iter().zip(ys.iter()) {
-        let dx = x - mx;
-        let dy = y - my;
-        num += dx * dy;
-        vx += dx * dx;
-        vy += dy * dy;
-    }
-    let denom = (vx * vy).sqrt();
-    if denom > 1e-12 { num / denom } else { 0.0 }
-}
 
 #[cfg(test)]
 mod tests {

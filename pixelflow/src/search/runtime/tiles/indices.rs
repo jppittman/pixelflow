@@ -19,15 +19,6 @@ pub enum Domains {
     /// Ordinal storage on a lattice whose origin is supplied at collapse.
     /// The producer's second axis inherits the consumer's sampling origin.
     LatticeIndices,
-    /// Pixel inputs fixed for a particular page. The binder must give
-    /// every spatial producer the corresponding coordinate snapshot.
-    Paged([crate::ir::arena::UniformIdentity; 3]),
-}
-
-impl Domains {
-    pub(crate) fn scheduled(self, id: crate::ir::arena::UniformIdentity) -> bool {
-        matches!(self, Self::Paged(slots) if slots.contains(&id))
-    }
 }
 
 pub(crate) struct Projection {

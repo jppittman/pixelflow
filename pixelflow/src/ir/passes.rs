@@ -79,8 +79,7 @@ use alloc::vec::Vec;
 mod guard;
 mod lift;
 mod words;
-pub use lift::{Lifted, lift_applies};
-pub use words::saturating_add_in_words;
+pub use lift::lift_applies;
 
 /// The legalization that comes before a backend's traversal: names and
 /// derivatives. `expand_refs`, then `lower_dwrt`.
@@ -3418,35 +3417,6 @@ impl Optimize for ExpandRefs {
         let mut owned = arena.clone();
         let new_root = expand_refs(&mut owned, root);
         Rewritten::Changed(owned, new_root)
-    }
-}
-
-/// Resolve `Dwrt` (symbolic differentiation) into ordinary arithmetic.
-///
-/// Runs BEFORE saturation, and the order matters: differentiation manufactures
-/// constants — the winding kernels' `d = X − f(Y)` gives `DX(d) = 1` and, for
-/// a straight edge, a constant `DY(d)`, making the whole gradient magnitude
-/// `√(DX²+DY²)` a compile-time number — and constant folding can only cascade
-/// over constants that exist by the time it runs. Lowering after the e-graph
-/// leaves those folds permanently on the table, because nothing folds
-/// post-extraction.
-///
-/// Declines on a genuinely non-differentiable op, which stops the pipeline:
-/// the term compiles unoptimized and the compile entry's own `lower_dwrt`
-/// reports the same error loudly, at the layer that can name it.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LowerDwrt;
-
-impl Optimize for LowerDwrt {
-    fn optimize(&mut self, arena: &ExprArena, root: ExprId) -> Rewritten {
-        if !holds_dwrt(arena) {
-            return Rewritten::Unchanged;
-        }
-        let mut owned = arena.clone();
-        match lower_dwrt(&mut owned, root) {
-            Ok(new_root) => Rewritten::Changed(owned, new_root),
-            Err(_) => Rewritten::Declined,
-        }
     }
 }
 

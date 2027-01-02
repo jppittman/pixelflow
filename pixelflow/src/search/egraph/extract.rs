@@ -111,12 +111,6 @@ impl<'g> Extraction<'g> {
         }
     }
 
-    /// The extraction's (canonical) root e-class.
-    #[must_use]
-    pub fn root(&self) -> EClassId {
-        self.root
-    }
-
     /// The chosen node index for `class`, if `class` is reachable from
     /// [`Self::root`]. `None` for classes outside the extraction.
     #[must_use]
@@ -1136,15 +1130,6 @@ impl CostScale {
         match self {
             Self::Tree => cost.tree,
             Self::Dag => cost.dag,
-        }
-    }
-
-    /// The name the measurement harnesses print.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Tree => "tree",
-            Self::Dag => "dag",
         }
     }
 }

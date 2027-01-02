@@ -218,7 +218,6 @@ fn cache() -> std::sync::MutexGuard<'static, Cache> {
 pub fn stats() -> CacheStats {
     cache().stats()
 }
-
 /// If `key` is already resident in the process-wide compile cache with an empty
 /// row slot, seed that slot with the linked `code` installed in
 /// [`crate::codegen::linker::LinkRegistry::global`].
@@ -366,21 +365,6 @@ pub fn compile_with_schedule(
 }
 
 pub use crate::search::runtime::SamplingGrid as Grid;
-
-/// Price a shared strip before splitting an already selected pixel field
-/// into worker bands. The backend supplies the width for this target.
-#[must_use]
-pub fn placed_key(
-    field: &Kernel,
-    grid: Grid,
-    model: &SearchModel,
-) -> Option<crate::search::representation::JointKey> {
-    crate::search::runtime::RowPricing {
-        lanes: *crate::codegen::PLATFORM_LANES,
-        model,
-    }
-    .placed_key(field, grid)
-}
 
 /// Native row programs specialized to an exact sampling grid.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -583,14 +567,6 @@ fn rows(
         buffers,
         uniforms,
     })
-}
-
-/// Largest linked row entry for this expression and binding layout
-/// whose whole rectangle fits within both limits. The ordinary lookup
-/// still verifies the full key including the chosen shape.
-#[must_use]
-pub fn linked_tile(kernel: &Kernel, limit: [u32; 2]) -> Option<[u32; 2]> {
-    crate::codegen::linker::LinkRegistry::global().linked_tile(kernel, limit)
 }
 
 fn lookup(kernel: &Kernel, shape: LatticeShape) -> Linked<Arc<CpuEntry>> {

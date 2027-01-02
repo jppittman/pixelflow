@@ -202,12 +202,6 @@ impl LinearCandidateGuide {
         Ok(Self { weights })
     }
 
-    /// The vocabulary these weights were trained against.
-    #[must_use]
-    pub fn fingerprint(&self) -> Fingerprint {
-        self.weights.fingerprint
-    }
-
     /// One candidate's logit — `train_guide::Model::logit`'s exact formula,
     /// the single computation the mandatory skew test checks against.
     ///
@@ -364,12 +358,6 @@ impl LinearReturnGuide {
     #[must_use]
     pub fn objective(&self) -> ReturnObjective {
         self.objective
-    }
-
-    /// The vocabulary these weights were trained against.
-    #[must_use]
-    pub fn fingerprint(&self) -> Fingerprint {
-        self.weights.fingerprint
     }
 
     /// One candidate's predicted return-to-go (§1.2's `R`, expression-

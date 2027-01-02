@@ -38,28 +38,9 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::ir::kernel::{Kernel, KernelHeapMeasure};
+use crate::ir::kernel::Kernel;
 use crate::ir::key::{Canonical, KernelKey};
 use crate::ir::{ExprData, Term, Variance};
-
-/// Residency and cumulative activity snapshot of [`KernelStore`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct StoreStats {
-    /// Live entries currently retained by the store.
-    pub resident: usize,
-    /// Total `intern` calls (hits + admissions).
-    pub interns: u64,
-    /// Intern calls that matched an already-resident entry.
-    pub hits: u64,
-    /// Entries reclaimed after their last [`KernelRef`] dropped.
-    pub reclaimed: u64,
-    /// Heap bytes in resident [`Canonical`] forms.
-    pub canonical_bytes: usize,
-    /// Deduplicated heap bytes in resident interned [`Kernel`] graphs.
-    pub kernel_bytes: usize,
-    /// Deduplicated heap bytes in any discrete buffers carried by resident kernels.
-    pub buffer_bytes: usize,
-}
 
 /// One interned kernel: the identity in full, and the kernel it names.
 struct Interned {
@@ -295,40 +276,6 @@ impl KernelStore {
             guard.entries.get(&key).and_then(Weak::upgrade)
         };
         held.map(|entry| entry.kernel.clone())
-    }
-
-    /// Snapshot of current residency and cumulative interning activity.
-    #[must_use]
-    pub fn stats() -> StoreStats {
-        let Some(store) = STORE.get() else {
-            return StoreStats::default();
-        };
-        let (live, interns, hits, reclaimed) = {
-            let guard = store.lock().expect("KernelStore: lock poisoned");
-            let live: Vec<Arc<Interned>> =
-                guard.entries.values().filter_map(Weak::upgrade).collect();
-            (live, guard.interns, guard.hits, guard.reclaimed)
-        };
-        let mut canonical_bytes = 0;
-        let mut measure = KernelHeapMeasure::new();
-        for entry in &live {
-            canonical_bytes += entry.canonical.heap_bytes();
-            measure.add(&entry.kernel);
-            if let Some(summary) = entry.factors.get() {
-                measure.kernel_bytes += core::mem::size_of_val(summary.roots.as_ref());
-            }
-        }
-        let resident = live.len();
-        drop(live);
-        StoreStats {
-            resident,
-            interns,
-            hits,
-            reclaimed,
-            canonical_bytes,
-            kernel_bytes: measure.kernel_bytes,
-            buffer_bytes: measure.buffer_bytes,
-        }
     }
 }
 

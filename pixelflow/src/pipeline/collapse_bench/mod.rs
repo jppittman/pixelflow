@@ -50,7 +50,6 @@ pub mod corpus;
 pub mod predict;
 pub mod row;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::codegen::emit::CompileResult;
@@ -61,7 +60,6 @@ use crate::ir::arena::{ExprArena, ExprId};
 
 use crate::pipeline::jit_bench::{LocalNs, SentinelContext};
 use corpus::{CollapseKernel, Trips};
-pub use row::Stat;
 use row::{Measurement, Row, ScopeRow, StaticFeatures};
 
 /// Lanes in one batch at the tier the JIT selected for this host.
@@ -543,29 +541,6 @@ fn pin_to_a_core() {
     eprintln!("collapse_bench: core pinning is Linux-only here; relying on the sentinel for drift");
 }
 
-/// Run the whole corpus, `passes` times, and return every row.
-///
-/// Kernels are visited in a fixed pseudo-random order — the same order on
-/// every ref and tier, so a comparison is paired — and every pass revisits
-/// them, so the pass-to-pass spread of one kernel is this harness's own A/A
-/// noise floor.
-///
-/// # Panics
-/// If any kernel fails to compile or is too narrow for this tier's batch.
-#[must_use]
-pub fn run_corpus(kernels: &[CollapseKernel], passes: u32) -> Vec<Row> {
-    let order = shuffled(kernels.len());
-    let mut session = CollapseSession::open();
-    let mut rows = Vec::with_capacity(kernels.len() * passes as usize);
-    for pass in 0..passes {
-        for &i in &order {
-            rows.push(session.measure(&kernels[i], pass));
-        }
-    }
-    rows.sort_by(|a, b| (&a.kernel, a.pass).cmp(&(&b.kernel, b.pass)));
-    rows
-}
-
 /// A fixed permutation of `0..n` — xorshift64 with a constant seed, so the
 /// visit order is identical on every ref, tier and pass.
 fn shuffled(n: usize) -> Vec<usize> {
@@ -578,46 +553,6 @@ fn shuffled(n: usize) -> Vec<usize> {
         order.swap(i, (state % (i as u64 + 1)) as usize);
     }
     order
-}
-
-/// Write rows as JSONL, one object per line, stamped with the build's identity.
-///
-/// # Panics
-/// If the file cannot be written or a row cannot be serialized.
-pub fn write_jsonl(path: &Path, rows: &[Row], git_ref: &str, git_sha: &str, profile: &str) {
-    let mut out = String::new();
-    for row in rows {
-        let mut row = row.clone();
-        row.git_ref = git_ref.to_string();
-        row.git_sha = git_sha.to_string();
-        row.profile = profile.to_string();
-        out.push_str(&serde_json::to_string(&row).expect("serialize row"));
-        out.push('\n');
-    }
-    std::fs::write(path, out).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
-}
-
-/// Read rows back from one or more JSONL files.
-///
-/// # Panics
-/// If a file cannot be read or a line does not parse.
-#[must_use]
-pub fn read_jsonl(paths: &[std::path::PathBuf]) -> Vec<Row> {
-    let mut rows = Vec::new();
-    for path in paths {
-        let text = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        for (i, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            rows.push(
-                serde_json::from_str::<Row>(line)
-                    .unwrap_or_else(|e| panic!("{}:{}: {e}", path.display(), i + 1)),
-            );
-        }
-    }
-    rows
 }
 
 #[cfg(test)]

@@ -8,8 +8,7 @@
 use super::{
     BenchError, BenchProgram, BenchSession, LocalNs, SentinelContext, SessionNs, nanos_now,
 };
-use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape};
-use crate::search::egraph::decision::SearchModel;
+use crate::ir::{ExprArena, ExprId, LatticeShape};
 
 /// Diagnostics for one candidate against the source on this lattice.
 /// A screen detects mistakes. Only the algebra establishes equivalence.
@@ -185,114 +184,6 @@ impl BenchSession {
             },
             Replicas::TimeAll,
         )
-    }
-
-    /// Compare independently extracted programs in the original caller's
-    /// slots. Each arm keeps its own scheduling, allocation and observer.
-    /// Two arms compare first differences. Four arms are 00, 10, 01, 11.
-    /// Skip clocks only when image and input identities cancel the contrast.
-    pub fn interleave_selected<const N: usize>(
-        &mut self,
-        variants: [(&ExprArena, ExprId, &SearchModel); N],
-        trial: Trial,
-    ) -> Result<LatticeRun, BenchError> {
-        let compiled = Self::prepare_portfolio(variants, trial.shape)?;
-        self.measure_lattice(compiled, trial, Replicas::SkipCancelled)
-    }
-
-    /// Time every expression and schedule, including replicas. A mixed
-    /// difference can vanish while one of the two main effects remains.
-    /// The first term fixes the input layout for all programs.
-    ///
-    /// # Errors
-    /// Fails on compilation or timing errors.
-    ///
-    /// # Panics
-    /// Requires a nonempty batch with a single caller ABI.
-    pub fn interleave_portfolio<'a>(
-        &mut self,
-        variants: impl IntoIterator<Item = (&'a ExprArena, ExprId, &'a SearchModel)>,
-        trial: Trial,
-    ) -> Result<LatticeRun, BenchError> {
-        let compiled = Self::prepare_portfolio(variants, trial.shape)?;
-        self.measure_lattice(compiled, trial, Replicas::TimeAll)
-    }
-
-    /// Verify every timed program against its compile-budget image.
-    ///
-    /// # Errors
-    /// Propagates emission and timing failures.
-    ///
-    /// # Panics
-    /// Rejects empty batches, mismatched inputs or changed machine code.
-    pub fn interleave_checked<'a>(
-        &mut self,
-        variants: impl IntoIterator<Item = (&'a ExprArena, ExprId, &'a SearchModel)>,
-        images: &[&[u8]],
-        trial: Trial,
-    ) -> Result<LatticeRun, BenchError> {
-        let compiled = Self::prepare_portfolio(variants, trial.shape)?;
-        assert_eq!(compiled.len(), images.len());
-        for (i, (code, expected)) in compiled.iter().zip(images).enumerate() {
-            assert!(
-                code.image.code.as_bytes() == *expected,
-                "timed code differs for arm {i}"
-            );
-        }
-
-        self.measure_lattice(compiled, trial, Replicas::TimeAll)
-    }
-
-    fn prepare_portfolio<'a>(
-        variants: impl IntoIterator<Item = (&'a ExprArena, ExprId, &'a SearchModel)>,
-        shape: LatticeShape,
-    ) -> Result<Vec<BenchProgram>, BenchError> {
-        use crate::codegen::jit_cache::FrameImages;
-        let mut variants = variants.into_iter().peekable();
-        let caller = variants.peek().expect("nonempty timing batch").0;
-        variants
-            .map(|(arena, root, model)| {
-                assert_eq!(
-                    arena.uniforms(),
-                    caller.uniforms(),
-                    "different caller slots"
-                );
-                BenchProgram::prepare_lattice(arena.term(root), shape, || {
-                    FrameImages::new(Some(model)).profile_extracted(arena.term(root), shape)
-                })
-            })
-            .collect()
-    }
-
-    /// Compile both complete row pipelines with their own search models.
-    /// Keep the expanded declaration order used by native row compilation.
-    /// Two arms compare first differences. Four arms are 00, 10, 01, 11.
-    /// Skip clocks only when image and input identities cancel the contrast.
-    pub fn interleave_rows<const N: usize>(
-        &mut self,
-        kernel: &Kernel,
-        models: [&SearchModel; N],
-        trial: Trial,
-    ) -> Result<LatticeRun, BenchError> {
-        use crate::codegen::emit::compile_rows_with_schedule;
-
-        // BenchProgram counts operations on a flat expression. This copy
-        // supplies only the bound input layout and the operation count.
-        // Compilation starts from the original caller, including its names.
-        let shape = trial.shape;
-        let slots = &kernel.link_signature().expanded;
-        let mut arena = ExprArena::new();
-        let root = arena.splice_term(kernel.linked().term());
-        let (arena, root) = arena.relink(root, &slots.buffers, &slots.uniforms);
-        let compiled = models
-            .into_iter()
-            .map(|model| {
-                BenchProgram::prepare_lattice(arena.term(root), shape, || {
-                    compile_rows_with_schedule(kernel, shape, model)
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        self.measure_lattice(compiled, trial, Replicas::SkipCancelled)
     }
 
     /// Hold the extracted expression and all non-allocator decisions fixed.
@@ -539,7 +430,6 @@ impl BenchSession {
                 };
                 self.exprs_at_last_sentinel = self.exprs_benchmarked + timings.len();
                 self.sentinel_samples.push(super::SentinelSample {
-                    expr_index: self.exprs_at_last_sentinel,
                     ns: closing.local_sentinel_ns,
                 });
             }

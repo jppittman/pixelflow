@@ -79,22 +79,12 @@ mod pict_rewrite_tests; // PICT-style pairwise testing of the rewrite rules (POC
 use crate::search::egraph::rewrite::Rewrite;
 
 // Re-export key types for convenience
-pub use algebra::{
-    AddNeg, Annihilator, Associative, Commutative, Identity, InversePair, MulRecip,
-    ReverseAssociative, algebra_rules, basic_algebra_rules, inverse_pair_rules,
-};
-pub use exp::{
-    Exp2Log2, ExpHomomorphism, ExpLn, FunctionInverse, Homomorphism, LnHomomorphism, exp_rules,
-};
-pub use fusion::{FmaFusion, RecipSqrt, fusion_rules};
-pub use parity::{
-    AbsParity, AsinParity, AtanParity, CosParity, Parity, ParityKind, SinParity, TanParity,
-    parity_rules,
-};
+pub use algebra::{Associative, ReverseAssociative, algebra_rules};
+pub use exp::exp_rules;
+pub use fusion::fusion_rules;
+pub use parity::parity_rules;
 pub use power::power_rules;
-pub use trig::{
-    AngleAddition, AngleExpansion, CosAngleAddition, Sign, SinAngleAddition, trig_rules,
-};
+pub use trig::trig_rules;
 
 /// All mathematical rewrite rules.
 ///

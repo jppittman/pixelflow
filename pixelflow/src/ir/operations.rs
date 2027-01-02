@@ -263,20 +263,6 @@ impl OperationSummary {
             bounds: bounds.into_boxed_slice(),
         })
     }
-
-    /// Total heap storage of this summary, excluding the owner.
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.base.iter().map(|r| size_of_val(&**r)).sum::<usize>()
-            + size_of_val(&*self.reductions)
-            + self
-                .reductions
-                .iter()
-                .map(|r| {
-                    r.body.iter().map(|b| size_of_val(&**b)).sum::<usize>()
-                        + size_of_val(&*r.children)
-                })
-                .sum::<usize>()
-    }
 }
 
 /// A projection of the same indexed work onto spatial execution scopes.

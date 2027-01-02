@@ -899,13 +899,6 @@ pub(crate) fn supports_half(target: isa::Target, batches: u32) -> bool {
 
 static EMISSIONS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Process-wide number of native machine emissions started, including unsuccessful attempts.
-/// For runtime isolation checks, compare snapshots in a dedicated process.
-#[must_use]
-pub fn emission_count() -> usize {
-    EMISSIONS.load(core::sync::atomic::Ordering::Relaxed)
-}
-
 impl Link<'_> {
     /// Both AOT and JIT lower a completed schedule. The emitter owns
     /// instruction selection, register allocation and assembly only.
@@ -924,6 +917,12 @@ impl Link<'_> {
     }
 }
 
+/// Process-wide number of native machine emissions started, including unsuccessful attempts.
+/// For runtime isolation checks, compare snapshots in a dedicated process.
+#[must_use]
+pub fn emission_count() -> usize {
+    EMISSIONS.load(core::sync::atomic::Ordering::Relaxed)
+}
 /// Compute the fixed-shape platform cost vector for `target`: its tier's base
 /// vector with each enabled optional CPU feature's native price applied.
 #[must_use]
