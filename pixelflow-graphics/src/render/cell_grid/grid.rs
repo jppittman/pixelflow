@@ -74,8 +74,8 @@ use std::sync::Arc;
 
 use pixelflow_core::lattice::PIXEL_CENTER;
 use pixelflow_core::{
-    Admits, DiscreteParam, IndexRange, Kernel, Manifold, Parameter, Uniform, UniformBlock,
-    UnknownUniform,
+    Admits, BindingStage, DiscreteParam, IndexRange, Kernel, Manifold, Parameter, Uniform,
+    UniformBlock, UnknownUniform,
 };
 
 /// `f32`s per cell in the cell-data buffer.
@@ -414,31 +414,37 @@ impl CellGridSlots {
                 of: "cell_grid",
                 name: "scale",
                 admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "cell_w",
                 admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "cell_h",
                 admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "density",
                 admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "tile_w",
                 admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "tile_h",
                 admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
         ];
         let [scale, cell_w, cell_h, density, tile_w, tile_h] =

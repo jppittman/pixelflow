@@ -37,10 +37,11 @@ contours as a scalar field of pixel coverage.
 check signs, maps and degenerate geometry.
 
 ## Behind
-As of 2026-12-27 the table fold buckets trip counts and shares one `kernel!`
-block with footprint coverage. Compare
-[glyph reuse](../../examples/glyph_reuse_probe.rs) and full-path coverage
-before changing how either representation is selected.
+None. As of 2027-01-01 the glyph fold uses a `ScheduleParam` upper bound
+(`Kernel::over_schedule`, binding stage `Schedule`) over one shared
+piece-table capacity, so all font glyphs share one compiled program
+(`GlyphProgram` / `loop_blinn::glyph`) without bucketed trip counts or
+padding rows.
 
 ## Decided in
 [Vector artwork and text](../../../docs/MASTER_PLAN.md#vector-artwork-and-text) ·

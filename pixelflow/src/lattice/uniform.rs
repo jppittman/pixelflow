@@ -1,8 +1,8 @@
 //! Canonical argument layout shared by native and browser kernels.
 extern crate std;
 use crate::ir::{
-    Bindings, Inadmissible, Kernel, Uniform,
-    arena::{Parameter, UniformDecl, UniformIdentity},
+    Bindings, Inadmissible, Kernel, ScheduleParam, Uniform,
+    arena::{BindingStage, Parameter, UniformDecl, UniformIdentity},
 };
 use alloc::{sync::Arc, vec::Vec};
 use std::collections::HashMap;
@@ -134,6 +134,9 @@ pub enum WrongArguments {
     },
     /// The program has no such argument.
     Unknown(UnknownUniform),
+    /// A frame writer attempted to modify a schedule-stage parameter, or vice
+    /// versa (`docs/language/2026-12-23-schedule-parameters.md`).
+    Stage(UniformIdentity),
     /// One of them is not a value its parameter takes.
     Inadmissible(Inadmissible),
 }
@@ -159,6 +162,11 @@ impl core::fmt::Display for WrongArguments {
                 "{supplied} supplied to a compiled kernel that declares {declared} there"
             ),
             Self::Unknown(unknown) => unknown.fmt(f),
+            Self::Stage(id) => write!(
+                f,
+                "{id} is bound at {:?} stage and cannot be written from another stage",
+                id.stage()
+            ),
             Self::Inadmissible(refused) => refused.fmt(f),
         }
     }
@@ -224,17 +232,45 @@ impl UniformBlock {
         self.link.offset(u.identity())
     }
 
-    /// Bind `v` to the argument `u` names.
+    /// Bind `v` to the frame-stage argument `u` names.
     ///
     /// # Errors
     ///
     /// [`WrongArguments`] when `u` is not one of this program's arguments —
-    /// a composition mistake, never ignored — or it does not take `v`:
-    /// NaN, infinite, or not one its parameter's type has.
+    /// a composition mistake, never ignored — when it is a schedule-stage
+    /// parameter (frame writers have no access to schedule slots), or when it
+    /// does not take `v`: NaN, infinite, or not one its parameter's type has.
     pub fn set(&mut self, u: Uniform, v: f32) -> Result<(), WrongArguments> {
+        if u.identity().stage() == BindingStage::Schedule {
+            return Err(WrongArguments::Stage(u.identity()));
+        }
         let i = self.offset(u)?;
         self.values.set(i, v)?;
         Ok(())
+    }
+
+    /// Bind `count` to the schedule-stage parameter `param` names.
+    ///
+    /// # Errors
+    ///
+    /// [`WrongArguments`] when `param` is not one of this program's schedule
+    /// parameters, or when `count` exceeds `Fold::EXACT_BOUND` (`2²⁴`).
+    pub fn set_schedule(&mut self, param: ScheduleParam, count: u32) -> Result<(), WrongArguments> {
+        let i = self.link.offset(param.identity())?;
+        self.values.set(i, count as f32)?;
+        Ok(())
+    }
+
+    /// The count currently bound to the schedule parameter `param` names, or
+    /// `None` while it has none.
+    ///
+    /// # Errors
+    ///
+    /// [`UnknownUniform`] when `param` is not one of this program's parameters.
+    pub fn get_schedule(&self, param: ScheduleParam) -> Result<Option<u32>, UnknownUniform> {
+        self.link
+            .offset(param.identity())
+            .map(|i| self.values.get(i).map(|v| v as u32))
     }
 
     /// Bind every argument the compiled kernel declared from `values`, in

@@ -696,6 +696,7 @@ mod tests {
             of: "test",
             name: "b",
             admits: Admits::Count([0, 255]),
+            stage: crate::ir::arena::BindingStage::Frame,
         };
 
         let mut g = Saturation::over(RuleSet::new(enclosure_rules()));
@@ -798,11 +799,13 @@ mod tests {
             of: "test",
             name: "hi_open",
             admits: Admits::Within([1.0, f32::INFINITY]),
+            stage: crate::ir::arena::BindingStage::Frame,
         };
         static OPEN_LO: Parameter = Parameter {
             of: "test",
             name: "lo_open",
             admits: Admits::Within([f32::NEG_INFINITY, 0.0]),
+            stage: crate::ir::arena::BindingStage::Frame,
         };
         let mut g = Saturation::over(RuleSet::new(enclosure_rules()));
         let u_hi = g.add(ENode::Uniform(UniformDecl {

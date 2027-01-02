@@ -109,7 +109,7 @@ pub mod text;
 pub mod ttf;
 
 // Re-export font types (user-facing only)
-pub use loop_blinn::{Glyph, Support};
+pub use loop_blinn::{Glyph, GlyphProgram, Support};
 pub use outline::{Affine, Contour, ContourError, Outline, Segment};
 pub use ttf::Font;
 
