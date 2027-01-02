@@ -9,7 +9,6 @@ use std::{ffi::CStr, sync::Arc};
 
 type Error = Box<dyn std::error::Error>;
 
-const KIND_SURFACE: u32 = 0;
 const KIND_COMPUTE_REAL: u32 = 1;
 const KIND_COMPUTE_WORD: u32 = 2;
 const KIND_ARGS_STORAGE: u32 = 1 << 8;
@@ -29,19 +28,6 @@ unsafe extern "C" {
         capacity: usize,
         frame_words: u32,
     ) -> u32;
-    fn pf_wg_render_v2(
-        handle: u32,
-        width: u32,
-        height: u32,
-        args: *const f32,
-        args_len: usize,
-        readback: *mut u8,
-        readback_len: usize,
-        message: *mut u8,
-        capacity: usize,
-        updates: *const [u32; 3],
-        update_count: usize,
-    ) -> bool;
     fn pf_wg_submit(
         commands: *const u32,
         words: usize,
@@ -93,18 +79,6 @@ pub(crate) fn device_caps() -> Result<WgslCaps, Error> {
     decode_device_caps(features, buffers)
 }
 
-/// WebGPU canvas presentation target owned by the browser platform driver.
-#[derive(Debug, Default)]
-pub struct Surface;
-
-impl Surface {
-    /// Create a presentation-only canvas surface.
-    #[must_use]
-    pub fn new() -> Self {
-        Self
-    }
-}
-
 /// Immutable host-accessible buffer for a completed WebGPU tabulation.
 #[derive(Debug, Default)]
 pub struct Plane {
@@ -137,14 +111,8 @@ impl Plane {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Target {
-    Surface,
-    Compute(ComputeKind),
-}
-
 struct WebGpuCompiler<'a> {
-    target: Target,
+    kind: ComputeKind,
     tables: &'a [(u32, u32)],
     planes: &'a [usize],
     options: WgslOptions,
@@ -181,33 +149,22 @@ impl Backend for WebGpuCompiler<'_> {
         } else {
             0
         };
-        let (kind, source) = match self.target {
-            Target::Surface => (
-                KIND_SURFACE | args_flag,
-                self.options.pixels(arena, root, self.tables)?,
-            ),
-            Target::Compute(compute_kind) => {
-                let base_kind = match compute_kind {
-                    ComputeKind::RealIndices => KIND_COMPUTE_REAL,
-                    ComputeKind::WordPixels | ComputeKind::WordIndices => KIND_COMPUTE_WORD,
-                };
-                (
-                    base_kind | args_flag,
-                    ComputeSpec {
-                        extent: shape.extent(),
-                        bindings: TableBindings {
-                            tables: self.tables,
-                            planes: self.planes,
-                        },
-                        kind: compute_kind,
-                        options: self.options,
-                        runs: self.runs,
-                    }
-                    .emit(arena, root)?,
-                )
-            }
+        let base_kind = match self.kind {
+            ComputeKind::RealIndices => KIND_COMPUTE_REAL,
+            ComputeKind::WordIndices => KIND_COMPUTE_WORD,
         };
-        Ok((kind, source))
+        let source = ComputeSpec {
+            extent: shape.extent(),
+            bindings: TableBindings {
+                tables: self.tables,
+                planes: self.planes,
+            },
+            kind: self.kind,
+            options: self.options,
+            runs: self.runs,
+        }
+        .emit(arena, root)?;
+        Ok((base_kind | args_flag, source))
     }
 }
 
@@ -280,7 +237,7 @@ impl<T> Drop for Program<T> {
 impl Program {
     /// Compile a real-valued compute kernel over index coordinates.
     pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
-        Self::build(kernel, shape, Target::Compute(ComputeKind::RealIndices))
+        Self::build(kernel, shape, ComputeKind::RealIndices)
     }
 
     /// Demand one complete plane, retaining its samples.
@@ -290,47 +247,6 @@ impl Program {
             samples: std::mem::take(&mut self.out),
             extent: self.extent,
         })
-    }
-}
-
-impl Program<u32> {
-    /// Compile a packed-word compute kernel sampled at pixel centers.
-    pub fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
-        Self::build(kernel, shape, Target::Compute(ComputeKind::WordPixels))
-    }
-}
-
-impl Program<Surface> {
-    /// Compile an RGBA fragment shader for direct canvas presentation.
-    pub fn rgba(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
-        Self::build(kernel, LatticeShape::new(extent), Target::Surface)
-    }
-
-    /// Draw the compiled scene onto the browser WebGPU canvas surface.
-    pub fn render(&mut self, _target: &mut Surface) -> Result<(), Error> {
-        let [w, h] = self.extent;
-        let mut message = [0u8; DIAGNOSTIC_BYTES];
-        let args = self.args.values()?;
-        // SAFETY: args and message are borrowed for the synchronous call.
-        let ok = unsafe {
-            pf_wg_render_v2(
-                self.handle,
-                w,
-                h,
-                args.as_ptr(),
-                args.len(),
-                std::ptr::null_mut(),
-                0,
-                message.as_mut_ptr(),
-                message.len(),
-                std::ptr::null(),
-                0,
-            )
-        };
-        if !ok {
-            return Err(diagnostic(&message));
-        }
-        Ok(())
     }
 }
 
@@ -367,12 +283,7 @@ impl Staged {
     /// Compile with immutable captures and leave the other planes open.
     pub fn compile(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         let mut slots = Vec::new();
-        let program = Program::link(
-            kernel,
-            shape,
-            Target::Compute(ComputeKind::RealIndices),
-            Some(&mut slots),
-        )?;
+        let program = Program::link(kernel, shape, ComputeKind::RealIndices, Some(&mut slots))?;
         Ok(Self { program, slots })
     }
 }
@@ -494,18 +405,18 @@ fn execute<T>(steps: &[Dispatch<'_>], out: &mut [T]) -> Result<(), Error> {
 }
 
 impl<T> Program<T> {
-    fn build(kernel: &Kernel, shape: LatticeShape, target: Target) -> Result<Self, Error> {
-        Self::link(kernel, shape, target, None)
+    fn build(kernel: &Kernel, shape: LatticeShape, kind: ComputeKind) -> Result<Self, Error> {
+        Self::link(kernel, shape, kind, None)
     }
     fn link(
         kernel: &Kernel,
         shape: LatticeShape,
-        target: Target,
+        kind: ComputeKind,
         open: Option<&mut Vec<BufferDecl>>,
     ) -> Result<Self, Error> {
         let shader = Compilation {
             shape,
-            target,
+            kind,
             caps: device_caps()?,
         }
         .prepare(kernel, open)?;
@@ -537,7 +448,7 @@ impl<T> Program<T> {
 /// Device and lattice for which extraction is priced.
 struct Compilation {
     shape: LatticeShape,
-    target: Target,
+    kind: ComputeKind,
     caps: WgslCaps,
 }
 
@@ -547,11 +458,7 @@ impl Compilation {
         kernel: &Kernel,
         mut open: Option<&mut Vec<BufferDecl>>,
     ) -> Result<Shader, Error> {
-        let Self {
-            shape,
-            target,
-            caps,
-        } = self;
+        let Self { shape, kind, caps } = self;
         let extent = shape.extent();
         let [w, h] = extent;
         if w == 0 || h == 0 || w.checked_mul(h).is_none() {
@@ -585,32 +492,14 @@ impl Compilation {
             captures.push(Arc::clone(data));
         }
         let options = WgslOptions { caps };
-        let (runs, workgroups) = match target {
-            Target::Surface => {
-                // Keep the fragment layout independent of how many inputs the
-                // scene reads. Each open plane follows the captured prefix.
-                for slot in planes.drain(..) {
-                    let (start, len) = &mut tables[slot];
-                    *start = offset;
-                    offset = offset
-                        .checked_add(*len)
-                        .filter(|&n| n <= u32::MAX / 4)
-                        .ok_or("WebGPU surface table overflow")?;
-                }
-                (VerticalRuns::Single, [0, 0])
-            }
-            Target::Compute(_) => {
-                let runs = if extent[1].is_multiple_of(RUN_ROWS) {
-                    VerticalRuns::Multi
-                } else {
-                    VerticalRuns::Single
-                };
-                let dispatch = crate::codegen::wgsl_compute::plan_grid(extent, runs)?;
-                (runs, dispatch.workgroups())
-            }
+        let runs = if extent[1].is_multiple_of(RUN_ROWS) {
+            VerticalRuns::Multi
+        } else {
+            VerticalRuns::Single
         };
+        let workgroups = crate::codegen::wgsl_compute::plan_grid(extent, runs)?.workgroups();
         let compiler = WebGpuCompiler {
-            target,
+            kind,
             tables: &tables,
             planes: &planes,
             options,

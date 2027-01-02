@@ -225,8 +225,9 @@ assert_eq!(pixels.width(), 17);
 [**`packed_kernel`**](src/render/packed.rs) applies `ColorCube` to each
 leaf of the color expression. It handles the word operations internally.
 The caller gets a `Kernel` and uses the same pixel format for both arms.
-Both bakes in this example use integer indices. Use `bake_pixels` to
-sample at pixel centers instead.
+Both bakes in this example use integer indices. Use
+`pixelflow_graphics::render::at_pixel_centers` to sample at pixel centers
+instead.
 
 Packing quantizes each normalized channel to eight bits. A packed sample
 denotes one finished pixel. A mask can choose it unchanged, even when
@@ -395,7 +396,7 @@ See [`font_demo`](examples/font_demo.rs) for the full path to a PNG.
 Supported fonts use TrueType quadratic outlines, cmap formats 4 or 12,
 and horizontal `kern` format 0. Complex script shaping is outside this API.
 
-For repeated glyphs, `lattice.bake_pixels(&glyph.kernel())` samples at pixel
+For repeated glyphs, `lattice.bake(&at_pixel_centers(&glyph.kernel()))` samples at pixel
 centers. Keep coverage independent of ink and paper to reuse it across
 palette changes. [`GlyphAtlas`](src/fonts/atlas.rs) assigns each glyph a tile
 of one floating-point coverage table on first use, with a one-texel apron per

@@ -25,7 +25,6 @@ unsafe extern "C" {
     fn pf_shared_plane(bytes: usize, samples: *mut *mut f32) -> *mut c_void;
     fn pf_take_plane(handle: *mut c_void) -> *mut c_void;
     fn pf_release(handle: *mut c_void);
-    fn pf_texture(surface: *mut c_void, message: *mut c_char, capacity: usize) -> *mut c_void;
     fn pf_dispatch(
         handle: *mut c_void,
         width: u32,
@@ -35,7 +34,6 @@ unsafe extern "C" {
         lanes: u32,
         args: *const f32,
         bytes: usize,
-        target: *mut c_void,
         output: *mut *const c_void,
         seconds: *mut f64,
         message: *mut c_char,
@@ -91,36 +89,6 @@ fn diagnostic(message: &[u8]) -> Error {
 pub struct Timings {
     /// Elapsed time between Metal command buffer GPU timestamps.
     pub execution: std::time::Duration,
-}
-
-/// A retained Metal view of a platform-owned BGRA IOSurface.
-#[derive(Debug)]
-pub struct Surface(NonNull<c_void>);
-
-// SAFETY: the retained Metal texture may move between threads. Writes require
-// exclusive access to the view and its underlying surface.
-unsafe impl Send for Surface {}
-
-impl Surface {
-    /// # Safety
-    /// Supply a live IOSurface. Keep its storage exclusively available to
-    /// Metal during each render, without CPU locks or compositor readers.
-    pub unsafe fn new(raw: NonNull<c_void>) -> Result<Self, Error> {
-        let mut message = [0u8; DIAGNOSTIC_BYTES];
-        // SAFETY: the caller supplies a live IOSurface, retained by the texture.
-        let texture =
-            unsafe { pf_texture(raw.as_ptr(), message.as_mut_ptr().cast(), message.len()) };
-        NonNull::new(texture)
-            .map(Self)
-            .ok_or_else(|| diagnostic(&message))
-    }
-}
-
-impl Drop for Surface {
-    fn drop(&mut self) {
-        // SAFETY: pf_texture returned one retained texture.
-        unsafe { pf_release(self.0.as_ptr()) }
-    }
 }
 
 /// A single retained buffer, independent of its producing pipeline.
@@ -249,13 +217,7 @@ impl Staged<u32> {
 impl<T> Staged<T> {
     fn link(kernel: &Kernel, shape: LatticeShape, target: Metal) -> Result<Self, Error> {
         let mut slots = vec![];
-        let program = Program::link(
-            kernel,
-            shape,
-            target,
-            Some(&mut slots),
-            Prices::run_only(metal_search_model()),
-        )?;
+        let program = Program::link(kernel, shape, target, Some(&mut slots))?;
         Ok(Self { program, slots })
     }
 
@@ -334,102 +296,15 @@ impl Program<u32> {
         Self::words(&kernel, product.shape())
     }
 
-    fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
+    /// Compile a word-valued (`u32`) kernel over integer lattice indices.
+    pub fn words(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
         Self::build(kernel, shape, Metal::words())
-    }
-
-    /// Reference dispatch for schedule comparisons on identical inputs.
-    #[cfg(feature = "schedule-experiment")]
-    pub fn frame_pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
-        Self::build(
-            kernel,
-            shape,
-            Metal {
-                sort: Sort::Word,
-                destination: Destination::Plane,
-                sampling: Sampling::Reference,
-            },
-        )
-    }
-
-    /// Compile a packed word kernel sampled at pixel centers.
-    pub fn pixels(kernel: &Kernel, shape: LatticeShape) -> Result<Self, Error> {
-        Self::pixels_with_run_model(kernel, shape, metal_search_model())
-    }
-
-    /// Compile pixels with trial run-height prices. Other stages retain their production models.
-    pub fn pixels_with_run_model(
-        kernel: &Kernel,
-        shape: LatticeShape,
-        model: &SearchModel,
-    ) -> Result<Self, Error> {
-        Self::priced_pixels(kernel, shape, Prices::run_only(model))
-    }
-
-    fn priced_pixels(
-        kernel: &Kernel,
-        shape: LatticeShape,
-        prices: Prices<'_>,
-    ) -> Result<Self, Error> {
-        Self::link(
-            kernel,
-            shape,
-            Metal {
-                sort: Sort::Word,
-                destination: Destination::Plane,
-                sampling: Sampling::Pixels,
-            },
-            None,
-            prices,
-        )
-    }
-}
-
-struct Prices<'m> {
-    frame: &'m SearchModel,
-}
-
-impl<'m> Prices<'m> {
-    fn run_only(_runs: &'m SearchModel) -> Self {
-        Self {
-            frame: metal_search_model(),
-        }
-    }
-}
-
-impl Program<Surface> {
-    /// Compile a BGRA word kernel for direct presentation at pixel centers.
-    pub fn bgra(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
-        Self::build(
-            kernel,
-            LatticeShape::new(extent),
-            Metal {
-                sort: Sort::Word,
-                sampling: Sampling::Pixels,
-                destination: Destination::Texture,
-            },
-        )
-    }
-
-    /// Write the entire surface and wait for completion before returning it.
-    pub fn render(&mut self, target: &mut Surface) -> Result<Timings, Error> {
-        let mut seconds = 0.;
-        self.dispatch(target.0.as_ptr(), Some(&mut seconds))?;
-        Ok(Timings {
-            execution: std::time::Duration::from_secs_f64(seconds),
-        })
     }
 }
 
 impl<T> Program<T> {
     fn build(kernel: &Kernel, shape: LatticeShape, metal: Metal) -> Result<Self, Error> {
-        Self::link(
-            kernel,
-            shape,
-            metal,
-            None,
-            Prices::run_only(metal_search_model()),
-        )
+        Self::link(kernel, shape, metal, None)
     }
 
     fn link(
@@ -437,7 +312,6 @@ impl<T> Program<T> {
         shape: LatticeShape,
         metal: Metal,
         slots: Option<&mut Vec<(usize, BufferDecl)>>,
-        prices: Prices<'_>,
     ) -> Result<Self, Error> {
         let extent = shape.extent();
         let [w, h] = extent;
@@ -446,7 +320,7 @@ impl<T> Program<T> {
         }
         let plan = &kernel.link_signature().expanded;
         let linked = Linked::new(kernel, &metal, slots)?;
-        let pipeline = linked.compile_with_search(kernel, shape, prices.frame)?;
+        let pipeline = linked.compile_with_search(kernel, shape, metal_search_model())?;
         for (slot, binding) in linked.inputs.iter().enumerate() {
             match binding {
                 Input::Plane(decl) => {
@@ -496,11 +370,7 @@ impl<T> Program<T> {
         Ok(())
     }
 
-    fn dispatch(
-        &mut self,
-        target: *mut c_void,
-        timings: Option<&mut f64>,
-    ) -> Result<*const c_void, Error> {
+    fn dispatch(&mut self, timings: Option<&mut f64>) -> Result<*const c_void, Error> {
         let [w, h] = self.extent;
         let mut out = std::ptr::null();
         let mut message = [0u8; DIAGNOSTIC_BYTES];
@@ -522,7 +392,6 @@ impl<T> Program<T> {
                 lanes,
                 args.as_ptr(),
                 std::mem::size_of_val(args),
-                target,
                 &mut out,
                 timings.map_or(std::ptr::null_mut(), std::ptr::from_mut),
                 message.as_mut_ptr().cast(),
@@ -557,7 +426,7 @@ impl<T: Copy> Program<T> {
 
     fn plane(&mut self, seconds: Option<&mut f64>) -> Result<&[T], Error> {
         let [w, h] = self.extent;
-        let ptr = self.dispatch(std::ptr::null_mut(), seconds)?;
+        let ptr = self.dispatch(seconds)?;
         assert!(!ptr.is_null(), "missing shared Metal plane");
         // SAFETY: only f32 and u32 programs have Copy outputs and constructors.
         // The pipeline retains the aligned buffer. Every element was written
@@ -566,22 +435,8 @@ impl<T: Copy> Program<T> {
     }
 }
 
-enum Destination {
-    Plane,
-    Texture,
-}
-
-enum Sampling {
-    Indices,
-    Pixels,
-    #[cfg(feature = "schedule-experiment")]
-    Reference,
-}
-
 struct Metal {
-    destination: Destination,
     sort: Sort,
-    sampling: Sampling,
 }
 fn metal_search_model() -> &'static SearchModel {
     static MODEL: std::sync::LazyLock<crate::search::egraph::decision::SearchModel> =
@@ -716,18 +571,11 @@ impl Backend for Linked<'_> {
 
 impl Metal {
     fn words() -> Self {
-        Self {
-            sort: Sort::Word,
-            ..Self::indices()
-        }
+        Self { sort: Sort::Word }
     }
 
     fn indices() -> Self {
-        Self {
-            sort: Sort::Real,
-            destination: Destination::Plane,
-            sampling: Sampling::Indices,
-        }
+        Self { sort: Sort::Real }
     }
 }
 
@@ -739,12 +587,6 @@ impl Linked<'_> {
         shape: LatticeShape,
     ) -> Result<Pipeline, Error> {
         let ty = self.target.sort.msl();
-        let center_offset = match self.target.sampling {
-            Sampling::Indices => None,
-            Sampling::Pixels => Some(0.5f32),
-            #[cfg(feature = "schedule-experiment")]
-            Sampling::Reference => Some(0.5f32),
-        };
         let [w, h] = shape.extent();
         // For 2D kernels with folds (e.g. matmul / byte-dot / GF(2) / min-plus
         // contractions), tile each threadgroup as `[2 * lanes, 4]` so
@@ -773,10 +615,7 @@ impl Linked<'_> {
         let ([tile_w, tile_h], lanes) = grid.dispatch_geometry([w, h]);
         let is_2d_tile = matches!(grid, Grid::Frame) && h > 1;
         let is_product = matches!(grid, Grid::Product { .. });
-        let output = match self.target.destination {
-            Destination::Plane => format!("device {ty}* out [[buffer(0)]]"),
-            Destination::Texture => "texture2d<float, access::write> out [[texture(0)]]".into(),
-        };
+        let output = format!("device {ty}* out [[buffer(0)]]");
         let tables = &self.parameters;
         let mut code = format!(
             "#include <metal_stdlib>\nusing namespace metal;\n\
@@ -821,13 +660,8 @@ impl Linked<'_> {
         } else {
             (var_lane, mapped.push_lit(crate::ir::Lit::Real(0.0)))
         };
-        let mut px = mapped.push_binary(OpKind::Add, tgx, local_x);
-        let mut py = mapped.push_binary(OpKind::Add, tgy, local_y);
-        if let Some(half) = center_offset {
-            let h_lit = mapped.push_lit(crate::ir::Lit::Real(half));
-            px = mapped.push_binary(OpKind::Add, px, h_lit);
-            py = mapped.push_binary(OpKind::Add, py, h_lit);
-        }
+        let px = mapped.push_binary(OpKind::Add, tgx, local_x);
+        let py = mapped.push_binary(OpKind::Add, tgy, local_y);
         let mapped_root = mapped.substitute_vars_with(root, &[(0, px), (1, py)]);
 
         let per_tg_shape = match &grid {
@@ -849,7 +683,6 @@ impl Linked<'_> {
                 extent: [w, h],
                 tile: [tile_w, tile_h],
                 is_2d_tile,
-                destination: &self.target.destination,
             },
         )?;
         code.push_str(&body);
@@ -881,7 +714,6 @@ struct Msl<'a> {
     extent: [u32; 2],
     tile: [u32; 2],
     is_2d_tile: bool,
-    destination: &'a Destination,
 }
 
 impl Dialect for Msl<'_> {
@@ -955,12 +787,7 @@ impl Dialect for Msl<'_> {
                 format!("tg.y * {th}u + ({row})"),
             )
         };
-        let store = match self.destination {
-            Destination::Plane => format!("out[py * {w}u + px] = {value};"),
-            Destination::Texture => {
-                format!("out.write(unpack_unorm4x8_to_float({value}).bgra, uint2(px, py));")
-            }
-        };
+        let store = format!("out[py * {w}u + px] = {value};");
         if w.is_multiple_of(tw) && h.is_multiple_of(th) {
             format!("{{ const uint px = {px}; const uint py = {py}; {store} }}")
         } else {
@@ -971,153 +798,8 @@ impl Dialect for Msl<'_> {
     }
 }
 
-/// Compare two run heights on a fixed kernel with GPU timestamps.
-/// Four initial dispatches per arm are excluded from the measurements.
-#[cfg(feature = "schedule-experiment")]
-pub fn profile_runs(
-    trial: crate::codegen::metal_bench::Trial<'_>,
-    models: [&SearchModel; 2],
-) -> Result<crate::codegen::metal_bench::RunPair, Error> {
-    let batch = measure(trial, models.map(Prices::run_only), |ids| ids[1] == 0)?;
-    Ok(crate::codegen::metal_bench::RunPair {
-        samples: batch.samples,
-        identical: batch.ids[1] == 0,
-        changed_outputs: batch.changed[1],
-    })
-}
-
-/// Trial models govern extraction, traversal and run height simultaneously.
-/// Full frames remain legal. The caller decides cancellation from identities.
-#[cfg(feature = "schedule-experiment")]
-pub fn profile_schedules<const N: usize>(
-    trial: crate::codegen::metal_bench::Trial<'_>,
-    models: [&SearchModel; N],
-    cancel: impl FnOnce([usize; N]) -> bool,
-) -> Result<crate::codegen::metal_bench::ScheduleBatch<N>, Error> {
-    measure(trial, models.map(|m| Prices { frame: m }), cancel)
-}
-
-#[cfg(feature = "schedule-experiment")]
-fn measure<const N: usize>(
-    crate::codegen::metal_bench::Trial {
-        kernel,
-        shape,
-        seed,
-        rounds,
-    }: crate::codegen::metal_bench::Trial<'_>,
-    prices: [Prices<'_>; N],
-    cancel: impl FnOnce([usize; N]) -> bool,
-) -> Result<crate::codegen::metal_bench::ScheduleBatch<N>, Error> {
-    if !matches!(N, 2 | 4) || rounds == 0 {
-        return Err("Metal timing needs two or four arms and at least one round".into());
-    }
-    let n = shape
-        .extent()
-        .into_iter()
-        .map(|v| v as usize)
-        .product::<usize>();
-    let mut programs = prices
-        .into_iter()
-        .map(|p| Program::priced_pixels(kernel, shape, p))
-        .collect::<Result<Vec<_>, _>>()?;
-    let ids = std::array::from_fn(|i| {
-        let a = &programs[i].pipeline;
-        (0..=i)
-            .find(|&j| {
-                let b = &programs[j].pipeline;
-                a.1 == b.1
-            })
-            .expect("non-reflexive Metal identity")
-    });
-    let outputs = programs
-        .iter_mut()
-        .map(|p| p.collapse().map(<[u32]>::to_vec))
-        .collect::<Result<Vec<_>, _>>()?;
-    let changed = std::array::from_fn(|i| {
-        assert_eq!(outputs[i].len(), n, "truncated Metal plane");
-        assert!(
-            outputs[i] == outputs[ids[i]],
-            "identical Metal programs disagree"
-        );
-        outputs[i]
-            .iter()
-            .zip(&outputs[0])
-            .filter(|(a, b)| a != b)
-            .count()
-    });
-    let mut samples: [Vec<f64>; N] = std::array::from_fn(|_| Vec::new());
-    if !cancel(ids) {
-        // Four warm launches including the initial output check. Keep
-        // the existing pair order and reverse the four-arm cycle on odd rounds.
-        const WARM: usize = 3;
-        let total = rounds.checked_add(WARM).expect("too many Metal rounds");
-        for j in 0..total {
-            for pos in 0..N {
-                let stride = if j % 2 == 0 { 1 } else { N - 1 };
-                let arm = (seed as usize % N + j % N + pos * stride) % N;
-                let (out, t) = programs[arm].profile()?;
-                assert!(!t.execution.is_zero(), "missing GPU timestamps");
-                if j >= WARM {
-                    samples[arm].push(t.execution.as_secs_f64() * 1e9 / n as f64);
-                }
-                if j == total - 1 {
-                    assert!(
-                        out == outputs[arm],
-                        "Metal arm {arm} output changed on repeat"
-                    );
-                }
-            }
-        }
-    }
-    Ok(crate::codegen::metal_bench::ScheduleBatch {
-        ids,
-        changed,
-        samples,
-    })
-}
-
-/// Verify the chosen dispatch against the frame and time both on a fixed input.
-/// Reports GPU timestamps and synchronous wall times in alternating order.
-#[cfg(feature = "schedule-experiment")]
-pub fn compare_pixels(name: &str, kernel: &Kernel, shape: LatticeShape) -> Result<(), Error> {
-    use std::time::Instant;
-    let mut baseline = Program::frame_pixels(kernel, shape)?;
-    let mut selected = Program::pixels(kernel, shape)?;
-    let expected = baseline.collapse()?;
-    let actual = selected.collapse()?;
-    if let Some(i) = expected.iter().zip(actual).position(|(a, b)| a != b) {
-        return Err(format!(
-            "{name} pixel {i}: frame {} selected {}",
-            expected[i], actual[i]
-        )
-        .into());
-    }
-    let mut samples = [[Vec::new(), Vec::new()], [Vec::new(), Vec::new()]];
-    let mut programs = [baseline, selected];
-    for round in 0..44 {
-        for index in [round % 2, 1 - round % 2] {
-            let start = Instant::now();
-            let (_, timing) = programs[index].profile()?;
-            let wall = start.elapsed();
-            if round >= 4 {
-                samples[index][0].push(timing.execution);
-                samples[index][1].push(wall);
-            }
-        }
-    }
-    let medians = samples.map(|pair| {
-        pair.map(|mut v| {
-            v.sort_unstable();
-            v[v.len() / 2]
-        })
-    });
-    eprintln!("Metal {name} frame/selected [GPU, wall] {medians:?}");
-    Ok(())
-}
-
 #[cfg(test)]
 fn emit_msl(arena: &ExprArena, root: ExprId, sort: Sort) -> String {
-    static PLANE: Destination = Destination::Plane;
     let mut mapped = arena.clone();
     let tg_base = u64::try_from(mapped.uniforms().len()).expect("metal uniform overflow");
     let ox_id = mapped.declare_uniform(crate::ir::arena::UniformDecl {
@@ -1136,7 +818,6 @@ fn emit_msl(arena: &ExprArena, root: ExprId, sort: Sort) -> String {
         extent: [1, 1],
         tile: [1, 1],
         is_2d_tile: false,
-        destination: &PLANE,
     };
     emit(
         mapped.term(mapped_root),
@@ -1327,7 +1008,6 @@ fn metal_gather_2d_clamps_axes_directly_without_float_row_multiply() {
 
 #[test]
 fn metal_wide_isa_runs_128_lanes_with_2d_tile_contramap_and_sweep_loops() {
-    static PLANE: Destination = Destination::Plane;
     let lanes = core::num::NonZeroU32::new(METAL_LANES).unwrap();
 
     // 2D `16×8` tile contramap over a 1D `[128, 1]` linear sweep.
@@ -1367,7 +1047,6 @@ fn metal_wide_isa_runs_128_lanes_with_2d_tile_contramap_and_sweep_loops() {
             extent: [37, 11],
             tile: [TILE_2D_W, TILE_2D_H],
             is_2d_tile: true,
-            destination: &PLANE,
         },
     )
     .unwrap();
@@ -1403,7 +1082,6 @@ fn metal_wide_isa_runs_128_lanes_with_2d_tile_contramap_and_sweep_loops() {
             extent: [37, 24],
             tile: [METAL_LANES, 4],
             is_2d_tile: false,
-            destination: &PLANE,
         },
     )
     .unwrap();

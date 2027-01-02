@@ -165,7 +165,9 @@ impl GlyphAtlas {
         let outline = Arc::new(outline);
         let record = |table: &TileTable| {
             let outline = Arc::clone(&outline);
-            table.insert(move || loop_blinn::glyph(&outline).kernel())
+            table.insert(move || {
+                crate::render::at_pixel_centers(&loop_blinn::glyph(&outline).kernel())
+            })
         };
         if let Some(origin) = record(&self.table) {
             return origin;

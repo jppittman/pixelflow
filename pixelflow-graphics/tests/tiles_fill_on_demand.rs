@@ -110,7 +110,7 @@ impl Page {
         )
     }
 
-    /// The pixels of this page over an atlas baked with `Lattice::bake_pixels`.
+    /// The pixels of this page over an atlas baked at pixel centers.
     fn eager(self, font: &Font) -> Vec<u32> {
         self.eager_bands(font, 16)
     }
@@ -126,7 +126,9 @@ impl Page {
             let glyph = font
                 .glyph_kernel_scaled(ch, tile as f32)
                 .expect("a glyph for every character");
-            let baked = Lattice::frame(tile, tile).bake_pixels(&glyph.kernel());
+            let baked = Lattice::frame(tile, tile).bake(
+                &pixelflow_graphics::render::at_pixel_centers(&glyph.kernel()),
+            );
             for (row, line) in baked.buffer().chunks_exact(tile).enumerate() {
                 let at = (v as usize + row) * width + u as usize;
                 texels[at..at + tile].copy_from_slice(line);

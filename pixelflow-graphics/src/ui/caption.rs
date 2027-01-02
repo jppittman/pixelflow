@@ -106,7 +106,9 @@ fn bake<'a>(run: impl Iterator<Item = (&'a Font<'a>, char)>, height: f32, densit
     }
     let width = (advance + pad * 2.).ceil() as usize;
     let rows = (size + pad * 2.).ceil() as usize;
-    let table = Lattice::frame(width, rows).bake_pixels(&loop_blinn::run(&letters).kernel());
+    let table = Lattice::frame(width, rows).bake(&crate::render::at_pixel_centers(
+        &loop_blinn::run(&letters).kernel(),
+    ));
     let center = |axis: Kernel, span: f32| {
         axis.mul(&density.into())
             .add(&(pad + span * 0.5 - 0.5).into())
@@ -135,7 +137,7 @@ mod tests {
         let [regular, bold] = [REGULAR, BOLD].map(|bytes| Font::parse(bytes).unwrap());
         let image = |run: Kernel| {
             let placed = crate::coord::Map::translate(40., 16.).apply(&run);
-            Lattice::frame(WIDTH, 33).bake_pixels(&placed)
+            Lattice::frame(WIDTH, 33).bake(&crate::render::at_pixel_centers(&placed))
         };
         let [light, heavy] = [&regular, &bold].map(|font| image(label(font, "Map", 20., 1.)));
         let ink = |of: &[f32]| of.iter().sum::<f32>();
