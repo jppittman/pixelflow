@@ -2,7 +2,7 @@
 //! Every shape gets its own proof and compiled schedule. A fresh binding
 //! runs the same schedule against the caller's current tables and uniforms.
 
-use crate::ir::{bounds, Traversal as _};
+use crate::ir::{Traversal as _, bounds};
 use alloc::{sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
@@ -115,13 +115,7 @@ impl CutStages {
                     Output::Evaluate(code) => {
                         scratch.run(extent, code, &plan.stages, &bindings, out.ptr)
                     }
-                    Output::Expand(image) => {
-                        let len = extent[0]
-                            .checked_mul(extent[1])
-                            .expect("output size overflow");
-                        let output = core::slice::from_raw_parts_mut(out.ptr, len);
-                        expand(*image, &scratch.values, extent[0], output);
-                    }
+                    Output::Expand(image) => out.expand(extent, *image, &scratch.values),
                 }
             }
         });
@@ -200,34 +194,39 @@ impl Scratch {
     }
 }
 
-fn expand(image: SpatialImage, values: &[f32], width: usize, output: &mut [f32]) {
-    match image {
-        SpatialImage::Row { step, .. } => {
-            for (i, row) in output.chunks_exact_mut(width).enumerate() {
-                row.copy_from_slice(&values[i * step..][..width]);
-            }
-        }
-        SpatialImage::Grid([dx, dy]) => {
-            let dx = if dx == 0 { width } else { dx };
-            let dy = if dy == 0 { output.len() / width } else { dy };
-            let cols = width.div_ceil(dx);
-            assert_eq!(
-                values.len(),
-                cols * (output.len() / width).div_ceil(dy),
-                "wrong producer extent"
-            );
-            let band = width.checked_mul(dy).expect("band size overflow");
-            for (rows, cells) in output.chunks_mut(band).zip(values.chunks_exact(cols)) {
-                let (first, rest) = rows.split_at_mut(width);
-                if dx == 1 {
-                    first.copy_from_slice(cells);
-                } else {
-                    for (span, &value) in first.chunks_mut(dx).zip(cells) {
-                        span.fill(value);
-                    }
+impl OutputPlane {
+    unsafe fn expand(&self, [width, height]: [usize; 2], image: SpatialImage, values: &[f32]) {
+        let len = width.checked_mul(height).expect("output size overflow");
+        // SAFETY: collapse requires disjoint storage for this full extent.
+        let output = unsafe { core::slice::from_raw_parts_mut(self.ptr, len) };
+        match image {
+            SpatialImage::Row { step, .. } => {
+                for (i, row) in output.chunks_exact_mut(width).enumerate() {
+                    row.copy_from_slice(&values[i * step..][..width]);
                 }
-                for row in rest.chunks_exact_mut(width) {
-                    row.copy_from_slice(first);
+            }
+            SpatialImage::Grid([dx, dy]) => {
+                let dx = if dx == 0 { width } else { dx };
+                let dy = if dy == 0 { height } else { dy };
+                let cols = width.div_ceil(dx);
+                assert_eq!(
+                    values.len(),
+                    cols * height.div_ceil(dy),
+                    "wrong producer extent"
+                );
+                let band = width.checked_mul(dy).expect("band size overflow");
+                for (rows, cells) in output.chunks_mut(band).zip(values.chunks_exact(cols)) {
+                    let (first, rest) = rows.split_at_mut(width);
+                    if dx == 1 {
+                        first.copy_from_slice(cells);
+                    } else {
+                        for (span, &value) in first.chunks_mut(dx).zip(cells) {
+                            span.fill(value);
+                        }
+                    }
+                    for row in rest.chunks_exact_mut(width) {
+                        row.copy_from_slice(first);
+                    }
                 }
             }
         }
@@ -276,53 +275,6 @@ fn address(arena: &mut ExprArena, image: SpatialImage) -> [ExprId; 2] {
             }
         }),
     }
-}
-
-// Compare the same operation matrix at the two schedules. A named
-// reader can call its producer at every point. An ordinary row traversal
-// already hoists its invariant and second-axis operations.
-fn profitable(
-    field: &Kernel,
-    shape: bounds::Axes,
-    image: SpatialImage,
-    named: bool,
-    read: Option<&Kernel>,
-) -> bool {
-    let model = platform_frame_model();
-    let counts = operation_matrix(field, &model.costs);
-    let grid = image.extent(shape.extent());
-    let area = shape.evals(Variance::COORDS);
-    let visits = if named {
-        Frequencies([area; 4])
-    } else {
-        Frequencies::rows(shape)
-    };
-    let removed = visits.price(&counts, &model.costs);
-    let stores = u128::from(grid[0]) * u128::from(grid[1]);
-    let fill = Frequencies::rows(bounds::fixed(grid)).price(&counts, &model.costs);
-    let mut inputs = Inputs {
-        removed,
-        ..Inputs::plane(
-            fill.checked_add(stores).expect("fill cost overflow"),
-            stores,
-        )
-    };
-    match (image, read) {
-        (_, None) => inputs.read = area.into(),
-        (SpatialImage::POINT, _) => {}
-        (SpatialImage::Grid([0, _]), _) => inputs.y_reads = shape.extent()[1].into(),
-        (SpatialImage::Grid([_, 0]), _) => inputs.x_reads = area.into(),
-        (SpatialImage::Row { .. }, _) => inputs.read = area.into(),
-        // Price the actual address program, including its gather, when
-        // replacing a read with the same repeated-index traversal.
-        (SpatialImage::Grid([dx, dy]), Some(read)) if dx > 1 && dy > 1 => {
-            let ops = operation_matrix(read, &model.costs);
-            inputs.read = Frequencies::rows(shape).price(&ops, &model.costs);
-        }
-        (SpatialImage::Grid(_), _) => inputs.xy_reads = area.into(),
-    }
-    let scores = model.calls.score(inputs);
-    scores.materialize < scores.direct
 }
 
 fn lookup(image: SpatialImage, [width, height]: [u32; 2]) -> (Wire, Kernel) {
@@ -387,10 +339,50 @@ impl Plan {
             let [w, h] = image.extent(extent);
             u64::from(w) * u64::from(h)
         };
+        // Compare the same operation matrix at the two schedules. A named
+        // reader can call its producer at every point. An ordinary row traversal
+        // already hoists its invariant and second-axis operations.
+        let model = platform_frame_model();
+        let profitable = |field: &Kernel, image: S, read: Option<&Kernel>| {
+            let counts = operation_matrix(field, &model.costs);
+            let grid = image.extent(shape.extent());
+            let area = shape.evals(Variance::COORDS);
+            let visits = if named && read.is_some() {
+                Frequencies([area; 4])
+            } else {
+                Frequencies::rows(shape)
+            };
+            let removed = visits.price(&counts, &model.costs);
+            let stores = u128::from(grid[0]) * u128::from(grid[1]);
+            let fill = Frequencies::rows(bounds::fixed(grid)).price(&counts, &model.costs);
+            let mut inputs = Inputs {
+                removed,
+                ..Inputs::plane(
+                    fill.checked_add(stores).expect("fill cost overflow"),
+                    stores,
+                )
+            };
+            match (image, read) {
+                (_, None) => inputs.read = area.into(),
+                (SpatialImage::POINT, _) => {}
+                (SpatialImage::Grid([0, _]), _) => inputs.y_reads = shape.extent()[1].into(),
+                (SpatialImage::Grid([_, 0]), _) => inputs.x_reads = area.into(),
+                (SpatialImage::Row { .. }, _) => inputs.read = area.into(),
+                // Price the actual address program, including its gather, when
+                // replacing a read with the same repeated-index traversal.
+                (SpatialImage::Grid([dx, dy]), Some(read)) if dx > 1 && dy > 1 => {
+                    let ops = operation_matrix(read, &model.costs);
+                    inputs.read = Frequencies::rows(shape).price(&ops, &model.costs);
+                }
+                (SpatialImage::Grid(_), _) => inputs.xy_reads = area.into(),
+            }
+            let scores = model.calls.score(inputs);
+            scores.materialize < scores.direct
+        };
         if !matches!(image, S::POINT | S::FULL | S::Grid([1, 0] | [0, 1]))
             && size(image) <= crate::ir::Fold::EXACT_BOUND
             && !is_address(output)
-            && profitable(&linked, shape, image, false, None)
+            && profitable(&linked, image, None)
         {
             let field = producer(&source, root, image);
             let code = jit_cache::compile_span(
@@ -448,7 +440,7 @@ impl Plan {
             let id = residual.apply(&mut consumer, &reads);
             let field = producer(&consumer, id, S::FULL);
             let (wire, read) = lookup(image, extent);
-            if !profitable(&field, shape, image, named, Some(&read)) {
+            if !profitable(&field, image, Some(&read)) {
                 continue;
             }
             let field = if matches!(image, S::Grid([x,y]) if x>1 || y>1) {
