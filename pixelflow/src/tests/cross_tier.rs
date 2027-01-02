@@ -506,19 +506,25 @@ fn avx2_and_avx512_agree() {
         return;
     }
 
-    let child_rows = run_child();
+    // The child compiles every row at AVX2 in its own process; compile the
+    // AVX-512 side meanwhile, so the two halves of the wall clock overlap.
+    let child = std::thread::spawn(run_child);
+    let wide_rows: Vec<Vec<f32>> = ROW_TABLE
+        .iter()
+        .map(|row| evaluate(&(row.kernel)()))
+        .collect();
+    let child_rows = child.join().expect("the child runner does not panic");
     assert_eq!(
         child_rows.len(),
         ROW_TABLE.len(),
         "the child reports every row"
     );
 
-    for (row, (child_name, narrow)) in ROW_TABLE.iter().zip(&child_rows) {
+    for ((row, wide), (child_name, narrow)) in ROW_TABLE.iter().zip(&wide_rows).zip(&child_rows) {
         assert_eq!(
             row.name, child_name,
             "the child reports rows in table order"
         );
-        let wide = evaluate(&(row.kernel)());
         assert_eq!(wide.len(), narrow.len(), "{}: lane counts differ", row.name);
 
         let mut conditioned = 0usize;
