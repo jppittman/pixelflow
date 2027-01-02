@@ -814,6 +814,25 @@ fn a_cold_grid_is_drawn_like_scene_render_on_any_number_of_threads() {
 }
 
 #[test]
+fn deferred_grids_pack_for_the_requested_pixel_type_and_rebind_the_border() {
+    use crate::render::color::Bgra8;
+
+    let (mut source, _table) = cold_grid(shade);
+    let rgba = Studio::<Rgba8>::new(2);
+    let bgra = Studio::<Bgra8>::new(2);
+    for border in [[1., 0., 0., 1.], [0., 0., 1., 1.]] {
+        source.layout.border = border;
+        let a = rgba.draw(source.clone().into(), Frame::new(FRAME[0], FRAME[1]));
+        let b = bgra.draw(source.clone().into(), Frame::new(FRAME[0], FRAME[1]));
+        let [r, g, blue, alpha] = border;
+        assert_eq!(a.data.last(), Some(&Rgba8::from_rgba(r, g, blue, alpha)));
+        for (x, y) in a.data.iter().zip(&b.data) {
+            assert_eq!([x.r(), x.g(), x.b(), x.a()], [y.r(), y.g(), y.b(), y.a()]);
+        }
+    }
+}
+
+#[test]
 fn a_grid_of_no_cells_is_all_border() {
     let (mut source, table) = cold_grid(shade);
     source.layout.shape.rows = 0;

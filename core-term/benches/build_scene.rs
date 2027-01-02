@@ -13,7 +13,6 @@ use core_term::config::Config;
 use core_term::term::{EmulatorInput, TerminalEmulator};
 use core_term::terminal_app::TerminalApp;
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
-
 use pixelflow_graphics::render::renderer::{self, RenderRequest};
 use pixelflow_graphics::render::{Frame, color::PlatformPixel};
 use std::path::PathBuf;
@@ -56,7 +55,7 @@ fn bench_build_scene_single_dirty_row(c: &mut Criterion) {
     let [width, height] = initial.extent();
     let mut frame = Frame::<PlatformPixel>::new(width, height);
     initial.render(&mut frame);
-    let mut render = c.benchmark_group(format!("terminal_render_{}x{}", width, height));
+    let mut render = c.benchmark_group(format!("terminal_render_{width}x{height}"));
     render.sample_size(30);
     for threads in [1, 12] {
         let (reply, frames) = mpsc::channel();
