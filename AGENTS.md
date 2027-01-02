@@ -60,6 +60,8 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 
 **Follow the window driver in `pixelflow-runtime/src/platform/`.** Applications supply a `WindowDescriptor` and register a transducer. The macOS driver owns Cocoa, `NSWindow` and native callbacks. Replacing Cocoa changes no application or shared runtime logic. Apply this pattern at every layer. For example, the linker requests a device program and the driver owns the platform's artifact formats and installation.
 
+Applications must know as little about GPU, WebGPU and Wasm as they do about Cocoa and X11. The same boundary applies to their scripts, build rules, macros, tests and packaging. If an application needs to probe an adapter, manage Wasm memory or imports, simulate input to control a renderer, or choose a shader artifact, PixelFlow is missing a driver operation. Report that gap and fix it here. Keep driver-specific tests with their driver.
+
 Before changing platform-dependent code, identify the driver and the operation it owes its callers. Reuse the existing driver. Keep concrete types, dependencies, formats, device probes and compatibility decisions private to it. A flag, capability query, enum, build rule or helper that makes callers choose different behavior still leaks the implementation. A caller may choose a CPU or GPU lattice. It must never need to know which GPU API, shader format or installation procedure that selects.
 
 **Review by substitution.** If replacing the driver would require changing a caller, the boundary is broken. Verify the same caller through the original interface on the affected targets. Report anything unverified. A successful build alone cannot prove a runtime guarantee.
