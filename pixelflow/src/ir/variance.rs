@@ -1424,7 +1424,7 @@ mod tests {
             dead.into(),
         ];
         let linked = body
-            .at(Kernel::y().add(&shift.kernel()), dead.kernel())
+            .at([Kernel::y().add(&shift.kernel()), dead.kernel()])
             .linked();
         let actuals = field.linked();
         for mask in 0..64 {
