@@ -1,12 +1,8 @@
-use super::actor::{Dispatch, Errand, Errands, Helper, Renderer, Rendering, Return, seats};
-use super::pass::Claim;
+use super::actor::{Dispatch, Renderer, Rendering, Return, seats};
+use super::pass::{Band, Pass};
 use super::*;
 use crate::colors::Rgba;
 use crate::render::Pixel;
-use crate::render::cell_grid::{
-    CELL_STRIDE, CellAtlas, CellGridLayout, CellGridMetrics, CellGridShape, CellGridSource,
-    GridCell, GridView,
-};
 use crate::render::color::Rgba8;
 use crate::render::frame::Frame;
 use crate::render::packed::PackedFrame;
@@ -14,13 +10,7 @@ use crate::render::scene::{Scene, compile_packed_for, constant_scene_for};
 use actor_scheduler::mealy::{PortTarget, Step};
 use actor_scheduler::spsc::spsc_channel;
 use actor_scheduler::{Handler, Message, Run, RunQueue, Seat, TrySendError, WorkerSpawner};
-use actor_scheduler::{
-    Waker,
-    mealy::{Inbox, Transducer},
-    spsc::TryRecvError,
-};
 use pixelflow::Parameter;
-use pixelflow_core::TileTable;
 use pixelflow_core::{Kernel, Uniform};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
@@ -28,7 +18,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
-use std::time::Instant;
 
 const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 /// Longer than any frame here takes on a loaded machine.
@@ -132,15 +121,9 @@ fn ask(renderer: &RendererHandle<Rgba8>) -> RenderConfig {
 
 type Meta = ();
 
-/// Wakers of mailboxes that nobody started.
-fn wakers(helpers: usize) -> Arc<[Waker]> {
-    let queue = queue(1);
-    (0..helpers).map(|_| queue.place().waker()).collect()
-}
-
 fn renderer(helpers: usize) -> Renderer<Rgba8, Meta, Vec<Rgba8>> {
     Renderer {
-        helpers: wakers(helpers),
+        helpers,
         _frame: PhantomData,
     }
 }
@@ -151,17 +134,8 @@ fn rendering(num_threads: usize) -> Rendering<Rgba8, Meta, Vec<Rgba8>> {
             num_threads,
             paused: false,
         },
-        view: GridView::default(),
         spares: spsc_channel(1).1,
     }
-}
-
-/// What a renderer with as many threads as helpers does with a request.
-fn dispatch(helpers: usize, request: RenderRequest<Rgba8>) -> Dispatch<Rgba8, Meta, Vec<Rgba8>> {
-    let (_, out) = renderer(helpers)
-        .handle_data((rendering(helpers), request))
-        .expect("a draw is never refused");
-    out
 }
 
 fn tickets(threads: usize, helpers: usize, request: RenderRequest<Rgba8>) -> usize {
@@ -372,8 +346,6 @@ fn a_busy_mailbox_gets_turns_between_the_bands_of_a_frame() {
     let (renderer, _seat) = start(&queue, 1, Counted(reply, turns.clone()));
     let scene = ramp([64, 1024]);
     let bands = scene
-        .clone()
-        .prepare(&mut GridView::default())
         .bands(crate::render::scene::plane_of(&Frame::<Rgba8>::new(
             64, 1024,
         )))
@@ -658,220 +630,12 @@ fn a_panicking_band_closes_the_reply_instead_of_returning_the_frame() {
 #[test]
 #[should_panic(expected = "its frame is lost")]
 fn a_pass_with_a_band_missing_is_never_finished() {
-    let mut pass = dispatch(1, red(256)).pass.expect("a pass");
-    let Claim::Band(lost) = Claim::next(&pass) else {
-        panic!("a pass without tiles starts with a band");
-    };
-    drop(lost);
-    while let Claim::Band(band) = Claim::next(&pass) {
+    let mut pass = Arc::new(Pass::<Rgba8, (), Vec<Rgba8>>::idle());
+    let bands = Arc::get_mut(&mut pass).expect("one ticket").begin(red(256));
+    assert!(bands > 1);
+    drop(Band::claim(&pass).expect("the band that is lost"));
+    while let Some(band) = Band::claim(&pass) {
         band.draw();
     }
     drop(Arc::get_mut(&mut pass).expect("one ticket").finish());
-}
-
-const SIDE: usize = 8;
-const COLS: usize = 6;
-const ROWS: usize = 8;
-
-/// A grid whose every row shows the same `COLS` tiles, and the kernels of `COLS - 1` of them
-/// recorded with `recipe` and not computed. The first is blank.
-fn cold_grid(recipe: fn(usize) -> Kernel) -> (CellGridSource, Arc<TileTable>) {
-    let table = Arc::new(TileTable::new(SIDE, [4, 3]));
-    let mut origins = vec![table.blank()];
-    origins.extend((1..COLS).map(|k| table.insert(move || recipe(k)).expect("room")));
-    let mut cells = vec![0.0; COLS * ROWS * CELL_STRIDE];
-    for row in cells.chunks_mut(COLS * CELL_STRIDE) {
-        let cell = |&origin: &(f32, f32)| GridCell {
-            origin,
-            foreground: [1.0, 0.8, 0.6, 1.0],
-            background: [0.0, 0.1, 0.2, 1.0],
-        };
-        GridCell::write_row(row, origins.iter().map(cell));
-    }
-    let [atlas_width, atlas_height] = table.extent().map(|n| n as u32);
-    let layout = CellGridLayout {
-        shape: CellGridShape {
-            cols: COLS as u32,
-            rows: ROWS as u32,
-            atlas_width,
-            atlas_height,
-            frame_w: FRAME[0],
-            frame_h: FRAME[1],
-        },
-        metrics: CellGridMetrics {
-            cell_w: SIDE as f32,
-            cell_h: SIDE as f32,
-            density: 1.0,
-            tile_w: SIDE as u32,
-            tile_h: SIDE as u32,
-            scale: 1.0,
-        },
-        border: [0.3, 0.2, 0.1, 1.0],
-    };
-    let source = CellGridSource {
-        layout,
-        cells: Arc::new(cells),
-        atlas: Arc::clone(&table).into(),
-    };
-    (source, table)
-}
-
-/// The grid and a border on two sides.
-const FRAME: [u32; 2] = [(COLS * SIDE + 3) as u32, (ROWS * SIDE + 5) as u32];
-
-fn shade(k: usize) -> Kernel {
-    Kernel::x().mul(&Kernel::constant(k as f32 / 64.0))
-}
-
-fn request(source: &CellGridSource) -> RenderRequest<Rgba8> {
-    RenderRequest {
-        scene: source.clone().into(),
-        frame: Frame::new(FRAME[0], FRAME[1]),
-        meta: (),
-    }
-}
-
-fn rendered(source: &CellGridSource) -> Vec<Rgba8> {
-    let mut frame = Frame::<Rgba8>::new(FRAME[0], FRAME[1]);
-    Scene::from(source.clone()).render(&mut frame);
-    frame.data
-}
-
-fn cold_tiles(source: &CellGridSource, table: &TileTable) -> usize {
-    let mut missing = Vec::new();
-    let cells = source.cells.chunks(CELL_STRIDE);
-    table.missing(cells.map(|cell| (cell[0], cell[1])), &mut missing);
-    missing.len()
-}
-
-#[test]
-fn a_helper_computes_one_tile_a_turn_and_draws_nothing_until_all_are_ready() {
-    let (source, table) = cold_grid(shade);
-    let mut pass = dispatch(2, request(&source)).pass;
-    assert_eq!(
-        cold_tiles(&source, &table),
-        COLS - 1,
-        "the renderer computes none"
-    );
-    let mut inboxes = [(); 2].map(|()| Errands {
-        tickets: spsc_channel(1).1,
-        held: pass.clone(),
-    });
-    let [ours, theirs] = &mut inboxes;
-    let mut helper = Helper(PhantomData);
-
-    let Ok(Errand::Fill(slow)) = theirs.take() else {
-        panic!("a cold frame starts with a tile");
-    };
-    for left in (1..COLS - 1).rev() {
-        let errand = ours.take().unwrap_or_else(|_| panic!("a tile"));
-        assert!(matches!(errand, Errand::Fill(_)));
-        let out = helper.step(errand).expect("a tile");
-        assert_eq!(cold_tiles(&source, &table), left);
-        assert!(out.tile.is_some() && out.home.is_none());
-    }
-    // Every tile is claimed and one is not finished: nothing to do, and nothing computed twice.
-    assert!(matches!(ours.take(), Err(TryRecvError::Empty)));
-    assert_eq!(cold_tiles(&source, &table), 1);
-
-    drop(helper.step(Errand::Fill(slow)).expect("the last tile"));
-    let mut bands = 0;
-    for inbox in &mut inboxes {
-        loop {
-            let errand = inbox.take().unwrap_or_else(|_| panic!("a band"));
-            assert!(!matches!(errand, Errand::Fill(_)));
-            if helper.step(errand).expect("a band").home.is_some() {
-                break;
-            }
-            bands += 1;
-        }
-    }
-    assert!(bands > 1);
-    let pass = Arc::get_mut(pass.as_mut().expect("a pass")).expect("the last ticket");
-    assert_eq!(pass.finish().frame.data, rendered(&source));
-}
-
-#[test]
-fn a_cold_grid_is_drawn_like_scene_render_on_any_number_of_threads() {
-    for workers in [1, 4] {
-        let queue = queue(workers);
-        let (reply, frames) = mpsc::channel();
-        let (renderer, _seat) = start(&queue, 4, reply);
-        for _ in 0..16 {
-            // Two frames over one cold table, so that each finds the other computing its tiles.
-            let (source, _) = cold_grid(shade);
-            for _ in 0..2 {
-                let sent = renderer.send(Message::Data(request(&source)));
-                sent.expect("a renderer");
-            }
-            let (alone, _) = cold_grid(shade);
-            let expected = rendered(&alone);
-            for _ in 0..2 {
-                let response = frames.recv_timeout(PATIENCE).expect("a frame");
-                assert_eq!(response.frame.data, expected);
-            }
-        }
-    }
-}
-
-#[test]
-fn deferred_grids_pack_for_the_requested_pixel_type_and_rebind_the_border() {
-    use crate::render::color::Bgra8;
-
-    let (mut source, _table) = cold_grid(shade);
-    let rgba = Studio::<Rgba8>::new(2);
-    let bgra = Studio::<Bgra8>::new(2);
-    for border in [[1., 0., 0., 1.], [0., 0., 1., 1.]] {
-        source.layout.border = border;
-        let a = rgba.draw(source.clone().into(), Frame::new(FRAME[0], FRAME[1]));
-        let b = bgra.draw(source.clone().into(), Frame::new(FRAME[0], FRAME[1]));
-        let [r, g, blue, alpha] = border;
-        assert_eq!(a.data.last(), Some(&Rgba8::from_rgba(r, g, blue, alpha)));
-        for (x, y) in a.data.iter().zip(&b.data) {
-            assert_eq!([x.r(), x.g(), x.b(), x.a()], [y.r(), y.g(), y.b(), y.a()]);
-        }
-    }
-}
-
-#[test]
-fn a_grid_of_no_cells_is_all_border() {
-    let (mut source, table) = cold_grid(shade);
-    source.layout.shape.rows = 0;
-    source.cells = Arc::default();
-    let frame = drawn_by::<Rgba8, _>(2, &source.clone().into(), Frame::new(FRAME[0], FRAME[1]));
-    let [r, g, b, a] = source.layout.border;
-    assert!(
-        frame
-            .data
-            .iter()
-            .all(|&p| p == Rgba8::from_rgba(r, g, b, a))
-    );
-    assert_eq!(frame.data, rendered(&source));
-    drop(table);
-}
-
-#[test]
-fn a_panicking_tile_closes_the_reply_and_leaves_no_mailbox() {
-    let queue = queue(4);
-    let (reply, frames) = mpsc::channel();
-    let (renderer, _seat) = start(&queue, 4, reply);
-    let (source, _) = cold_grid(|k| {
-        assert!(k != 3, "a tile that cannot be computed");
-        shade(k)
-    });
-    let table = Arc::downgrade(&match &source.atlas {
-        CellAtlas::Tiles(table) => Arc::clone(table),
-        CellAtlas::Texels(_) => unreachable!("a cold grid has tiles"),
-    });
-    renderer
-        .send(Message::Data(request(&source)))
-        .expect("a renderer");
-    assert_gone(&frames);
-    drop((renderer, source));
-    // A helper that still rested with its ticket would hold the table.
-    let patience = Instant::now() + PATIENCE;
-    while table.strong_count() > 0 {
-        assert!(Instant::now() < patience, "a helper outlived its renderer");
-        std::thread::yield_now();
-    }
 }

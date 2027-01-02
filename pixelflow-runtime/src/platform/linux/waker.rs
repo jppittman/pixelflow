@@ -1,4 +1,7 @@
-use actor_scheduler::WakeHandler;
+//! X11 implementation of [`EventLoopWaker`].
+
+use crate::error::RuntimeError;
+use crate::platform::waker::EventLoopWaker;
 use std::mem;
 use std::sync::{Arc, Mutex};
 use x11::xlib;
@@ -15,10 +18,13 @@ struct WakerInner {
 unsafe impl Send for WakerInner {}
 unsafe impl Sync for WakerInner {}
 
-/// Posts a ClientMessage to the window, which ends a blocking `XNextEvent`.
+/// X11 implementation of EventLoopWaker using XSendEvent.
 ///
-/// The waker starts empty and is initialized by `set_target()` once the X11 window is
-/// created. Until then `wake()` does nothing, and the driver waits on its bell instead.
+/// Posts a ClientMessage event to the window's event queue, waking the
+/// event loop from XNextEvent blocking.
+///
+/// The waker starts empty and is initialized by `set_target()` once the
+/// X11 window is created. Before initialization, `wake()` is a no-op.
 #[derive(Clone)]
 pub struct X11Waker {
     inner: Arc<Mutex<Option<WakerInner>>>,
@@ -27,6 +33,12 @@ pub struct X11Waker {
 impl Default for X11Waker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl actor_scheduler::WakeHandler for X11Waker {
+    fn wake(&self) {
+        <Self as EventLoopWaker>::wake(self).expect("Failed to wake X11 event loop");
     }
 }
 
@@ -67,6 +79,12 @@ impl X11Waker {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    /// Get the wake atom for filtering in the event loop.
+    #[must_use]
+    pub fn wake_atom(&self) -> Option<xlib::Atom> {
+        self.inner.lock().unwrap().as_ref().map(|i| i.wake_atom)
+    }
+
     /// Clear the waker target, making subsequent `wake()` calls no-ops.
     ///
     /// Call this before destroying the X11 window to prevent BadWindow errors.
@@ -76,29 +94,28 @@ impl X11Waker {
     }
 }
 
-impl WakeHandler for X11Waker {
-    fn wake(&self) {
+impl EventLoopWaker for X11Waker {
+    fn wake(&self) -> Result<(), RuntimeError> {
         let guard = self.inner.lock().unwrap();
-        let Some(inner) = guard.as_ref() else {
-            return;
-        };
-        // SAFETY: the target is a live window on a live connection until `clear_target`,
-        // which waits for this lock. The event outlives the call that copies it.
-        unsafe {
-            let mut event: xlib::XClientMessageEvent = mem::zeroed();
-            event.type_ = xlib::ClientMessage;
-            event.window = inner.window;
-            event.message_type = inner.wake_atom;
-            event.format = 32;
+        if let Some(inner) = guard.as_ref() {
+            unsafe {
+                let mut event: xlib::XClientMessageEvent = mem::zeroed();
+                event.type_ = xlib::ClientMessage;
+                event.window = inner.window;
+                event.message_type = inner.wake_atom;
+                event.format = 32;
 
-            xlib::XSendEvent(
-                inner.display,
-                inner.window,
-                xlib::False,
-                xlib::NoEventMask,
-                &mut event as *mut _ as *mut xlib::XEvent,
-            );
-            xlib::XFlush(inner.display);
+                xlib::XSendEvent(
+                    inner.display,
+                    inner.window,
+                    xlib::False,
+                    xlib::NoEventMask,
+                    &mut event as *mut _ as *mut xlib::XEvent,
+                );
+                xlib::XFlush(inner.display);
+            }
         }
+        // No-op if window not created yet (before run())
+        Ok(())
     }
 }

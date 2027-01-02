@@ -31,7 +31,7 @@
 # on this project). Don't: sccache only ever stores objects for compilations
 # it can key by (preprocessed source, flags) alone, and two things this
 # workspace has a lot of fall outside that --
-#   - `--crate-type proc-macro` (pixelflow-compiler)
+#   - `--crate-type proc-macro` (pixelflow-compiler, actor-scheduler-macros)
 #     and `--crate-type bin`/no-crate-type invocations (every `--test`,
 #     `--bench`, and `bin` target `--all-targets` builds) are refused by
 #     sccache outright (`CannotCache(crate-type, ...)` in its own trace log).

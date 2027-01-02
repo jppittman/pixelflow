@@ -1,9 +1,21 @@
 # actor-scheduler
 
 PixelFlow uses this crate to keep input responsive while frames are being
-rendered. An actor is a [handler](#static-handlers) with a mailbox. It runs one
-message at a time on the workers of a [run queue](#run-queue), or on a
-[thread with an event loop](#on-a-thread-with-an-event-loop), and never waits.
+rendered. Start with a [transducer](#composing-transducers) for state you
+want to step directly or compose with another machine. When you need a
+queue between steps, a `Node` supplies scheduling and delivery. A node
+can run on its own OS thread or share a [host](#hosting-several-nodes)
+with other nodes.
+
+The crate also supports dedicated-thread `Actor` implementations with
+separate handlers for each lane and a hook for native event loops. Both
+scheduling paths use the same three priorities and bounded queues.
+
+## Dedicated-thread scheduler
+
+Each producer registered with `ActorBuilder` receives a dedicated SPSC queue for every lane.
+The consumer drains those shards round-robin, avoiding a shared producer-side queue lock and
+isolating a full shard to its producer.
 
 | Lane | Priority | Typical use |
 |---|---|---|
@@ -11,15 +23,77 @@ message at a time on the workers of a [run queue](#run-queue), or on a
 | Management | Middle | Key presses, configuration and lifecycle |
 | Data | Lowest | PTY bytes and frame data |
 
-A mailbox takes Control, Management, Control again, then Data. Burst limits give
-Data a turn under sustained Control traffic. Every producer has a ring of its own
-in each lane, so a full one holds up nobody else.
+One scheduling cycle visits Control, Management, Control again, then Data.
+Burst limits give Data a turn under sustained Control traffic. The sender
+also sees backpressure. `ActorHandle::send` yields while a Data queue is
+full. Control and Management retry with backoff and can return
+`SendError::Timeout`. All three can return `SendError::Disconnected`.
 
-An actor's own messages go out through its [wiring](#scheduled-delivery). A plain
-thread calls `ActorHandle::send`, which yields while a Data ring is full. Control
-and Management retry with backoff and can return `SendError::Timeout`. All three
-can return `SendError::Disconnected`. The [crate docs](src/lib.rs) start with a
-whole example.
+```text
+producer A ── SPSC shards ──┐
+producer B ── SPSC shards ──┼── ShardedInbox ── ActorScheduler ── Actor
+producer C ── SPSC shards ──┘                         ▲
+                                                      │
+                                             bounded doorbell
+```
+
+Producers are registered before `build()` seals the scheduler. Topology is static after that
+point.
+
+### Single producer
+
+```rust
+use actor_scheduler::{
+    Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, Message, SystemStatus,
+};
+
+struct Counter(u64);
+
+impl Actor<u64, (), ()> for Counter {
+    fn handle_data(&mut self, value: u64) -> HandlerResult {
+        self.0 += value;
+        Ok(())
+    }
+
+    fn handle_control(&mut self, _msg: ()) -> HandlerResult {
+        Ok(())
+    }
+
+    fn handle_management(&mut self, _msg: ()) -> HandlerResult {
+        Ok(())
+    }
+
+    fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
+        Ok(ActorStatus::Idle)
+    }
+}
+
+fn main() {
+    let (handle, mut scheduler) = ActorScheduler::<u64, (), ()>::new(100, 1024);
+    let worker = std::thread::spawn(move || {
+        let mut counter = Counter(0);
+        scheduler.run(&mut counter);
+        counter.0
+    });
+    handle.send(Message::Data(1)).expect("deliver increment");
+    drop(handle);
+    assert_eq!(worker.join().expect("counter thread failed"), 1);
+}
+```
+
+To register multiple producers, add each one before building the scheduler.
+
+```rust
+use actor_scheduler::ActorBuilder;
+
+let mut builder = ActorBuilder::<Vec<u8>, (), ()>::new(4096, None);
+let pty = builder.add_producer();
+let input = builder.add_producer();
+let scheduler = builder.build();
+```
+
+`troupe!` builds statically declared actor groups on top of this layer. It creates the actor
+directory and dedicated SPSC handles at startup.
 
 ## Static handlers
 
@@ -45,7 +119,8 @@ message and keeps what comes back, beside the lanes and the outbox. Send the nod
 thread and the next message runs there. There is one state, so messages still run one at a
 time and in order.
 
-The display driver, the render coordinator and the renderer run this way. `EngineCore` is a handler that runs in two mailboxes.
+The render coordinator and the renderer run this way, and frame pacing is a `Stateful` stepped
+inline by the platform. `EngineCore` is a handler that runs in two mailboxes.
 
 ## Composing transducers
 
@@ -74,7 +149,8 @@ a nonzero drawable extent. Only snapshots reach the drawing step.
 2. Replace `step_data`, `step_control`, and `step_management` with one `step`.
    Rename the associated `Out` type to `Output`. It no longer requires `Default`.
 3. Give `Node::new` an inbox of that input. A lone receiver is one. For priority lanes,
-   `Lanes { control, management, data }.by_priority(params)` is an inbox of `Lane`.
+   `Lanes { control, management, data }.by_priority(params)` is an inbox of `Lane`, with
+   `NoLane` in the place of an unused lane.
 
 A synchronous composition has one delivery boundary. Intermediate values have no
 queue, independent priority, or retry of their own. Keep separate nodes when those
@@ -87,7 +163,24 @@ output word. `Node::poll()` performs at most one transition. It always retries a
 outbox before consuming another input, so downstream backpressure stops the producer without
 suspending a partially executed handler.
 
-A full downstream port parks the output.
+The `ports!` macro generates an output word and matching wiring. A full downstream port
+parks the output.
+
+```rust
+use actor_scheduler::ports;
+
+struct RenderCommand;
+
+ports! {
+    Parser {
+        render: RenderCommand,
+        write: Vec<u8>,
+    }
+}
+```
+
+`Topology` validates the static graph before it runs. A cycle made entirely of blocking edges
+is rejected.
 
 ## Run queue
 
@@ -102,8 +195,7 @@ let seat = place.start(Node::new(actor, rx, wiring));
 
 A worker takes the mailbox at the front, runs one message, and puts the mailbox at the back if
 it has more. Mailboxes take turns, so a deep one delays another by a turn rather than by its
-whole backlog. While no other mailbox waits, the worker keeps the one it has and runs its next
-message without going back to the queue. That is why there is no priority between mailboxes. Control, Management and Data
+whole backlog. That is why there is no priority between mailboxes. Control, Management and Data
 still have theirs inside one.
 
 A mailbox is resting, queued or running, never two of them, so its messages run in order and
@@ -114,8 +206,7 @@ A mailbox whose message does not fit in its target rests, and the ring wakes it 
 drains. Nothing spins.
 
 Nothing preempts either. A long message delays everyone by its length, and an actor that blocks
-holds a worker. An actor waits by returning: the answer, or the news that a descriptor is
-ready, is its next message.
+holds a worker, so give a blocking actor its own thread.
 
 `RunQueue::shared()` is the queue for the whole process. It never closes. Starting a mailbox
 returns its `Seat`, and dropping the seat evicts the mailbox. `Seat::keep` leaves it until its
@@ -129,46 +220,38 @@ Dropping any other `RunQueue` stops the workers after their current message and 
 The full design and its non-goals are recorded in
 [`docs/runtime/actor-scheduler-mealy-transducer.md`](../docs/runtime/actor-scheduler-mealy-transducer.md).
 
-## On a thread with an event loop
-
-An OS wants its windows handled on one thread. That thread takes the mailbox instead of a
-queue's worker. `MailboxBuilder::hosted` makes the same mailbox with the same `ActorHandle`s,
-and a send rings a `Bell`.
-
-```rust
-let bell = Arc::new(Bell::new(Some(waker)));
-let mut mailbox = MailboxBuilder::hosted(bell.clone(), 16, SchedulerParams::DEFAULT);
-let handle = mailbox.add_producer();
-let mut node = Node::new(actor, mailbox.mail(), wiring);
-
-while bell.answer() {
-    while node.poll() == Step::Ran {}
-    if !bell.is_rung() {
-        event_loop.wait();
-    }
-}
-```
-
-A sender publishes its message and then rings. If it rang before `answer`, the polls see the
-message. If it rings afterwards, it finds the bell quiet and calls the `WakeHandler`, so the
-wait ends as long as the event loop remembers a wake that comes early. Rings coalesce until
-the next `answer`. A host with nothing else to wait on calls `Bell::park`. `answer` returns
-`false` for good once somebody sends `Message::Shutdown`.
-
 ## Lifecycle and shutdown
 
 A node reports `Step::Halted` when its inbox has disconnected and drained. The run queue drops that mailbox. A failed transition
 or disconnected output during a flush panics the scheduling thread.
 
-Dropping every producer lets a mailbox drain what is waiting first. `Message::Shutdown`
-does not wait: it is a latch that ends the mailbox at once.
+`ActorScheduler::run` returns `()` on normal termination. Dropping every
+producer and waker lets it drain buffered messages, as in the counter
+example. Sending `Message::Shutdown` sets a latch that takes precedence
+over queued work. The only shutdown mode is `ShutdownMode::Immediate`.
+
+## Tuning and benchmarks
+
+`SchedulerParams` is shared by both scheduling tiers. The repository contains benchmark
+tooling, including a Bayesian parameter search, but no recorded parameter set or throughput
+number is treated as portable across machines and workloads.
+
+```bash
+cargo bench -p actor-scheduler
+cargo bench -p actor-scheduler --bench bench_throughput
+cargo bench -p actor-scheduler --bench bench_latency
+cargo bench -p actor-scheduler --bench bench_adversarial
+cargo bench -p actor-scheduler --bench bench_mealy
+cargo bench -p actor-scheduler --bench bench_optimize
+```
 
 ## Design constraints
 
-- Register every producer before the mailbox starts.
+- Register dedicated-thread producers during initialization.
+- Keep hosted topology static while a host is running.
 - Apply coalescing policy before a machine emits a value for delivery.
 - Run each transition to completion. Store pending delivery in the outbox.
-- Edges that can wait must form a DAG. An actor on a cycle keeps draining its lanes.
+- Check for blocking cycles when constructing the topology.
 
 ## License
 

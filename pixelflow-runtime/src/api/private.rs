@@ -1,5 +1,7 @@
-use actor_scheduler::ActorHandle;
+use actor_scheduler::{ActorHandle, ActorScheduler};
+use std::sync::Arc;
 
+// Re-export WindowId from public API for backward compatibility
 pub use crate::api::public::WindowId;
 
 use crate::display::messages::{DisplayEvent, Window};
@@ -17,8 +19,9 @@ pub enum EngineData {
     },
     /// The driver granted the window buffer in answer to a `DisplayMgmt::RequestWindow`.
     ///
-    /// The driver is the buffer's resting owner, so `Present` *is* the return and there is
-    /// nothing to acknowledge.
+    /// Replaces `PresentComplete`. The driver is the buffer's resting owner now, so `Present`
+    /// *is* the return and there is nothing to acknowledge; what remains is the outbound half —
+    /// the driver handing the buffer out to be drawn into.
     WindowGranted(Window),
 }
 
@@ -44,15 +47,48 @@ impl std::fmt::Debug for EngineData {
     }
 }
 
-/// Engine control message (low frequency, configuration/lifecycle)
+impl From<crate::api::public::AppData> for EngineData {
+    fn from(data: crate::api::public::AppData) -> Self {
+        EngineData::FromApp(data)
+    }
+}
+
+impl From<DisplayEvent>
+    for actor_scheduler::Message<EngineData, EngineControl, crate::api::public::AppManagement>
+{
+    fn from(evt: DisplayEvent) -> Self {
+        actor_scheduler::Message::Data(EngineData::FromDriver(evt))
+    }
+}
+
+// Engine control message (low frequency, configuration/lifecycle)
 #[derive(Debug, Default)]
 pub enum EngineControl {
-    /// Ask for at most this many frames a second.
     UpdateRefreshRate(f64),
-    /// End the run.
     #[default]
     Quit,
 }
 
+// For now, let's assume channel.rs was supposed to define them but the refactor moved them here.
+// But if I define them here, I need to make sure channel.rs imports them.
+// The error was "file not found for module api".
+// So I am restoring the file.
+
+pub const DISPLAY_EVENT_BUFFER_SIZE: usize = 256;
+pub const DISPLAY_EVENT_BURST_LIMIT: usize = 32;
+
 pub type EngineActorHandle =
     ActorHandle<EngineData, EngineControl, crate::api::public::AppManagement>;
+pub type EngineActorScheduler =
+    ActorScheduler<EngineData, EngineControl, crate::api::public::AppManagement>;
+
+#[must_use]
+pub fn create_engine_actor(
+    wake_handler: Option<Arc<dyn actor_scheduler::WakeHandler>>,
+) -> (EngineActorHandle, EngineActorScheduler) {
+    actor_scheduler::ActorScheduler::new_with_wake_handler(
+        DISPLAY_EVENT_BURST_LIMIT,
+        DISPLAY_EVENT_BUFFER_SIZE,
+        wake_handler,
+    )
+}

@@ -1,7 +1,7 @@
-//! Demo + benchmark for the priority lanes of a `Node`.
+//! Demo + benchmark for the priority lanes ported onto `Node`/`Transducer`.
 //!
-//! `bench_mealy.rs` only exercises the data lane — it cannot show the thing the lanes are
-//! for: that an actor's data lane keeps making progress under a continuous control
+//! `bench_mealy.rs` only exercises the data lane — it cannot show the thing this port actually
+//! bought: that a green actor's data lane keeps making progress under a continuous control
 //! flood, at a bounded, predictable ratio, instead of starving until the flood stops.
 //!
 //! Each `bench_function` prints a human-readable before/after comparison once (outside the
@@ -49,10 +49,9 @@ impl Transducer for Counter {
 fn contention_params() -> SchedulerParams {
     SchedulerParams {
         control_mgmt_buffer_size: 1,
-        // Two control messages a lap, one in each of control's two turns.
-        control_burst: 2,
-        management_burst: 1,
-        data_burst: 1,
+        control_burst_multiplier: 2, // control_burst_limit = 2, half = 1
+        management_burst_multiplier: 1,
+        default_data_burst_limit: 1,
         ..SchedulerParams::DEFAULT
     }
 }

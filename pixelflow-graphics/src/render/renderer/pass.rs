@@ -2,10 +2,8 @@
 
 use super::{RenderRequest, RenderResponse};
 use crate::render::Pixel;
-use crate::render::cell_grid::GridView;
 use crate::render::frame::Frame;
-use crate::render::scene::{Bands, Prepared, plane_of};
-use actor_scheduler::Waker;
+use crate::render::scene::{Bands, Scene, plane_of};
 use core::ops::DerefMut;
 use std::ops::Range;
 use std::ptr::NonNull;
@@ -13,20 +11,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// The right to work on a pass, and a share of owning it. The holder of the only ticket
+/// The right to draw bands of a pass, and a share of owning it. The holder of the only ticket
 /// left owns the pass outright, which is what `Arc::get_mut` checks.
 pub(super) type Ticket<P, Meta, M> = Arc<Pass<P, Meta, M>>;
 
 /// A frame, its scene and its `meta`, lent to whoever holds a [`Ticket`].
 pub(super) struct Pass<P: Pixel, Meta, M> {
-    /// The tiles this frame samples that were not computed when it began, each once.
-    tiles: Vec<(f32, f32)>,
-    /// The next tile nobody has claimed.
-    next_tile: AtomicUsize,
-    /// Tiles not finished yet. No band is claimed until there are none.
-    unfinished: AtomicUsize,
-    /// Every helper that can hold a ticket. The last tile wakes them.
-    helpers: Arc<[Waker]>,
     /// The next band nobody has claimed.
     next: AtomicUsize,
     /// How many bands have been drawn. A helper that panics gives its ticket up like any other,
@@ -37,7 +27,7 @@ pub(super) struct Pass<P: Pixel, Meta, M> {
 }
 
 struct Job<P: Pixel, Meta, M> {
-    scene: Prepared<P>,
+    scene: Scene<P>,
     plane: [usize; 2],
     bands: Bands,
     started: Instant,
@@ -59,42 +49,27 @@ unsafe impl Send for Words {}
 unsafe impl Sync for Words {}
 
 impl<P: Pixel, Meta, M: DerefMut<Target = [P]>> Pass<P, Meta, M> {
-    /// A pass with nothing to draw, for these helpers.
-    pub(super) fn idle(helpers: Arc<[Waker]>) -> Self {
+    /// A pass with nothing to draw.
+    pub(super) fn idle() -> Self {
         Self {
-            tiles: Vec::new(),
-            next_tile: AtomicUsize::new(0),
-            unfinished: AtomicUsize::new(0),
-            helpers,
             next: AtomicUsize::new(0),
             drawn: AtomicUsize::new(0),
             job: None,
         }
     }
 
-    /// Take a request on, compiling its scene if `view` does not hold the program. Returns how
-    /// many tiles and bands it has.
-    pub(super) fn begin(
-        &mut self,
-        request: RenderRequest<P, Meta, M>,
-        view: &mut GridView<P>,
-    ) -> usize {
-        let started = Instant::now();
+    /// Take a request on. Returns how many bands it has.
+    pub(super) fn begin(&mut self, request: RenderRequest<P, Meta, M>) -> usize {
         let RenderRequest { scene, frame, meta } = request;
         let plane = plane_of(&frame);
-        let scene = scene.prepare(view);
         let bands = scene.bands(plane);
-        self.tiles.clear();
-        scene.missing_tiles(plane, &mut self.tiles);
-        self.next_tile = AtomicUsize::new(0);
-        self.unfinished = AtomicUsize::new(self.tiles.len());
         self.next = AtomicUsize::new(0);
         self.drawn = AtomicUsize::new(0);
         let job = self.job.insert(Job {
             scene,
             plane,
             bands,
-            started,
+            started: Instant::now(),
             loan: Mutex::new((frame, meta)),
             words: Words(NonNull::dangling()),
         });
@@ -102,7 +77,7 @@ impl<P: Pixel, Meta, M: DerefMut<Target = [P]>> Pass<P, Meta, M> {
             let (frame, _) = job.loan.get_mut().expect(NEVER_LOCKED);
             job.words = Words(NonNull::from(frame.as_u32_slice_mut()).cast());
         }
-        self.tiles.len() + bands.count()
+        bands.count()
     }
 
     /// Give back what [`begin`](Self::begin) took.
@@ -128,65 +103,6 @@ impl<P: Pixel, Meta, M: DerefMut<Target = [P]>> Pass<P, Meta, M> {
 
 const NEVER_LOCKED: &str = "a pass's lock is never taken, so it is never poisoned";
 
-/// What the holder of a ticket can do next.
-pub(super) enum Claim<P: Pixel, Meta, M> {
-    Tile(Tile<P, Meta, M>),
-    Band(Band<P, Meta, M>),
-    /// Nothing until the last tile wakes the helpers. Others are computing what is left.
-    Rest,
-    /// Everything has been claimed.
-    Spent,
-}
-
-impl<P: Pixel, Meta, M> Claim<P, Meta, M> {
-    /// Claim the next tile of a pass or, once all of them are finished, the next band.
-    pub(super) fn next(pass: &Ticket<P, Meta, M>) -> Self {
-        let tile = pass.next_tile.fetch_add(1, Ordering::Relaxed);
-        if let Some(&origin) = pass.tiles.get(tile) {
-            return Self::Tile(Tile {
-                pass: Arc::clone(pass),
-                origin,
-            });
-        }
-        if pass.unfinished.load(Ordering::Acquire) > 0 {
-            return Self::Rest;
-        }
-        let index = pass.next.fetch_add(1, Ordering::Relaxed);
-        let job = pass.job.as_ref();
-        match job.and_then(|job| job.bands.words(index)) {
-            Some(words) => Self::Band(Band {
-                pass: Arc::clone(pass),
-                words,
-            }),
-            None => Self::Spent,
-        }
-    }
-}
-
-/// One tile, claimed. Dropping it finishes it, and the last one lets the bands be drawn.
-///
-/// That holds for a tile whose helper panicked as well: a band computes what it finds missing.
-pub(super) struct Tile<P: Pixel, Meta, M> {
-    pass: Ticket<P, Meta, M>,
-    origin: (f32, f32),
-}
-
-impl<P: Pixel, Meta, M> Tile<P, Meta, M> {
-    /// Compute it.
-    pub(super) fn fill(&self) {
-        let job = self.pass.job.as_ref().expect("a claimed tile has a job");
-        job.scene.fill_tile(self.origin);
-    }
-}
-
-impl<P: Pixel, Meta, M> Drop for Tile<P, Meta, M> {
-    fn drop(&mut self) {
-        if self.pass.unfinished.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.pass.helpers.iter().for_each(Waker::wake);
-        }
-    }
-}
-
 /// One band, claimed and not yet drawn.
 pub(super) struct Band<P: Pixel, Meta, M> {
     pass: Ticket<P, Meta, M>,
@@ -194,6 +110,16 @@ pub(super) struct Band<P: Pixel, Meta, M> {
 }
 
 impl<P: Pixel, Meta, M> Band<P, Meta, M> {
+    /// Claim the next band of a pass, if any is left.
+    pub(super) fn claim(pass: &Ticket<P, Meta, M>) -> Option<Self> {
+        let index = pass.next.fetch_add(1, Ordering::Relaxed);
+        let words = pass.job.as_ref()?.bands.words(index)?;
+        Some(Self {
+            pass: Arc::clone(pass),
+            words,
+        })
+    }
+
     /// Draw it.
     pub(super) fn draw(self) {
         let job = self.pass.job.as_ref().expect("a claimed band has a job");

@@ -391,6 +391,31 @@ pub enum ControlEvent {
     /// - Existing content is preserved (within new bounds) or truncated
     /// - Cursor is kept within valid bounds
     Resize { size: LogicalSize },
+
+    /// PTY has data ready to be read.
+    ///
+    /// # Contract
+    ///
+    /// **Precondition**: The PTY queue has received data from the shell process.
+    ///
+    /// **Emulator**:
+    /// - Acts as a "doorbell" signal to wake the orchestrator
+    /// - Signals that the emulator is ready to process PTY data
+    /// - Allows batching of PTY reads for efficiency
+    ///
+    /// **Postcondition**: Orchestrator will read and process PTY data
+    ///
+    /// # Design Notes
+    ///
+    /// This is a **low-priority signal** used for flow control. The PTY I/O thread
+    /// signals when data is available, and the main orchestrator thread processes
+    /// it asynchronously. This prevents the PTY from blocking the UI.
+    ///
+    /// Follows a "doorbell" pattern:
+    /// - PTY thread enqueues data and signals `PtyDataReady`
+    /// - Orchestrator reads the enqueued data when convenient
+    /// - Prevents busy-waiting or blocking the main event loop
+    PtyDataReady,
 }
 
 // --- Emulator Actions (Signaled to Orchestrator) ---

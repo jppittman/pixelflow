@@ -4,9 +4,10 @@
 //! a scene, a frame and a payload of the caller's. The [`RenderResponse`] brings the frame and
 //! the payload back, even when rendering is paused.
 //!
-//! The renderer specializes a grid for its shape, metrics and pixel format. Helpers compute
-//! one missing tile per turn, then draw one dense band per turn. The last ticket returns
-//! the frame to the caller.
+//! Several helpers draw a frame together, one band a turn, so whatever else is on the queue gets
+//! its turn between bands. Nobody waits for a frame: the last helper to finish causes the answer.
+//! Frame memory with a device of its own, such as a macOS surface, has that device draw the
+//! scenes made for it ([`RenderTarget`](crate::render::scene::RenderTarget)).
 
 mod actor;
 mod messages;

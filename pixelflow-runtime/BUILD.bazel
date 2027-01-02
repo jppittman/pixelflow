@@ -57,6 +57,24 @@ rust_library(
 )
 
 rust_test(
+    name = "actor_bug_hunting_tests",
+    srcs = ["tests/actor_bug_hunting_tests.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//actor-scheduler:actor_scheduler"],
+)
+
+rust_test(
+    name = "actor_model_tests",
+    srcs = ["tests/actor_model_tests.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//actor-scheduler:actor_scheduler"],
+)
+
+rust_test(
     name = "application_send_tests",
     srcs = ["tests/application_send_tests.rs"],
     compile_data = ["Cargo.toml"],
@@ -83,7 +101,10 @@ rust_test(
     compile_data = ["Cargo.toml"],
     edition = "2024",
     visibility = ["//visibility:public"],
-    deps = [":pixelflow_runtime"],
+    deps = [
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
+    ],
 )
 
 rust_test(
@@ -96,6 +117,48 @@ rust_test(
     deps = [
         ":pixelflow_runtime",  # keep
         "//actor-scheduler:actor_scheduler",  # keep
+    ],
+)
+
+rust_test(
+    name = "platform_actor_tests",
+    srcs = ["tests/platform_actor_tests.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
+    ],
+)
+
+rust_test(
+    name = "target_topology",
+    srcs = ["tests/target_topology.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//actor-scheduler:actor_scheduler"],
+)
+
+rust_test(
+    name = "troupe_pattern_tests",
+    srcs = ["tests/troupe_pattern_tests.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//actor-scheduler:actor_scheduler"],
+)
+
+rust_test(
+    name = "vsync_message_protocol",
+    srcs = ["tests/vsync_message_protocol.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_runtime",
+        "//actor-scheduler:actor_scheduler",
     ],
 )
 

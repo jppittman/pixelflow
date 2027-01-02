@@ -1,6 +1,5 @@
 use super::super::{EngineConfig, EngineTroupe, Played};
 use crate::platform::linux::{LinuxOps, waker::X11Waker};
-use actor_scheduler::Bell;
 use std::sync::{Arc, OnceLock};
 
 /// The one waker of a process's engine, on its way from the troupe that rings it to the platform
@@ -50,8 +49,8 @@ pub(crate) fn play(engine: EngineTroupe) -> Played {
         .play()
 }
 
-pub(crate) fn bell() -> Arc<Bell> {
-    Arc::new(Bell::new(Some(Arc::new(ENGINE_WAKER.make()))))
+pub(crate) fn waker() -> Arc<X11Waker> {
+    Arc::new(ENGINE_WAKER.make())
 }
 
 // Each test has a hand-off of its own; the process's one is left alone.

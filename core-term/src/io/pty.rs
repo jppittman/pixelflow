@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use std::io::{Read, Result as IoResult, Write};
-use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::io::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
@@ -15,6 +15,7 @@ use nix::unistd::Pid;
 
 use super::held_child::{HeldChild, Slave};
 use super::spawn;
+use std::io::{Error as IoError, ErrorKind as IoErrorKind};
 
 /// Configuration for spawning a PTY.
 #[derive(Debug, Clone)]
@@ -31,7 +32,22 @@ pub struct PtyConfig<'a> {
     pub working_directory: Option<&'a std::path::Path>,
 }
 
-/// The master side of a pseudo-terminal, and perhaps the child on its slave side.
+/// Trait abstracting a PTY channel.
+///
+/// Allows reading/writing data and managing the PTY session (resizing, PID access).
+pub trait PtyChannel: Read + Write + AsRawFd + Send + Sync {
+    /// Resizes the PTY window.
+    ///
+    /// # Parameters
+    /// * `cols` - New width in columns.
+    /// * `rows` - New height in rows.
+    fn resize(&self, cols: u16, rows: u16) -> Result<()>;
+
+    /// Returns the process ID of the child process attached to the PTY.
+    fn child_pid(&self) -> Pid;
+}
+
+/// Implementation of `PtyChannel` using `nix` for POSIX systems.
 #[derive(Debug)]
 pub struct NixPty {
     master_fd: Arc<OwnedFd>,
@@ -86,8 +102,8 @@ impl NixPty {
     /// 57,600 calls at 48 threads, and `ttyname` on a slave failed with
     /// `ERANGE` in 2,183 of 3,600 calls with twelve processes opening PTYs.
     ///
-    /// The terminal still spawns its one PTY in `main`, before the mailboxes
-    /// that read and write it exist.
+    /// The terminal still spawns its one PTY in `main`, before the PTY
+    /// actors exist, and hands it to `PtyTroupe::new`.
     ///
     /// # Parameters
     /// * `config` - Configuration for the PTY and command.
@@ -222,7 +238,7 @@ impl Drop for NixPty {
         let pid = match self.child_pid {
             Some(p) => p,
             None => {
-                // This is the reader's clone, which does not own the child.
+                // This is a clone (Read Thread), so we don't manage the child process.
                 return;
             }
         };
@@ -281,53 +297,95 @@ impl Drop for NixPty {
     }
 }
 
-/// Reads what the child printed. The end is an `EIO` on Linux, which this
-/// reports as the `Ok(0)` it is on macOS.
 impl Read for NixPty {
     fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+        let master_raw_fd = self.master_fd.as_raw_fd();
+        log::trace!("NixPty::read attempting to read from fd {}", master_raw_fd);
         match nix::unistd::read(&self.master_fd, buf) {
+            // Pass &OwnedFd
+            Ok(bytes_read) => {
+                log::trace!(
+                    "NixPty::read successfully read {} bytes from fd {}",
+                    bytes_read,
+                    master_raw_fd
+                );
+                Ok(bytes_read)
+            }
             Err(nix::Error::EIO) => Ok(0),
-            read => Ok(read?),
+            Err(nix_err) => {
+                if matches!(nix_err, nix::Error::EAGAIN)
+                    || matches!(nix_err, nix::Error::EWOULDBLOCK)
+                {
+                    log::debug!(
+                        "NixPty::read on fd {}: Got {}, mapping to WouldBlock",
+                        master_raw_fd,
+                        nix_err
+                    );
+                    Err(IoError::new(IoErrorKind::WouldBlock, nix_err))
+                } else {
+                    log::warn!(
+                        "NixPty::read on fd {}: Got unhandled nix::Error {}, mapping to Other",
+                        master_raw_fd,
+                        nix_err
+                    );
+                    Err(IoError::other(nix_err))
+                }
+            }
         }
     }
 }
 
-/// Writes what the child will read. A child that has hung up is an `EIO`.
 impl Write for NixPty {
     fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+        let master_raw_fd = self.master_fd.as_raw_fd();
+        log::trace!(
+            "NixPty::write attempting to write {} bytes to fd {}",
+            buf.len(),
+            master_raw_fd
+        );
         match nix::unistd::write(&self.master_fd, buf) {
-            // The kernel says so when the child left its input full, and it always will.
-            Err(nix::Error::EAGAIN) if self.hung_up()? => Err(nix::Error::EIO.into()),
-            written => Ok(written?),
+            // Pass &OwnedFd
+            Ok(bytes_written) => {
+                log::trace!(
+                    "NixPty::write successfully wrote {} bytes to fd {}",
+                    bytes_written,
+                    master_raw_fd
+                );
+                Ok(bytes_written)
+            }
+            Err(nix_err) => {
+                if matches!(nix_err, nix::Error::EAGAIN)
+                    || matches!(nix_err, nix::Error::EWOULDBLOCK)
+                {
+                    log::debug!(
+                        "NixPty::write on fd {}: Got {}, mapping to WouldBlock",
+                        master_raw_fd,
+                        nix_err
+                    );
+                    Err(IoError::new(IoErrorKind::WouldBlock, nix_err))
+                } else {
+                    // Keeps the errno, so a caller can tell a hangup (`EIO`)
+                    // from a failure of its own.
+                    Err(IoError::from(nix_err))
+                }
+            }
         }
     }
 
     fn flush(&mut self) -> IoResult<()> {
+        log::trace!("NixPty::flush called for fd {}", self.master_fd.as_raw_fd());
         Ok(())
     }
 }
 
-impl AsFd for NixPty {
-    fn as_fd(&self) -> BorrowedFd<'_> {
-        self.master_fd.as_fd()
+impl AsRawFd for NixPty {
+    fn as_raw_fd(&self) -> RawFd {
+        self.master_fd.as_raw_fd()
     }
 }
 
-impl NixPty {
-    /// Whether nobody has the child's side of the PTY open.
-    fn hung_up(&self) -> nix::Result<bool> {
-        let mut master = libc::pollfd {
-            fd: self.master_fd.as_raw_fd(),
-            events: libc::POLLHUP,
-            revents: 0,
-        };
-        // SAFETY: `master` is the one entry the call may touch, and outlives it.
-        nix::Error::result(unsafe { libc::poll(&mut master, 1, 0) })?;
-        Ok(master.revents & libc::POLLHUP != 0)
-    }
-
-    /// Resizes the PTY window and tells the child.
-    pub fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
+impl PtyChannel for NixPty {
+    fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
         Self::set_pty_size_internal(&*self.master_fd, cols, rows).with_context(|| {
             format!(
                 "NixPty: Failed to set PTY size to {}x{} for fd {}",
@@ -357,9 +415,7 @@ impl NixPty {
         Ok(())
     }
 
-    /// The process ID of the child, or 0 for a handle that does not own one.
-    #[must_use]
-    pub fn child_pid(&self) -> Pid {
+    fn child_pid(&self) -> Pid {
         self.child_pid.unwrap_or_else(|| Pid::from_raw(0))
     }
 }
@@ -367,7 +423,6 @@ impl NixPty {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::ErrorKind;
     use std::time::{Duration, Instant};
 
     /// Long enough for `/bin/sh -c printf` to run to completion if it is
@@ -384,7 +439,7 @@ mod tests {
             match pty.read(&mut buffer) {
                 Ok(0) => return output,
                 Ok(len) => output.extend_from_slice(&buffer[..len]),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                Err(e) if e.kind() == IoErrorKind::WouldBlock => {
                     assert!(
                         Instant::now() < deadline,
                         "no EOF from the PTY within {READ_TIMEOUT:?}; read so far: {:?}",

@@ -34,8 +34,10 @@ alias(
 # gazelle:exclude pixelflow/src/codegen/emit
 # gazelle:exclude pixelflow-core/fuzz
 # gazelle:exclude pixelflow-graphics/examples/menu.rs
+# gazelle:rust_override_proc_macro actor-scheduler-macros true
 # gazelle:rust_override_proc_macro pixelflow-compiler true
 # gazelle:rust_override_proc_macro pixelflow-svg true
+# gazelle:resolve rust actor-scheduler-macros //actor-scheduler-macros:actor_scheduler_macros
 # gazelle:resolve rust pixelflow-compiler //pixelflow-compiler:pixelflow_compiler
 # gazelle:resolve rust pixelflow-svg //pixelflow-svg:pixelflow_svg
 

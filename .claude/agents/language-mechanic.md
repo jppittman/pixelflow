@@ -93,6 +93,7 @@ Be careful: new blanket impls can conflict with existing ones.
 - `pixelflow-core/src/ops/chained.rs` — The impl explosion management
 - `pixelflow-core/src/numeric.rs` — Computational/Numeric traits
 - `pixelflow-core/src/manifold.rs` — Blanket impls for Manifold
+- `actor-scheduler-macros/src/lib.rs` — Proc macros for troupe system
 
 ## How to Advise
 
@@ -117,8 +118,9 @@ We use option 1 because it preserves natural operator syntax."
 **Q**: "Rust says I need a lifetime but I don't understand where"
 
 **A**: "Show me the types involved. Common patterns:
-1. If passing closures, you might need `+ 'static`
-2. If the lifetime is invariant, you might need `PhantomData`"
+1. If storing a reference to a troupe Directory, you need `'a` on your actor
+2. If passing closures, you might need `+ 'static`
+3. If the lifetime is invariant, you might need `PhantomData`"
 
 ---
 

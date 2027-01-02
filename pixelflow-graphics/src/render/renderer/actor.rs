@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! requests ──▶ renderer ──tickets──▶ helpers ──tickets──▶ returns ──▶ whoever asked
+//!                 │  └─────────device scenes──▶ device ──────▲
 //!                 └───────────────frames not drawn───────────┘
 //! ```
 //!
@@ -10,14 +11,13 @@
 use super::messages::{
     RenderConfig, RenderControl, RenderManagement, RenderRequest, RenderResponse, RendererHandle,
 };
-use super::pass::{Band, Claim, Pass, Ticket, Tile};
+use super::pass::{Band, Pass, Ticket};
 use crate::render::Pixel;
-use crate::render::cell_grid::GridView;
 use actor_scheduler::mealy::{Flush, Inbox, Node, PortTarget, Transducer, Wiring, all, send_port};
 use actor_scheduler::spsc::{SpscReceiver, SpscSender, TryRecvError, spsc_channel};
 use actor_scheduler::{
-    GreenSender, Handler, HandlerError, MailboxBuilder, Place, RunQueue, SchedulerParams, Seat,
-    Stateful, Waker, green_channel,
+    GreenSender, Handler, HandlerError, MailboxBuilder, RunQueue, SchedulerParams, Seat, Stateful,
+    green_channel,
 };
 use core::ops::DerefMut;
 use std::marker::PhantomData;
@@ -26,7 +26,7 @@ use std::sync::mpsc::Sender;
 
 /// Requests that can wait behind the frames being drawn.
 const REQUESTS: usize = 16;
-/// Frames that can wait at one helper, behind the one it works on.
+/// Frames that can wait at one helper, behind the one it is drawing.
 const TICKETS: usize = 2;
 /// Finished passes kept for the frames to come. One more than this is freed.
 const SPARES: usize = 4;
@@ -36,7 +36,7 @@ type Produces<T> = PhantomData<fn() -> T>;
 
 /// A frame on its way home.
 pub(super) enum Return<P: Pixel, Meta, M> {
-    /// A ticket of a pass with nothing left to claim. The last one of a pass brings its frame.
+    /// A ticket with no band left to draw. The last one of a pass brings its frame.
     Ticket(Ticket<P, Meta, M>),
     /// A frame that no helper saw.
     Frame(RenderResponse<P, Meta, M>),
@@ -46,18 +46,16 @@ pub(super) enum Return<P: Pixel, Meta, M> {
 // The renderer
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Compiles the scene of a request and decides who draws it. It draws nothing itself.
+/// Decides who draws a request. It draws nothing itself.
 pub(super) struct Renderer<P: Pixel, Meta, M> {
-    /// The helpers seated, which are the most a pass can have.
-    pub(super) helpers: Arc<[Waker]>,
+    /// Helpers seated, which is the most a pass can have.
+    pub(super) helpers: usize,
     pub(super) _frame: Produces<(P, Meta, M)>,
 }
 
 /// What the renderer remembers from one message to the next.
 pub(super) struct Rendering<P: Pixel, Meta, M> {
     pub(super) config: RenderConfig,
-    /// The last cell grid's program, for the frames of that shape to come.
-    pub(super) view: GridView<P>,
     /// Passes that have been drawn and can be used again.
     pub(super) spares: SpscReceiver<Ticket<P, Meta, M>>,
 }
@@ -113,13 +111,12 @@ where
         let mut pass = state
             .spares
             .try_recv()
-            .unwrap_or_else(|_| Arc::new(Pass::idle(Arc::clone(&self.helpers))));
-        let turns = Arc::get_mut(&mut pass)
+            .unwrap_or_else(|_| Arc::new(Pass::idle()));
+        let bands = Arc::get_mut(&mut pass)
             .expect("a spare pass has no other ticket")
-            .begin(request, &mut state.view);
+            .begin(request);
         // A frame with no bands still takes a ticket, which is what brings it home.
-        let helpers = state.config.num_threads.min(self.helpers.len());
-        out.tickets = helpers.min(turns.max(1));
+        out.tickets = state.config.num_threads.min(self.helpers).min(bands.max(1));
         out.pass = Some(pass);
         Ok((state, out))
     }
@@ -191,9 +188,7 @@ impl<P: Pixel, Meta, M> Wiring for RendererWiring<P, Meta, M> {
     fn flush(&mut self, out: &mut Self::Out) -> Flush {
         if let Some((requester, config)) = out.report.take() {
             // A requester that has gone no longer wants to know.
-            if requester.send(config).is_err() {
-                log::debug!("render config requester disconnected");
-            }
+            requester.send(config).ok();
         }
         all([
             send_port(&mut out.undrawn, &self.returns),
@@ -207,20 +202,19 @@ impl<P: Pixel, Meta, M> Wiring for RendererWiring<P, Meta, M> {
 // ────────────────────────────────────────────────────────────────────────────
 
 /// What a helper does with one turn.
-pub(super) enum Errand<P: Pixel, Meta, M> {
-    Fill(Tile<P, Meta, M>),
+enum Errand<P: Pixel, Meta, M> {
     Draw(Band<P, Meta, M>),
-    /// The ticket's pass has nothing left to claim.
+    /// The ticket's pass has no band left.
     GiveUp(Ticket<P, Meta, M>),
 }
 
-/// A helper's inbox: tickets come in, and tiles and bands go out for as long as a ticket has any.
-pub(super) struct Errands<P: Pixel, Meta, M> {
-    pub(super) tickets: SpscReceiver<Ticket<P, Meta, M>>,
-    pub(super) held: Option<Ticket<P, Meta, M>>,
+/// A helper's inbox: tickets come in, and bands go out for as long as a ticket has any.
+struct Bands<P: Pixel, Meta, M> {
+    tickets: SpscReceiver<Ticket<P, Meta, M>>,
+    held: Option<Ticket<P, Meta, M>>,
 }
 
-impl<P: Pixel, Meta, M> Inbox for Errands<P, Meta, M> {
+impl<P: Pixel, Meta, M> Inbox for Bands<P, Meta, M> {
     type Item = Errand<P, Meta, M>;
 
     fn take(&mut self) -> Result<Self::Item, TryRecvError> {
@@ -228,58 +222,42 @@ impl<P: Pixel, Meta, M> Inbox for Errands<P, Meta, M> {
             Some(ticket) => ticket,
             None => self.tickets.try_recv()?,
         };
-        let errand = match Claim::next(&ticket) {
-            Claim::Tile(tile) => Ok(Errand::Fill(tile)),
-            Claim::Band(band) => Ok(Errand::Draw(band)),
-            Claim::Rest => Err(TryRecvError::Empty),
-            Claim::Spent => return Ok(Errand::GiveUp(ticket)),
-        };
-        self.held = Some(ticket);
-        errand
+        Ok(match Band::claim(&ticket) {
+            Some(band) => {
+                self.held = Some(ticket);
+                Errand::Draw(band)
+            }
+            None => Errand::GiveUp(ticket),
+        })
     }
 }
 
-/// Computes one tile or draws one band a turn. It has no state.
-pub(super) struct Helper<P: Pixel, Meta, M>(pub(super) Produces<(P, Meta, M)>);
+/// Draws one band a turn. It has no state.
+struct Helper<P: Pixel, Meta, M>(Produces<(P, Meta, M)>);
 
 impl<P: Pixel, Meta, M> Transducer for Helper<P, Meta, M> {
     type Input = Errand<P, Meta, M>;
-    type Output = Handed<P, Meta, M>;
+    type Output = Option<Return<P, Meta, M>>;
 
     fn step(&mut self, errand: Self::Input) -> Result<Self::Output, HandlerError> {
-        let mut out = Handed {
-            tile: None,
-            home: None,
-        };
-        match errand {
-            Errand::Fill(tile) => {
-                tile.fill();
-                out.tile = Some(tile);
+        Ok(match errand {
+            Errand::Draw(band) => {
+                band.draw();
+                None
             }
-            Errand::Draw(band) => band.draw(),
-            Errand::GiveUp(ticket) => out.home = Some(Return::Ticket(ticket)),
-        }
-        Ok(out)
+            Errand::GiveUp(ticket) => Some(Return::Ticket(ticket)),
+        })
     }
 }
 
-/// What a helper lets go of at the end of a turn.
-pub(super) struct Handed<P: Pixel, Meta, M> {
-    /// A finished tile, for the other helpers.
-    pub(super) tile: Option<Tile<P, Meta, M>>,
-    pub(super) home: Option<Return<P, Meta, M>>,
-}
-
-/// The one port of a helper that can be full.
+/// The one port of a helper.
 struct Home<P: Pixel, Meta, M>(GreenSender<Return<P, Meta, M>>);
 
 impl<P: Pixel, Meta, M> Wiring for Home<P, Meta, M> {
-    type Out = Handed<P, Meta, M>;
+    type Out = Option<Return<P, Meta, M>>;
 
     fn flush(&mut self, out: &mut Self::Out) -> Flush {
-        // The last tile of a pass wakes the helpers that wait to draw its bands.
-        drop(out.tile.take());
-        send_port(&mut out.home, &self.0)
+        send_port(out, &self.0)
     }
 }
 
@@ -290,7 +268,7 @@ impl<P: Pixel, Meta, M> Wiring for Home<P, Meta, M> {
 /// Everyone a frame can come back from.
 struct Returns<P: Pixel, Meta, M> {
     renderer: SpscReceiver<Return<P, Meta, M>>,
-    /// The helpers.
+    /// The helpers, and the device if there is one.
     hands: Vec<SpscReceiver<Return<P, Meta, M>>>,
 }
 
@@ -368,9 +346,7 @@ where
         if let Some(spare) = out.spare.take() {
             // This edge points back at the renderer, so it never waits: a pass the renderer
             // has no room for is freed.
-            if self.spares.try_send(spare).is_err() {
-                log::trace!("renderer spare pool unavailable");
-            }
+            self.spares.try_send(spare).ok();
         }
         match send_port(&mut out.response, &self.reply) {
             Flush::Disconnected => {
@@ -387,17 +363,15 @@ where
 // Starting
 // ────────────────────────────────────────────────────────────────────────────
 
-/// How many helpers to seat for `threads`. A renderer with none would never draw.
+/// How many helpers to seat for `threads`.
 pub(super) fn seats(threads: usize) -> usize {
-    let threads = threads.max(1);
     std::thread::available_parallelism().map_or(threads, |cores| threads.min(cores.get()))
 }
 
 /// Start a renderer on `queue`. Every request sent to the handle comes back through `reply`.
 ///
 /// Up to `threads` helpers draw a frame together, and no more than the machine has cores, since
-/// a band is all arithmetic. At least one does. That is also the thread count the renderer
-/// starts with.
+/// a band is all arithmetic. That is also the thread count the renderer starts with.
 ///
 /// Dropping the [`Seat`] or the handle stops the renderer, as does `Message::Shutdown`. Frames
 /// being drawn still come back, requests that had not started are dropped, and `reply` closes
@@ -431,20 +405,20 @@ where
     M: DerefMut<Target = [P]> + Send + 'static,
     Reply: PortTarget<RenderResponse<P, Meta, M>> + Send + 'static,
 {
+    let threads = threads.max(1);
     let helpers = seats(threads);
     // The seats below are kept: each of these mailboxes leaves when the one before it does.
     let home = queue.place();
     let returns_from = || green_channel(TICKETS, home.waker());
     let (undrawn, from_renderer) = returns_from();
-    let mut hands = Vec::with_capacity(helpers);
+    let mut hands = Vec::with_capacity(helpers + 1);
 
-    let places: Vec<_> = (0..helpers).map(|_| queue.place()).collect();
-    let wakers = places.iter().map(Place::waker).collect();
-    let tickets = places.into_iter().map(|place| {
+    let tickets = (0..helpers).map(|_| {
+        let place = queue.place();
         let (to_helper, tickets) = green_channel(TICKETS, place.waker());
         let (done, from_helper) = returns_from();
         hands.push(from_helper);
-        let inbox = Errands {
+        let inbox = Bands {
             tickets,
             held: None,
         };
@@ -470,15 +444,14 @@ where
     let mut mailbox = MailboxBuilder::new(queue.place(), REQUESTS, SchedulerParams::DEFAULT);
     let handle = mailbox.add_producer();
     let renderer = Renderer {
-        helpers: wakers,
+        helpers,
         _frame: PhantomData,
     };
     let state = Rendering {
         config: RenderConfig {
-            num_threads: threads.max(1),
+            num_threads: threads,
             paused: false,
         },
-        view: GridView::default(),
         spares,
     };
     let wiring = RendererWiring {

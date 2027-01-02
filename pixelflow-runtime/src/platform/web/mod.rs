@@ -1,16 +1,25 @@
 //! The browser principal owns presentation and the only window loan. Frames
 //! are drawn on the run queue, whose workers are WASI threads.
 use super::{PlatformFrame, PlatformPixel};
-use crate::display::{
-    messages::*,
-    ops::{DriverOut, PlatformOps, Pump, Refresh},
+use crate::{
+    display::{
+        messages::*,
+        ops::{DriverOut, PlatformOps},
+    },
+    input::KeySymbol,
+    vsync_actor::Refresh,
 };
-use actor_scheduler::{Bell, HandlerError, HandlerResult, WakeHandler, WorkerSpawner};
-
+use actor_scheduler::{
+    Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, SystemStatus, WakeHandler,
+    WorkerSpawner,
+};
 use std::{
     cell::RefCell,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -20,15 +29,43 @@ unsafe extern "C" {
     safe fn request_callback(destination: u32);
 }
 
-/// The driver's address in the page's scheduler.
-const DRIVER: u32 = 0;
+/// The receiving event loop's address, preserved when a sender runs in
+/// another worker. JavaScript owns the ports in each execution context.
+pub struct WebWaker {
+    destination: u32,
+    pending: AtomicBool,
+}
 
-/// Asks the page to dispatch the driver.
-struct Page;
-
-impl WakeHandler for Page {
+impl WakeHandler for WebWaker {
     fn wake(&self) {
-        request_callback(DRIVER);
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            request_callback(self.destination);
+        }
+    }
+}
+
+impl WebWaker {
+    /// Construct one shared notification token per receiving scheduler.
+    #[must_use]
+    pub const fn new(destination: u32) -> Self {
+        Self {
+            destination,
+            pending: AtomicBool::new(false),
+        }
+    }
+
+    /// Consume this scheduler's notification before draining its mailboxes.
+    /// Return false when the browser should release the callback.
+    #[must_use]
+    pub fn dispatch<D, C, M>(
+        &self,
+        scheduler: &mut ActorScheduler<D, C, M>,
+        actor: &mut impl Actor<D, C, M>,
+    ) -> bool {
+        // A producer either published before this exchange and the drain sees
+        // its work, or it observes a free token and queues another callback.
+        self.pending.swap(false, Ordering::AcqRel);
+        scheduler.dispatch(actor).is_continue()
     }
 }
 
@@ -53,14 +90,14 @@ unsafe extern "C" {
     safe fn present(pixels: *const PlatformPixel, gpu: bool);
 }
 thread_local! {
-    static BELL:Arc<Bell>=Arc::new(Bell::new(Some(Arc::new(Page))));
+    static WAKER:Arc<WebWaker>=Arc::new(WebWaker::new(0));
     static TIMELINE:std::cell::Cell<Option<Instant>>=const {std::cell::Cell::new(None)};
     static EVENTS:RefCell<DriverOut>=RefCell::default();
     static EXTENT:RefCell<Option<[u32; 2]>>=const {RefCell::new(None)};
 }
 
-pub(crate) fn bell() -> Arc<Bell> {
-    BELL.with(Arc::clone)
+pub(crate) fn waker() -> Arc<WebWaker> {
+    WAKER.with(Arc::clone)
 }
 
 /// Link the program before the platform grants its first frame.
@@ -76,8 +113,13 @@ pub(crate) fn link(extent: [u32; 2]) {
 
 mod events;
 
+/// Queue a character for the driver's next scheduler turn.
+pub fn key(c: char) {
+    events::send_key(KeySymbol::Char(c), 0);
+}
+
 /// One observation per browser animation callback.
-fn refresh(interval: Duration) {
+pub fn refresh(interval: Duration) {
     // Animation time excludes the interval while the browser is suspended.
     let timestamp = TIMELINE.with(|clock| {
         let now = clock.get().map_or_else(Instant::now, |t| t + interval);
@@ -94,7 +136,15 @@ fn refresh(interval: Duration) {
     });
 }
 
-/// The canvas pixels travel with the unique window loan.
+/// Drain one turn on the browser principal.
+pub fn dispatch(
+    inbox: &mut ActorScheduler<DisplayData, DisplayControl, DisplayMgmt>,
+    driver: &mut super::PlatformDriver,
+) -> bool {
+    WAKER.with(|w| w.dispatch(inbox, driver))
+}
+
+/// Both pictures of the canvas travel together with the unique window loan.
 pub struct PlatformMemory {
     pixels: Vec<PlatformPixel>,
 }
@@ -146,15 +196,17 @@ impl PlatformOps for WebOps {
             s.physical.width(),
         )
     }
-    fn present(&mut self, window: Window) -> Result<Option<Window>, HandlerError> {
+    fn handle_data(&mut self, msg: DisplayData, out: &mut DriverOut) -> HandlerResult {
+        let DisplayData::Present { window } = msg;
         let m = &window.frame.data;
         present(m.pixels.as_ptr(), false);
-        Ok(Some(window))
+        out.blitted(window);
+        Ok(())
     }
     fn handle_control(&mut self, c: DisplayControl, out: &mut DriverOut) -> HandlerResult {
         match c {
-            DisplayControl::FrameAnswered | DisplayControl::FrameRate(_) => {
-                unreachable!("the driver paces itself")
+            DisplayControl::Pacing(_) | DisplayControl::Rendered(_) => {
+                unreachable!("platform consumes pacing events")
             }
             DisplayControl::RequestPaste { selection } => {
                 out.event(DisplayEvent::PasteData {
@@ -192,10 +244,13 @@ impl PlatformOps for WebOps {
         }
         Ok(())
     }
-    /// The page's thread may not wait. The bell asks the page to call again instead.
-    fn pump(&mut self, _: Pump<'_>, out: &mut DriverOut) -> HandlerResult {
+    fn handle_os(
+        &mut self,
+        _: SystemStatus,
+        out: &mut DriverOut,
+    ) -> Result<ActorStatus, HandlerError> {
         EVENTS.with_borrow_mut(|events| std::mem::swap(out, events));
-        Ok(())
+        Ok(ActorStatus::Idle)
     }
 }
 

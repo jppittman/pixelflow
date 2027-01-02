@@ -223,12 +223,6 @@ pub enum DisplayData {
     ///
     /// - `window`: The window with its rendered frame buffer
     Present { window: Window },
-
-    /// The compositor has finished reading this shown frame. The driver's own thread reports it.
-    Released(Window),
-
-    /// What the OS had to say, all of one look at it. The driver's own thread reports it.
-    Observed(super::ops::DriverOut),
 }
 
 /// Control messages for the display driver (configuration and lifecycle).
@@ -247,10 +241,10 @@ pub enum DisplayData {
 /// # Control Message Types
 #[derive(Debug, Clone)]
 pub enum DisplayControl {
-    /// The application answered a frame request, with a scene or without one.
-    FrameAnswered,
-    /// Ask the engine for at most this many frames a second, from the next refresh on.
-    FrameRate(f64),
+    /// Frame pacing is local to the platform.
+    Pacing(crate::vsync_actor::VsyncCommand),
+    /// Renderer completion sample for the platform's FPS counter.
+    Rendered(crate::vsync_actor::RenderedResponse),
     /// Set the window title.
     ///
     /// # Contract

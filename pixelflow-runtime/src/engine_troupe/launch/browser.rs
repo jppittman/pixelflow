@@ -3,7 +3,7 @@ use crate::EngineConfig;
 use crate::platform::web::{self, WebOps, WebWorkers};
 use actor_scheduler::RunQueue;
 
-pub(crate) use crate::platform::web::bell;
+pub(crate) use crate::platform::web::waker;
 
 pub(crate) fn configure(config: &mut EngineConfig) {
     let height = config.window.height.max(1) as usize;

@@ -3,17 +3,16 @@
 //! A handler returns [`Effects`]. [`AppWiring`] delivers them in order to the PTY writer and to
 //! the engine. The terminal may wait for either, because neither waits for the terminal.
 
-use crate::io::{Ready, Resize};
+use crate::io::event_monitor_actor::{PtyWriterHandle, WriterControl};
 use actor_scheduler::Message;
-use actor_scheduler::mealy::{Flush, PortTarget, Wiring, send_port};
+use actor_scheduler::mealy::{Flush, Wiring, send_port};
 use actor_scheduler::spsc::{SpscReceiver, SpscSender, spsc_channel};
 use pixelflow_runtime::api::private::{EngineControl, EngineData};
-use pixelflow_runtime::api::public::AppManagement;
+use pixelflow_runtime::api::public::{AppManagement, EngineHandle};
 use std::collections::VecDeque;
-use std::sync::mpsc;
 
 pub(super) type EngineMessage = Message<EngineData, EngineControl, AppManagement>;
-pub(super) type WriterMessage = Message<Vec<u8>, Resize, Ready>;
+pub(super) type WriterMessage = Message<Vec<u8>, WriterControl, !>;
 
 /// One thing the terminal asks of a peer.
 ///
@@ -38,40 +37,28 @@ pub(super) enum Life {
 }
 
 /// Delivers [`Effects`] in order. An effect waits for the ones before it, whoever they are for.
-pub(super) struct AppWiring<E, W> {
-    engine: E,
-    writer: W,
+pub(super) struct AppWiring {
+    engine: EngineHandle,
+    writer: PtyWriterHandle,
     life: Life,
     /// Sends the emptied word back for the next message to fill.
     emptied: SpscSender<Effects>,
-    /// Dropped last, when the terminal has let go of everything else.
-    _present: mpsc::Sender<!>,
 }
 
-/// What the rest of the terminal holds of its wiring.
-pub(super) struct FarEnds {
-    /// The words the wiring has emptied.
-    pub(super) emptied: SpscReceiver<Effects>,
-    /// Disconnects when the terminal is gone.
-    pub(super) gone: mpsc::Receiver<!>,
-}
-
-impl<E: PortTarget<EngineMessage>, W: PortTarget<WriterMessage>> AppWiring<E, W> {
-    pub(super) fn new(engine: E, writer: W) -> (Self, FarEnds) {
+impl AppWiring {
+    /// The wiring, and where the terminal finds the words it has emptied.
+    pub(super) fn new(
+        engine: EngineHandle,
+        writer: PtyWriterHandle,
+    ) -> (Self, SpscReceiver<Effects>) {
         let (emptied, refill) = spsc_channel(1);
-        let (present, gone) = mpsc::channel();
         let wiring = Self {
             engine,
             writer,
             life: Life::Running,
             emptied,
-            _present: present,
         };
-        let ends = FarEnds {
-            emptied: refill,
-            gone,
-        };
-        (wiring, ends)
+        (wiring, refill)
     }
 
     #[cfg(test)]
@@ -96,19 +83,27 @@ impl<E: PortTarget<EngineMessage>, W: PortTarget<WriterMessage>> AppWiring<E, W>
 
     /// Deliver `message` to the PTY writer, or give it back if there is no room.
     ///
+    /// Two things stop the writer in order: this terminal, on closing, and `main`, once the
+    /// engine has returned. The second can happen before the terminal has read its
+    /// `CloseRequested`. So with the writer missing, whether the engine is there tells a shutdown
+    /// from a loss, and asking it to quit is the question.
+    ///
     /// # Panics
     ///
-    /// If the writer is gone and nothing has told this terminal to close, because the shell
-    /// missed something. The writer outlives the terminal, so that is a crash.
+    /// If the writer is gone while the engine still runs, because the shell missed something.
     fn send_writer(&mut self, message: WriterMessage) -> Option<WriterMessage> {
         let mut port = Some(message);
         if send_port(&mut port, &self.writer) != Flush::Disconnected {
             return port;
         }
-        assert!(
-            self.life == Life::Closing,
-            "the PTY writer is gone while the terminal runs"
-        );
+        if self.life == Life::Running {
+            let mut quit = Some(Message::Management(AppManagement::Quit));
+            assert!(
+                send_port(&mut quit, &self.engine) == Flush::Disconnected,
+                "the PTY writer is gone while the engine runs"
+            );
+            self.life = Life::Closing;
+        }
         log::debug!("The PTY writer has stopped; dropping a message for it");
         None
     }
@@ -125,7 +120,7 @@ impl<E: PortTarget<EngineMessage>, W: PortTarget<WriterMessage>> AppWiring<E, W>
     }
 }
 
-impl<E: PortTarget<EngineMessage>, W: PortTarget<WriterMessage>> Wiring for AppWiring<E, W> {
+impl Wiring for AppWiring {
     type Out = Effects;
 
     fn flush(&mut self, out: &mut Effects) -> Flush {

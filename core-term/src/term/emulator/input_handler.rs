@@ -243,6 +243,10 @@ pub(super) fn process_control_event(
             emulator.layout.set_window_size(size);
             Some(fit_to_window(emulator, size))
         }
+        ControlEvent::PtyDataReady => {
+            // Orchestrator wake-up signal, ignored by emulator
+            None
+        }
     }
 }
 
@@ -589,5 +593,14 @@ mod tests {
         let result = emu.interpret_input(EmulatorInput::Control(ControlEvent::RequestSnapshot));
 
         assert_eq!(result, None, "RequestSnapshot should return None");
+    }
+
+    #[test]
+    fn it_should_return_no_action_for_a_pty_data_ready_control_event() {
+        let mut emu = create_test_emu_for_input();
+
+        let result = emu.interpret_input(EmulatorInput::Control(ControlEvent::PtyDataReady));
+
+        assert_eq!(result, None, "PtyDataReady should return None");
     }
 }

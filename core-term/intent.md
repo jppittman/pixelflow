@@ -4,9 +4,9 @@
 input into a grid of cells and answers PixelFlow frame requests.
 
 ## Owns
-- [Startup](src/main.rs) opens the PTY, starts its writer, the app and its
-  [reader](src/io/intent.md) in that order, then runs the
-  [engine](../pixelflow-runtime/intent.md) on the main thread.
+- [Startup](src/main.rs) opens the PTY, creates the writer handle, starts
+  the app and [PTY actors](src/io/event_monitor_actor/intent.md), then runs
+  the [engine](../pixelflow-runtime/intent.md) on the main thread.
 - [I/O](src/io/intent.md) moves bytes. [ANSI](src/ansi/intent.md)
   recognizes ordered runs and commands. [Terminal state](src/term/intent.md)
   interprets those, mouse, keys and control events.
@@ -20,8 +20,7 @@ input into a grid of cells and answers PixelFlow frame requests.
   buffer on grid size or atlas generation changes, uses `Arc::make_mut`
   to preserve in-flight frames and binds the atlas shape *after* glyph
   insertion can grow it. It assigns glyphs their atlas slots and computes no
-  coverage. Only startup does, for ASCII, before any actor runs. It compiles
-  nothing either: the scene describes the grid and [the renderer](../pixelflow-graphics/src/render/renderer/intent.md) compiles it.
+  coverage. Only startup does, for ASCII, before any actor runs.
 - Skip a clean frame only when generation, geometry and border agree.
   Reject a stale requested extent. Synchronized output holds an existing
   frame or supplies the initial background when a drawable exists.
@@ -32,14 +31,13 @@ input into a grid of cells and answers PixelFlow frame requests.
   sit across the rendering boundary. No native emitter, IR construction
   or pixel writes in the app. Compiler crates are [dev dependencies](Cargo.toml).
 - No waiting in a handler and no sending from one. Return an effect.
-- No parsing in a renderer, no display driver in a PTY mailbox and no bulk
+- No parsing in a renderer, no display driver in a PTY actor and no bulk
   bytes on a priority lane. Use [scheduler backpressure](../actor-scheduler/intent.md).
 
 ## Contract
 [Library modules](src/lib.rs) expose `spawn_terminal_app`, `TerminalApp`,
 [TerminalData](src/messages.rs), configuration, input and emulation.
-Dropping the returned `running` stops the terminal and waits until it has left.
-Drop the PTY reader before it and the writer after it.
+Dropping the returned `seat` stops the terminal, so drop the PTY actors first.
 The app answers a frame request with `AppData::RenderFrame`, or `Skipped` when
 nothing changed. It sends `RenderSurface` unasked, and only with something new
 to show. Returning a scene records its generation.
@@ -50,13 +48,14 @@ to show. Returning a scene records its generation.
   resize bursts, DPI, selection, focus and clipboard responses. Others run
   the real mailboxes through child exit, window close, a crashed terminal and
   an engine that takes nothing.
-- [Grid test support](tests/support/intent.md) and
-  [text equivalence](tests/print_text_equivalence.rs) isolate different
+- [Grid test support](tests/support/intent.md), [text equivalence](tests/print_text_equivalence.rs)
+  and [actor round trips](tests/actor_roundtrip_tests.rs) isolate different
   boundaries. [Scene bench](benches/build_scene.rs) exercises app work.
 
 ## Behind
-December 2026. The [language proposal](../docs/language/2026-09-25-the-language-is-kernel.md)
-D13 still raises the placement of grid-specific types.
+December 2026. `build_scene` comments describe a metric-only rebind.
+`CellGridView::frame` currently specializes on both shape and metrics.
+The older `CellGridPackedManifold` has a different binding contract.
 
 ## Decided in
 [Discrete kernels](../docs/DENOTATION.md#6-discrete-kernels) ·

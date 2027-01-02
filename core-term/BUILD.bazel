@@ -25,6 +25,7 @@ rust_library(
         "//pixelflow-graphics:pixelflow_graphics",
         "//pixelflow-runtime:pixelflow_runtime",
         "@crates//:anyhow",
+        "@crates//:bitflags",
         "@crates//:libc",
         "@crates//:log",
         "@crates//:nix",
@@ -54,6 +55,30 @@ rust_binary(
 )
 
 rust_test(
+    name = "actor_roundtrip_tests",
+    srcs = ["tests/actor_roundtrip_tests.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":core_term",
+        "//actor-scheduler:actor_scheduler",
+    ],
+)
+
+rust_test(
+    name = "ansi_parser_message_tests",
+    srcs = ["tests/ansi_parser_message_tests.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        ":core_term",
+        "//actor-scheduler:actor_scheduler",
+    ],
+)
+
+rust_test(
     name = "ansi_to_grid_integration",
     srcs = [
         "tests/ansi_to_grid_integration.rs",
@@ -74,6 +99,15 @@ rust_test(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [":core_term"],
+)
+
+rust_test(
+    name = "message_cuj_tests",
+    srcs = ["tests/message_cuj_tests.rs"],
+    compile_data = ["Cargo.toml"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = ["//actor-scheduler:actor_scheduler"],
 )
 
 rust_test(

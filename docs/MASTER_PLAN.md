@@ -217,16 +217,16 @@ three experiments that can be evaluated independently.
    [WGSL](../pixelflow-codegen/src/wgsl.rs) from the same expression.
    The WASI JIT specializes SIMD128 loops at load time.
 3. [Transducers](../actor-scheduler/src/mealy.rs) compose simulation and drawing.
-   The [driver](../pixelflow-runtime/src/display/driver.rs) feeds refresh
-   observations to [pacing policy](../pixelflow-runtime/src/display/pacing.rs).
+   The [platform](../pixelflow-runtime/src/display/platform.rs) feeds refresh
+   observations to [pacing policy](../pixelflow-runtime/src/vsync_actor.rs).
    The [offscreen benchmark](../pixelflow-runtime/examples/foldlight/bench.rs)
    separates CPU wall time, Metal wall time and GPU execution. The
    [Metal comparison](results/2026-12-15-foldlight-metal.md) also measures
    setup for fresh and repeated shader sources. The benchmark measures
    neither presented frame rate nor energy consumption.
 
-The [WASI driver](../pixelflow-runtime/src/platform/web/mod.rs) runs the driver
-from browser callbacks and starts the same mailboxes
+The [WASI driver](../pixelflow-runtime/src/platform/web/mod.rs) drives the main
+actor from browser callbacks (`WebWaker`) and starts the same mailboxes
 on the shared run queue as native applications (`WebWorkers`). The
 [browser host](../pixelflow-runtime/src/platform/web/README.md) runs scenes compiled through
 `Lattice<Cpu>` or `Lattice<WebGpu>` and optional audio, running Foldlight

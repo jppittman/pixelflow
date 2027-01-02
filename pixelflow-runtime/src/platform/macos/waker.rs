@@ -1,11 +1,36 @@
-// Note: We use fully qualified paths to avoid import cycle or ambiguity
+//! macOS Cocoa implementation of [`EventLoopWaker`].
+
 use super::cocoa::{self, NSApplication};
 use super::sys::{self, BOOL, Id, NO};
-use actor_scheduler::WakeHandler;
+use crate::error::RuntimeError;
+use crate::platform::waker::EventLoopWaker;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Posts a dummy `NSEventTypeApplicationDefined` to `NSApplication`'s event queue, which
-/// ends a wait in `nextEventMatchingMask`.
+/// True while a wake NSEvent is sitting in the NSApp queue, not yet
+/// dequeued by the platform pump. NSApp is process-global, so this is too.
+///
+/// Without this token, every `ActorHandle::send()` to the driver posts a
+/// fresh NSEvent. The doorbell coalesces bursts (bounded at 1), but the
+/// NSEvent queue does not — under heavy data flow (e.g. a `yes` flood)
+/// stale wake events accumulate faster than the pump dequeues them, and
+/// real input events (a Ctrl-C KeyDown) are FIFO-queued behind thousands
+/// of them. One outstanding wake event is all a wakeup needs.
+static WAKE_EVENT_QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Called by the macOS platform pump when it dequeues an
+/// application-defined event: the queued token is spent, so the next
+/// `wake()` must post again.
+pub(crate) fn consume_wake_token() {
+    WAKE_EVENT_QUEUED.store(false, Ordering::SeqCst);
+}
+
+/// macOS implementation of EventLoopWaker using NSEvent posting.
+///
+/// Posts a dummy NSEventTypeApplicationDefined event to NSApplication's
+/// event queue, which wakes the runloop from [NSApp nextEventMatchingMask...].
+/// Posts are coalesced: while one wake event is already queued, `wake()`
+/// is a single atomic op and no Objective-C call.
 ///
 /// The event construction and posting itself is dispatched onto the main
 /// queue rather than done inline on the calling (background) thread.
@@ -20,14 +45,39 @@ use std::ptr;
 #[derive(Clone)]
 pub struct CocoaWaker;
 
-impl WakeHandler for CocoaWaker {
+impl Default for CocoaWaker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl actor_scheduler::WakeHandler for CocoaWaker {
     fn wake(&self) {
-        // SAFETY: a libdispatch primitive, callable from any thread, and a function that
-        // ignores its null context.
+        <Self as EventLoopWaker>::wake(self).expect("Failed to wake Cocoa event loop");
+    }
+}
+
+impl CocoaWaker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl EventLoopWaker for CocoaWaker {
+    fn wake(&self) -> Result<(), RuntimeError> {
+        // Coalesce: a wake event is already queued, the pump will see it.
+        // This check and the dispatch_async call below are the only parts
+        // of wake() that run on the calling (background) thread; both are
+        // thread-safe (an atomic op and a libdispatch primitive).
+        if WAKE_EVENT_QUEUED.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
         unsafe {
             let queue = sys::dispatch_get_main_queue();
             sys::dispatch_async_f(queue, ptr::null_mut(), post_wake_event);
         }
+        Ok(())
     }
 }
 
@@ -70,9 +120,14 @@ extern "C" fn post_wake_event(_context: Id) {
             0,
         );
 
-        // Without it the driver could wait for ever.
-        assert!(!event.is_null(), "AppKit made no event to wake the driver");
-        let sel_post = sys::sel(b"postEvent:atStart:\0");
-        sys::send_2::<(), Id, BOOL>(app.0, sel_post, event, NO);
+        if !event.is_null() {
+            let sel_post = sys::sel(b"postEvent:atStart:\0");
+            sys::send_2::<(), Id, BOOL>(app.0, sel_post, event, NO);
+        } else {
+            // Post failed: release the token or every future wake()
+            // would be suppressed and the pump could sleep forever.
+            WAKE_EVENT_QUEUED.store(false, Ordering::SeqCst);
+            log::warn!("CocoaWaker: failed to construct wake NSEvent");
+        }
     }
 }

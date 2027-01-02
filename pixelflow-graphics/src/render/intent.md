@@ -32,7 +32,7 @@ whose argument snapshot can be rendered into a particular frame.
 - [CellGridView](cell_grid/intent.md)
   specializes geometry and binds changing [atlas](../fonts/intent.md) and cell
   snapshots. `CellGridPackedManifold` also supports uniform metrics.
-- [The renderer](renderer/intent.md) specializes grid sources and draws `Scene<P>` row bands in parallel
+- [The renderer](renderer/intent.md) draws `Scene<P>` row bands in parallel
   directly into `Frame<P, M>`.
 
 ## Enforced by

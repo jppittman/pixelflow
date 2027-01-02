@@ -21,7 +21,7 @@ thread and displays the same kind of IOSurface for CPU and Metal frames.
 ## Never
 - Never release on layer swap or write to a shown surface. A refresh can
   wake the pump but does not prove the compositor has finished reading.
-- AppKit calls belong on the main thread. [CocoaWaker](waker.rs) enqueues
+- AppKit calls belong on the main thread. [CocoaWaker](../waker.rs) enqueues
   a main-queue wake. Return platform observations through `DriverOut`.
 - [The renderer](../../../../pixelflow-graphics/src/render/renderer/intent.md)
   selects the storage’s render method. [Metal codegen](../../../../pixelflow/src/codegen/metal/intent.md)
@@ -30,8 +30,8 @@ thread and displays the same kind of IOSurface for CPU and Metal frames.
 ## Contract
 [Exports](mod.rs) include `MetalOps`, `Presentation`, `PlatformMemory` and
 [`MacAudioSink`](audio.rs) for AudioQueue. [Launch](../../engine_troupe/launch/macos.rs)
-constructs ops and waker. `pump` drains the event queue, observes resize,
-reclaims surfaces and reports refresh timing to [pacing](../../display/pacing.rs).
+constructs ops and waker. `handle_os` drains the event queue, observes resize,
+reclaims surfaces and reports refresh timing to [pacing](../../vsync_actor.rs).
 
 ## Enforced by
 [Surface tests](surface.rs) check base addresses, pitch and output.

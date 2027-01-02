@@ -39,16 +39,6 @@ pub enum TrySendError<T> {
     Disconnected(T),
 }
 
-impl<T> TrySendError<T> {
-    /// The same refusal of `wrap`'s message.
-    pub(crate) fn map<U>(self, wrap: impl FnOnce(T) -> U) -> TrySendError<U> {
-        match self {
-            Self::Full(msg) => TrySendError::Full(wrap(msg)),
-            Self::Disconnected(msg) => TrySendError::Disconnected(wrap(msg)),
-        }
-    }
-}
-
 /// Errors returned by `SpscReceiver::try_recv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryRecvError {
@@ -292,7 +282,7 @@ impl<T> SpscSender<T> {
     }
 
     /// Returns true if the consumer has been dropped.
-    fn is_disconnected(&self) -> bool {
+    pub fn is_disconnected(&self) -> bool {
         self.ring.consumer_gone.load(Ordering::Acquire)
     }
 }
@@ -345,6 +335,12 @@ impl<T> SpscReceiver<T> {
         self.ring.head.store(self.cached_head, Ordering::Release);
 
         Ok(msg)
+    }
+
+    /// Returns true if the producer has been dropped.
+    #[must_use]
+    pub fn is_disconnected(&self) -> bool {
+        self.ring.producer_gone.load(Ordering::Acquire)
     }
 
     /// Returns the number of messages currently in the buffer.
@@ -548,6 +544,28 @@ mod tests {
         assert!(
             tx.is_disconnected(),
             "Sender should be disconnected after receiver drops"
+        );
+    }
+
+    // Kills: replace is_disconnected -> bool with true (line 277)
+    // Kills: replace is_disconnected -> bool with false (line 277)
+    // Kills: replace == with != in SpscReceiver::is_disconnected (line 277)
+    #[test]
+    fn receiver_is_disconnected_false_while_sender_alive() {
+        let (_tx, rx) = spsc_channel::<u32>(4);
+        assert!(
+            !rx.is_disconnected(),
+            "Receiver should NOT be disconnected while sender lives"
+        );
+    }
+
+    #[test]
+    fn receiver_is_disconnected_true_after_sender_dropped() {
+        let (tx, rx) = spsc_channel::<u32>(4);
+        drop(tx);
+        assert!(
+            rx.is_disconnected(),
+            "Receiver should be disconnected after sender drops"
         );
     }
 

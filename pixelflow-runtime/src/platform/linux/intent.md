@@ -25,20 +25,19 @@ events and lends buffers that the X server can show.
 - Do not infer buffer release from a refresh. A shared frame remains in
   flight until the matching event or synchronized teardown. A failed put,
   absent target or unknown completion must report an error.
-- [The driver](../../display/intent.md) handles frame demand, credit
+- [The display actor](../../display/intent.md) handles frame demand, credit
   and engine sends. The X11 adapter writes observations into `DriverOut`.
   Keep any second window protocol behind a separate `PlatformOps` implementation.
 
 ## Contract
 [Exports](mod.rs) include `LinuxOps`, `LinuxAudioSink` and `PlatformMemory`.
-`LinuxOps::new` takes the [X11 waker](waker.rs) the troupe rings.
+`LinuxOps::new` takes the [X11 waker](../waker.rs) the troupe rings.
 [Launch](../../engine_troupe/launch/linux.rs) hands it over and refuses a second engine. `PlatformOps::FRAMES`
-is two. `allocate` uses physical dimensions. `pump` drains input and releases. It waits in
-`XNextEvent`, or in a poll with a deadline without Present, or on the bell without a window.
+is two. `allocate` uses physical dimensions. `handle_os` drains input and releases.
 
 ## Enforced by
 [Live X11 tests](display_tests.rs) cover shared and heap presentation, readback,
-exactly-once release, resize cleanup and rings that race a wait. [Memory tests](memory.rs) check the
+exactly-once release and resize cleanup. [Memory tests](memory.rs) check the
 completion ABI. [Layout tests](screen_format.rs) reject incompatible servers.
 [Build selection](../../../build.rs) links X11 and Xext and gates display tests.
 

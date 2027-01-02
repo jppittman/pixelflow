@@ -1,6 +1,6 @@
 //! X11 Present's media stream counter (MSC) advances on display refresh.
 //! XShm completion is independent: it releases memory, never schedules frames.
-use crate::display::ops::Refresh;
+use crate::vsync_actor::Refresh;
 use actor_scheduler::HandlerError;
 use std::{
     ffi::c_int,
@@ -222,19 +222,17 @@ impl Clock {
         }))
     }
 
-    /// Wait for the timer's deadline, if this is a timer. Says whether it was.
-    ///
-    /// Waits on X11's own descriptor, so native events and the waker interrupt it without an
-    /// extra polling thread.
+    /// Wait on X11's own descriptor so native events and the scheduler waker
+    /// interrupt the fallback deadline without an extra polling thread.
     pub(super) fn wait_for_fallback(
         &self,
         display: *mut xlib::Display,
-    ) -> Result<bool, HandlerError> {
+    ) -> Result<(), HandlerError> {
         let Source::Timer { due } = &self.source else {
-            return Ok(false);
+            return Ok(());
         };
         if !self.mapped {
-            return Ok(false);
+            return Ok(());
         }
         // SAFETY: the connection owns this descriptor for the entire poll.
         let mut fd = libc::pollfd {
@@ -245,7 +243,7 @@ impl Clock {
         loop {
             let timeout = due.saturating_duration_since(Instant::now()).as_millis() as i32 + 1;
             if unsafe { libc::poll(&mut fd, 1, timeout) } >= 0 {
-                return Ok(true);
+                return Ok(());
             }
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::Interrupted {

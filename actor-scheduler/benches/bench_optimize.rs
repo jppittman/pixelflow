@@ -16,10 +16,9 @@
 //!
 //! Run with: `cargo bench -p actor-scheduler --bench bench_optimize`
 
-use actor_scheduler::mealy::{Flush, Wiring, send_port};
 use actor_scheduler::{
-    Handler, HandlerError, MailboxBuilder, Message, RunQueue, SchedulerParams, Stateful,
-    WorkerSpawner,
+    Actor, ActorBuilder, ActorScheduler, ActorStatus, HandlerError, HandlerResult, Message,
+    SchedulerParams, SystemStatus,
 };
 use std::io::Write;
 use std::sync::{
@@ -256,160 +255,41 @@ fn cost(m: &Measurements, b: &Measurements, params: &SchedulerParams) -> f64 {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// The search space
-// ═══════════════════════════════════════════════════════════════════════════
-
-const NDIM: usize = 10;
-
-/// One name for each dimension of the search, in the order of [`vector_of`].
-const NAMES: [&str; NDIM] = [
-    "ctrl_mgmt_buf",
-    "ctrl_burst_mul",
-    "mgmt_burst_mul",
-    "data_burst",
-    "spin_attempts",
-    "yield_attempts",
-    "min_backoff_us",
-    "max_backoff_us",
-    "jitter_min_pct",
-    "jitter_range_pct",
-];
-
-/// `(lower, upper)` for each dimension. The upper bounds on the buffer and the backoffs, and
-/// the lower bound on the jitter range, are where the domain penalties above begin.
-fn bounds() -> [(f64, f64); NDIM] {
-    [
-        (4.0, 128.0),              // control_mgmt_buffer_size
-        (1.0, 50.0),               // control burst, in buffers
-        (1.0, 10.0),               // management burst, in buffers
-        (16.0, 8192.0),            // data_burst
-        (0.0, 500.0),              // spin_attempts
-        (0.0, 200.0),              // yield_attempts
-        (10.0, 6_450.0),           // min_backoff (us), at most one frame
-        (100_000.0, 10_000_000.0), // max_backoff (us), 0.1s to 10s
-        (5.0, 80.0),               // jitter_min_pct
-        (20.0, 50.0),              // jitter_range_pct, at least 20% spread
-    ]
-}
-
-/// The parameters at a point of the search space, clamped and rounded to ones a mailbox takes.
-///
-/// The two upper lanes' bursts are searched as multiples of their ring, so that a point with a
-/// larger ring also takes more of it in a lap.
-fn params_at(v: &[f64; NDIM]) -> SchedulerParams {
-    let buffer = v[0].round().max(2.0) as usize;
-    let jitter_min = v[8].round().clamp(5.0, 90.0) as u64;
-    let jitter_range = v[9].round().max(1.0).min((100 - jitter_min) as f64) as u64;
-
-    SchedulerParams {
-        control_mgmt_buffer_size: buffer,
-        control_burst: buffer * (v[1].round().max(1.0) as usize),
-        management_burst: buffer * (v[2].round().max(1.0) as usize),
-        data_burst: v[3].round().max(1.0) as usize,
-        spin_attempts: v[4].round().max(0.0) as u32,
-        yield_attempts: v[5].round().max(0.0) as u32,
-        min_backoff: Duration::from_micros(v[6].round().max(1.0) as u64),
-        max_backoff: Duration::from_micros(v[7].round().max(100.0) as u64),
-        jitter_min_pct: jitter_min,
-        jitter_range_pct: jitter_range,
-    }
-}
-
-/// Where `params` sits in the search space: the inverse of [`params_at`].
-fn vector_of(params: &SchedulerParams) -> [f64; NDIM] {
-    let buffer = params.control_mgmt_buffer_size as f64;
-    [
-        buffer,
-        params.control_burst as f64 / buffer,
-        params.management_burst as f64 / buffer,
-        params.data_burst as f64,
-        params.spin_attempts as f64,
-        params.yield_attempts as f64,
-        params.min_backoff.as_micros() as f64,
-        params.max_backoff.as_micros() as f64,
-        params.jitter_min_pct as f64,
-        params.jitter_range_pct as f64,
-    ]
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 // Measurement scenarios
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Starts each worker on a thread of its own, which ends when its queue is dropped.
-struct OwnThread;
+struct LatencyActor {
+    response_tx: mpsc::Sender<()>,
+}
 
-impl WorkerSpawner for OwnThread {
-    fn spawn(&self, worker: impl FnOnce() + Send + 'static) {
-        thread::spawn(worker);
+impl Actor<(), (), ()> for LatencyActor {
+    fn handle_data(&mut self, _: ()) -> HandlerResult {
+        Ok(())
     }
-}
-
-/// A queue with one worker, so that the one mailbox a scenario starts on it has a thread to
-/// itself and shares it with nothing.
-fn one_worker() -> RunQueue {
-    RunQueue::new(1, OwnThread)
-}
-
-/// Sends an actor's answers to the bench thread.
-///
-/// It is dropped with the mailbox, which closes the channel: that is how the bench thread
-/// learns that a mailbox it shut down, or left without senders, has finished.
-struct Answers(mpsc::Sender<()>);
-
-impl Wiring for Answers {
-    type Out = Option<()>;
-    fn flush(&mut self, answer: &mut Self::Out) -> Flush {
-        send_port(answer, &self.0)
+    fn handle_control(&mut self, _: ()) -> HandlerResult {
+        self.response_tx.send(()).ok();
+        Ok(())
     }
-}
-
-/// Start `actor` in `mailbox`, which keeps its place until it is shut down or has no senders.
-///
-/// Returns its answers. The channel closes when the mailbox is dropped.
-fn seat<A, D>(mailbox: MailboxBuilder<D, (), ()>, actor: A) -> mpsc::Receiver<()>
-where
-    A: Handler<((), D), ((), ()), ((), ()), Out = ((), Option<()>)> + Send + 'static,
-    D: Send + 'static,
-{
-    let (answers, heard) = mpsc::channel();
-    mailbox
-        .start(Stateful::new(actor, ()), Answers(answers))
-        .keep();
-    heard
-}
-
-/// Wait for the mailbox that held the other end of `answers` to be dropped.
-fn join(answers: &mpsc::Receiver<()>) {
-    while answers.recv().is_ok() {}
-}
-
-/// What a handler returns: no state, and an answer or none.
-type Reply = Result<((), Option<()>), HandlerError>;
-
-const ANSWER: Reply = Ok(((), Some(())));
-const SILENCE: Reply = Ok(((), None));
-
-struct LatencyActor;
-
-impl Handler<((), ()), ((), ()), ((), ())> for LatencyActor {
-    type Out = ((), Option<()>);
-    fn handle_data(&self, _: ((), ())) -> Reply {
-        SILENCE
+    fn handle_management(&mut self, _: ()) -> HandlerResult {
+        self.response_tx.send(()).ok();
+        Ok(())
     }
-    fn handle_control(&self, _: ((), ())) -> Reply {
-        ANSWER
-    }
-    fn handle_management(&self, _: ((), ())) -> Reply {
-        ANSWER
+    fn handle_os(&mut self, h: SystemStatus) -> Result<ActorStatus, HandlerError> {
+        Ok(match h {
+            SystemStatus::Idle => ActorStatus::Idle,
+            SystemStatus::Busy => ActorStatus::Busy,
+        })
     }
 }
 
 fn measure_control_latency(params: &SchedulerParams) -> f64 {
-    let queue = one_worker();
-    let mut mailbox = MailboxBuilder::new(queue.place(), 64, *params);
-    let tx = mailbox.add_producer();
-    let response_rx = seat(mailbox, LatencyActor);
+    let (response_tx, response_rx) = mpsc::channel();
+    let (tx, mut rx) =
+        ActorScheduler::new_with_params(params.default_data_burst_limit, 64, *params);
+    let h = thread::spawn(move || {
+        let mut a = LatencyActor { response_tx };
+        rx.run(&mut a);
+    });
     thread::sleep(Duration::from_millis(1));
 
     // Warmup
@@ -427,16 +307,19 @@ fn measure_control_latency(params: &SchedulerParams) -> f64 {
         lats.push(t.elapsed().as_nanos() as f64);
     }
     tx.send(Message::Shutdown).unwrap();
-    join(&response_rx);
+    h.join().unwrap();
     lats.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
     lats[lats.len() / 2]
 }
 
 fn measure_management_latency(params: &SchedulerParams) -> f64 {
-    let queue = one_worker();
-    let mut mailbox = MailboxBuilder::new(queue.place(), 64, *params);
-    let tx = mailbox.add_producer();
-    let response_rx = seat(mailbox, LatencyActor);
+    let (response_tx, response_rx) = mpsc::channel();
+    let (tx, mut rx) =
+        ActorScheduler::new_with_params(params.default_data_burst_limit, 64, *params);
+    let h = thread::spawn(move || {
+        let mut a = LatencyActor { response_tx };
+        rx.run(&mut a);
+    });
     thread::sleep(Duration::from_millis(1));
 
     for _ in 0..10 {
@@ -453,75 +336,91 @@ fn measure_management_latency(params: &SchedulerParams) -> f64 {
         lats.push(t.elapsed().as_nanos() as f64);
     }
     tx.send(Message::Shutdown).unwrap();
-    join(&response_rx);
+    h.join().unwrap();
     lats.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
     lats[lats.len() / 2]
 }
 
-/// Counts what it handled in each lane. The bench thread reads the counts once the mailbox is
-/// gone, which is why they are shared with it and not carried as state.
-#[derive(Clone, Default)]
 struct CountingActor {
     data_count: Arc<AtomicUsize>,
     control_count: Arc<AtomicUsize>,
     mgmt_count: Arc<AtomicUsize>,
 }
 
-impl Handler<((), i32), ((), ()), ((), ())> for CountingActor {
-    type Out = ((), Option<()>);
-    fn handle_data(&self, _: ((), i32)) -> Reply {
+impl Actor<i32, (), ()> for CountingActor {
+    fn handle_data(&mut self, _: i32) -> HandlerResult {
         self.data_count.fetch_add(1, Ordering::Relaxed);
-        SILENCE
+        Ok(())
     }
-    fn handle_control(&self, _: ((), ())) -> Reply {
+    fn handle_control(&mut self, _: ()) -> HandlerResult {
         self.control_count.fetch_add(1, Ordering::Relaxed);
-        SILENCE
+        Ok(())
     }
-    fn handle_management(&self, _: ((), ())) -> Reply {
+    fn handle_management(&mut self, _: ()) -> HandlerResult {
         self.mgmt_count.fetch_add(1, Ordering::Relaxed);
-        SILENCE
+        Ok(())
     }
+    fn handle_os(&mut self, h: SystemStatus) -> Result<ActorStatus, HandlerError> {
+        Ok(match h {
+            SystemStatus::Idle => ActorStatus::Idle,
+            SystemStatus::Busy => ActorStatus::Busy,
+        })
+    }
+}
+
+fn new_counting() -> (
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    CountingActor,
+) {
+    let d = Arc::new(AtomicUsize::new(0));
+    let c = Arc::new(AtomicUsize::new(0));
+    let m = Arc::new(AtomicUsize::new(0));
+    let actor = CountingActor {
+        data_count: d.clone(),
+        control_count: c.clone(),
+        mgmt_count: m.clone(),
+    };
+    (d, c, m, actor)
 }
 
 fn measure_data_throughput(params: &SchedulerParams) -> f64 {
     let n = 5_000;
-    let actor = CountingActor::default();
-    let queue = one_worker();
-    let mut mailbox = MailboxBuilder::new(queue.place(), 512, *params);
-    let tx = mailbox.add_producer();
-    let gone = seat(mailbox, actor.clone());
+    let (dc, _, _, mut actor) = new_counting();
+    let (tx, mut rx) =
+        ActorScheduler::new_with_params(params.default_data_burst_limit, 512, *params);
+    let h = thread::spawn(move || rx.run(&mut actor));
     let t = Instant::now();
     for i in 0..n {
         tx.send(Message::Data(i)).unwrap();
     }
     tx.send(Message::Shutdown).unwrap();
-    join(&gone);
-    actor.data_count.load(Ordering::Relaxed) as f64 / t.elapsed().as_secs_f64()
+    h.join().unwrap();
+    dc.load(Ordering::Relaxed) as f64 / t.elapsed().as_secs_f64()
 }
 
 fn measure_control_throughput(params: &SchedulerParams) -> f64 {
     let n = 2_000;
-    let actor = CountingActor::default();
-    let queue = one_worker();
-    let mut mailbox = MailboxBuilder::new(queue.place(), 64, *params);
-    let tx = mailbox.add_producer();
-    let gone = seat(mailbox, actor.clone());
+    let (_, cc, _, mut actor) = new_counting();
+    let (tx, mut rx) =
+        ActorScheduler::new_with_params(params.default_data_burst_limit, 64, *params);
+    let h = thread::spawn(move || rx.run(&mut actor));
     let t = Instant::now();
     for _ in 0..n {
         tx.send(Message::Control(())).unwrap();
     }
     tx.send(Message::Shutdown).unwrap();
-    join(&gone);
-    actor.control_count.load(Ordering::Relaxed) as f64 / t.elapsed().as_secs_f64()
+    h.join().unwrap();
+    cc.load(Ordering::Relaxed) as f64 / t.elapsed().as_secs_f64()
 }
 
 fn measure_mixed_throughput(params: &SchedulerParams) -> f64 {
     let per = 1_500;
-    let actor = CountingActor::default();
-    let queue = one_worker();
-    let mut mailbox = MailboxBuilder::new(queue.place(), 512, *params);
-    let tx = mailbox.add_producer();
-    let gone = seat(mailbox, actor.clone());
+    let (dc, cc, mc, mut actor) = new_counting();
+    let (tx, mut rx) =
+        ActorScheduler::new_with_params(params.default_data_burst_limit, 512, *params);
+    let h = thread::spawn(move || rx.run(&mut actor));
     let t = Instant::now();
     for i in 0..per {
         tx.send(Message::Data(i)).unwrap();
@@ -529,53 +428,44 @@ fn measure_mixed_throughput(params: &SchedulerParams) -> f64 {
         tx.send(Message::Management(())).unwrap();
     }
     tx.send(Message::Shutdown).unwrap();
-    join(&gone);
-    let total = actor.data_count.load(Ordering::Relaxed)
-        + actor.control_count.load(Ordering::Relaxed)
-        + actor.mgmt_count.load(Ordering::Relaxed);
+    h.join().unwrap();
+    let total =
+        dc.load(Ordering::Relaxed) + cc.load(Ordering::Relaxed) + mc.load(Ordering::Relaxed);
     total as f64 / t.elapsed().as_secs_f64()
-}
-
-/// The parameters of a scenario that varies only the data burst: every sender's waiting and
-/// both upper lanes stay at the defaults.
-fn data_burst_only(params: &SchedulerParams) -> SchedulerParams {
-    SchedulerParams {
-        data_burst: params.data_burst,
-        ..SchedulerParams::DEFAULT
-    }
 }
 
 fn measure_fairness_under_flood(params: &SchedulerParams) -> f64 {
     let data_target = 100i32;
-    let actor = CountingActor::default();
+    let (dc, _, _, mut actor) = new_counting();
     let stop = Arc::new(AtomicBool::new(false));
-    let queue = one_worker();
-    let mut mailbox = MailboxBuilder::new(queue.place(), 128, data_burst_only(params));
-    let tx = mailbox.add_producer();
-    let tx_f = mailbox.add_producer();
-    let gone = seat(mailbox, actor.clone());
+    let mut builder = ActorBuilder::<i32, (), ()>::new(128, None);
+    let tx = builder.add_producer();
+    let tx_f = builder.add_producer();
+    let mut rx = builder.build_with_burst(
+        params.default_data_burst_limit,
+        actor_scheduler::ShutdownMode::default(),
+    );
+    let h = thread::spawn(move || rx.run(&mut actor));
 
     let sf = stop.clone();
     let flooder = thread::spawn(move || {
         while !sf.load(Ordering::Relaxed) {
-            tx_f.send(Message::Control(()))
-                .expect("benchmark message delivery failed");
+            tx_f.send(Message::Control(())).ok();
         }
     });
 
     thread::sleep(Duration::from_millis(2));
     for i in 0..data_target {
-        tx.send(Message::Data(i))
-            .expect("benchmark message delivery failed");
+        tx.send(Message::Data(i)).ok();
     }
     thread::sleep(Duration::from_millis(15));
 
     stop.store(true, Ordering::Relaxed);
     flooder.join().unwrap();
     thread::sleep(Duration::from_millis(5));
-    let processed = actor.data_count.load(Ordering::Relaxed);
+    let processed = dc.load(Ordering::Relaxed);
     drop(tx);
-    join(&gone);
+    h.join().unwrap();
     processed as f64 / data_target as f64
 }
 
@@ -585,45 +475,57 @@ fn measure_fairness_under_flood(params: &SchedulerParams) -> f64 {
 /// (data lane) while the user types (control lane). The scheduler must
 /// deliver control messages promptly despite ongoing data pressure.
 fn measure_latency_under_load(params: &SchedulerParams) -> f64 {
+    let (response_tx, response_rx) = mpsc::channel();
+    let data_count = Arc::new(AtomicUsize::new(0));
+    let dc = data_count.clone();
     let stop = Arc::new(AtomicBool::new(false));
     let sf = stop.clone();
 
     // Actor that responds to control and counts data
     struct LoadedLatencyActor {
-        data_count: AtomicUsize,
+        response_tx: mpsc::Sender<()>,
+        data_count: Arc<AtomicUsize>,
     }
-    impl Handler<((), i32), ((), ()), ((), ())> for LoadedLatencyActor {
-        type Out = ((), Option<()>);
-        fn handle_data(&self, _: ((), i32)) -> Reply {
+    impl Actor<i32, (), ()> for LoadedLatencyActor {
+        fn handle_data(&mut self, _: i32) -> HandlerResult {
             self.data_count.fetch_add(1, Ordering::Relaxed);
-            SILENCE
+            Ok(())
         }
-        fn handle_control(&self, _: ((), ())) -> Reply {
-            ANSWER
+        fn handle_control(&mut self, _: ()) -> HandlerResult {
+            self.response_tx.send(()).ok();
+            Ok(())
         }
-        fn handle_management(&self, _: ((), ())) -> Reply {
-            SILENCE
+        fn handle_management(&mut self, _: ()) -> HandlerResult {
+            Ok(())
+        }
+        fn handle_os(&mut self, h: SystemStatus) -> Result<ActorStatus, HandlerError> {
+            Ok(match h {
+                SystemStatus::Idle => ActorStatus::Idle,
+                SystemStatus::Busy => ActorStatus::Busy,
+            })
         }
     }
 
-    let queue = one_worker();
-    let mut mailbox = MailboxBuilder::new(queue.place(), 256, data_burst_only(params));
-    let tx = mailbox.add_producer();
-    let tx_data = mailbox.add_producer();
-    let response_rx = seat(
-        mailbox,
-        LoadedLatencyActor {
-            data_count: AtomicUsize::new(0),
-        },
+    let mut builder = ActorBuilder::<i32, (), ()>::new(256, None);
+    let tx = builder.add_producer();
+    let tx_data = builder.add_producer();
+    let mut rx = builder.build_with_burst(
+        params.default_data_burst_limit,
+        actor_scheduler::ShutdownMode::default(),
     );
+    let h = thread::spawn(move || {
+        let mut a = LoadedLatencyActor {
+            response_tx,
+            data_count: dc,
+        };
+        rx.run(&mut a);
+    });
 
     // Start continuous data sender
     let data_sender = thread::spawn(move || {
         let mut i = 0i32;
         while !sf.load(Ordering::Relaxed) {
-            tx_data
-                .send(Message::Data(i))
-                .expect("benchmark message delivery failed");
+            tx_data.send(Message::Data(i)).ok();
             i = i.wrapping_add(1);
         }
     });
@@ -653,7 +555,7 @@ fn measure_latency_under_load(params: &SchedulerParams) -> f64 {
     stop.store(true, Ordering::Relaxed);
     data_sender.join().unwrap();
     tx.send(Message::Shutdown).unwrap();
-    join(&response_rx);
+    h.join().unwrap();
 
     lats.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
     lats[lats.len() / 2]
@@ -665,24 +567,36 @@ fn measure_latency_under_load(params: &SchedulerParams) -> f64 {
 /// Simulates: `ls` dumps a screenful of output (data burst), then user
 /// presses a key (control). How long until the key is processed?
 fn measure_burst_recovery(params: &SchedulerParams) -> f64 {
-    struct RecoveryActor;
-    impl Handler<((), i32), ((), ()), ((), ())> for RecoveryActor {
-        type Out = ((), Option<()>);
-        fn handle_data(&self, _: ((), i32)) -> Reply {
-            SILENCE
+    let (response_tx, response_rx) = mpsc::channel();
+
+    struct RecoveryActor {
+        response_tx: mpsc::Sender<()>,
+    }
+    impl Actor<i32, (), ()> for RecoveryActor {
+        fn handle_data(&mut self, _: i32) -> HandlerResult {
+            Ok(())
         }
-        fn handle_control(&self, _: ((), ())) -> Reply {
-            ANSWER
+        fn handle_control(&mut self, _: ()) -> HandlerResult {
+            self.response_tx.send(()).ok();
+            Ok(())
         }
-        fn handle_management(&self, _: ((), ())) -> Reply {
-            SILENCE
+        fn handle_management(&mut self, _: ()) -> HandlerResult {
+            Ok(())
+        }
+        fn handle_os(&mut self, h: SystemStatus) -> Result<ActorStatus, HandlerError> {
+            Ok(match h {
+                SystemStatus::Idle => ActorStatus::Idle,
+                SystemStatus::Busy => ActorStatus::Busy,
+            })
         }
     }
 
-    let queue = one_worker();
-    let mut mailbox = MailboxBuilder::new(queue.place(), 512, *params);
-    let tx = mailbox.add_producer();
-    let response_rx = seat(mailbox, RecoveryActor);
+    let (tx, mut rx) =
+        ActorScheduler::new_with_params(params.default_data_burst_limit, 512, *params);
+    let h = thread::spawn(move || {
+        let mut a = RecoveryActor { response_tx };
+        rx.run(&mut a);
+    });
     thread::sleep(Duration::from_millis(1));
 
     // Establish baseline
@@ -713,7 +627,7 @@ fn measure_burst_recovery(params: &SchedulerParams) -> f64 {
     }
 
     tx.send(Message::Shutdown).unwrap();
-    join(&response_rx);
+    h.join().unwrap();
 
     lats.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
     lats[lats.len() / 2]
@@ -722,6 +636,8 @@ fn measure_burst_recovery(params: &SchedulerParams) -> f64 {
 // ═══════════════════════════════════════════════════════════════════════════
 // Gaussian Process with RBF kernel
 // ═══════════════════════════════════════════════════════════════════════════
+
+const NDIM: usize = 10;
 
 struct GaussianProcess {
     xs: Vec<[f64; NDIM]>,
@@ -735,7 +651,7 @@ struct GaussianProcess {
 
 impl GaussianProcess {
     fn new() -> Self {
-        let bounds = bounds();
+        let bounds = SchedulerParams::bounds();
         let mut ls = [0.0; NDIM];
         for (i, (lo, hi)) in bounds.iter().enumerate() {
             ls[i] = (hi - lo) / 3.0;
@@ -888,7 +804,7 @@ impl Rng {
 }
 
 fn latin_hypercube(n: usize, rng: &mut Rng) -> Vec<[f64; NDIM]> {
-    let bounds = bounds();
+    let bounds = SchedulerParams::bounds();
     let mut result = vec![[0.0; NDIM]; n];
     for dim in 0..NDIM {
         let (lo, hi) = bounds[dim];
@@ -939,7 +855,7 @@ fn run_optimization() {
     let mut best_params = bp;
     let mut best_meas = baseline.clone();
 
-    gp.observe(vector_of(&bp), bc);
+    gp.observe(bp.to_vec(), bc);
 
     // 2. LHS exploration
     println!("\nPhase 1: Latin Hypercube exploration ({initial_samples} samples)...");
@@ -947,7 +863,7 @@ fn run_optimization() {
     let lhs = latin_hypercube(initial_samples, &mut rng);
 
     for (i, pt) in lhs.iter().enumerate() {
-        let p = params_at(pt);
+        let p = SchedulerParams::from_vec(pt);
         if p.min_backoff > p.max_backoff || p.jitter_min_pct + p.jitter_range_pct > 100 {
             continue;
         }
@@ -974,7 +890,7 @@ fn run_optimization() {
     // 3. BO loop
     println!("Phase 2: Bayesian optimization ({bo_iterations} iterations)...");
     flush();
-    let bounds = bounds();
+    let bounds = SchedulerParams::bounds();
 
     for iter in 0..bo_iterations {
         let f_best = *gp
@@ -998,7 +914,7 @@ fn run_optimization() {
             }
         }
 
-        let p = params_at(&best_cand);
+        let p = SchedulerParams::from_vec(&best_cand);
         if p.min_backoff > p.max_backoff || p.jitter_min_pct + p.jitter_range_pct > 100 {
             gp.observe(best_cand, best_cost * 2.0);
             continue;
@@ -1039,9 +955,9 @@ fn run_optimization() {
     print_domain_analysis(&best_params);
 
     println!("\n--- Optimized parameters ---");
-    let v = vector_of(&best_params);
-    let dv = vector_of(&bp);
-    for (i, name) in NAMES.iter().enumerate() {
+    let v = best_params.to_vec();
+    let dv = bp.to_vec();
+    for (i, name) in SchedulerParams::NAMES.iter().enumerate() {
         let pct = if dv[i] > 0.0 {
             ((v[i] - dv[i]) / dv[i]) * 100.0
         } else {
@@ -1059,9 +975,18 @@ fn run_optimization() {
         "    control_mgmt_buffer_size: {},",
         best_params.control_mgmt_buffer_size
     );
-    println!("    control_burst: {},", best_params.control_burst);
-    println!("    management_burst: {},", best_params.management_burst);
-    println!("    data_burst: {},", best_params.data_burst);
+    println!(
+        "    control_burst_multiplier: {},",
+        best_params.control_burst_multiplier
+    );
+    println!(
+        "    management_burst_multiplier: {},",
+        best_params.management_burst_multiplier
+    );
+    println!(
+        "    default_data_burst_limit: {},",
+        best_params.default_data_burst_limit
+    );
     println!("    spin_attempts: {},", best_params.spin_attempts);
     println!("    yield_attempts: {},", best_params.yield_attempts);
     println!(
@@ -1151,14 +1076,17 @@ fn print_domain_analysis(params: &SchedulerParams) {
     );
 
     // Buffer/burst analysis
-    let ctrl_burst = params.control_burst;
-    let mgmt_burst = params.management_burst;
+    let ctrl_burst = params.control_burst_limit();
+    let mgmt_burst = params.management_burst_limit();
     println!(
-        "  Control buffer:          {} slots, {} msgs/lap",
+        "  Control buffer:          {} slots, {} msgs/wake",
         params.control_mgmt_buffer_size, ctrl_burst
     );
-    println!("  Management burst:        {} msgs/lap", mgmt_burst);
-    println!("  Data burst:              {} msgs/lap", params.data_burst);
+    println!("  Management burst:        {} msgs/wake", mgmt_burst);
+    println!(
+        "  Data burst:              {} msgs/wake",
+        params.default_data_burst_limit
+    );
 
     // Penalty summary
     println!("  Penalties:");

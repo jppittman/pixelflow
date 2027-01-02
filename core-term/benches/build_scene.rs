@@ -50,7 +50,7 @@ fn bench_build_scene_single_dirty_row(c: &mut Criterion) {
 
     let mut app = TerminalApp::new_for_bench(emulator, Config::default(), fallback_font_path());
 
-    // The initial full build populates the cell buffer.
+    // Initial full build compiles the JIT cell-grid program and populates the cache.
     let initial = app.build_scene().expect("initial scene");
     let [width, height] = initial.extent();
     let mut frame = Frame::<PlatformPixel>::new(width, height);

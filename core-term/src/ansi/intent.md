@@ -1,6 +1,6 @@
 # core-term/src/ansi
 
-**Is.** The incremental recognizer that turns one [PTY stream](../io/intent.md)
+**Is.** The incremental recognizer that turns one [PTY stream](../io/event_monitor_actor/intent.md)
 into ordered printable runs and terminal commands.
 
 ## Owns
@@ -37,7 +37,8 @@ and `command`. [Commands](commands.rs) defines `AnsiCommand`, `C0Control`,
   [Parser tests](tests.rs) cover split escapes, malformed CSI recovery
   and fragmented UTF-8. [Pairwise SGR cases](pict_sgr_tests.rs) check
   combinations of attributes.
-- [Run equivalence](../../tests/print_text_equivalence.rs) checks what the
+- [Public parser cases](../../tests/ansi_parser_message_tests.rs) and
+  [run equivalence](../../tests/print_text_equivalence.rs) check what the
   consumer observes.
 
 ## Behind

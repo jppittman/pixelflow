@@ -2350,9 +2350,20 @@ mod tests {
 
     #[test]
     fn repeated_bake_of_the_same_kernel_hits_the_cache() {
-        // Every `Lattice::bake` optimizes its kernel, and callers such as a glyph atlas bake the
-        // same one again and again. Without the cache each bake would saturate from scratch.
-        // Compare the graph and not the time: a busy machine can make a hit look slow.
+        // The exact regression this cache exists to close: Lattice::bake
+        // calls optimize_runtime on EVERY bake of a Kernel, but real
+        // callers (GlyphCache, and criterion benches that measure "the JIT
+        // compile is cached, so iterations measure tabulation") bake the
+        // *same* kernel repeatedly. Without caching, every one of those
+        // calls re-runs full saturation from scratch — slower than not
+        // optimizing at all, since the downstream JIT compile was already
+        // cached and free.
+        //
+        // Build something big enough to land in the "classical" budget
+        // (>50 nodes) with real rewriting work to do (redundant
+        // sub-multiplications an FMA pass and commutativity/associativity
+        // actually have to chew on), so a cold run takes measurably longer
+        // than a hash lookup.
         fn build_arena() -> (ExprArena, ExprId) {
             let mut a = ExprArena::new();
             let x = a.push_var(0);
@@ -2368,20 +2379,32 @@ mod tests {
             (a, acc)
         }
 
-        // Built again each time: the cache keys on structure, not on the arena's identity.
-        let saturated = || {
-            let (arena, root) = build_arena();
-            let leaves = BTreeMap::new();
-            let job = Job {
-                input: BoundTerm::new(arena.term(root)).prepare(),
-                leaves: &leaves,
-                alternatives: &[],
-            };
-            saturated_for(&job, &mut runtime_optimizer(LatticeShape::POINT))
-                .expect("an admitted term")
-                .saturated
-        };
-        assert!(Arc::ptr_eq(&saturated(), &saturated()));
+        let (a1, r1) = build_arena();
+        let cold_start = std::time::Instant::now();
+        let arc1 =
+            optimize_runtime(a1.term(r1), crate::ir::LatticeShape::POINT).expect("must optimize");
+        let opt1 = &arc1.0;
+        let cold = cold_start.elapsed();
+
+        // A freshly built, structurally identical (but not reused) arena:
+        // proves the cache keys on shape, not on the first call's identity.
+        let (a2, r2) = build_arena();
+        let warm_start = std::time::Instant::now();
+        let arc2 =
+            optimize_runtime(a2.term(r2), crate::ir::LatticeShape::POINT).expect("must optimize");
+        let opt2 = &arc2.0;
+        let warm = warm_start.elapsed();
+
+        assert_eq!(
+            opt1.len(),
+            opt2.len(),
+            "cached and fresh optimization must agree on the result shape"
+        );
+        assert!(
+            warm < cold / 2 || warm < std::time::Duration::from_micros(200),
+            "expected the second call to hit the cache (warm {warm:?} vs cold {cold:?}) — \
+             a regression here means optimize_runtime is re-saturating every bake"
+        );
     }
 
     /// Slot order is the binding ABI: the JIT loads slot i's base pointer

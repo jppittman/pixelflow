@@ -1,6 +1,6 @@
 // src/os/pty_tests.rs
 
-use super::pty::{NixPty, PtyConfig};
+use super::pty::{NixPty, PtyChannel, PtyConfig};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use std::io::{ErrorKind, Read, Write};

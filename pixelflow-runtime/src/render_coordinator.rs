@@ -13,6 +13,7 @@
 use crate::display::messages::{Window, WindowMeta};
 use crate::geometry::PhysicalSize;
 use crate::platform::{PlatformMemory, PlatformPixel};
+use actor_scheduler::mealy::Credit;
 use pixelflow_graphics::render::renderer::{RenderRequest, RenderResponse};
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use pixelflow_graphics::render::scene::Scene;
 #[must_use = "a Step is a decision that only takes effect when the caller delivers it"]
 #[expect(
     clippy::large_enum_variant,
-    reason = "a step is taken as soon as it is returned, and a box would allocate every frame"
+    reason = "boxing RenderRequest would heap-allocate on every frame"
 )]
 pub enum Step {
     /// Nothing to do — no kernel to draw, or a render already in flight.
@@ -72,8 +73,8 @@ pub struct RenderCoordinator {
     /// Ownership bounds how many *buffers* exist and says nothing about how many *requests* do,
     /// which is why this flag is not redundant with holding the buffer.
     awaiting_grant: bool,
-    /// The renderer has a frame. It gets one at a time.
-    rendering: bool,
+    /// The one-outstanding-render bound on the coordinator → renderer edge.
+    render_credit: Credit,
     /// Latest kernel from the app — keep-latest, so a newer one replaces any frame that has not
     /// started rendering.
     ///
@@ -96,7 +97,7 @@ impl RenderCoordinator {
         Self {
             window: None,
             awaiting_grant: false,
-            rendering: false,
+            render_credit: Credit::new(1),
             pending_scene: None,
         }
     }
@@ -150,7 +151,8 @@ impl RenderCoordinator {
         &mut self,
         response: RenderResponse<PlatformPixel, WindowMeta, PlatformMemory>,
     ) -> Completed {
-        self.rendering = false;
+        // The render is over, so the edge's one credit is free again.
+        self.render_credit.release();
 
         let window = Window::rejoin(response.frame, response.meta);
         match response.render_time {
@@ -215,7 +217,9 @@ impl RenderCoordinator {
             // buffer in hand while the first is still out. The completion then arrives with
             // nowhere to put its buffer, and a *paused* completion overwrites the replacement,
             // stranding the driver's only current buffer and freezing the display.
-            if !self.rendering && !self.awaiting_grant {
+            //
+            // The credit already knows: it is the one-outstanding-render bound.
+            if self.render_credit.outstanding() == 0 && !self.awaiting_grant {
                 return Step::RequestWindow;
             }
             return Step::Idle;
@@ -223,8 +227,7 @@ impl RenderCoordinator {
 
         if let Some((Some(generation), _)) = &self.pending_scene {
             if window.generation < *generation {
-                // The driver replaced its pool after it lent this one. A paused renderer
-                // hands such a loan back.
+                // A paused renderer can return a loan from a retired pool.
                 return self.advance();
             }
             if window.generation > *generation {
@@ -235,18 +238,18 @@ impl RenderCoordinator {
             }
         }
 
-        // Look before taking the window apart: both halves stay here if the renderer is busy.
+        // Take the edge's single credit *before* taking the window apart — a refusal has to hand
+        // both halves back intact.
         //
-        // That is ordinary backpressure, not an error: vsync keeps asking for frames at
+        // A refusal is ordinary backpressure, not an error: vsync keeps asking for frames at
         // 60Hz while a render is in flight, so a frame arriving mid-render is the common case.
         // Dropping the pair would be the expensive kind of mistake — the window in hand during an
         // in-flight render is the live buffer, so losing it strands the display at whatever the
         // in-flight render happens to produce.
-        if self.rendering {
+        if !self.render_credit.try_consume() {
             self.window = Some(window);
             return Step::Idle;
         }
-        self.rendering = true;
 
         let (_, scene) = self
             .pending_scene
@@ -572,7 +575,7 @@ mod tests {
     /// With a 2-frame `WindowKeeper`, completing frame N emits `present` and immediately
     /// requests the next buffer; the keeper grants the second buffer while frame N is still
     /// in-flight in presentation, allowing frame N+1 to start rendering immediately without
-    /// breaking the single-render-in-flight bound.
+    /// violating the single-render-in-flight credit bound.
     #[test]
     fn frame_n_plus_1_starts_rendering_while_frame_n_is_still_presenting() {
         let mut keeper = keeper_at((100, 100), (100, 100), 1.0);

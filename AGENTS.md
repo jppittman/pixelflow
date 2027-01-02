@@ -59,7 +59,7 @@ Enforced by `scripts/check-platform-seams.sh` (`scripts/platform_seam_allowlist.
 
 ## Workspace Structure
 
-Workspace with 10 member crates (each crate and `mod.rs` directory carries an `intent.md`; read it before editing):
+Workspace with 11 member crates (each crate and `mod.rs` directory carries an `intent.md`; read it before editing):
 
 | Crate | Purpose |
 |-------|---------|
@@ -71,6 +71,7 @@ Workspace with 10 member crates (each crate and `mod.rs` directory carries an `i
 | `pixelflow-ml` | Graphics ML experiments (harmonic attention, SH feature maps). Not part of the compiler cost model. |
 | `pixelflow-runtime` | Display/input/audio drivers (macOS Cocoa/Metal, Linux X11, Web WASI/WebGPU), vsync, render pool. |
 | `actor-scheduler` | Cooperative run queue, mailboxes, and priority lanes (`Control > Management > Data`). |
+| `actor-scheduler-macros` | Procedural macros for the actor system. |
 | `core-term` | Terminal emulator: PTY I/O, ANSI parser, emulator state, key translation. |
 | `xtask` | Build tooling: ISA test matrix (`isa-matrix`), macOS app bundling (`bundle-run`). |
 

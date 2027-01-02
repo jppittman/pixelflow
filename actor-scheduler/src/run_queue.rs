@@ -3,8 +3,7 @@
 //! A worker takes the mailbox at the front, runs one message, and puts the mailbox at the back
 //! if it has more. Every runnable mailbox therefore gets a turn before any gets a second, however
 //! deep one of them is, so mailboxes need no priority among themselves. When nobody else is
-//! waiting the front *is* the back, and the worker carries on with the mailbox it had, without
-//! going through the queue's lock.
+//! waiting the front *is* the back, and the worker carries on with the mailbox it had.
 //!
 //! A mailbox is in one of three places: resting, waiting in the queue, or with one worker. It is
 //! never in two, which is what keeps its messages in order and its state in one pair of hands
@@ -26,12 +25,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, TryLockError};
 
-use crate::cache_padded::CachePadded;
-use crate::host::Bell;
-use crate::mealy::{Inbox, Lane, Lanes, Node, PortTarget, Prioritized, Step, Transducer, Wiring};
-use crate::sharded::{InboxBuilder, ShardedInbox};
+use crate::mealy::{Inbox, Lane, Lanes, Node, PortTarget, Step, Transducer, Wiring};
+use crate::sharded::InboxBuilder;
 use crate::spsc::{SpscReceiver, SpscSender, TrySendError, spsc_channel};
-use crate::{ActorHandle, SchedulerParams, Waker, WorkerSpawner};
+use crate::{ActorHandle, SchedulerParams, SendError, Waker, WorkerSpawner};
 
 thread_local! {
     /// Whether this thread works for a [`RunQueue`], and so belongs to nobody's event loop.
@@ -123,7 +120,7 @@ impl RunQueue {
     pub fn place(&self) -> Place {
         Place(Arc::new(Slot {
             queue: Arc::clone(&self.0),
-            at: CachePadded::new(AtomicU8::new(RESTING)),
+            at: AtomicU8::new(RESTING),
             evicted: AtomicBool::new(false),
             node: Mutex::new(None),
         }))
@@ -132,10 +129,7 @@ impl RunQueue {
 
 impl Drop for RunQueue {
     fn drop(&mut self) {
-        let mut state = self.0.lock();
-        state.closed = true;
-        self.0.wanted.store(true, Ordering::Relaxed);
-        drop(state);
+        self.0.lock().closed = true;
         self.0.work.notify_all();
     }
 }
@@ -202,10 +196,6 @@ impl std::fmt::Debug for Seat {
 struct Shared {
     state: Mutex<State>,
     work: Condvar,
-    /// Whether a worker should come back to the queue after the message it is running: another
-    /// mailbox is waiting, or the queue has closed. Written under the lock and read without it.
-    /// A reader that misses a change finds it after one more message.
-    wanted: AtomicBool,
 }
 
 #[derive(Default)]
@@ -228,7 +218,6 @@ impl Shared {
             return;
         }
         state.ready.push_back(slot);
-        self.wanted.store(true, Ordering::Relaxed);
         drop(state);
         self.work.notify_one();
     }
@@ -242,8 +231,6 @@ impl Shared {
                 return None;
             }
             if let Some(slot) = state.ready.pop_front() {
-                self.wanted
-                    .store(!state.ready.is_empty(), Ordering::Relaxed);
                 return Some(slot);
             }
             state = self.work.wait(state).expect("a worker panicked");
@@ -309,9 +296,7 @@ const RUNNING: u8 = 2;
 /// what publishes the message behind a wake to the worker that takes the next turn.
 pub(crate) struct Slot {
     queue: Arc<Shared>,
-    /// On a cache line of its own. Every sender writes it on every message, and the worker reads
-    /// the rest of the slot on every message.
-    at: CachePadded<AtomicU8>,
+    at: AtomicU8,
     /// Set before the wake that brings a worker to drop the mailbox.
     evicted: AtomicBool,
     /// Never contended: only the worker that made `at` `RUNNING` looks inside.
@@ -342,17 +327,11 @@ impl Slot {
         self.wake();
     }
 
-    /// Whether the worker running this mailbox has something to do other than its next message.
-    fn is_wanted_back(&self) -> bool {
-        self.evicted.load(Ordering::Acquire) || self.queue.wanted.load(Ordering::Relaxed)
-    }
-
     fn node(&self) -> MutexGuard<'_, Option<Box<dyn Run>>> {
         lock_briefly(&self.node)
     }
 
-    /// Run one message, and the ones after it for as long as no other mailbox is waiting.
-    /// Returns the slot if it should go back in the queue.
+    /// Run one message. Returns the slot if it should go back in the queue.
     fn turn(self: Arc<Self>) -> Option<Arc<Self>> {
         self.at.swap(RUNNING, Ordering::AcqRel);
         CURRENT.set(Some(Arc::clone(&self)));
@@ -361,15 +340,7 @@ impl Slot {
             None => Step::Idle,
             Some(_) if self.evicted.load(Ordering::Acquire) => Step::Halted,
             // Unwind safe because a mailbox that panicked is dropped and never polled again.
-            Some(node) => catch_unwind(AssertUnwindSafe(|| {
-                loop {
-                    let step = node.poll();
-                    if step != Step::Ran || self.is_wanted_back() {
-                        return step;
-                    }
-                }
-            }))
-            .unwrap_or(Step::Halted),
+            Some(node) => catch_unwind(AssertUnwindSafe(|| node.poll())).unwrap_or(Step::Halted),
         };
         let finished = if step == Step::Halted {
             node.take()
@@ -409,6 +380,7 @@ impl Slot {
 pub struct GreenSender<T> {
     tx: SpscSender<T>,
     waker: LastWake,
+    params: SchedulerParams,
 }
 
 /// A sender's hold on the mailbox it feeds. Declared after the lanes it goes with, so that they
@@ -417,7 +389,7 @@ pub(crate) struct LastWake(pub(crate) Waker);
 
 impl Drop for LastWake {
     fn drop(&mut self) {
-        self.0.wake();
+        self.0.wake_mailbox();
     }
 }
 
@@ -425,10 +397,35 @@ impl<T> GreenSender<T> {
     /// Pair an inbox sender with the waker of the mailbox that owns the receiver.
     #[must_use]
     pub fn new(tx: SpscSender<T>, waker: Waker) -> Self {
+        Self::new_with_params(tx, waker, SchedulerParams::DEFAULT)
+    }
+
+    /// [`new`](Self::new) with explicit backoff tuning for [`send`](Self::send). Tests use
+    /// this to make the timeout short; production senders have no reason to deviate from
+    /// [`SchedulerParams::DEFAULT`].
+    #[must_use]
+    pub fn new_with_params(tx: SpscSender<T>, waker: Waker, params: SchedulerParams) -> Self {
+        params.validate();
         Self {
             tx,
             waker: LastWake(waker),
+            params,
         }
+    }
+
+    /// Deliver a message, waiting with bounded patience when the inbox is full.
+    ///
+    /// For a thread of its own. An actor in a [`RunQueue`] returns its message and lets
+    /// [`send_port`](crate::mealy::send_port) deliver it, because waiting here holds a worker.
+    ///
+    /// # Errors
+    ///
+    /// [`SendError::Timeout`] if the inbox stayed full past `params.max_backoff`;
+    /// [`SendError::Disconnected`] if the actor is gone.
+    pub fn send(&self, msg: T) -> Result<(), SendError> {
+        crate::send_with_backoff(&self.tx, msg, &self.params)?;
+        self.waker.0.wake();
+        Ok(())
     }
 
     /// Whether the inbox has no room for a message. A wiring that must fill several inboxes or
@@ -453,82 +450,41 @@ impl<T> std::fmt::Debug for GreenSender<T> {
     }
 }
 
-/// Registers the producers of an actor that will run in a [`RunQueue`], or on a host thread that
-/// answers a [`Bell`].
+/// Registers the producers of an actor that will run in a [`RunQueue`].
 ///
-/// The [`ActorHandle`]s are the same type, so a producer cannot tell which it is sending to.
-/// `Message::Shutdown` ends the mailbox at either.
-pub struct MailboxBuilder<D, C, M, P = Place> {
-    place: P,
-    waker: Waker,
-    lanes: LaneBuilders<D, C, M>,
+/// The counterpart of [`ActorBuilder`](crate::ActorBuilder), whose actor has a thread. The
+/// [`ActorHandle`]s are the same type, so a producer cannot tell which it is sending to.
+/// `Message::Shutdown` evicts the mailbox.
+pub struct MailboxBuilder<D, C, M> {
+    place: Place,
+    data: InboxBuilder<D>,
+    control: InboxBuilder<C>,
+    management: InboxBuilder<M>,
     params: SchedulerParams,
-}
-
-type LaneBuilders<D, C, M> = Lanes<InboxBuilder<C>, InboxBuilder<M>, InboxBuilder<D>>;
-
-fn lane_builders<D, C, M>(data_capacity: usize, params: &SchedulerParams) -> LaneBuilders<D, C, M> {
-    params.validate();
-    Lanes {
-        control: InboxBuilder::new(params.control_mgmt_buffer_size),
-        management: InboxBuilder::new(params.control_mgmt_buffer_size),
-        data: InboxBuilder::new(data_capacity),
-    }
-}
-
-/// The three lanes of a mailbox, taken by priority.
-pub type Mail<D, C, M> = Prioritized<ShardedInbox<C>, ShardedInbox<M>, ShardedInbox<D>>;
-
-impl<D, C, M, P> MailboxBuilder<D, C, M, P> {
-    /// Register a producer, with a ring of its own in every lane.
-    pub fn add_producer(&mut self) -> ActorHandle<D, C, M> {
-        ActorHandle {
-            tx_data: self.lanes.data.add_producer(),
-            tx_control: self.lanes.control.add_producer(),
-            tx_mgmt: self.lanes.management.add_producer(),
-            waker: LastWake(self.waker.clone()),
-            params: self.params,
-        }
-    }
-
-    fn seal(self) -> (P, Mail<D, C, M>) {
-        let lanes = Lanes {
-            control: self.lanes.control.build(),
-            management: self.lanes.management.build(),
-            data: self.lanes.data.build(),
-        };
-        (self.place, lanes.by_priority(self.params))
-    }
-}
-
-impl<D, C, M> MailboxBuilder<D, C, M, ()> {
-    /// Give each producer room for `data_capacity` data messages to whoever answers `bell`.
-    #[must_use]
-    pub fn hosted(bell: Arc<Bell>, data_capacity: usize, params: SchedulerParams) -> Self {
-        Self {
-            place: (),
-            waker: Waker::hosted(bell),
-            lanes: lane_builders(data_capacity, &params),
-            params,
-        }
-    }
-
-    /// What the host reads, usually through a [`Node`].
-    #[must_use]
-    pub fn mail(self) -> Mail<D, C, M> {
-        self.seal().1
-    }
 }
 
 impl<D, C, M> MailboxBuilder<D, C, M> {
     /// Give each producer room for `data_capacity` data messages.
     #[must_use]
     pub fn new(place: Place, data_capacity: usize, params: SchedulerParams) -> Self {
+        params.validate();
         Self {
-            waker: place.waker(),
             place,
-            lanes: lane_builders(data_capacity, &params),
+            data: InboxBuilder::new(data_capacity),
+            control: InboxBuilder::new(params.control_mgmt_buffer_size),
+            management: InboxBuilder::new(params.control_mgmt_buffer_size),
             params,
+        }
+    }
+
+    /// Register a producer, with a ring of its own in every lane.
+    pub fn add_producer(&mut self) -> ActorHandle<D, C, M> {
+        ActorHandle {
+            tx_data: self.data.add_producer(),
+            tx_control: self.control.add_producer(),
+            tx_mgmt: self.management.add_producer(),
+            waker: LastWake(self.place.waker()),
+            params: self.params,
         }
     }
 
@@ -541,8 +497,13 @@ impl<D, C, M> MailboxBuilder<D, C, M> {
         C: Send + 'static,
         M: Send + 'static,
     {
-        let (place, mail) = self.seal();
-        place.start(Node::new(actor, mail, wiring))
+        let lanes = Lanes {
+            control: self.control.build(),
+            management: self.management.build(),
+            data: self.data.build(),
+        };
+        self.place
+            .start(Node::new(actor, lanes.by_priority(self.params), wiring))
     }
 }
 

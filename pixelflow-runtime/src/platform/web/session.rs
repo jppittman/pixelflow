@@ -8,8 +8,7 @@ use crate::{
     engine_troupe::Run,
 };
 use actor_scheduler::{
-    HandlerError, WorkerSpawner,
-    mealy::Step,
+    HandlerError, WakeHandler, WorkerSpawner,
     spsc::{SpscReceiver, TryRecvError, spsc_channel},
 };
 use std::{
@@ -140,12 +139,7 @@ extern "C" fn dispatch() -> bool {
         if !s.playing {
             return false;
         }
-        match s.run.driver.pass() {
-            Step::Halted => s.playing = false,
-            // Another turn of the page's loop, so that it stays alive in between.
-            Step::Ran | Step::Blocked => super::bell().ring(),
-            Step::Idle => {}
-        }
+        s.playing = super::dispatch(&mut s.run.inbox, &mut s.run.driver);
         Sinks::publish();
         if !s.playing {
             s.run.finish().expect("the engine quit on purpose");
@@ -159,7 +153,7 @@ extern "C" fn refresh(period_ms: f64) {
     super::refresh(Duration::from_secs_f64(period_ms / 1000.));
     if !dispatch() {
         // The host learns that the run has ended from its own callback.
-        super::bell().ring();
+        super::waker().wake();
     }
 }
 
@@ -175,10 +169,10 @@ extern "C" fn audio_open(sink: u64, rate: u32) {
         };
         scene
     });
-    let bell = super::bell();
+    let waker = super::waker();
     WebWorkers.spawn(move || {
         // A sink closed meanwhile has dropped the receiver and wants nothing.
         drop(tx.try_send(scene.prepare(rate)));
-        bell.ring();
+        waker.wake();
     });
 }

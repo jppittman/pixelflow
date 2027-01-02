@@ -7,20 +7,21 @@ use std::sync::mpsc::Sender;
 
 pub(crate) type DriverMessage = Message<DisplayData, DisplayControl, DisplayMgmt>;
 
-pub(crate) type DriverHandle = ActorHandle<DisplayData, DisplayControl, DisplayMgmt>;
-
 /// A mailbox's own producer of the driver.
 ///
 /// The driver stops when any line drops, so a window cannot stay up without a mailbox it needs.
 /// Whoever runs the driver tells the two endings apart by whether [`quit`](Self::quit) came first.
 pub(crate) struct DriverLine {
-    driver: DriverHandle,
+    driver: ActorHandle<DisplayData, DisplayControl, DisplayMgmt>,
     /// Closes when the last line drops.
     quits: Sender<()>,
 }
 
 impl DriverLine {
-    pub(crate) fn new(driver: DriverHandle, quits: Sender<()>) -> Self {
+    pub(crate) fn new(
+        driver: ActorHandle<DisplayData, DisplayControl, DisplayMgmt>,
+        quits: Sender<()>,
+    ) -> Self {
         Self { driver, quits }
     }
 

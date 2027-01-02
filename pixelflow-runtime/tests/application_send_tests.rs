@@ -1,33 +1,48 @@
-//! A mailbox is a port for engine events. Each `EngineEvent` must arrive
+//! An actor with a thread of its own is a port for engine events. Each `EngineEvent` must arrive
 //! on the lane its variant names, or come back whole.
 
-use actor_scheduler::mealy::{Inbox, Lane, PortTarget};
-use actor_scheduler::{ActorHandle, Bell, Mail, MailboxBuilder, SchedulerParams, TrySendError};
+use actor_scheduler::mealy::PortTarget;
+use actor_scheduler::{
+    Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, SystemStatus, TrySendError,
+};
 use pixelflow_runtime::api::public::{
     EngineEvent, EngineEventControl, EngineEventData, EngineEventManagement,
 };
 use pixelflow_runtime::display::messages::WindowId;
 use pixelflow_runtime::input::{KeySymbol, Modifiers};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-type Handle = ActorHandle<EngineEventData, EngineEventControl, EngineEventManagement>;
+/// Records which lane each delivered event arrived on.
+#[derive(Default)]
+struct LaneLog {
+    lanes: Vec<&'static str>,
+}
 
-/// A mailbox with room for `capacity` data messages.
-fn mailbox(
-    capacity: usize,
-) -> (
-    Handle,
-    Mail<EngineEventData, EngineEventControl, EngineEventManagement>,
-) {
-    let bell = Arc::new(Bell::new(None));
-    let mut builder = MailboxBuilder::hosted(bell, capacity, SchedulerParams::DEFAULT);
-    (builder.add_producer(), builder.mail())
+impl Actor<EngineEventData, EngineEventControl, EngineEventManagement> for LaneLog {
+    fn handle_data(&mut self, _msg: EngineEventData) -> HandlerResult {
+        self.lanes.push("data");
+        Ok(())
+    }
+
+    fn handle_control(&mut self, _msg: EngineEventControl) -> HandlerResult {
+        self.lanes.push("control");
+        Ok(())
+    }
+
+    fn handle_management(&mut self, _msg: EngineEventManagement) -> HandlerResult {
+        self.lanes.push("management");
+        Ok(())
+    }
+
+    fn handle_os(&mut self, _status: SystemStatus) -> Result<ActorStatus, HandlerError> {
+        Ok(ActorStatus::Idle)
+    }
 }
 
 #[test]
 fn a_port_delivers_each_engine_event_on_the_lane_of_its_variant() {
-    let (handle, mut mail) = mailbox(100);
+    let (handle, mut scheduler) = ActorScheduler::new(10, 100);
+    let mut log = LaneLog::default();
     let now = Instant::now();
 
     handle
@@ -59,19 +74,20 @@ fn a_port_delivers_each_engine_event_on_the_lane_of_its_variant() {
         }))
         .expect("control event should be accepted");
 
-    let lanes: Vec<_> = std::iter::from_fn(|| mail.take().ok())
-        .map(|event| match event {
-            Lane::Control(_) => "control",
-            Lane::Management(_) => "management",
-            Lane::Data(_) => "data",
-        })
-        .collect();
-    assert_eq!(lanes, ["control", "management", "data"]);
+    while log.lanes.len() < 3 {
+        assert!(
+            !scheduler.poll_once(&mut log),
+            "the scheduler exited before delivering all three events"
+        );
+    }
+
+    // Priority drain: control first, then management, then data.
+    assert_eq!(log.lanes, vec!["control", "management", "data"]);
 }
 
 #[test]
 fn an_event_that_does_not_fit_comes_back_as_it_was() {
-    let (handle, mail) = mailbox(1);
+    let (handle, scheduler) = ActorScheduler::new(1, 1);
     let request = || {
         EngineEvent::Management(EngineEventManagement::KeyDown {
             key: KeySymbol::Enter,
@@ -91,7 +107,7 @@ fn an_event_that_does_not_fit_comes_back_as_it_was() {
             ..
         }))
     ));
-    drop(mail);
+    drop(scheduler);
     assert!(matches!(
         handle.try_deliver(request()),
         Err(TrySendError::Disconnected(EngineEvent::Management(_)))

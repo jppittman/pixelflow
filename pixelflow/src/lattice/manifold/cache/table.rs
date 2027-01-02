@@ -108,27 +108,11 @@ impl TileTable {
         if self.tiles.complete() {
             return;
         }
-        self.compute(origins.map(|origin| self.slot(origin)));
-    }
-
-    /// Append the slots among `origins` that are not ready to `missing`, each
-    /// once. Computes nothing, so that several threads can [`fill`](Self::fill)
-    /// different ones.
-    ///
-    /// # Panics
-    ///
-    /// Panics if an origin lies outside the table.
-    pub fn missing(
-        &self,
-        origins: impl Iterator<Item = (f32, f32)>,
-        missing: &mut Vec<(f32, f32)>,
-    ) {
-        if self.tiles.complete() {
-            return;
-        }
-        missing.extend(origins.filter(|&origin| !self.tiles.ready(self.slot(origin))));
-        missing.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
-        missing.dedup();
+        // Narrow division, since a frame asks for every cell it draws.
+        let slot = (self.side + 2 * APRON) as u32;
+        let columns = self.tiles.columns();
+        let index = |x: f32| (x as u32 / slot) as usize;
+        self.compute(origins.map(|(x, y)| index(y) * columns + index(x)));
     }
 
     /// Compute every recorded slot on this thread and copy the whole table,
@@ -171,13 +155,6 @@ impl TileTable {
 
     fn recipes(&self) -> MutexGuard<'_, Vec<Option<Recipe>>> {
         self.recipes.lock().expect("tile table poisoned")
-    }
-
-    fn slot(&self, (x, y): (f32, f32)) -> usize {
-        // Narrow division, since a frame asks for every cell it draws.
-        let pitch = (self.side + 2 * APRON) as u32;
-        let index = |x: f32| (x as u32 / pitch) as usize;
-        index(y) * self.tiles.columns() + index(x)
     }
 
     fn origin(&self, slot: usize) -> (f32, f32) {

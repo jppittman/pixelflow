@@ -2,14 +2,13 @@
 
 use super::waker::X11Waker;
 use crate::display::messages::{
-    DisplayControl, DisplayEvent, DisplayMgmt, Surface, Window, WindowId,
+    DisplayControl, DisplayData, DisplayEvent, DisplayMgmt, Surface, Window, WindowId,
 };
-use crate::display::ops::{DriverOut, PlatformOps, Pump};
+use crate::display::ops::{DriverOut, PlatformOps};
 use crate::error::RuntimeError;
 use crate::platform::PlatformFrame;
 use crate::platform::linux::window::X11Window;
-
-use actor_scheduler::HandlerError;
+use actor_scheduler::{ActorStatus, HandlerError, SystemStatus};
 use log::info;
 use std::mem;
 use std::sync::Arc;
@@ -32,7 +31,7 @@ pub struct LinuxOps {
     /// What frames are made of on this connection, probed once in [`LinuxOps::new`].
     memory: MemoryKind,
     /// Shown frames the server has not finished reading, by segment, in put order. Each leaves
-    /// when its `ShmCompletion` arrives in `pump`, and not before: until then the server
+    /// when its `ShmCompletion` arrives in `handle_os`, and not before: until then the server
     /// may read it, so it must not be lent (§2, "Release is a fact the OS reports").
     in_flight: Vec<(xshm::ShmSeg, Window)>,
     window: Option<X11Window>,
@@ -48,7 +47,7 @@ impl LinuxOps {
     /// it at itself when it is created, so there is no other waker these ops could use.
     ///
     /// Takes no engine handle: outbound events are returned via `DriverOut`, so these ops can
-    /// be driven with no engine running at all.
+    /// be driven with no engine running at all. `PlatformActor` performs the sends.
     ///
     /// Refuses a screen whose pixels are not laid out as `PlatformPixel`'s (its
     /// `Pixel::packed_shifts`), naming both layouts: that is
@@ -109,7 +108,7 @@ impl LinuxOps {
             )));
         };
         let (_, window) = self.in_flight.remove(index);
-        out.released.push(window);
+        out.blitted(window);
         Ok(())
     }
 
@@ -162,7 +161,8 @@ impl PlatformOps for LinuxOps {
     /// Show the frame. The path is the frame's memory: a shared segment is named to the server
     /// and waits in `in_flight` for its completion; a heap frame is copied and released at
     /// once.
-    fn present(&mut self, window: Window) -> Result<Option<Window>, HandlerError> {
+    fn handle_data(&mut self, data: DisplayData, out: &mut DriverOut) -> Result<(), HandlerError> {
+        let DisplayData::Present { window } = data;
         let Some(x11_window) = &self.window else {
             return Err(HandlerError::new(format!(
                 "X11: Present of frame {} for window {:?} with no X window to show it in",
@@ -177,13 +177,13 @@ impl PlatformOps for LinuxOps {
                 let shmseg = segment.shmseg();
                 shown(x11_window.show_shared(segment))?;
                 self.in_flight.push((shmseg, window));
-                Ok(None)
             }
             X11Memory::Heap(_) => {
                 shown(x11_window.show_heap(&window.frame))?;
-                Ok(Some(window))
+                out.blitted(window);
             }
         }
+        Ok(())
     }
 
     fn handle_control(
@@ -193,8 +193,8 @@ impl PlatformOps for LinuxOps {
     ) -> Result<(), actor_scheduler::HandlerError> {
         if let Some(window) = &mut self.window {
             match ctrl {
-                DisplayControl::FrameAnswered | DisplayControl::FrameRate(_) => {
-                    unreachable!("the driver paces itself")
+                DisplayControl::Pacing(_) | DisplayControl::Rendered(_) => {
+                    unreachable!("platform consumes pacing events")
                 }
                 DisplayControl::SetTitle { title, .. } => {
                     window.set_title(&title);
@@ -288,7 +288,7 @@ impl PlatformOps for LinuxOps {
                     )));
                 }
             }
-            // Answered by the driver from its keeper; the ops hold no buffer.
+            // Answered by `PlatformActor` from its keeper; the ops hold no buffer.
             DisplayMgmt::RequestWindow => {}
             DisplayMgmt::RequestAudioDevices => out.event(DisplayEvent::AudioDevices {
                 devices: super::audio::devices(),
@@ -310,34 +310,41 @@ impl PlatformOps for LinuxOps {
         Ok(())
     }
 
-    fn pump(&mut self, pump: Pump<'_>, out: &mut DriverOut) -> Result<(), HandlerError> {
-        // With no window the waker has no target, and nothing would end a blocking read.
+    fn handle_os(
+        &mut self,
+        status: SystemStatus,
+        out: &mut DriverOut,
+    ) -> Result<ActorStatus, HandlerError> {
+        // With no window the waker has no target, so nothing could interrupt a blocking read.
         if self.window.is_none() {
-            if let Pump::Wait(bell) = pump {
-                bell.park();
-            }
-            return Ok(());
+            return Ok(ActorStatus::Idle);
         }
         let display = self.connection.display();
+        // If Busy, check pending without blocking. If Idle, block on XNextEvent (the waker
+        // interrupts it; so does a completion).
         // SAFETY: event reads on a live connection.
-        if let Pump::Wait(_) = pump
-            && unsafe { xlib::XPending(display) } == 0
-        {
-            let timed = match &self.clock {
-                Some(clock) => clock.wait_for_fallback(display)?,
-                None => false,
-            };
-            if !timed {
-                // Until an event: input, a refresh, a completion, or the waker's.
-                let mut event: xlib::XEvent = unsafe { mem::zeroed() };
-                unsafe { xlib::XNextEvent(display, &mut event) };
-                self.dispatch(&event, out)?;
+        if let Some(clock) = &mut self.clock {
+            if matches!(status, SystemStatus::Idle) && unsafe { xlib::XPending(display) == 0 } {
+                clock.wait_for_fallback(display)?;
+            }
+            if let Some(tick) = clock.fallback() {
+                out.refresh = Some(tick);
+                self.drain_pending(out)?;
+                return Ok(ActorStatus::Busy);
             }
         }
-        if let Some(tick) = self.clock.as_mut().and_then(|clock| clock.fallback()) {
-            out.refresh = Some(tick);
+        let has_event = match status {
+            SystemStatus::Idle => true,
+            SystemStatus::Busy => unsafe { xlib::XPending(display) > 0 },
+        };
+        if !has_event {
+            return Ok(ActorStatus::Idle);
         }
-        self.drain_pending(out)
+        let mut event: xlib::XEvent = unsafe { mem::zeroed() };
+        unsafe { xlib::XNextEvent(display, &mut event) };
+        self.dispatch(&event, out)?;
+        self.drain_pending(out)?;
+        Ok(ActorStatus::Busy)
     }
 }
 

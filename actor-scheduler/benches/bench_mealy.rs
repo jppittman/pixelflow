@@ -1,14 +1,13 @@
-//! A handler on a three-lane mailbox against a bare transducer on one ring.
+//! Mealy transducer vs the existing `Actor` path.
 //!
 //! Two comparisons, both moving the same messages through the same logic:
 //!
 //! 1. **dispatch** — one actor, single thread, drained to completion. Isolates the cost of a
-//!    step: return-a-port-struct + scheduler-side flush, against handler-calls-send behind a
-//!    mailbox's three lanes.
-//! 2. **pipeline** — three actors chained. With a worker thread per actor, every message pays
-//!    a cross-thread ring hop and a wake. With all three polled on one thread in topological
-//!    order, a message walks the whole pipeline in one sweep with no wake and no cross-core
-//!    traffic.
+//!    step: return-a-port-struct + scheduler-side flush, against handler-calls-send.
+//! 2. **pipeline** — three actors chained. The existing path needs one OS thread per actor,
+//!    so every message pays a cross-thread ring hop and a doorbell wake. The transducer path
+//!    runs all three on one thread in topological order, so a message walks the whole
+//!    pipeline in one sweep with no wake and no cross-core traffic.
 //!
 //! The second is the honest measure of the design: the dispatch delta is small either way,
 //! but the thread-hop that disappears is not.
@@ -16,11 +15,9 @@
 use actor_scheduler::mealy::{Flush, Node, Step, Transducer, Wiring, all, send_port};
 use actor_scheduler::spsc::{SpscSender, spsc_channel};
 use actor_scheduler::{
-    ActorHandle, Bell, Handler, HandlerError, MailboxBuilder, Message, RunQueue, SchedulerParams,
-    Stateful,
+    Actor, ActorScheduler, ActorStatus, HandlerError, HandlerResult, Message, SystemStatus,
 };
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
-use std::sync::{Arc, mpsc};
 
 const MESSAGES: [usize; 3] = [1_000, 10_000, 100_000];
 
@@ -44,18 +41,16 @@ struct Echo(#[expect(dead_code, reason = "the payload is moved, never read")] u8
 // 1. Dispatch: one actor, one thread
 // ────────────────────────────────────────────────────────────────────────────
 
-/// How many messages an actor has handled. Not `Copy`: it is the actor's one state.
-struct Seen(u64);
-
-/// Handler path: the handler holds the senders and calls them itself.
+/// Existing path: the handler holds the senders and calls them itself.
 struct SendingActor {
     engine: SpscSender<Render>,
     write: SpscSender<Echo>,
+    seen: u64,
 }
 
-impl Handler<(Seen, u8), (Seen, ()), (Seen, ())> for SendingActor {
-    type Out = (Seen, ());
-    fn handle_data(&self, (Seen(seen), byte): (Seen, u8)) -> Result<Self::Out, HandlerError> {
+impl Actor<u8, (), ()> for SendingActor {
+    fn handle_data(&mut self, byte: u8) -> HandlerResult {
+        self.seen += 1;
         // Rings are sized so neither can fill; a failure would invalidate the measurement.
         self.engine
             .try_send(Render(byte))
@@ -63,31 +58,16 @@ impl Handler<(Seen, u8), (Seen, ()), (Seen, ())> for SendingActor {
         self.write
             .try_send(Echo(byte))
             .expect("write ring sized for the run");
-        Ok((Seen(seen + 1), ()))
+        Ok(())
     }
-    fn handle_control(&self, (seen, ()): (Seen, ())) -> Result<Self::Out, HandlerError> {
-        Ok((seen, ()))
+    fn handle_control(&mut self, (): ()) -> HandlerResult {
+        Ok(())
     }
-    fn handle_management(&self, (seen, ()): (Seen, ())) -> Result<Self::Out, HandlerError> {
-        Ok((seen, ()))
+    fn handle_management(&mut self, (): ()) -> HandlerResult {
+        Ok(())
     }
-}
-
-/// The wiring of an actor that returns nothing to deliver.
-struct Nowhere;
-
-impl Wiring for Nowhere {
-    type Out = ();
-    fn flush(&mut self, (): &mut ()) -> Flush {
-        Flush::Done
-    }
-}
-
-/// A mailbox whose data lane may run `messages` in a row before the other lanes are looked at.
-fn data_in_one_burst(messages: usize) -> SchedulerParams {
-    SchedulerParams {
-        data_burst: messages.max(1),
-        ..SchedulerParams::DEFAULT
+    fn handle_os(&mut self, _: SystemStatus) -> Result<ActorStatus, HandlerError> {
+        Ok(ActorStatus::Idle)
     }
 }
 
@@ -140,42 +120,25 @@ fn bench_dispatch(c: &mut Criterion) {
             b.iter(|| {
                 let (tx_engine, mut rx_engine) = spsc_channel::<Render>(cap);
                 let (tx_write, mut rx_write) = spsc_channel::<Echo>(cap);
-                // Hosted, so the benchmark thread is the one that runs the mailbox.
-                let bell = Arc::new(Bell::new(None));
-                let mut mailbox = MailboxBuilder::<u8, (), (), ()>::hosted(
-                    Arc::clone(&bell),
-                    cap,
-                    data_in_one_burst(n),
-                );
-                let handle = mailbox.add_producer();
-                let mut node = Node::new(
-                    Stateful::new(
-                        SendingActor {
-                            engine: tx_engine,
-                            write: tx_write,
-                        },
-                        Seen(0),
-                    ),
-                    mailbox.mail(),
-                    Nowhere,
-                );
+                let (handle, mut sched) = ActorScheduler::<u8, (), ()>::new(n.max(1), cap);
+                let mut actor = SendingActor {
+                    engine: tx_engine,
+                    write: tx_write,
+                    seen: 0,
+                };
 
                 for i in 0..n {
                     handle.send(Message::Data(i as u8)).unwrap();
                 }
-                assert!(bell.answer(), "nobody sent a shutdown");
-                while node.actor().state().0 < n as u64 {
-                    if node.poll() != Step::Ran {
+                while actor.seen < n as u64 {
+                    if sched.poll_once(&mut actor) {
                         break;
                     }
                 }
 
-                // A loop that left early would time a shorter run under the same name.
-                assert_eq!(node.actor().state().0, n as u64, "every message is handled");
-
                 while rx_engine.try_recv().is_ok() {}
                 while rx_write.try_recv().is_ok() {}
-                black_box(node.actor().state().0)
+                black_box(actor.seen)
             });
         });
 
@@ -216,54 +179,29 @@ fn bench_dispatch(c: &mut Criterion) {
 // 2. Pipeline: three actors chained
 // ────────────────────────────────────────────────────────────────────────────
 
-/// A stage's count, which it reports as it leaves: a stage is dropped by its worker once
-/// everything upstream of it is gone, and the benchmark waits for that.
-struct Tally {
+/// Existing path: a stage owning the handle of the next stage, run on its own thread.
+struct ForwardActor {
+    next: Option<actor_scheduler::ActorHandle<u8, (), ()>>,
     seen: u64,
-    left: mpsc::Sender<u64>,
 }
 
-impl Drop for Tally {
-    fn drop(&mut self) {
-        self.left
-            .send(self.seen)
-            .expect("the benchmark waits for every stage");
-    }
-}
-
-type Stage = ActorHandle<u8, (), ()>;
-type Forwarded = Option<Message<u8, (), ()>>;
-
-/// Mailbox path: a stage that returns a message for the next, run by a worker of its own.
-struct ForwardActor;
-
-impl Handler<(Tally, u8), (Tally, ()), (Tally, ())> for ForwardActor {
-    type Out = (Tally, Forwarded);
-    fn handle_data(&self, (mut tally, byte): (Tally, u8)) -> Result<Self::Out, HandlerError> {
-        tally.seen += 1;
-        Ok((tally, Some(Message::Data(byte.wrapping_add(1)))))
-    }
-    fn handle_control(&self, (tally, ()): (Tally, ())) -> Result<Self::Out, HandlerError> {
-        Ok((tally, None))
-    }
-    fn handle_management(&self, (tally, ()): (Tally, ())) -> Result<Self::Out, HandlerError> {
-        Ok((tally, None))
-    }
-}
-
-/// Where a stage's message goes. The last stage has nowhere to send it.
-struct Downstream(Option<Stage>);
-
-impl Wiring for Downstream {
-    type Out = Forwarded;
-    fn flush(&mut self, out: &mut Forwarded) -> Flush {
-        match &self.0 {
-            Some(next) => send_port(out, next),
-            None => {
-                *out = None;
-                Flush::Done
-            }
+impl Actor<u8, (), ()> for ForwardActor {
+    fn handle_data(&mut self, byte: u8) -> HandlerResult {
+        self.seen += 1;
+        if let Some(next) = &self.next {
+            next.send(Message::Data(byte.wrapping_add(1)))
+                .map_err(|_| HandlerError::new("downstream gone"))?;
         }
+        Ok(())
+    }
+    fn handle_control(&mut self, (): ()) -> HandlerResult {
+        Ok(())
+    }
+    fn handle_management(&mut self, (): ()) -> HandlerResult {
+        Ok(())
+    }
+    fn handle_os(&mut self, _: SystemStatus) -> Result<ActorStatus, HandlerError> {
+        Ok(ActorStatus::Idle)
     }
 }
 
@@ -299,51 +237,53 @@ fn bench_pipeline(c: &mut Criterion) {
         group.throughput(criterion::Throughput::Elements(count as u64));
         let cap = capacity(count);
 
-        // Three mailboxes, each on a queue with one worker: three OS threads, two
-        // cross-thread hops per message.
+        // Existing: three schedulers, three OS threads, two cross-thread hops per message.
         group.bench_with_input(BenchmarkId::new("three_threads", count), &count, |b, &n| {
             b.iter(|| {
-                std::thread::scope(|threads| {
-                    let stage = |next: Option<Stage>| {
-                        let queue = RunQueue::new(1, threads);
-                        let (left, seen) = mpsc::channel();
-                        let mut mailbox =
-                            MailboxBuilder::new(queue.place(), cap, data_in_one_burst(n));
-                        let handle: Stage = mailbox.add_producer();
-                        mailbox
-                            .start(
-                                Stateful::new(ForwardActor, Tally { seen: 0, left }),
-                                Downstream(next),
-                            )
-                            .keep();
-                        (handle, seen, queue)
-                    };
-                    let (h3, tail, _q3) = stage(None);
-                    let (h2, mid, _q2) = stage(Some(h3));
-                    let (h1, head, _q1) = stage(Some(h2));
+                let (h3, mut s3) = ActorScheduler::<u8, (), ()>::new(n.max(1), cap);
+                let (h2, mut s2) = ActorScheduler::<u8, (), ()>::new(n.max(1), cap);
+                let (h1, mut s1) = ActorScheduler::<u8, (), ()>::new(n.max(1), cap);
 
-                    // Never waits: each producer's data ring holds twice the run.
-                    for i in 0..n {
-                        h1.send(Message::Data(i as u8)).unwrap();
-                    }
-                    // Dropping the head handle cascades shutdown down the chain.
-                    drop(h1);
-                    let seen = head.recv().unwrap();
-                    let mid = mid.recv().unwrap();
-                    let tail = tail.recv().unwrap();
-                    // A stage that left with messages still upstream would time a shorter run.
-                    assert_eq!(
-                        [seen, mid, tail],
-                        [n as u64; 3],
-                        "every stage sees every message"
-                    );
-                    black_box((mid, tail));
-                    black_box(seen)
-                })
+                let mut a3 = ForwardActor {
+                    next: None,
+                    seen: 0,
+                };
+                let mut a2 = ForwardActor {
+                    next: Some(h3),
+                    seen: 0,
+                };
+                let mut a1 = ForwardActor {
+                    next: Some(h2),
+                    seen: 0,
+                };
+
+                let t3 = std::thread::spawn(move || {
+                    s3.run(&mut a3);
+                    a3.seen
+                });
+                let t2 = std::thread::spawn(move || {
+                    s2.run(&mut a2);
+                    a2.seen
+                });
+                let t1 = std::thread::spawn(move || {
+                    s1.run(&mut a1);
+                    a1.seen
+                });
+
+                for i in 0..n {
+                    h1.send(Message::Data(i as u8)).unwrap();
+                }
+                // Dropping the head handle cascades shutdown down the chain.
+                drop(h1);
+                let seen = t1.join().unwrap();
+                let mid = t2.join().unwrap();
+                let tail = t3.join().unwrap();
+                black_box((mid, tail));
+                black_box(seen)
             });
         });
 
-        // Three nodes, one thread, polled upstream-first.
+        // Transducer: three nodes, one thread, polled upstream-first.
         group.bench_with_input(BenchmarkId::new("one_thread", count), &count, |b, &n| {
             b.iter(|| {
                 let (tx_in, rx_in) = spsc_channel::<u8>(cap);

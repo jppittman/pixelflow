@@ -1,3 +1,5 @@
+pub mod waker;
+
 #[cfg(target_os = "macos")]
 pub mod macos;
 
@@ -17,6 +19,15 @@ pub use macos::PlatformMemory;
 /// The one frame type the runtime carries: platform pixels in platform memory.
 pub type PlatformFrame = pixelflow_graphics::render::Frame<PlatformPixel, PlatformMemory>;
 
+pub type PlatformDriver = crate::display::driver::DriverActor<ActivePlatform>;
+
+// Re-export platform-specific types
+#[cfg(target_os = "macos")]
+pub type ActivePlatform = crate::display::platform::PlatformActor<macos::MetalOps>;
+
+#[cfg(target_os = "linux")]
+pub type ActivePlatform = crate::display::platform::PlatformActor<linux::LinuxOps>;
+
 #[cfg(target_os = "wasi")]
 pub mod web;
 #[cfg(any(test, target_os = "wasi"))]
@@ -24,6 +35,8 @@ pub mod web;
 pub(crate) mod web_pointer;
 #[cfg(target_os = "wasi")]
 pub use web::PlatformMemory;
+#[cfg(target_os = "wasi")]
+pub type ActivePlatform = crate::display::platform::PlatformActor<web::WebOps>;
 
 mod init;
 pub(crate) use init::seal_init;

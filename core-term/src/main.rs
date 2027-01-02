@@ -201,7 +201,7 @@ fn main() -> anyhow::Result<()> {
 
     info!("Engine config created. Creating EngineTroupe...");
 
-    // Phase 1: Create the engine. Its mailboxes are already on the run queue.
+    // Phase 1: Create troupe (channels ready, no threads spawned yet)
     let mut troupe = EngineTroupe::with_config(engine_config.clone())
         .context("Failed to create EngineTroupe")?;
 
@@ -209,8 +209,8 @@ fn main() -> anyhow::Result<()> {
     let unregistered_handle = troupe.engine_handle();
 
     {
+        use core_term::io::event_monitor_actor::PtyTroupe;
         use core_term::io::pty::{NixPty, PtyConfig};
-        use core_term::io::{reader, writer};
         use core_term::terminal_app::{TerminalAppHandles, TerminalAppParams, spawn_terminal_app};
 
         // Spawn PTY
@@ -225,27 +225,29 @@ fn main() -> anyhow::Result<()> {
         let pty = NixPty::spawn_with_config(&pty_config).context("Failed to create NixPty")?;
         info!("Spawned PTY");
 
-        // Phase 3a: Start the PTY writer, which the app is built with a handle to.
-        let output = pty.try_clone().context("Failed to clone PTY for reading")?;
-        let (pty_writer, _writer) = writer::start(pty).context("Failed to start the PTY writer")?;
+        // Phase 3a: The app is built with a handle to the PTY writer, so that
+        // exists first. No PTY actor runs yet.
+        let mut pty_troupe = PtyTroupe::new(pty).context("Failed to prepare the PTY actors")?;
 
         // Phase 3b: Start the terminal app, which registers itself with the engine
         let params = TerminalAppParams {
             emulator: term_emulator,
-            pty_writer,
+            pty_writer: pty_troupe.writer_handle(),
             config: CONFIG.clone(),
             unregistered_engine: unregistered_handle,
             window_config: engine_config.window.clone(),
         };
-        // Dropped in reverse: the reader, which sends to the app, then the app,
-        // which sends to the writer, then the writer.
+        // The seat outlives the PTY actors below, which send to the app.
         let TerminalAppHandles {
-            running: _app,
-            reader: app,
+            seat: _seat,
+            parser,
+            reader,
         } = spawn_terminal_app(params);
 
-        // Phase 3c: Start the PTY reader, now that the app is there to hear it.
-        let _reader = reader::start(output, app).context("Failed to start the PTY reader")?;
+        // Phase 3c: Start the PTY actors, routed to the app.
+        let _pty_troupe_handle = pty_troupe
+            .spawn(parser, reader)
+            .context("Failed to start the PTY actors")?;
 
         // Phase 3d: Run engine troupe (blocks on main thread)
         troupe.play().map_err(|e| anyhow::anyhow!("{}", e))?;

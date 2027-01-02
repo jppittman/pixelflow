@@ -6,12 +6,11 @@ use super::waker::CocoaWaker;
 use crate::platform::macos::cocoa;
 use crate::platform::macos::platform::PUMP_MODE;
 use crate::platform::macos::sys::{self, BOOL, Id, NO, YES};
-
-use actor_scheduler::WakeHandler;
+use crate::platform::waker::EventLoopWaker;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use crate::display::ops::Refresh;
+use crate::vsync_actor::Refresh;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -55,7 +54,9 @@ extern "C" fn refresh(_this: Id, _cmd: sys::Sel, link: Id) {
             },
         );
     });
-    CocoaWaker.wake();
+    CocoaWaker::new()
+        .wake()
+        .expect("the display link could not wake the pump");
 }
 
 /// The Objective-C class whose `refresh:` the link calls, registered once per process.
