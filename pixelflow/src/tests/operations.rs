@@ -21,7 +21,7 @@ fn linked_fold_prices_survive_rebinding_and_nested_empty_ranges() {
     for scope in [FoldSchedule::Inline, FoldSchedule::Projected] {
         let s = k.operations().symbolic(scope).unwrap();
         let rows = s.contract(&weights).unwrap();
-        let (key, _) = k.factor_over(|_| true);
+        let (key, _) = k.linked().term().factor_over(|_| true);
         let parameters: std::collections::BTreeSet<_> = key
             .schedule
             .iter()
@@ -318,7 +318,7 @@ fn empty_step_contributes_neither_inputs_nor_prices() {
     let fold = Fold::new(Binder::from_slot(2).unwrap(), Binder::from_slot(3).unwrap());
     let root = a.push_fold(fold, [Bound::Lit(0), Bound::Lit(0)], [init, step]);
     let field = Kernel::from_parts(a, root);
-    let (key, _) = field.factor_over(|_| true);
+    let (key, _) = field.linked().term().factor_over(|_| true);
     assert_eq!(key.value, [gain.into()].into());
     assert!(key.schedule.is_empty());
     assert!(
@@ -350,6 +350,9 @@ fn nested_endpoint_inherits_accumulator_inputs() {
         [Bound::Lit(0), Bound::Lit(3)],
         [init, step],
     );
-    let (key, _) = Kernel::from_parts(a, root).factor_over(|_| true);
+    let (key, _) = Kernel::from_parts(a, root)
+        .linked()
+        .term()
+        .factor_over(|_| true);
     assert_eq!(key.schedule, [seed.into()].into());
 }

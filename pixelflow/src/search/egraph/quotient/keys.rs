@@ -12,7 +12,7 @@ fn bitwise(n: &ENode) -> bool {
 }
 
 // Sparse postorder for a bit slice. Only the adapter knows whether
-// identities are IR nodes or e-classes. Class order fixes the wire ABI.
+// identities are IR nodes or e-classes. First use fixes the wire order.
 type Cut = Circuit<EClassId>;
 /// The pending reader has no class yet. Its ports are existing classes.
 pub(crate) fn variance(graph: &EGraph, node: ENode) -> Option<crate::ir::Variance> {
@@ -168,7 +168,7 @@ fn share(graph: &mut EGraph, cuts: &[&Cut], bound: &[EClassId]) -> bool {
     }
     let outputs: Vec<_> = cuts
         .iter()
-        .map(|c| c.evaluate(&mut d, |id| slots[&id]))
+        .map(|c| c.evaluate(&mut d, c.key.iter().map(|id| slots[id])))
         .collect();
     let observations = d.quotient(&outputs, bound.len());
     if observations.len() >= bound.len() {

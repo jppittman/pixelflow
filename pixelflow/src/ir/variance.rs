@@ -376,7 +376,7 @@ impl core::fmt::Display for Variance {
 // ───────────────────── Arena-level variance analysis ─────────────────────
 
 use crate::ir::{
-    Kernel, Term,
+    Term,
     arena::{BufferDecl, UniformDecl},
 };
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -496,28 +496,29 @@ impl<'a> Residual<&'a ExprArena> {
     }
 }
 
-impl Kernel {
-    /// A cut through a named definition needs the actual terms to rebind.
-    /// Ordinary placement and captures keep the definition opaque.
+#[cfg(test)]
+use crate::ir::Kernel;
+
+impl<'a> Term<'a> {
+    /// Factor this declaration environment. Captures keep names opaque.
+    /// Link named definitions first when their bodies must be rebound.
     pub(crate) fn factor_over(
-        &self,
+        self,
         select: impl Fn(KernelInput) -> bool,
-    ) -> (InputFactors, impl FnOnce() -> Residual<ExprArena>) {
+    ) -> (InputFactors, impl FnOnce() -> Residual<ExprArena> + 'a) {
         assert!(
-            self.root().free_index().is_none(),
-            "factor_over requires a closed kernel"
+            self.node().free_index().is_none(),
+            "factor_over requires a closed term"
         );
-        let source = self.linked();
-        let (inputs, ports) = At::quotient(source.term(), select);
-        let indices: Vec<_> = ports.into_iter().map(Node::index).collect();
+        let (inputs, ports) = At::quotient(self, select);
         (inputs, move || {
-            let dag = source.dag();
-            let roots: Vec<_> = indices
-                .into_iter()
-                .map(|i| dag.get(i))
-                .chain([source.root()])
-                .collect();
-            let (source, mut key) = crate::ir::expr::arena_of(dag, &roots, source.env());
+            assert!(
+                !self.node().names_a_kernel(),
+                "link named definitions before rebinding"
+            );
+            let roots: Vec<_> = ports.into_iter().chain([self.node()]).collect();
+            let (source, mut key) =
+                crate::ir::expr::arena_of(self.node().dag(), &roots, self.env());
             let root = key.pop().expect("missing residual reader");
             Residual { source, root, key }
         })
@@ -750,7 +751,7 @@ impl<'a> At<'a> {
             let first = if reader.child_count() <= 3 {
                 !reader.children().take(i).any(|prev| prev == c)
             } else {
-                seen.insert(c)
+                seen.insert(c.index())
             };
             first.then_some(c)
         }));
@@ -805,7 +806,7 @@ impl<'a> At<'a> {
     /// Restrict the product to a bound set. A closed port can be read
     /// directly. A mixed port is a residual whose own key must be spliced
     /// into this one. Keep that substitution shared until the root is known.
-    pub(super) fn quotient(
+    fn quotient(
         term: Term<'a>,
         select: impl Fn(KernelInput) -> bool,
     ) -> (InputFactors, Vec<Node<'a, ExprData>>) {
@@ -1192,7 +1193,7 @@ mod tests {
         let projection = x.or(&x.and(&noisy)).into_kernel();
         assert_eq!(projection.root().variance(), Variance::X);
         assert_eq!(
-            projection.factor_over(|_| true).0.value,
+            projection.term().factor_over(|_| true).0.value,
             [KernelInput::X].into()
         );
         assert_eq!(
@@ -1202,12 +1203,12 @@ mod tests {
         let reduced = x.and(&z).xor(&noisy).xor(&noisy).into_kernel();
         assert_eq!(table(reduced.root().dag())[reduced.root()], Variance::X);
         assert_eq!(
-            reduced.factor_over(|_| true).0.value,
+            reduced.term().factor_over(|_| true).0.value,
             [KernelInput::X, gain.into()].into()
         );
         let zero = x.and(&y).xor(&y.and(&x)).into_kernel();
         assert_eq!(zero.root().variance(), Variance::CONST);
-        assert!(zero.factor_over(|_| true).0.value.is_empty());
+        assert!(zero.term().factor_over(|_| true).0.value.is_empty());
     }
 
     #[test]
@@ -1219,7 +1220,7 @@ mod tests {
         let p = count.kernel().gt(&zero);
         let fold = Kernel::over_values(Monoid::SUM, &zero, &noise.kernel(), |i| i.clone());
         let result = p.or(&p.and(&fold.gt(&zero)));
-        let support = result.factor_over(|_| true).0;
+        let support = result.term().factor_over(|_| true).0;
         assert_eq!(support.value, [count.into()].into());
         assert!(support.schedule.is_empty());
     }
@@ -1236,10 +1237,10 @@ mod tests {
             let sum = Kernel::over_values(Monoid::SUM, &zero, &n.kernel(), |i| i.clone());
             mask.and(&sum.gt(&zero))
         });
-        let projection = q.select(&p, &p.or(&q));
+        let projection = q.select(&p, p.or(&q));
         let result = projection.select(x.exp(), 0.);
         assert_eq!(result.root().variance(), Variance::X);
-        let support = result.factor_over(|_| true).0;
+        let support = result.term().factor_over(|_| true).0;
         assert_eq!(support.value, [KernelInput::X].into());
         assert!(support.schedule.is_empty());
         let exp = x.add(&y).exp();
@@ -1247,7 +1248,7 @@ mod tests {
         assert_eq!(equal.term().key(), exp.term().key());
         assert_eq!(equal.root().variance(), Variance::COORDS);
         assert_eq!(
-            equal.factor_over(|_| true).0.value,
+            equal.term().factor_over(|_| true).0.value,
             [KernelInput::X, KernelInput::Y].into()
         );
     }
@@ -1263,7 +1264,7 @@ mod tests {
         let diagonal = f.at([&g, &g]);
         assert_eq!(diagonal.term().key(), g.exp().term().key());
         assert_eq!(
-            diagonal.factor_over(|_| true).0.value,
+            diagonal.term().factor_over(|_| true).0.value,
             [KernelInput::X, KernelInput::Y].into()
         );
         let composed = diagonal.at([&y, &y]);
@@ -1306,7 +1307,7 @@ mod tests {
                 let (_, partial) = At::quotient(f.term(), |i| i == input);
                 assert_eq!(partial, [producer.kids()[axis]]);
             }
-            let (inputs, open) = f.factor_over(|_| true);
+            let (inputs, open) = f.term().factor_over(|_| true);
             assert_eq!(inputs.value, [KernelInput::X, KernelInput::Y].into());
             let r = open();
             assert_eq!(r.key.len(), 1);
@@ -1337,7 +1338,7 @@ mod tests {
         let name = KernelStore::intern(&f);
         assert_eq!(name.variance(), Variance::COORDS);
         assert_eq!(*name.captures(), InputFactors::default());
-        let (inputs, open) = f.factor_over(|input| {
+        let (inputs, open) = f.term().factor_over(|input| {
             assert_ne!(
                 input,
                 count.into(),
@@ -1368,14 +1369,14 @@ mod tests {
             assert_eq!(result.term().key(), expected.term().key());
             assert_eq!(result.root().variance(), Variance::X);
             assert_eq!(table(result.root().dag())[result.root()], Variance::X);
-            let (inputs, _) = result.factor_over(|_| true);
+            let (inputs, _) = result.term().factor_over(|_| true);
             assert_eq!(inputs.value, [KernelInput::X].into());
             assert!(inputs.schedule.is_empty());
         }
         let distinct = p.select(f(&p.select(&dead, &x)), &expected);
         assert_eq!(distinct.root().variance(), Variance::COORDS);
         assert_eq!(
-            distinct.factor_over(|_| true).0.schedule,
+            distinct.term().factor_over(|_| true).0.schedule,
             [count.into()].into()
         );
     }
@@ -1384,7 +1385,7 @@ mod tests {
     fn shared_producers_have_one_port_and_dead_actuals_have_none() {
         let sine = Kernel::x().sin();
         let f = sine.mul(&Kernel::y()).add(&sine);
-        let (_, open) = f.factor_over(|i| i == KernelInput::X);
+        let (_, open) = f.term().factor_over(|i| i == KernelInput::X);
         let r = open();
         assert_eq!(r.key.len(), 1);
         let mut out = ExprArena::new();
@@ -1395,7 +1396,11 @@ mod tests {
             .cos()
             .by_ref()
             .at([Kernel::from(&sine), Kernel::from(Kernel::y())]);
-        assert!(g.factor_over(|i| i == KernelInput::X).1().key.is_empty());
+        assert!(
+            g.linked().term().factor_over(|i| i == KernelInput::X).1()
+                .key
+                .is_empty()
+        );
         assert_eq!(g.root().variance(), Variance::Y);
     }
 
@@ -1418,10 +1423,13 @@ mod tests {
             shift.into(),
             dead.into(),
         ];
-        let linked = field.linked();
+        let linked = body
+            .at(Kernel::y().add(&shift.kernel()), dead.kernel())
+            .linked();
+        let actuals = field.linked();
         for mask in 0..64 {
             let selected = |i| mask & (1 << all.iter().position(|&a| a == i).unwrap()) != 0;
-            let (key, open) = field.factor_over(selected);
+            let (key, open) = actuals.term().factor_over(selected);
             let residual = open();
             let mut proof = ExprArena::new();
             let args: Vec<_> = residual
@@ -1438,7 +1446,7 @@ mod tests {
                 residual.apply(&mut proof, &args),
                 proof.splice(&residual.source, residual.root)
             );
-            assert_eq!(key, linked.factor_over(selected).0);
+            assert_eq!(key, linked.term().factor_over(selected).0);
             assert_eq!(
                 key.value,
                 all[1..5].iter().copied().filter(|&i| selected(i)).collect()
@@ -1464,7 +1472,7 @@ mod tests {
             .copied()
             .map(KernelInput::from)
             .collect::<BTreeSet<_>>();
-        let (key, residual) = field.factor_over(|i| even.contains(&i));
+        let (key, residual) = field.term().factor_over(|i| even.contains(&i));
         assert_eq!(residual().producers().len(), 48);
         assert_eq!(key.value, even);
         assert!(key.schedule.is_empty());

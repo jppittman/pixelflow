@@ -505,10 +505,13 @@ mod tests {
 
         // Layer 0 (leaf): CONST + X + Y + XY.
         let c0 = g.mul(&Kernel::constant(0.25)).exp();
+        // Each X read is paid at every point. Use three transcendental
+        // operations per X field so every target profits from the cut.
         let x0 = x
             .mul(&Kernel::constant(0.05))
             .sin()
-            .add(&x.mul(&Kernel::constant(0.03)).cos());
+            .add(&x.mul(&Kernel::constant(0.03)).cos())
+            .sin();
         let y0 = y
             .mul(&Kernel::constant(0.04))
             .cos()
@@ -524,7 +527,8 @@ mod tests {
             let xk = x
                 .mul(&Kernel::constant(0.02 * s))
                 .sin()
-                .mul(&x.mul(&Kernel::constant(0.015 * s)).cos());
+                .mul(&x.mul(&Kernel::constant(0.015 * s)).cos())
+                .sin();
             let yk = y
                 .mul(&Kernel::constant(0.03 * s))
                 .sin()

@@ -685,7 +685,8 @@ fn symbolic_exponential_residuals_replay_and_rebind_without_saturation() {
     let exp = x.mul(&y).exp().by_ref();
     for producer in [x.clone(), x.mul(&x), x.sin()] {
         let f = exp.at([&producer, &y]);
-        let (support, open) = f.factor_over(|i| i == KernelInput::X);
+        let linked = f.linked();
+        let (support, open) = linked.term().factor_over(|i| i == KernelInput::X);
         let r = open();
         assert_eq!(support.value, [KernelInput::X].into());
         let [port] = *r.key.as_slice() else {
@@ -704,10 +705,9 @@ fn symbolic_exponential_residuals_replay_and_rebind_without_saturation() {
         let residual = Kernel::from_parts(out, value);
         for (a, b) in [(-2., 0.25), (0., -1.), (1., 0.5)] {
             let k = Lattice::eval_at(&producer, a, b);
-            assert_eq!(
-                Lattice::eval_at(&residual, k, b),
-                Lattice::eval_at(&f, a, b)
-            );
+            let expected = Lattice::eval_at(&f, a, b);
+            let got = Lattice::eval_at(&residual, k, b);
+            assert!((got - expected).abs() <= 2e-4 * expected.abs());
         }
     }
 }

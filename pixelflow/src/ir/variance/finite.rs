@@ -22,7 +22,7 @@ fn byte_support(bits: u8) -> u8 {
     TABLE.get_or_init(|| {
         let [a, b] = BitMatrix::pack(subset_columns()).map(|w| Lit::Int(w as i32));
         let mut table = [0; 256];
-        for (i, chunk) in table.chunks_exact_mut(4).enumerate() {
+        for (i, chunk) in table.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let inputs = Lit::Int(i32::from_le_bytes(core::array::from_fn(|j| {
                 (i * 4 + j) as u8
             })));
@@ -232,7 +232,10 @@ pub(crate) type Circuit<I> = Residual<Vec<(I, Step<I>)>, I>;
 impl<I: Copy + Ord> Circuit<I> {
     pub(crate) fn read(root: I, mut step: impl FnMut(I) -> Option<Step<I>>) -> Option<Self> {
         let mut state = BTreeMap::new();
-        let mut key = BTreeSet::new();
+        // First use puts the two operands of each independent product
+        // together. Sorting by arena ID can put an entire table before
+        // the other and require exponentially many partial products.
+        let mut key = Vec::new();
         let mut source = Vec::new();
         let mut stack = vec![(root, None)];
         while let Some((id, emit)) = stack.pop() {
@@ -248,7 +251,7 @@ impl<I: Copy + Ord> Circuit<I> {
             }
             let op = step(id)?;
             if matches!(op, Step::Port) {
-                key.insert(id);
+                key.push(id);
                 state.insert(id, true);
                 continue;
             }
@@ -262,15 +265,21 @@ impl<I: Copy + Ord> Circuit<I> {
             };
             stack.extend(children.iter().rev().map(|&c| (c, None)));
         }
-        Some(Residual {
-            source,
-            root,
-            key: key.into_iter().collect(),
-        })
+        // Permuting the packed truth byte cannot grow the diagram.
+        // Give those columns a canonical order across equivalent readers.
+        let packed = key.len().min(PLANES.len());
+        key[..packed].sort_unstable();
+        Some(Residual { source, root, key })
     }
 
-    pub(crate) fn evaluate(&self, d: &mut Diagram, slot: impl Fn(I) -> usize) -> Function {
-        let mut v: BTreeMap<_, _> = self.key.iter().map(|&p| (p, d.variable(slot(p)))).collect();
+    pub(crate) fn evaluate(&self, d: &mut Diagram, slots: impl Iterator<Item = usize>) -> Function {
+        let mut v: BTreeMap<_, _> = self
+            .key
+            .iter()
+            .copied()
+            .zip(slots.map(|i| d.variable(i)))
+            .collect();
+        assert_eq!(v.len(), self.key.len(), "missing circuit input");
         for &(id, step) in &self.source {
             let value = match step {
                 Step::Literal(0) => 0,
@@ -286,9 +295,7 @@ impl<I: Copy + Ord> Circuit<I> {
     }
     pub(crate) fn diagram(&self) -> (Diagram, Function) {
         let mut d = Diagram::default();
-        let f = self.evaluate(&mut d, |p| {
-            self.key.binary_search(&p).expect("missing input")
-        });
+        let f = self.evaluate(&mut d, 0..self.key.len());
         (d, f)
     }
 }
@@ -338,7 +345,7 @@ fn agree<'a>(guard: Node<'a, ExprData>, arms: [Node<'a, ExprData>; 2], side: usi
     let mut seen = BTreeSet::new();
     while let Some(pair) = pending.pop() {
         let [a, b] = pair.map(restrict);
-        if a == b || !seen.insert([a, b]) {
+        if a == b || !seen.insert([a.index(), b.index()]) {
             continue;
         }
         let (ExprData::Op(x), ExprData::Op(y)) = (a.get(), b.get()) else {
