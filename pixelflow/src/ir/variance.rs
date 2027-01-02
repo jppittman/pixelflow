@@ -874,6 +874,137 @@ impl<'a> At<'a> {
     }
 }
 
+/// A sufficient address on a finite, zero-based integer lattice.
+/// A rectangular axis with no step is constant. A step of one preserves
+/// every index. Overlapping rows have a separately proved extension.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SpatialImage {
+    Grid([usize; 2]),
+    Row { step: usize, keys: usize },
+}
+
+impl SpatialImage {
+    pub(crate) const POINT: Self = Self::Grid([0, 0]);
+    pub(crate) const FULL: Self = Self::Grid([1, 1]);
+
+    pub(crate) fn extent(self, demand: [u32; 2]) -> [u32; 2] {
+        match self {
+            Self::Row { keys, .. } => [u32::try_from(keys).expect("row exceeds lattice"), 1],
+            Self::Grid(step) => core::array::from_fn(|i| match step[i] {
+                0 => 1,
+                d => demand[i].div_ceil(u32::try_from(d).expect("cell exceeds lattice")),
+            }),
+        }
+    }
+
+    // The common refinement of two aligned partitions has the finer
+    // step when one divides the other. Otherwise keep the actual index.
+    fn product(self, other: Self) -> Self {
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Self::POINT, x) | (x, Self::POINT) => x,
+            (Self::Grid(a), Self::Grid(b)) => Self::Grid(core::array::from_fn(|i| {
+                let (x, y) = (a[i], b[i]);
+                if x == 0 || (y != 0 && x % y == 0) {
+                    y
+                } else if y % x == 0 {
+                    x
+                } else {
+                    1
+                }
+            })),
+            _ => Self::FULL,
+        }
+    }
+}
+
+impl<'a> At<'a> {
+    fn cell(
+        &self,
+        extent: [u32; 2],
+        coordinate: &impl Fn(Node<'a, ExprData>) -> Option<usize>,
+    ) -> Option<SpatialImage> {
+        use crate::ir::OpKind;
+        let input = self.reader.kids()[0];
+        let (axis, d) = match (input.get(), &*input.kids()) {
+            (ExprData::Op(OpKind::Div), &[axis, d]) => (axis, d.as_f32()?),
+            (ExprData::Op(OpKind::Mul), &[a, b]) => {
+                let (axis, r) = if let Some(r) = b.as_f32() {
+                    (a, r)
+                } else {
+                    (b, a.as_f32()?)
+                };
+                let d = r.recip().round();
+                if d.recip() != r {
+                    return None;
+                }
+                (axis, d)
+            }
+            _ => return None,
+        };
+        let i = coordinate(axis)?;
+        let n = extent[i];
+        // Division and multiplication by the rounded reciprocal must
+        // give the same bucket. An upward reciprocal preserves each
+        // exact boundary. Below 2^21 the combined two rounding errors
+        // are less than the 1/d gap to the next boundary.
+        if n > (1 << 21)
+            || !(2.0..=n as f32).contains(&d)
+            || d.fract() != 0.
+            || f64::from(d.recip()) * f64::from(d) < 1.0
+        {
+            return None;
+        }
+        let mut steps = [0; 2];
+        steps[i] = d as usize;
+        Some(SpatialImage::Grid(steps))
+    }
+}
+
+/// Interpret the same residual ports on a demanded integer grid.
+/// The affine prover supplies a witness only at a join of two axes.
+/// All opaque readers inherit equality through their live ports.
+pub(crate) fn spatial_images<'a>(
+    term: Term<'a>,
+    extent: [u32; 2],
+    coordinate: impl Fn(Node<'a, ExprData>) -> Option<usize>,
+    joint: impl Fn(Term<'a>) -> Option<(usize, usize)>,
+) -> SideTable<SpatialImage> {
+    use crate::ir::OpKind;
+    use SpatialImage as S;
+    let root = term.node();
+    let dag = root.dag();
+    let live = live_uses(root);
+    let mut images = dag.side_table(S::FULL);
+    for n in dag.iter().filter(|&n| live[n] != 0) {
+        let at = At::new(n);
+        images[n] = match n.get() {
+            ExprData::Var(0) => S::Grid([1, 0]),
+            ExprData::Var(1) => S::Grid([0, 1]),
+            ExprData::Const(_) | ExprData::Buffer(_) | ExprData::Uniform(_) => S::POINT,
+            ExprData::Op(OpKind::Floor) if let Some(cells) = at.cell(extent, &coordinate) => cells,
+            ExprData::Op(OpKind::Dwrt) => S::FULL,
+            ExprData::Op(op) => {
+                let product = at
+                    .key
+                    .iter()
+                    .fold(S::POINT, |key, &c| key.product(images[c]));
+                if product == S::FULL
+                    && matches!(op, OpKind::Add | OpKind::Sub | OpKind::MulAdd)
+                    && at.key.iter().all(|&c| images[c] != S::FULL)
+                    && let Some((step, keys)) = joint(term.at(n))
+                {
+                    S::Row { step, keys }
+                } else {
+                    product
+                }
+            }
+            _ => S::FULL,
+        };
+    }
+    images
+}
+
 /// What every node of `dag` varies with, as a side table: one forward pass,
 /// since a graph lists children before parents.
 ///
