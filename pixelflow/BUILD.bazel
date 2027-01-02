@@ -54,6 +54,7 @@ rust_layer(
     layer_deps = {"ir": "pixelflow_ir"},
     mod_name = "search",
     mod_root = "src/search/mod.rs",
+    promote_srcs = ["src/search/representation/joint.rs"],
     deps = [
         ":pixelflow_ir",
         "@crates//:libm",

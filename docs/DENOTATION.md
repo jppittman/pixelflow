@@ -415,8 +415,10 @@ identifies the class. For example, AND and OR together distinguish `00`,
 `01 or 10`, and `11`. An observation and its complement give the same
 partition. The e-graph can offer programs using the shared observations,
 and scheduling follows the operands of the chosen program.
-Affine strips use a separate exact arithmetic proof of equal values at
-equal row offsets. Downstream operations can merge those classes further.
+On a [demanded integer lattice](compiler/2027-01-01-demanded-images.md),
+each residual also observes an address. Exact affine proofs certify
+overlapping rows and aligned cells. Consumers preserve agreement on the
+product of their input addresses. They can merge those classes further.
 
 The IR represents a symbolic residual by its source DAG and its producer
 tuple. [At](compiler/2027-01-01-residual-identities.md) interns the reader
