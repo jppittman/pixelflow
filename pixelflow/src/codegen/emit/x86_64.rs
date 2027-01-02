@@ -16,9 +16,9 @@ use super::build::{Builder, Def, Spiller};
 use super::regalloc::resource::{FrameSlot, In, InOut, Out};
 use super::register_file::{EntryRegisters, Members, RegisterFile};
 use super::{
-    Bound, Cell, Class, ClassId, Edges, EncodedInst, Entry, Flags, FrameSize, Integer, IsaBackend,
-    Label, LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Target, Test,
-    Value, ValueName, Vector, frame_bytes, slot_disp,
+    Bound, Cell, Class, ClassId, Edges, EncodedInst, Flags, FrameSize, Integer, IsaBackend, Label,
+    LaneOp, Operand, Pointer, Rebind, Reread, STACK_PAGE, Selected, Stage, Target, Test, Value,
+    ValueName, Vector, frame_bytes, slot_disp,
 };
 use crate::codegen::error::CompileError;
 use crate::codegen::program::{
@@ -627,6 +627,15 @@ impl<B: X86> IsaBackend for B {
             _ => None,
         }
     }
+
+    fn call_symbol(inst: &Op<Bound<'_, Self>, Self>) -> Option<u64> {
+        match inst {
+            Op::Vector(Inst::Call { symbol, .. }) => Some(*symbol),
+            _ => None,
+        }
+    }
+
+    const CALL_CLOBBERS: super::RegisterMask = [0xFFFF, (1 << 7) | (1 << 6) | (1 << 2), 0, 0];
 
     fn encode_caller(
         inst: &Op<Bound<'_, Self>, Self>,
@@ -1459,6 +1468,7 @@ pub(super) fn reload_general<B: X86>(
 
 /// A sign-extended 8-bit immediate.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code, reason = "used by x86_64 tests"))]
 pub(super) struct Imm8(pub(super) i8);
 
 /// A 32-bit immediate: a displacement's width in the `mod = 10` form.

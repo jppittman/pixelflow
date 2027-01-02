@@ -1055,8 +1055,10 @@ mod tests {
             let manifold = Manifold::compile(&nested, extent);
 
             let fact = Contract::from_kernel(&nested).factorization;
-            let (cc, xc, yc) = manifold
-                .cut_counts()
+            let cuts = CutStages::try_compile(&nested, extent).expect("try_compile");
+            let (cc, xc, yc) = cuts
+                .as_ref()
+                .map(CutStages::cut_counts)
                 .expect("nested chain must automatically activate AC factorization");
             assert_eq!(
                 cc,
@@ -1110,8 +1112,10 @@ mod tests {
         let parent = child.by_ref().at(&y, &x).mul(&Kernel::constant(2.0));
 
         let manifold = Manifold::compile(&parent, extent);
-        let (cc, xc, yc) = manifold
-            .cut_counts()
+        let cuts = CutStages::try_compile(&parent, extent).expect("try_compile");
+        let (cc, xc, yc) = cuts
+            .as_ref()
+            .map(CutStages::cut_counts)
             .expect("transpose warp must activate AC factorization");
         assert_eq!(cc, 0);
         assert_eq!(xc, 0);
@@ -1147,8 +1151,10 @@ mod tests {
         let parent = child.by_ref().at(x.add(&y), &y);
 
         let manifold = Manifold::compile(&parent, extent);
-        let (cc, xc, yc) = manifold
-            .cut_counts()
+        let cuts = CutStages::try_compile(&parent, extent).expect("try_compile");
+        let (cc, xc, yc) = cuts
+            .as_ref()
+            .map(CutStages::cut_counts)
             .expect("coupled warp must preserve CONST and Y cuts");
         assert_eq!(cc, 1);
         assert_eq!(xc, 0);
@@ -1183,8 +1189,10 @@ mod tests {
         let parent = child.by_ref().at(u.kernel(), &y).add(&x);
 
         let manifold = Manifold::compile(&parent, extent);
-        let (cc, xc, yc) = manifold
-            .cut_counts()
+        let cuts = CutStages::try_compile(&parent, extent).expect("try_compile");
+        let (cc, xc, yc) = cuts
+            .as_ref()
+            .map(CutStages::cut_counts)
             .expect("const warp must lift CONST and Y cuts");
         assert_eq!(cc, 1);
         assert_eq!(xc, 0);
@@ -1213,7 +1221,11 @@ mod tests {
         let shifted = nested.at(Kernel::x(), Kernel::y().add(&band_y.kernel()));
 
         let manifold = Arc::new(Manifold::compile(&shifted, extent));
-        assert!(manifold.cut_counts().is_some());
+        assert!(
+            CutStages::try_compile(&shifted, extent)
+                .expect("try_compile")
+                .is_some()
+        );
 
         // Collapse across 4 parallel threads on 8-row stripes using explicit `band_y`.
         let threads = 4;
@@ -1289,16 +1301,18 @@ mod tests {
     #[test]
     fn trivial_kernels_do_not_trigger_factorization() {
         let trivial = Kernel::x().add(&Kernel::y());
-        let manifold = Manifold::compile(&trivial, [64, 64]);
         assert!(
-            manifold.cut_counts().is_none(),
+            CutStages::try_compile(&trivial, [64, 64])
+                .expect("try_compile")
+                .is_none(),
             "trivial x + y must not trigger factorization"
         );
 
         let linear = Kernel::x().mul(&Kernel::constant(100.0)).add(&Kernel::y());
-        let manifold_linear = Manifold::compile(&linear, [64, 64]);
         assert!(
-            manifold_linear.cut_counts().is_none(),
+            CutStages::try_compile(&linear, [64, 64])
+                .expect("try_compile")
+                .is_none(),
             "cheap linear x * 100 + y must not trigger factorization"
         );
     }

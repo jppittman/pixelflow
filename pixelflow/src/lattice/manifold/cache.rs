@@ -289,6 +289,7 @@ impl PlaneCache {
     }
 
     /// Producer entries in plane order, including the shapes of edge tiles.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub fn resident_entries(&self) -> impl Iterator<Item = &CompiledKernel> {
         self.0
             .iter()
@@ -297,11 +298,13 @@ impl PlaneCache {
 
     /// Planes with at least one published tile.
     #[must_use]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub fn resident(&self) -> usize {
         self.0.iter().filter(|p| p.plane.published() > 0).count()
     }
     /// Published and reserved scalar sample counts across all producers.
     #[must_use]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub fn samples(&self) -> (usize, usize) {
         self.0.iter().fold((0, 0), |(used, total), p| {
             (used + p.plane.published(), total + p.plane.tiles.len())
@@ -358,6 +361,7 @@ impl Resident {
         self.inputs.len() + usize::from(self.table.is_some())
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub(super) fn table(&self) -> Option<&TileTable> {
         self.table.as_deref()
     }

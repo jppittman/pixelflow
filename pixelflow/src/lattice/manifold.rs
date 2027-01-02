@@ -47,7 +47,7 @@ mod schedule;
 mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
-pub use super::uniform::{ArityMismatch, OutOfRange, UniformBlock, UnknownUniform, WrongArguments};
+pub use super::uniform::UniformBlock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use cache::{PlaneCache, TileTable};
@@ -157,6 +157,7 @@ pub struct DiscreteArgument {
 impl DiscreteArgument {
     /// Borrow this snapshot together with its full binding identity.
     #[must_use]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub(crate) fn binding(&self) -> (BufferDecl, &[f32]) {
         (self.param.declaration(), &self.samples)
     }
@@ -272,6 +273,7 @@ mod grid {
         ///
         /// # Panics
         /// A zero or unrepresentable extent is a malformed grid.
+        #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
         pub fn compile(
             self,
             kernel: &Kernel,
@@ -412,6 +414,7 @@ impl Manifold {
     }
 
     /// Default height of a CPU worker claim.
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by tests"))]
     pub(crate) const DEFAULT_BAND_ROWS: u32 = jit_cache::DEFAULT_BAND_ROWS;
 
     fn from_link(kernel: &Kernel, shape: LatticeShape, linked: jit_cache::Linked) -> Self {

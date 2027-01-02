@@ -930,7 +930,12 @@ pub(crate) mod tests {
             unsafe {
                 kernel.code.call(ctx.as_ptr(), actual.as_mut_ptr());
             }
-            for (j, row) in actual.chunks_exact(WIDTH as usize).enumerate() {
+            for (j, row) in actual
+                .as_chunks::<{ WIDTH as usize }>()
+                .0
+                .iter()
+                .enumerate()
+            {
                 let y = origin[1] + j as f32;
                 for (i, &value) in row.iter().enumerate() {
                     let x = origin[0] + i as f32;
