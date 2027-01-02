@@ -183,16 +183,19 @@ impl Artifact {
         });
         let descriptor = self.static_unit(quote!(::pixelflow::__private));
         quote! {{
-            static ENTRY: ::std::sync::OnceLock<#ty> = ::std::sync::OnceLock::new();
-            ENTRY.get_or_init(|| {
+            // Cache code, never an instance's input identities.
+            static ENTRY: ::std::sync::OnceLock<::pixelflow::__private::linker::LinkedUnit> =
+                ::std::sync::OnceLock::new();
+            let unit = ENTRY.get_or_init(|| {
                 static DESCRIPTOR: ::pixelflow::__private::StaticUnitDesc = #descriptor;
                 // SAFETY: the descriptor and all target entries were generated
                 // from one typed artifact and live for the life of this binary.
                 unsafe { ::pixelflow::__private::linker::register_static_units(
                     ::core::slice::from_ref(&DESCRIPTOR)
                 ) }.expect("install linked kernel").pop().expect("missing kernel entry")
-                 .#import().expect("linked kernel signature").with_static_inputs(&[#(#planes),*],#arity,#table_count,&[#(#scalars),*],&[#(#tables),*])
-            }).clone()
+            });
+            let field: #ty = unit.#import().expect("linked kernel signature");
+            field.with_static_inputs(&[#(#planes),*],#arity,#table_count,&[#(#scalars),*],&[#(#tables),*])
         }}
     }
 

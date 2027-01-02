@@ -434,7 +434,10 @@ impl<const N: usize> Pullback<N> for Arc<KernelData> {
             }
         });
         let root = ports.apply(&mut dst, &actual);
-        Kernel::from_parts_carrying(dst, root, tables).inner
+        let mut result = Kernel::from_parts_carrying(dst, root, tables);
+        Arc::get_mut(&mut result.inner).expect("fresh application").arguments =
+            products(core::iter::once(&field).chain(args.iter()));
+        result.inner
     }
 }
 
@@ -509,9 +512,7 @@ impl<T> Kernel<T> {
         if Arc::get_mut(&mut field.inner).is_none() {
             field = field.with_bindings(&BTreeMap::new());
         }
-        Arc::get_mut(&mut field.inner)
-            .expect("unique kernel")
-            .arguments = Some(Arc::new(layout));
+        field.set_product(layout);
         field.typed()
     }
 
@@ -554,14 +555,12 @@ impl<T> Kernel<T> {
             tables.len(),
             "invalid table projection"
         );
-        Arc::get_mut(&mut imported.inner)
-            .expect("fresh import")
-            .arguments = Some(Arc::new(ArgumentLayout {
+        imported.set_product(ArgumentLayout {
             arity,
             table_count,
             scalars: scalars.to_vec(),
             tables: tables.to_vec(),
-        }));
+        });
         imported.typed()
     }
 
@@ -614,7 +613,7 @@ pub struct LinkSignature {
 /// Per-instance scalar sources in the linked signature's slot order.
 /// Captures use bits so that signed zero and NaN payloads survive emission.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarSource {
     Field(usize),
     Axis(usize),
@@ -631,9 +630,31 @@ pub(crate) struct ArgumentLayout {
     pub(crate) tables: Vec<usize>,
 }
 
+// A snapshot belongs to an instance. Two placements of one instance
+// share it, while two imports of the same code have independent products.
+type Products = Arc<[Arc<Product>]>;
+
+struct Product {
+    layout: ArgumentLayout,
+    scalars: Vec<UniformIdentity>,
+    tables: Vec<super::discrete::DiscreteParam>,
+}
+
+fn products<'a>(fields: impl IntoIterator<Item = &'a Kernel>) -> Option<Products> {
+    let mut parts = fields.into_iter().filter_map(|k| k.inner.arguments.as_ref());
+    let first = parts.next()?;
+    let mut result = first.clone();
+    for part in parts {
+        if Arc::ptr_eq(part, &result) { continue; }
+        let extra = part.iter().filter(|x| !result.iter().any(|y| Arc::ptr_eq(x,y)));
+        result = result.iter().chain(extra).cloned().collect();
+    }
+    Some(result)
+}
+
 #[doc(hidden)]
 pub struct KernelData {
-    arguments: Option<Arc<ArgumentLayout>>,
+    arguments: Option<Products>,
     ports: Option<alloc::boxed::Box<crate::ir::variance::Residual<ExprArena>>>,
     signature: std::sync::OnceLock<alloc::boxed::Box<LinkSignature>>,
     operations: std::sync::OnceLock<alloc::boxed::Box<crate::ir::operations::OperationSummary>>,
@@ -1106,7 +1127,53 @@ impl Kernel {
     }
 
     pub(crate) fn argument_layout(&self) -> Option<Arc<ArgumentLayout>> {
-        self.inner.arguments.clone()
+        let products = self.inner.arguments.as_ref()?;
+        let mut projected = ArgumentLayout {
+            arity: 0, table_count: 0, scalars: Vec::new(), tables: Vec::new(),
+        };
+        let mut scalars = std::collections::HashMap::new();
+        let mut tables = Vec::new();
+        for part in products.iter() {
+            for (&id, &source) in part.scalars.iter().zip(&part.layout.scalars) {
+                let source = match source {
+                    ScalarSource::Field(i) => ScalarSource::Field(projected.arity + i),
+                    other => other,
+                };
+                if let Some(previous) = scalars.insert(id, source) {
+                    assert_eq!(previous, source, "conflicting snapshot sources");
+                }
+            }
+            for (&id, &index) in part.tables.iter().zip(&part.layout.tables) {
+                tables.push((id, projected.table_count + index));
+            }
+            projected.arity += part.layout.arity;
+            projected.table_count += part.layout.table_count;
+        }
+        for decl in &self.link_signature().expanded.uniforms {
+            let source = scalars.get(&decl.id).copied().unwrap_or_else(|| {
+                projected.arity += 1;
+                ScalarSource::Field(projected.arity - 1)
+            });
+            projected.scalars.push(source);
+        }
+        for param in self.discrete_inputs() {
+            let index = tables.iter().find(|(p, _)| *p == param).map_or_else(|| {
+                projected.table_count += 1;
+                projected.table_count - 1
+            }, |&(_, i)| i);
+            projected.tables.push(index);
+        }
+        Some(Arc::new(projected))
+    }
+
+    fn set_product(&mut self, layout: ArgumentLayout) {
+        let product = Product {
+            layout,
+            scalars: self.link_signature().expanded.uniforms.iter().map(|u| u.id).collect(),
+            tables: self.discrete_inputs(),
+        };
+        Arc::get_mut(&mut self.inner).expect("fresh instance").arguments =
+            Some(Arc::from([Arc::new(product)]));
     }
 
     /// A required input whose domain is declared by the kernel entry.
@@ -1254,7 +1321,10 @@ impl Kernel {
         Self {
             result: core::marker::PhantomData,
             inner: Arc::new(KernelData {
-                arguments: None,
+                arguments: match &term {
+                    Built::Apply(_, operands) => products(operands),
+                    _ => None,
+                },
                 ports: None,
                 signature: std::sync::OnceLock::new(),
                 operations: std::sync::OnceLock::new(),
@@ -2123,41 +2193,8 @@ impl Kernel {
         merge_buffer_data(&mut buffers, &cx.inner.buffers);
         merge_buffer_data(&mut buffers, &cy.inner.buffers);
         let mut result = Self::wrap(b.finish(&[root]), env, buffers);
-        if let Some(layout) = &self.inner.arguments {
-            // A coordinate change can reorder or discard reads. The actual
-            // identities, not canonical slot numbers, connect both layouts.
-            let before = &self.link_signature().expanded;
-            let after = &result.link_signature().expanded;
-            let old_tables = self.discrete_inputs();
-            let mut projected = ArgumentLayout {
-                arity: layout.arity,
-                table_count: layout.table_count,
-                scalars: Vec::with_capacity(after.uniforms.len()),
-                tables: Vec::new(),
-            };
-            for u in &after.uniforms {
-                let source = if let Some(i) = before.uniforms.iter().position(|d| d.id == u.id) {
-                    layout.scalars[i]
-                } else {
-                    let i = projected.arity;
-                    projected.arity += 1;
-                    ScalarSource::Field(i)
-                };
-                projected.scalars.push(source);
-            }
-            for p in result.discrete_inputs() {
-                let index = if let Some(i) = old_tables.iter().position(|d| *d == p) {
-                    layout.tables[i]
-                } else {
-                    let i = projected.table_count;
-                    projected.table_count += 1;
-                    i
-                };
-                projected.tables.push(index);
-            }
-            Arc::get_mut(&mut result.inner).expect("fresh application").arguments =
-                Some(Arc::new(projected));
-        }
+        Arc::get_mut(&mut result.inner).expect("fresh application").arguments =
+            products([self, cx, cy]);
         result
     }
 
@@ -2214,7 +2251,10 @@ impl Kernel {
         let mut open = ExprArena::new();
         let root = open.splice_term(self.term());
         let (arena, root) = crate::ir::passes::expand_refs_owned(&open, root);
-        Self::from_parts_carrying(arena, root, self.inner.buffers.clone())
+        let mut result = Self::from_parts_carrying(arena, root, self.inner.buffers.clone());
+        Arc::get_mut(&mut result.inner).expect("fresh expansion").arguments =
+            self.inner.arguments.clone();
+        result
     }
 
     // ────────────────────────── linking ───────────────────────────
@@ -2310,11 +2350,14 @@ impl Kernel {
     fn reference(&self, referent: crate::ir::KernelRef) -> Self {
         let mut b = Builder::new();
         let r = b.push_ref(referent);
-        Self::wrap(
+        let mut result = Self::wrap(
             b.finish(&[r]),
             self.inner.env.clone(),
             self.inner.buffers.clone(),
-        )
+        );
+        Arc::get_mut(&mut result.inner).expect("fresh reference").arguments =
+            self.inner.arguments.clone();
+        result
     }
 
     // ────────────────────── bound-memory link ──────────────────────
@@ -2363,7 +2406,7 @@ impl Kernel {
         Self {
             result: core::marker::PhantomData,
             inner: Arc::new(KernelData {
-                arguments: None,
+                arguments: data.arguments.clone(),
                 ports: None,
                 signature: std::sync::OnceLock::new(),
                 operations: std::sync::OnceLock::new(),
@@ -2582,7 +2625,9 @@ impl Kernel<Word> {
             arena.splice_term(field.term())
         });
         let (arena, root) = body(arena, args);
-        Kernel::from_parts_carrying(arena, root, tables).typed()
+        let mut result = Kernel::from_parts_carrying(arena, root, tables);
+        Arc::get_mut(&mut result.inner).expect("fresh word").arguments = products(fields);
+        result.typed()
     }
 
     /// `self << bits` — a logical shift of the lane's bit pattern.

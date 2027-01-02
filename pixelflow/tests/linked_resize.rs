@@ -161,7 +161,7 @@ fn compose_resident_definitions_at_schedule_time() {
         Lattice::from_buffer(range, &mut out).collapse(&program);
         #[cfg(any(feature = "metal", target_arch = "wasm32"))]
         {
-            let gpu = Lattice::new([w, h])
+            let mut gpu = Lattice::new([w, h])
                 .on(pixelflow::PlatformGpu)
                 .compile(&sum)
                 .unwrap();
@@ -187,4 +187,20 @@ fn schedule_a_moving_import_after_swapping_axes() {
     Lattice::from_buffer(IndexRange::new(0, 0, 3, 2), &mut out[..])
         .collapse(&cpu.with_uniforms(&block));
     assert_eq!(out, [240, 250, 260, 241, 251, 261]);
+}
+
+#[test]
+fn composed_imports_preserve_independent_snapshots_and_shared_placements() {
+    use pixelflow::Kernel;
+    let instance = || pixelflow::platform_kernel!(linked_fixture::moving).int().to_real();
+    let a = instance();
+    let b = instance();
+    let sum = a.add(&b.by_ref()).add(&a.at([Kernel::y(), Kernel::x()]));
+    let cpu = Lattice::new([3, 2]).compile(&sum);
+    let mut block = cpu.block();
+    assert!(block.snapshot([3, 2], &[3., 99., 7., 1., 87., 2.], &[]).is_empty());
+    let mut out = [0.; 6];
+    Lattice::from_buffer(IndexRange::new(0, 0, 3, 2), &mut out[..])
+        .collapse(&cpu.with_uniforms(&block));
+    assert_eq!(out, [695., 707., 719., 716., 728., 740.]);
 }

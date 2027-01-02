@@ -48,3 +48,26 @@ use linux::set_memory_limit;
 use macos::set_memory_limit;
 #[cfg(target_os = "wasi")]
 use web::set_memory_limit;
+
+/// Start the same application function on every supported platform.
+/// The browser calls the reactor after linking its memory and worker imports.
+/// A non-success termination status fails startup in the browser host.
+#[macro_export]
+macro_rules! application {
+    ($run:path) => {
+        #[cfg(not(target_os = "wasi"))]
+        fn main() -> impl ::std::process::Termination {
+            $run()
+        }
+
+        #[cfg(target_os = "wasi")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn start() {
+            let status = ::std::process::Termination::report($run());
+            assert!(
+                status == ::std::process::ExitCode::SUCCESS,
+                "application startup failed"
+            );
+        }
+    };
+}
