@@ -104,6 +104,12 @@ impl RuleTemplates {
     pub fn len(&self) -> usize {
         self.rules.len()
     }
+
+    /// `true` if there are no rules.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
 }
 
 // ============================================================================
@@ -206,6 +212,12 @@ impl ArenaRuleTemplates {
     #[must_use]
     pub fn len(&self) -> usize {
         self.arenas.len()
+    }
+
+    /// `true` if there are no rules.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.arenas.is_empty()
     }
 }
 
