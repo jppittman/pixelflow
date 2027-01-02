@@ -96,271 +96,134 @@ jobs:
           cl_title=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json title -q .title)
           bash scripts/check-cl-metadata.sh "$cl_title" "$BASE_COMMIT" "$HEAD_COMMIT"
 
-  # A build.rs can declare (via rustc-check-cfg) a display-driver cfg that no
-  # CI job ever actually builds -- that's exactly how the headless driver
-  # went 22-errors-broken with a fully green CI history. This is a fast,
-  # blocking metadata check (not a build): it fails the moment a new driver
-  # cfg is declared without a maintainer recording how CI covers it, instead
-  # of leaving that as a silent gap someone has to rediscover by hand.
-  driver-cfg-coverage:
-    name: Display driver CI coverage
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check every declared display driver cfg has recorded CI coverage
-        run: bash scripts/check-driver-cfg-coverage.sh
-
-  # Cargo auto-discovers `src/bin/*.rs`, and an auto-discovered target carries
-  # no `required-features` -- so a research bin reading a feature-gated module
-  # builds for its author and breaks only under `--no-default-features`. That
-  # is how `corpus_gaps` landed on main red: the Feature matrix caught it, but
-  # ~90s and 40 workspace checks in. The missing `[[bin]]` entry is a property
-  # of two adjacent files, so this checks it with a grep instead of a build.
-  bin-declarations:
-    name: Bin target declarations
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check every src/bin target is declared in its Cargo.toml
-        run: bash scripts/check-bin-declarations.sh
-
-  # The WASM job below reports which crates build for wasm32 and compares that
-  # to scripts/wasm_status_baseline.txt. It used to report nothing usable: its
-  # last command was an `echo`, so three failed builds still exited 0, and a
-  # crate that stopped building for wasm32 was invisible.
-  #
-  # The baseline, rather than a bare nonzero exit, because the two crates that
-  # fail today fail on a deliberate `compile_error!` -- pixelflow-codegen emits
-  # x86-64 and aarch64 only -- so "any failure is red" would paint the check
-  # red forever over a decision the codebase made on purpose, which is noise,
-  # not signal. Against a baseline it catches the thing nothing else does: a
-  # crate that used to build for wasm32 and stopped. Same shape as the
-  # cfg-encapsulation and doc-paths baselines.
-  #
-  # This job is the regression test for that logic. It fakes `cargo` on PATH,
-  # so it needs no Rust toolchain and no working WASM backend, and it covers
-  # every pass/fail combination against every baseline subset in a few seconds
-  # -- which matters because CI cannot exercise the failing half for real, and
-  # "we cannot test it" is how the swallowed-exit-code bug survived. Blocking
-  # and un-gated on docs_only, like the metadata jobs above. Not in branch
-  # protection's required-checks list yet; adding it there is a separate
-  # change, outside this file.
-  wasm-status-reporting:
-    name: WASM status reporting regression
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check failure reporting independently of WASM buildability
-        run: python3 scripts/test_wasm_status.py
-
-  # The postsubmit benchmark gate only runs after a merge, so a bug in
-  # scripts/benchmark_regression.py would first show as a wrong verdict on
-  # main. Its tests replay recorded runs against a fake cargo and need no
-  # toolchain.
-  benchmark-gate-tests:
-    name: Benchmark gate tests
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Test the benchmark regression gate
-        run: python3 -B scripts/test_benchmark_regression.py
-
-  # Platform `#[cfg(...)]` is encapsulation, not sprinkle
-  # (docs/process/STYLE.md): it must gate a whole file/mod, or be a single-line dispatch item
-  # in mod.rs. A grep-and-line-scan check, not a build, so it's fast and
-  # blocking like the other metadata jobs above -- and it's baselined against
-  # ~200 pre-existing files so it only gates NEW violations, not a retroactive
-  # audit of the whole tree.
-  #
-  # The baseline only shrinks, and the check is what holds it to that: a line
-  # that matches nothing fails, and so does a line the merge base does not
-  # have (scripts/baseline_ratchet.py). The second needs the base commit,
-  # hence the full history and CHARTER_BASE -- here and on the two jobs below.
-  cfg-encapsulation:
-    name: Platform cfg encapsulation
+  # Fast repository-invariant and metadata checks that run on every CL
+  # (including docs-only CLs) in one VM instead of 14 separate runners.
+  # Each check uses `continue-on-error: true` so every failure is reported in a
+  # single run, and the final step fails the job if any check failed.
+  metadata-checks:
+    name: Metadata checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code and CL history
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # check-lfs-append-only reads the pointer text directly.
+          lfs: false
 
-      - name: Check platform cfg only gates a whole file/mod, or a single-line dispatch item in mod.rs
+      - name: Display driver CI coverage
+        id: driver_cfg_coverage
+        continue-on-error: true
+        run: bash scripts/check-driver-cfg-coverage.sh
+
+      - name: Bin target declarations
+        id: bin_declarations
+        continue-on-error: true
+        run: bash scripts/check-bin-declarations.sh
+
+      - name: WASM status reporting regression
+        id: wasm_status_reporting
+        continue-on-error: true
+        run: python3 scripts/test_wasm_status.py
+
+      - name: Benchmark gate tests
+        id: benchmark_gate_tests
+        continue-on-error: true
+        run: python3 -B scripts/test_benchmark_regression.py
+
+      - name: Platform cfg encapsulation
+        id: cfg_encapsulation
+        continue-on-error: true
         env:
           CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
         run: bash scripts/check-cfg-encapsulation.sh
 
-  # The style rules on signatures that clippy cannot hold: its argument limit
-  # is dodged by passing a tuple, and it has no opinion on three adjacent
-  # parameters of one type. Also refuses ```ignore doc examples, which nothing
-  # compiles. The baseline only shrinks: a line that is no longer true fails.
-  signatures:
-    name: Function signatures
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code and CL history
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Check argument counts, like parameters and ignored doc examples
+      - name: Function signatures
+        id: signatures
+        continue-on-error: true
         env:
           CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
         run: bash scripts/check-signatures.sh
 
-  # Which target a build is for is decided in three seams (AGENTS.md,
-  # "Platform boundary"). The job above this pair asks what shape a platform
-  # cfg has; this one asks where it is. A cfg outside the seams fails unless
-  # scripts/platform_seam_allowlist.txt lists it, and that list only shrinks.
-  platform-seams:
-    name: Platform seams
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code and CL history
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Check platform cfg appears only in the three seams or on the allow-list
+      - name: Platform seams
+        id: platform_seams
+        continue-on-error: true
         env:
           CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
         run: bash scripts/check-platform-seams.sh
 
-  # These scripts run under bash 5 here and under bash 3.2 on a Mac, where the
-  # pre-commit hook runs them. A bash 4 builtin is green in this workflow and
-  # `command not found` there, so running the script proves nothing: this
-  # reads the scripts for the constructs instead.
-  script-portability:
-    name: Script portability (bash 3.2)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check no shell script needs a bash newer than macOS ships
+      - name: Script portability (bash 3.2)
+        id: script_portability
+        continue-on-error: true
         run: bash scripts/check-script-portability.sh
 
-  # A plan, a design or the agent instructions must not name a source file
-  # the tree does not have.
-  # docs/archive/plans/2026-09-06-kernel-with-a-lattice.md §4 asked for this by name:
-  # every stage of that programme deleted files that prose elsewhere still
-  # described, and every stage found them by grepping rather than by a job
-  # failing. Baselined the same way cfg-encapsulation is, and for the same
-  # reason it needs one: a plan may legitimately name a file it proposes to
-  # create, so only NEW pairs fail.
-  # Runs on docs-only CLs too -- it is a docs check, and it needs no toolchain.
-  doc-paths:
-    name: Doc source paths
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check plans, designs and agent instructions cite source paths that exist
+      - name: Doc source paths
+        id: doc_paths
+        continue-on-error: true
         run: bash scripts/check-doc-paths.sh
 
-  # The documents an author learns the engine from (AGENTS.md, the skills,
-  # the graphics README) name only paths and items the tree has. Its baseline
-  # only shrinks (scripts/baseline_ratchet.py), hence the CL history.
-  author-docs:
-    name: Author document names
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code and CL history
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Check author documents cite paths and names that exist
+      - name: Author document names
+        id: author_docs
+        continue-on-error: true
         env:
           CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
         run: python3 -B scripts/check_author_docs.py
 
-  # Every module directory carries an intent.md shaped to the template in
-  # docs/process/2026-10-15-intent-lives-with-the-module.md, naming only files
-  # the tree has. Presence and shape only; what the lines claim is review's.
-  intent:
-    name: Module intent
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check every module directory has a well-formed intent.md
+      - name: Module intent
+        id: intent
+        continue-on-error: true
         run: bash scripts/check-intent.sh
 
-  # pixelflow-search's `provenance-journal` feature (the rule-provenance
-  # journal: origins, application log, union journal, `derivation_ancestors`,
-  # the hindsight labeler) must never reach a downstream `kernel!` consumer's
-  # build -- docs/archive/plans/2026-09-01-production-budget-determinism.md. A
-  # `cargo build --workspace` unifying it in because pixelflow-pipeline
-  # requests it is expected; what must hold is each of these two crates'
-  # own `-p`-scoped dependency graph, which is what a real consumer builds.
-  provenance-journal-scope:
-    name: provenance-journal scope
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Check provenance-journal does not reach pixelflow-compiler or core-term
-        run: bash scripts/check-provenance-journal-scope.sh
-
-  # The emitter (pixelflow-codegen/src/emit/, the allocator included) names
-  # nothing upstream of it -- no optimizer, no lowering, no scoping, no driver
-  # -- and program/ names nothing downstream
-  # (docs/archive/plans/2026-09-12-emit-should-just-emit.md). A text scan, not a build,
-  # so it blocks and takes seconds. No `needs` and no `if`: it runs on
-  # docs-only CLs too, like the other metadata jobs (a skipped required check
-  # blocks the merge; see the header comment above). Branch protection lives
-  # outside this file: the required-check name is `Emit boundary`, and a
-  # rename here must be made there in step.
-  emit-boundary:
-    name: Emit boundary
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Check emit/ names nothing upstream of it and program/ nothing downstream
+      - name: Emit boundary
+        id: emit_boundary
+        continue-on-error: true
         run: bash scripts/check-emit-boundary.sh
 
-  # docs/results/journal.jsonl is append-only and LFS-tracked, which is a
-  # combination that truncates itself silently: a checkout without git-lfs sees
-  # the pointer text, an edit "appends" to that, and the real journal is
-  # replaced by a 217-byte object. Two PRs in one week did this and were caught
-  # only by a reviewer reading the pointer's `size` field by eye. Deliberately
-  # NOT gated on docs_only -- a docs-only CL is precisely the kind that touches
-  # the journal, so a skip here would skip the only case that matters.
-  lfs-append-only:
-    name: Append-only LFS paths
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code and history
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          # The pointer text IS what this reads; smudging the file would
-          # download an object that only grows, to check a number the pointer
-          # already states.
-          lfs: false
-
-      - name: Check append-only LFS paths did not shrink
+      - name: Append-only LFS paths
+        id: lfs_append_only
+        continue-on-error: true
         env:
           BASE_COMMIT: ${{ github.event.pull_request.base.sha }}
           HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
         run: bash scripts/check-lfs-append-only.sh "$BASE_COMMIT" "$HEAD_COMMIT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: provenance-journal scope
+        id: provenance_journal_scope
+        continue-on-error: true
+        run: bash scripts/check-provenance-journal-scope.sh
+
+      - name: Verify all metadata checks passed
+        run: |
+          failed=()
+          for pair in \
+            "driver-cfg-coverage:${{ steps.driver_cfg_coverage.outcome }}" \
+            "bin-declarations:${{ steps.bin_declarations.outcome }}" \
+            "wasm-status-reporting:${{ steps.wasm_status_reporting.outcome }}" \
+            "benchmark-gate-tests:${{ steps.benchmark_gate_tests.outcome }}" \
+            "cfg-encapsulation:${{ steps.cfg_encapsulation.outcome }}" \
+            "signatures:${{ steps.signatures.outcome }}" \
+            "platform-seams:${{ steps.platform_seams.outcome }}" \
+            "script-portability:${{ steps.script_portability.outcome }}" \
+            "doc-paths:${{ steps.doc_paths.outcome }}" \
+            "author-docs:${{ steps.author_docs.outcome }}" \
+            "intent:${{ steps.intent.outcome }}" \
+            "emit-boundary:${{ steps.emit_boundary.outcome }}" \
+            "lfs-append-only:${{ steps.lfs_append_only.outcome }}" \
+            "provenance-journal-scope:${{ steps.provenance_journal_scope.outcome }}"; do
+            name="${pair%%:*}"
+            outcome="${pair#*:}"
+            if [ "$outcome" != "success" ]; then
+              failed+=("$name ($outcome)")
+            fi
+          done
+          if [ "${#failed[@]}" -ne 0 ]; then
+            printf 'FAILED metadata checks:\n'
+            printf '  - %s\n' "${failed[@]}"
+            exit 1
+          fi
 
   dependency-advisories:
     name: Dependency advisories
@@ -1070,21 +933,8 @@ jobs:
     if: always()
     needs:
       - change-scope
-      # Metadata checks: no toolchain, every CL.
-      - driver-cfg-coverage
-      - bin-declarations
-      - wasm-status-reporting
-      - cfg-encapsulation
-      - signatures
-      - platform-seams
-      - script-portability
-      - doc-paths
-      - intent
-      - provenance-journal-scope
-      - emit-boundary
-      - lfs-append-only
-      - author-docs
-      - benchmark-gate-tests
+      # Metadata checks: consolidated into one VM, runs on every CL.
+      - metadata-checks
       # Build checks: skipped on a docs-only CL.
       - feature-matrix
       - x11-display
