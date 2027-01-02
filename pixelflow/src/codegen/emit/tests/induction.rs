@@ -71,7 +71,7 @@ fn exact_fold_indices_preserve_loads_samples_and_accumulation_order() {
                 acc + (table[i] - table[i + 1] + i as f32 + x)
             });
             assert!(
-                crate::samples::close(actual, expected),
+                crate::samples::close(*actual, expected),
                 "lane {lane}, index {index}"
             );
         }

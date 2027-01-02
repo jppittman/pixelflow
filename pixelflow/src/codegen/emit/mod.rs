@@ -2314,7 +2314,7 @@ mod tests {
                                 (_, true) => 7.0,
                                 _ => 0.0,
                             };
-                            assert!(crate::samples::close(actual, expected), "x={x} y={y}");
+                            assert!(crate::samples::close(*actual, expected), "x={x} y={y}");
                         }
                     }
                 }
