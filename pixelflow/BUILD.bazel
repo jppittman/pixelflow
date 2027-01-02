@@ -14,13 +14,23 @@ objc_library(
     target_compatible_with = ["@platforms//os:macos"],
 )
 
+IR_FEATURES = [
+    "hash-memo",
+    "schedule-model",
+]
+
+FRONTEND_FEATURES = [
+    "hash-memo",
+    "schedule-model",
+] + select({
+    "@platforms//os:wasi": [],
+    "//conditions:default": ["dag-policy"],
+})
+
 rust_layer(
     name = "pixelflow_ir",
     srcs = glob(["src/ir/**/*.rs"]),
-    crate_features = [
-        "hash-memo",
-        "schedule-model",
-    ],
+    crate_features = IR_FEATURES,
     edition = "2024",
     mod_name = "ir",
     mod_root = "src/ir/mod.rs",
@@ -110,13 +120,7 @@ rust_layer(
 rust_layer(
     name = "pixelflow_frontend",
     srcs = glob(["src/frontend/**/*.rs"]),
-    crate_features = [
-        "hash-memo",
-        "schedule-model",
-    ] + select({
-        "@platforms//os:wasi": [],
-        "//conditions:default": ["dag-policy"],
-    }),
+    crate_features = FRONTEND_FEATURES,
     edition = "2024",
     layer_deps = {
         "ir": "pixelflow_ir",
@@ -266,6 +270,8 @@ rust_binary(
 rust_test(
     name = "pixelflow_ir_test",
     crate = ":pixelflow_ir",
+    # A `rust_test` does not inherit its crate's features.
+    crate_features = IR_FEATURES,
     edition = "2024",
     tags = ["unit"],
     visibility = ["//visibility:public"],
@@ -274,6 +280,8 @@ rust_test(
 rust_test(
     name = "pixelflow_frontend_test",
     crate = ":pixelflow_frontend",
+    # A `rust_test` does not inherit its crate's features.
+    crate_features = FRONTEND_FEATURES,
     edition = "2024",
     tags = ["unit"],
     visibility = ["//visibility:public"],
