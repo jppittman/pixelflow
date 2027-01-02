@@ -1,7 +1,8 @@
 //! Opt-in, synchronous Metal tabulation of scalar kernels on macOS.
 //! The grid covers either single samples or complete vertical runs within tiles.
+use crate::codegen::internal::Selections;
 use crate::codegen::internal::{
-    Backend, Destination, Input, Linked, Metal, Sampling, Sort, metal_search_model,
+    Destination, Input, Linked, Metal, Sampling, Sort, metal_search_model,
 };
 pub use crate::codegen::internal::{cost_model, cost_vector};
 use crate::ir::Traversal as _;
@@ -235,7 +236,7 @@ impl<T> Staged<T> {
     fn link(kernel: &Kernel, shape: bounds::Axes, target: Metal) -> Result<Self, Error> {
         let mut slots = vec![];
         let program = Program::link(
-            kernel,
+            &mut Selections::new(kernel),
             shape,
             target,
             Some(&mut slots),
@@ -275,8 +276,14 @@ mod resident {
         type State<T> = State<T>;
 
         fn prepare_word(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
-            let mut program = Program::words(kernel, bounds::fixed(extent))?;
-            program.state.surface = Some(Box::new(Program::bgra(kernel, extent)?));
+            let shape = bounds::fixed(extent);
+            let mut selections = Selections::new(kernel);
+            let mut program = Program::build(&mut selections, shape, Metal::words())?;
+            program.state.surface = Some(Box::new(Program::build(
+                &mut selections,
+                shape,
+                Metal { destination: Destination::Texture, ..Metal::words() },
+            )?));
             Ok(program)
         }
 
@@ -305,7 +312,7 @@ impl Program {
 
     /// Compile a real-valued kernel. Unsupported operations and inputs are errors.
     pub(crate) fn indices(kernel: &Kernel, shape: bounds::Axes) -> Result<Self, Error> {
-        Self::build(kernel, shape, Metal::indices())
+        Self::build(&mut Selections::new(kernel), shape, Metal::indices())
     }
 }
 
@@ -380,7 +387,7 @@ impl Program<u32> {
     }
 
     pub(crate) fn words(kernel: &Kernel, shape: bounds::Axes) -> Result<Self, Error> {
-        Self::build(kernel, shape, Metal::words())
+        Self::build(&mut Selections::new(kernel), shape, Metal::words())
     }
 
     #[cfg(feature = "schedule-experiment")]
@@ -390,7 +397,7 @@ impl Program<u32> {
         prices: Prices<'_>,
     ) -> Result<Self, Error> {
         Self::link(
-            &crate::lattice::backend::sample_centers(kernel),
+            &mut Selections::new(&crate::lattice::backend::sample_centers(kernel)),
             shape,
             Metal::words(),
             None,
@@ -412,19 +419,6 @@ impl<'m> Prices<'m> {
 }
 
 impl Program<Surface> {
-    /// Compile a BGRA word kernel for direct presentation.
-    pub(crate) fn bgra(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
-        Self::build(
-            kernel,
-            bounds::fixed(extent),
-            Metal {
-                sort: Sort::Word,
-                destination: Destination::Texture,
-                sampling: Sampling::Indices,
-            },
-        )
-    }
-
     /// Write the entire surface and wait for completion before returning it.
     pub fn render(&mut self, target: &mut Surface) -> Result<Timings, Error> {
         let mut seconds = 0.;
@@ -455,9 +449,9 @@ impl<T> Program<T> {
         }
         Ok(())
     }
-    fn build(kernel: &Kernel, shape: bounds::Axes, metal: Metal) -> Result<Self, Error> {
+    fn build(selections: &mut Selections<'_>, shape: bounds::Axes, metal: Metal) -> Result<Self, Error> {
         Self::link(
-            kernel,
+            selections,
             shape,
             metal,
             None,
@@ -465,13 +459,14 @@ impl<T> Program<T> {
         )
     }
 
-    fn link(
-        kernel: &Kernel,
+    fn link<'a>(
+        selections: &mut Selections<'a>,
         shape: bounds::Axes,
         metal: Metal,
         slots: Option<&mut Vec<(usize, BufferDecl)>>,
-        prices: Prices<'_>,
+        prices: Prices<'a>,
     ) -> Result<Self, Error> {
+        let kernel = selections.kernel;
         let extent = shape.extent();
         let [w, h] = extent;
         if w == 0 || h == 0 || w.checked_mul(h).is_none() {
@@ -494,7 +489,7 @@ impl<T> Program<T> {
             Pipeline::load(id, None, library, archive, (tile, lanes))?
         } else {
             let (source, grid) =
-                linked.compile_with_search(kernel, crate::codegen::internal::TILE, prices.frame)?;
+                selections.emit(&linked, crate::codegen::internal::TILE, prices.frame)?;
             Pipeline::install(0, (source, grid.dispatch_geometry()))?
         };
         for (slot, binding) in linked.inputs.iter().enumerate() {
@@ -811,7 +806,7 @@ fn nested_definitions_rebind_and_warp() {
     let k = crate::link_fixture::nested(gain);
     let frame = crate::link_fixture::held(metal_search_model());
     let mut gpu = Program::<f32>::link(
-        &k,
+        &mut Selections::new(&k),
         bounds::fixed([16, 2]),
         Metal::indices(),
         None,

@@ -730,13 +730,10 @@ impl Sites {
     ) -> Result<Self, OptimizationError> {
         // Give discovery only the live residual. The differentiation arena
         // also contains the original calls, which must not become candidates.
-        let mut work;
+        let work;
         let term = if term.has_dwrt() {
-            work = ExprArena::new();
-            let root = work.splice_term(term);
-            let value = crate::ir::passes::lower_dwrt(&mut work, root)
-                .map_err(OptimizationError::Derivative)?;
-            work.term(value)
+            work = super::super::residual(term)?;
+            work.term()
         } else {
             term
         };

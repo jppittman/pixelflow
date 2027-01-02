@@ -432,6 +432,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn shared_partial_is_selected_once_after_the_final_map() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let leaf = Kernel::sum_over(64, |i| x.add(i).sin()).by_ref();
+        let field = leaf.at([x.add(&y), y.clone()]).dx().add(&leaf.at([x, y]).dx());
+        let mut link = Selections::new(&field);
+        let before = EXTRACTIONS.get();
+        for _ in 0..2 {
+            link.rows(core::num::NonZeroU32::MIN, bounds::fixed([16, 2]), msl::metal_search_model()).unwrap();
+        }
+        // Both call sites use the same x partial.
+        assert_eq!(EXTRACTIONS.get() - before, 2);
+    }
+
+    #[test]
     fn nested_definitions_share_a_leaf() {
         let gain = Uniform::new(2.);
         let k = nested(gain);

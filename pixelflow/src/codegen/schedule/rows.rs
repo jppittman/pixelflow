@@ -97,6 +97,20 @@ impl<'m> Rows<'m> {
         link: crate::codegen::backend::Slots<'_>,
     ) -> Result<Choice<'m>, CompileError> {
         let shape = search.shape();
+        if let Some(entry) = search.executable_residual(&crate::codegen::linker::Resolver)? {
+            let mut mapped = RowSearch::for_kernel(&entry, shape).with_search(search.model());
+            return self.select_residual(&mut mapped, origin, link);
+        }
+        self.select_residual(search, origin, link)
+    }
+
+    fn select_residual(
+        self,
+        search: &mut RowSearch<'_>,
+        origin: Option<[f32; 2]>,
+        link: crate::codegen::backend::Slots<'_>,
+    ) -> Result<Choice<'m>, CompileError> {
+        let shape = search.shape();
         let mut definitions = crate::codegen::linker::Selection::new(search.model(), shape);
         definitions.prepare(search.term())?;
         let layouts = |candidate: &ColumnProgram, _: &SearchModel| self.layouts(candidate, shape, link);

@@ -1,4 +1,5 @@
 //! Browser device installation and dispatch.
+use crate::codegen::internal::Selections;
 use crate::codegen::internal::{Compilation, Shader, Target};
 use crate::codegen::internal::{ComputeKind, WgslCaps};
 use crate::ir::Traversal as _;
@@ -182,8 +183,14 @@ mod resident {
         type State<T> = State<T>;
 
         fn prepare_word(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Program<u32>, Error> {
-            let mut program = Program::words(kernel, bounds::fixed(extent))?;
-            program.state.surface = Some(Box::new(Program::rgba(kernel, extent)?));
+            let shape = bounds::fixed(extent);
+            let mut selections = Selections::new(kernel);
+            let mut program = Program::build(&mut selections, shape, Target::Compute(ComputeKind::WordIndices))?;
+            program.state.surface = Some(Box::new(Program::build(
+                &mut selections,
+                shape,
+                Target::Surface,
+            )?));
             Ok(program)
         }
 
@@ -215,7 +222,7 @@ impl<T> Drop for resident::State<T> {
 impl Program {
     /// Compile a real-valued compute kernel over index coordinates.
     pub(crate) fn indices(kernel: &Kernel, shape: bounds::Axes) -> Result<Self, Error> {
-        Self::build(kernel, shape, Target::Compute(ComputeKind::RealIndices))
+        Self::build(&mut Selections::new(kernel), shape, Target::Compute(ComputeKind::RealIndices))
     }
 
     /// Demand one complete plane, retaining its samples.
@@ -269,16 +276,11 @@ impl Program<u32> {
 
     /// Compile a word kernel at lattice indices.
     fn words(kernel: &Kernel, shape: bounds::Axes) -> Result<Self, Error> {
-        Self::build(kernel, shape, Target::Compute(ComputeKind::WordIndices))
+        Self::build(&mut Selections::new(kernel), shape, Target::Compute(ComputeKind::WordIndices))
     }
 }
 
 impl Program<Surface> {
-    /// Compile an RGBA fragment shader for direct canvas presentation.
-    pub(crate) fn rgba(kernel: &Kernel, extent: [u32; 2]) -> Result<Self, Error> {
-        Self::build(kernel, bounds::fixed(extent), Target::Surface)
-    }
-
     /// Draw the compiled scene onto the browser WebGPU canvas surface.
     pub fn render(&mut self, _target: &mut Surface) -> Result<(), Error> {
         let [w, h] = self.extent;
@@ -361,7 +363,7 @@ impl Staged {
     pub fn compile(kernel: &Kernel, shape: bounds::Axes) -> Result<Self, Error> {
         let mut slots = Vec::new();
         let program = Program::link(
-            kernel,
+            &mut Selections::new(kernel),
             on_device(shape, Target::Compute(ComputeKind::RealIndices))?,
             Some(&mut slots),
         )?;
@@ -505,15 +507,16 @@ fn on_device(shape: bounds::Axes, target: Target) -> Result<Compilation, Error> 
 }
 
 impl<T> Program<T> {
-    fn build(kernel: &Kernel, shape: bounds::Axes, target: Target) -> Result<Self, Error> {
-        Self::link(kernel, on_device(shape, target)?, None)
+    fn build(selections: &mut Selections<'_>, shape: bounds::Axes, target: Target) -> Result<Self, Error> {
+        Self::link(selections, on_device(shape, target)?, None)
     }
     fn link(
-        kernel: &Kernel,
+        selections: &mut Selections<'_>,
         compilation: Compilation,
         open: Option<&mut Vec<BufferDecl>>,
     ) -> Result<Self, Error> {
         use crate::codegen::linker::{DeviceTarget, LinkRegistry};
+        let kernel = selections.kernel;
         let shape = compilation.shape;
         let output = match compilation.target {
             Target::Compute(ComputeKind::RealIndices) => Some(DeviceTarget::Samples),
@@ -522,7 +525,7 @@ impl<T> Program<T> {
         };
         let image = output.and_then(|t| LinkRegistry::global().device(kernel, t));
         let mut slots = Vec::new();
-        let shader = compilation.prepare(kernel, Some(&mut slots), image.map(|(_, code)| code))?;
+        let shader = compilation.prepare(selections, Some(&mut slots), image.map(|(_, code)| code))?;
         if let Some(out) = open {
             out.extend_from_slice(&slots);
         }

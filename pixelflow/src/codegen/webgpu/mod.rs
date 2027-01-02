@@ -109,15 +109,6 @@ pub(crate) const TILE: bounds::Axes = bounds::fixed(crate::codegen::wgsl_compute
 impl Compilation {
     pub(crate) fn prepare(
         self,
-        kernel: &Kernel,
-        open: Option<&mut Vec<BufferDecl>>,
-        image: Option<(u32, &str, [u32; 2])>,
-    ) -> Result<Shader, Error> {
-        self.prepare_with(&mut Selections::new(kernel), open, image)
-    }
-
-    fn prepare_with(
-        self,
         selections: &mut Selections<'_>,
         mut open: Option<&mut Vec<BufferDecl>>,
         image: Option<(u32, &str, [u32; 2])>,
@@ -227,6 +218,6 @@ pub(crate) fn portable(
         target,
         caps: WgslCaps::default(),
     }
-    .prepare_with(selections, open, None)?;
+    .prepare(selections, open, None)?;
     Ok((shader.kind, shader.source, shader.tile))
 }

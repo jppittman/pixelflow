@@ -1,6 +1,5 @@
-pub(crate) use super::backend::Backend;
 pub(crate) use super::emit::shader::Sort;
-pub(crate) use super::linker::factored;
+pub(crate) use super::linker::{Selections, factored};
 pub use super::metal_cost::{cost_model, cost_vector};
 pub(crate) use super::msl::{
     Destination, Input, Linked, Metal, Sampling, TILE, metal_search_model,

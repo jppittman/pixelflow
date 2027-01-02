@@ -492,6 +492,14 @@ enum DwrtScope {
     Under,
 }
 
+fn residual(term: Term<'_>) -> Result<Kernel, OptimizationError> {
+    let mut arena = ExprArena::new();
+    let root = arena.splice_term(term);
+    let value = crate::ir::passes::lower_dwrt(&mut arena, root)
+        .map_err(OptimizationError::Derivative)?;
+    Ok(Kernel::from_parts(arena, value))
+}
+
 /// Reject any `Dwrt` whose operand reaches an opaque reference (`!inlineable`)
 /// according to `oracle`, returning [`OptimizationError::OpaqueRef`] instead
 /// of panicking or attempting to differentiate an absent IR body.
@@ -779,6 +787,20 @@ impl<'a> RowSearch<'a> {
         } else {
             interactions::RowKind::Anonymous
         }
+    }
+
+    /// Once the lattice map is fixed, discover dependencies on the actual
+    /// partials. Precision alternatives own their individual residuals.
+    pub fn executable_residual(
+        &self,
+        oracle: &dyn tiles::invocation::LinkOracle,
+    ) -> Result<Option<Kernel>, OptimizationError> {
+        let term = self.term();
+        if !term.node().names_a_kernel() || term.has_precision() || !term.has_dwrt() {
+            return Ok(None);
+        }
+        check_no_differentiated_opaque(term, Some(oracle))?;
+        residual(term).map(Some)
     }
 
     /// Entry whose direct dependencies the linker must price.
