@@ -87,9 +87,9 @@ struct FacadeSpec {
     strip_mods: Vec<String>,
 }
 
-fn is_expect_attr(attr: &Attribute) -> bool {
+fn is_lint_attr(attr: &Attribute, name: &str) -> bool {
     let path = attr.path();
-    if path.is_ident("expect") {
+    if path.is_ident(name) {
         return true;
     }
     if path.is_ident("cfg_attr") {
@@ -101,7 +101,7 @@ fn is_expect_attr(attr: &Attribute) -> bool {
         ) else {
             return false;
         };
-        return args.iter().skip(1).any(|m| m.path().is_ident("expect"));
+        return args.iter().skip(1).any(|m| m.path().is_ident(name));
     }
     false
 }
@@ -109,8 +109,8 @@ fn is_expect_attr(attr: &Attribute) -> bool {
 fn run_facade(input: &str, output: &str, spec: &FacadeSpec) -> Result<(), String> {
     let src = fs::read_to_string(input).map_err(|e| format!("read {input}: {e}"))?;
     let mut file = syn::parse_file(&src).map_err(|e| format!("parse {input}: {e}"))?;
-    file.attrs.retain(|attr| !is_expect_attr(attr));
-    if !spec.strip_mods.is_empty() {
+    file.attrs.retain(|attr| !is_lint_attr(attr, "expect"));
+    if !spec.strip_mods.is_empty() && !file.attrs.iter().any(|attr| is_lint_attr(attr, "allow")) {
         file.attrs
             .push(parse_quote!(#![allow(dead_code, unused_imports)]));
     }
