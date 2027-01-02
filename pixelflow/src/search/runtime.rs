@@ -2503,8 +2503,9 @@ mod tests {
             let shifted_by = |count: &dyn Fn(&mut ExprArena) -> ExprId| {
                 let mut a = ExprArena::new();
                 let x = a.push_var(0);
+                let w = a.push_unary(OpKind::Bits, x);
                 let count = count(&mut a);
-                let root = a.push_binary(op, x, count);
+                let root = a.push_binary(op, w, count);
                 (a, root)
             };
             let declined: [(&str, (ExprArena, ExprId)); 4] = [
@@ -2825,10 +2826,8 @@ mod tests {
     #[test]
     fn a_declining_unit_is_identified() {
         let mut sequenced = ExprArena::new();
-        let x = sequenced.push_var(0);
-        let y = sequenced.push_var(1);
-        let tuple = sequenced.push_nary(OpKind::Tuple, &[x, y]);
-        let declines = Kernel::from_parts(sequenced, tuple);
+        let param = sequenced.push_param(0);
+        let declines = Kernel::from_parts(sequenced, param);
         let declined_key = declines.term().key();
         // X·0 + Y: folds to Y, which only an optimized unit can say.
         let folds = Kernel::x().mul(&Kernel::constant(0.0)).add(&Kernel::y());
@@ -2837,7 +2836,7 @@ mod tests {
             optimize_runtime(program.term(), LatticeShape::POINT).err(),
             Some(OptimizationError::Admission {
                 unit: Some(declined_key),
-                reason: Declined::Op(OpKind::Tuple),
+                reason: Declined::Param(0),
             })
         );
     }

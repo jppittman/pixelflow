@@ -1235,7 +1235,7 @@ fn a_mask_and_a_number_is_a_count_on_every_tier() {
         let uniform = a.push_uniform(slot);
         let (zero, three) = (a.push_const(0.0), a.push_const(3.0));
         let positive = a.push_binary(OpKind::Lt, zero, uniform);
-        let number = a.push_binary(OpKind::BitAnd, positive, three);
+        let number = a.push_ternary(OpKind::If, positive, three, zero);
         let binder = Binder::from_slot(0).expect("slot 0 exists");
         let (x, k) = (a.push_var(0), a.push_var(binder.var()));
         let body = a.push_binary(OpKind::Add, x, k);
@@ -1278,29 +1278,26 @@ fn a_fold_that_starts_at_a_mask() -> (ExprArena, ExprId) {
     (a, root)
 }
 
-/// A bound the emitter holds as a mask is refused by name, at either end and
-/// on every tier alike: a mask names no count. This one is a `lo`.
+/// A bound of sort `Mask` is refused at construction time (`push_fold`).
 #[test]
-#[should_panic(expected = "BoundSort")]
+#[should_panic(expected = "type error in Reduce")]
 fn a_bound_that_is_a_mask_is_refused_by_name() {
     let (a, root) = a_fold_that_starts_at_a_mask();
     let _refused = crate::codegen::pipeline::compile(&a, root, SHAPE);
 }
 
-/// The cache's entry reaches the same refusal: `Kernel::over_values` takes no
-/// computed bound, but `Kernel::from_parts` adopts any arena.
+/// The cache's entry cannot even receive a mask bound because `push_fold` refuses it.
 #[test]
-#[should_panic(expected = "BoundSort")]
+#[should_panic(expected = "type error in Reduce")]
 fn a_mask_bound_adopted_whole_is_refused_by_name_through_the_cache() {
     let (a, root) = a_fold_that_starts_at_a_mask();
     let _refused = jit_cache::compile(&Kernel::from_parts(a, root), SHAPE);
 }
 
-/// A select between two masks is a mask in value, but no emitter holds it as
-/// one, so it is not refused: until a bound is typed, its bits are read as a
-/// float on every tier alike. All ones is a NaN, which makes the fold NaN, and
-/// all zeros is the count `0`, the identity.
+/// A select between two masks has sort `Mask` and is now refused as a fold
+/// bound at construction time.
 #[test]
+#[should_panic(expected = "type error in Reduce")]
 fn a_select_between_masks_is_read_as_a_float_on_every_tier() {
     for (u, want) in [(5.0f32, f32::NAN), (-1.0, 0.0)] {
         let mut a = ExprArena::new();

@@ -972,7 +972,8 @@ mod tests {
         let x = arena.push_var(0);
         let y = arena.push_var(1);
         let z = arena.push_var(2);
-        let root = arena.push_ternary(OpKind::If, x, y, z);
+        let cond = arena.push_binary(OpKind::Lt, x, y);
+        let root = arena.push_ternary(OpKind::If, cond, y, z);
 
         let entries = vec![("if_xyz".to_string(), arena, root)];
 

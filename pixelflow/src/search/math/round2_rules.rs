@@ -639,17 +639,22 @@ impl Rewrite for IfHoistUnary {
         let (m, x, y) = (children[0], children[1], children[2]);
         let a = extract_unary(egraph, x, self.func)?;
         let b = extract_unary(egraph, y, self.func)?;
-        Some(instantiate_rhs(self, vec![m, a, b]))
+        use crate::search::egraph::fold_rules::{HeadRef, PlanBuilder};
+        let mut plan = PlanBuilder::default();
+        let sel = plan.op(
+            OpKind::If,
+            vec![HeadRef::Class(m), HeadRef::Class(a), HeadRef::Class(b)],
+        );
+        let hoisted = plan.op(self.func, vec![sel]);
+        Some(RewriteAction::Plan(plan.finish(hoisted)))
     }
 
-    fn lhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
-        Some(
-            arena_pat!(__a, tern OpKind::If, (var 0), (un self.func, (var 1)), (un self.func, (var 2))),
-        )
+    fn lhs_template(&self, _a: &mut ExprArena) -> Option<ExprId> {
+        None
     }
 
-    fn rhs_template(&self, __a: &mut ExprArena) -> Option<ExprId> {
-        Some(arena_pat!(__a, un self.func, (tern OpKind::If, (var 0), (var 1), (var 2))))
+    fn rhs_template(&self, _a: &mut ExprArena) -> Option<ExprId> {
+        None
     }
 }
 

@@ -75,17 +75,7 @@ fn continuous(a: &ExprArena, r: ExprId) -> bool {
     if a.dag().iter().any(begins_a_word) {
         return false;
     }
-    let mut values = a.dag().side_table(false);
-    for n in a.dag().iter() {
-        let value = match (n.get(), &*n.kids()) {
-            (ExprData::Op(OpKind::If), &[_, l, r]) => values[l] && values[r],
-            (ExprData::Const(crate::ir::Lit::Mask(_)), _) => false,
-            (ExprData::Fold(_), &[init, step, ..]) => values[init] && values[step],
-            _ => !n.kind().is_bitwise_domain(),
-        };
-        values[n] = value;
-    }
-    values[a.at(r)]
+    a.sort(r) == crate::ir::Sort::Real
 }
 
 /// The kernels whose result reaches the bits of a word somewhere in `field`,
@@ -709,7 +699,7 @@ impl<'a> Plan<'a> {
         Ok(self.temporal_field(extent, params)?.map(|(guard, k)| {
             (
                 guard,
-                Plan::with_search(&k, self.0.frames(), self.0.search()).pixel_program(extent),
+                Plan::with_search(&k, self.0.frames(), self.0.search()).program(extent),
             )
         }))
     }
@@ -729,15 +719,15 @@ impl<'a> Plan<'a> {
 
     /// Fully populate selected planes for export or single-shot execution.
     #[must_use]
-    pub fn pixel_program(&self, extent: [u32; 2]) -> Kernel {
-        let (field, plan) = self.deferred_pixels(extent);
+    pub fn program(&self, extent: [u32; 2]) -> Kernel {
+        let (field, plan) = self.deferred_all(extent);
         plan.prepare().capture(&field)
     }
 
-    /// Tag exact pixel-center intermediates for first use. Each selected
+    /// Tag exact cell-center intermediates for first use. Each selected
     /// field is independently demandable under its own frame predicate.
     #[must_use]
-    pub fn deferred_pixels(&self, extent: [u32; 2]) -> (Kernel, Decisions) {
+    pub fn deferred_all(&self, extent: [u32; 2]) -> (Kernel, Decisions) {
         self.deferred(extent, |_| true)
     }
 
@@ -801,6 +791,11 @@ mod tests {
     use crate::ir::{ExprData, OpKind};
     use crate::search::runtime::tiles::cache_cost::DecisionMatrix;
     use crate::{Lattice, PlaneRegion};
+
+    fn at_centers(field: &Kernel) -> Kernel {
+        let half = Kernel::constant(0.5);
+        field.at(Kernel::x().add(&half), Kernel::y().add(&half))
+    }
 
     #[test]
     fn unequal_plane_spacings_share_one_program_and_keep_independent_defaults() {
@@ -875,7 +870,7 @@ mod tests {
         let live = a.kernel().add(&Kernel::y()).by_ref();
         let field = fixed.mul(&live);
         let plan = Plan::discover(&field);
-        let (ordinary, _) = plan.deferred_pixels([5, 3]);
+        let (ordinary, _) = plan.deferred_all([5, 3]);
         assert_eq!(ordinary.linked().uniforms().len(), 2);
         let (frame, _) = plan.deferred_frame([5, 3], &[a]);
         assert_eq!(
@@ -915,10 +910,10 @@ mod tests {
             (expensive(Kernel::y().add(&Kernel::x())), 960 * 540),
         ] {
             let plan = Plan::discover(&field);
-            let (_, choices) = plan.deferred_pixels(size);
+            let (_, choices) = plan.deferred_all(size);
             assert_eq!(choices.prepare().samples(), (0, n));
             assert_eq!(
-                plan.pixel_program(size)
+                plan.program(size)
                     .buffer_data()
                     .map(|(_, v)| v.len())
                     .sum::<usize>(),
@@ -944,14 +939,14 @@ mod tests {
             .add(&d);
         let size = [37, 43];
         let plan = Plan::discover(&f);
-        let (open, choices) = plan.deferred_pixels(size);
+        let (open, choices) = plan.deferred_all(size);
         let cache = choices.prepare();
         let expected = 37 * 2 + 43 + 37 * 43;
         assert_eq!(cache.samples(), (0, expected));
-        let eager = plan.pixel_program(size);
+        let eager = plan.program(size);
         let lattice = Lattice::new(size);
         let programs = [
-            lattice.compile_pixels(&f),
+            lattice.compile(&at_centers(&f)),
             lattice.compile(&eager),
             lattice.compile(&open).with_cache(&cache),
         ];
@@ -1067,8 +1062,8 @@ mod tests {
         );
         let lattice = Lattice::new(size);
         let programs = [
-            lattice.compile_pixels(&field),
-            lattice.compile_pixels(&open).with_cache(&cache),
+            lattice.compile(&at_centers(&field)),
+            lattice.compile(&at_centers(&open)).with_cache(&cache),
         ];
         for v in [0., 4., -2.] {
             let [a, b] = programs.each_ref().map(|p| {
@@ -1328,7 +1323,7 @@ mod tests {
         let scene = sky.add(&moving);
         let plan = Plan::discover(&scene);
         assert_eq!(plan.selected([17, 3]).len(), 1);
-        let frame = plan.pixel_program([17, 3]);
+        let frame = plan.program([17, 3]);
         assert!(
             frame
                 .root()
@@ -1359,12 +1354,12 @@ mod tests {
         let extent = [17, 3];
         let plan = Plan::discover(&field);
         assert_eq!(plan.selected(extent).len(), 2);
-        let cached = plan.pixel_program(extent);
+        let cached = plan.program(extent);
         assert_eq!(cached.linked().buffers().len(), 2);
         let lattice = Lattice::new(extent);
         let render = |k: &Kernel, centered: bool, t: f32| {
             let program = if centered {
-                lattice.compile_pixels(k)
+                lattice.compile(&at_centers(k))
             } else {
                 lattice.compile(k)
             };
@@ -1398,11 +1393,11 @@ mod tests {
         let field = expensive(Kernel::x().add(&Kernel::y())).add(&table.mul(&u.kernel()));
         let plan = Plan::discover(&field);
         assert_eq!(plan.selected(EXTENT).len(), 1, "the sky is cached");
-        let cached = plan.pixel_program(EXTENT);
+        let cached = plan.program(EXTENT);
         let lattice = Lattice::new(EXTENT);
         let render = |k: &Kernel, centered: bool, t: f32| {
             let program = if centered {
-                lattice.compile_pixels(k)
+                lattice.compile(&at_centers(k))
             } else {
                 lattice.compile(k)
             };
@@ -1427,7 +1422,7 @@ mod tests {
     fn explicit_preparation_is_cold_while_scenes_can_reuse_live_results() {
         let extent = [16, 16];
         let k = expensive(Kernel::x().add(&Kernel::y()));
-        let (open, decisions) = Plan::discover(&k).deferred_pixels(extent);
+        let (open, decisions) = Plan::discover(&k).deferred_all(extent);
         let cache = decisions.prepare_shared();
         assert_eq!(cache.resident(), 0);
         let program = crate::Manifold::compile(&open, extent).with_cache(&cache);
@@ -1529,7 +1524,7 @@ mod tests {
         assert_eq!(best.count, 1);
         assert_eq!(best.inputs.stores, 96 * 64);
         assert_eq!(best.inputs.x_reads + best.inputs.y_reads, 0);
-        let (_, decisions) = repeated.deferred_pixels(size);
+        let (_, decisions) = repeated.deferred_all(size);
         assert_eq!(decisions.recipes.len(), best.count);
         assert_eq!(decisions.recipes[0].2, size);
         assert_eq!(best.inputs.bytes, 4 * 96 * 64);
@@ -1543,12 +1538,12 @@ mod tests {
         let plan = Plan::for_frames(&field, NonZeroU32::MIN, model);
         let inputs = plan.boundary_inputs().expect("named field");
         assert!(model.restores(inputs));
-        let named = plan.pixel_program([19, 3]);
+        let named = plan.program([19, 3]);
         assert!(named.root().names_a_kernel());
         let mut linked = model;
         linked.linked.programs = 0;
         assert!(!linked.restores(inputs));
-        let expanded = Plan::for_frames(&field, NonZeroU32::MIN, linked).pixel_program([19, 3]);
+        let expanded = Plan::for_frames(&field, NonZeroU32::MIN, linked).program([19, 3]);
         assert!(!expanded.root().names_a_kernel());
         assert_eq!(named.linked().term().key(), expanded.term().key());
     }
@@ -1675,10 +1670,9 @@ mod tests {
         let argument = reals.capture(argument, vec![0.5; 16].into());
         assert_eq!(planes(argument), 0, "an argument read as a word");
 
-        // A byte table's result, whose root is a real again. It leaves by
-        // `into_kernel`, which spells no conversion to catch.
+        // A byte table's result, converted back to a real.
         let looked = words.lookup(&Kernel::constant(0.0), &Kernel::x().trunc_to_int());
-        let looked = expensive(looked.into_kernel()).at(&x, &y);
+        let looked = expensive(looked.int().to_real()).at(&x, &y);
         let looked = words.capture(looked, &[0x0302_0100; 16]);
         assert_eq!(planes(looked), 0, "a body reading a byte table");
 
@@ -1730,7 +1724,7 @@ mod tests {
             ("a table's word", word.clone()),
             ("a choice of two constants", chosen),
         ] {
-            let read = expensive(word.into_kernel()).at(&x, &y);
+            let read = expensive(word.int().to_real()).at(&x, &y);
             let read = words.capture(read, &[0x0302_0100; 16]);
             assert_eq!(planes(read), 0, "a real of {name}");
         }

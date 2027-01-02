@@ -829,29 +829,14 @@ mod tests {
             "Compare+If on AVX2 should not emit bitwise vandnps"
         );
 
-        // Non-mask word bitmask + If -> bitwise and/andn/or (no vblendvps).
+        // Non-mask word bitmask as an `If` condition is now refused at
+        // construction time (`If` requires a `Mask` condition).
         let mut b = ExprArena::new();
         let (x, y) = (b.push_var(0), b.push_var(1));
         let word_cond = b.push_unary(OpKind::TruncToInt, x);
-        let root = b.push_ternary(OpKind::If, word_cond, x, y);
-        let schedule = crate::codegen::schedule::schedule_for_batches(
-            shape,
-            8,
-            super::super::native_schedule(target),
-            target.search_model(),
-        )
-        .run(b.term(root))
-        .expect("schedule");
-        let compiled = super::super::Link::Entry(&Default::default())
-            .machine(target, schedule, target.search_model())
-            .expect("avx2 compile");
         assert!(
-            !has_vblendvps(&compiled.code),
-            "non-mask word If on AVX2 must not emit vblendvps"
-        );
-        assert!(
-            has_vandnps(&compiled.code),
-            "non-mask word If on AVX2 should emit bitwise vandnps"
+            b.try_push_ternary(OpKind::If, [word_cond, x, y]).is_err(),
+            "non-mask word If must be refused by arena typing"
         );
     }
 }

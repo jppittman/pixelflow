@@ -876,13 +876,14 @@ mod tests {
     fn a_shift_inserts_its_count_as_a_parameter_not_a_class() {
         let mut arena = ExprArena::new();
         let x = arena.push_var(0);
+        let w = arena.push_unary(OpKind::Bits, x);
         let three = arena.push_const(3.0);
-        let shifted = arena.push_binary(OpKind::Shl, x, three);
+        let shifted = arena.push_binary(OpKind::Shl, w, three);
         let mut eg = EGraph::new();
         let class =
             insert(arena.term(shifted), &mut eg, Vocabulary::Runtime).expect("a valid shift");
-        assert_eq!(eg.num_classes(), 2);
-        assert_eq!(inserted_class_count(arena.term(shifted)), 2);
+        assert_eq!(eg.num_classes(), 3);
+        assert_eq!(inserted_class_count(arena.term(shifted)), 3);
         assert!(matches!(
             eg.nodes(class).collect::<Vec<_>>().as_slice(),
             [ENode::Shift {
@@ -893,15 +894,16 @@ mod tests {
         ));
 
         let scaled = arena.push_binary(OpKind::Mul, x, three);
-        let both = arena.push_binary(OpKind::Add, shifted, scaled);
+        let shifted_f = arena.push_unary(OpKind::Float, shifted);
+        let both = arena.push_binary(OpKind::Add, shifted_f, scaled);
         let mut eg = EGraph::new();
         insert(arena.term(both), &mut eg, Vocabulary::Runtime).expect("valid");
         assert_eq!(
             eg.num_classes(),
-            5,
-            "x, the shift, the literal (made by the Mul), the Mul, the Add"
+            7,
+            "x, bits(x), the shift, float(shift), the literal (made by the Mul), the Mul, the Add"
         );
-        assert_eq!(inserted_class_count(arena.term(both)), 5);
+        assert_eq!(inserted_class_count(arena.term(both)), 7);
     }
 
     /// A derivative's axis is a parameter of its node: `Dwrt(e, Const(1))`
@@ -983,13 +985,14 @@ mod tests {
     fn a_shift_is_hash_consed_on_its_count() {
         let mut arena = ExprArena::new();
         let x = arena.push_var(0);
+        let w = arena.push_unary(OpKind::Bits, x);
         let (two, three) = (arena.push_const(2.0), arena.push_const(3.0));
-        let a = arena.push_binary(OpKind::Shr, x, two);
-        let b = arena.push_binary(OpKind::Shr, x, three);
-        let root = arena.push_binary(OpKind::Add, a, b);
+        let a = arena.push_binary(OpKind::Shr, w, two);
+        let b = arena.push_binary(OpKind::Shr, w, three);
+        let root = arena.push_binary(OpKind::IAdd, a, b);
         let mut eg = EGraph::new();
         insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("valid");
-        assert_eq!(eg.num_classes(), 4, "x, two shifts, the sum");
+        assert_eq!(eg.num_classes(), 5, "x, bits(x), two shifts, the sum");
     }
 
     /// `-0.0` is the integer 0, so a shift by it is a shift by the count 0:
@@ -999,16 +1002,17 @@ mod tests {
         for op in [OpKind::Shl, OpKind::Shr, OpKind::Sar] {
             let mut arena = ExprArena::new();
             let x = arena.push_var(0);
+            let w = arena.push_unary(OpKind::Bits, x);
             let (negative, positive) = (arena.push_const(-0.0), arena.push_const(0.0));
-            let by_negative = arena.push_binary(op, x, negative);
-            let by_positive = arena.push_binary(op, x, positive);
+            let by_negative = arena.push_binary(op, w, negative);
+            let by_positive = arena.push_binary(op, w, positive);
             let mut eg = EGraph::new();
             let class = insert(arena.term(by_negative), &mut eg, Vocabulary::Runtime)
                 .expect("-0.0 is a count");
             assert_eq!(
                 eg.num_classes(),
-                2,
-                "x and the shift, no class for the count"
+                3,
+                "x, bits(x), and the shift, no class for the count"
             );
             assert!(matches!(
                 eg.nodes(class).collect::<Vec<_>>().as_slice(),
@@ -1017,7 +1021,7 @@ mod tests {
             let same = insert(arena.term(by_positive), &mut eg, Vocabulary::Runtime)
                 .expect("+0.0 is a count");
             assert_eq!(same, class, "{op:?}: one node, whichever zero spelled it");
-            assert_eq!(eg.num_classes(), 2);
+            assert_eq!(eg.num_classes(), 3);
         }
     }
 
@@ -1031,8 +1035,9 @@ mod tests {
             for count in [-1.0, 0.5, 32.0, 33.0, 256.0, f32::NAN, f32::INFINITY] {
                 let mut arena = ExprArena::new();
                 let x = arena.push_var(0);
+                let w = arena.push_unary(OpKind::Bits, x);
                 let count_node = arena.push_const(count);
-                let root = arena.push_binary(op, x, count_node);
+                let root = arena.push_binary(op, w, count_node);
                 let mut eg = EGraph::new();
                 assert_eq!(
                     insert(arena.term(root), &mut eg, Vocabulary::Runtime),
@@ -1048,15 +1053,17 @@ mod tests {
                 {
                     let mut arena = ExprArena::new();
                     let x = arena.push_var(0);
+                    let w = arena.push_unary(OpKind::Bits, x);
                     let (a, b) = (arena.push_const(1.0), arena.push_const(2.0));
                     let sum = arena.push_binary(OpKind::Add, a, b);
-                    (arena, x, sum)
+                    (arena, w, sum)
                 },
                 {
                     let mut arena = ExprArena::new();
                     let x = arena.push_var(0);
+                    let w = arena.push_unary(OpKind::Bits, x);
                     let y = arena.push_var(1);
-                    (arena, x, y)
+                    (arena, w, y)
                 },
             ] {
                 let (mut arena, x, count) = count_node;

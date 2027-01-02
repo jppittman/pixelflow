@@ -1230,8 +1230,9 @@ fn node_token_encodes_every_enode_variant_and_matches_ir_tokens() {
     let ay = arena.push_var(1);
     let a_add = arena.push_binary(OpKind::Add, ax, ay);
     let a_three = arena.push_lit(Lit::Real(3.0));
-    let a_shl = arena.push_binary(OpKind::Shl, ax, a_three);
-    let a_shr = arena.push_binary(OpKind::Shr, ax, a_three);
+    let a_bits = arena.push_unary(OpKind::Bits, ax);
+    let a_shl = arena.push_binary(OpKind::Shl, a_bits, a_three);
+    let a_shr = arena.push_binary(OpKind::Shr, a_bits, a_three);
     let a_axis = arena.push_lit(Lit::Real(0.0));
     let a_dwrt = arena.push_binary(OpKind::Dwrt, ax, a_axis);
     let a_reduce = arena.push_fold(fold, [Bound::Lit(0), Bound::Lit(4)], [ax, ax]);

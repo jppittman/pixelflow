@@ -35,7 +35,7 @@
 //! filled or emptied only here and the live set is restated at each of
 //! those that can change it.
 
-use crate::ir::kind::{OpKind, OpSet};
+use crate::ir::kind::{OpKind, OpSet, Sort};
 use crate::ir::{Lit, Variance};
 use alloc::vec::Vec;
 use core::marker::PhantomData;
@@ -164,6 +164,7 @@ pub(super) struct Birth {
     /// The canonical node `add` pushes into the arena.
     pub(super) node: ENode,
     pub(super) const_fact: Option<Lit>,
+    pub(super) sort: Option<Sort>,
     pub(super) variance: Variance,
     pub(super) enclosure: super::super::enclosure::Enclosure,
     pub(super) decomposition: super::super::decomposition::Decomposition,
@@ -297,6 +298,11 @@ pub(crate) struct SaturationColumns {
     /// waved contradictory merges through at exactly the moment congruence
     /// closure does its work. The fact must outlive the members.
     pub(super) const_fact: Column<Root, Option<Lit>>,
+    /// The [`Sort`] of every member of this class (`None` only for an
+    /// unconstrained fold binder `Var(i >= REDUCE_BINDER_BASE)`, an opaque
+    /// `Ref`, or a structural schedule node). `EGraph::union` panics if two
+    /// classes with distinct concrete sorts are merged.
+    pub(super) sort_fact: Column<Root, Option<Sort>>,
     /// Which binders each class may depend on — the per-class variance fact
     /// (docs/archive/plans/2026-09-23-an-integral-is-a-fold.md §1, §3), kept beside
     /// `const_fact` and out of the member list for the same reason: a guard
@@ -372,6 +378,7 @@ impl Columns {
     pub(super) fn push(&mut self, saturation: &mut SaturationColumns, birth: Birth) -> EClassId {
         let id = self.push_member(birth.node);
         saturation.const_fact.push(birth.const_fact);
+        saturation.sort_fact.push(birth.sort);
         saturation.var_fact.push(birth.variance);
         saturation.enclosure_fact.push(birth.enclosure);
         let decomp_slot = saturation.decomposition_pool.insert(birth.decomposition);

@@ -40,6 +40,17 @@ pub enum Lit {
 }
 
 impl Lit {
+    /// The `Sort` of this literal.
+    #[inline]
+    #[must_use]
+    pub const fn sort(self) -> crate::ir::Sort {
+        match self {
+            Self::Real(_) => crate::ir::Sort::Real,
+            Self::Int(_) => crate::ir::Sort::Int,
+            Self::Mask(_) => crate::ir::Sort::Mask,
+        }
+    }
+
     /// The number, if this literal is one.
     #[inline]
     #[must_use]

@@ -28,14 +28,9 @@ impl LatticeBackend for Cpu {
     }
 
     type Real = Manifold;
-    type Pixels = Manifold;
 
     fn compile(&self, kernel: &Kernel, extent: [u32; 2]) -> Manifold {
         Manifold::compile(kernel, extent)
-    }
-
-    fn compile_pixels(&self, kernel: &Kernel, extent: [u32; 2]) -> Manifold {
-        Manifold::compile_pixels(kernel, extent)
     }
 }
 
