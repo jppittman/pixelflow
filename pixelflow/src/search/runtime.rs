@@ -1016,9 +1016,8 @@ struct Program<'a> {
     /// (`passes::lift_applies`), by the leaf's key. They are in `units` for
     /// their variance and name, and are not optimized themselves.
     applied: BTreeMap<KernelKey, (ExprArena, ExprId)>,
-    /// Units marked non-inlineable by the active [`LinkOracle`](tiles::invocation::LinkOracle):
-    /// admitted with their contract variance and left as `Ref` leaves rather
-    /// than optimized or linked away.
+    /// External symbols and definitions already selected by the linker
+    /// stay leaves in this job. Neither needs a second unit walk.
     opaque: std::collections::BTreeSet<KernelKey>,
 }
 
@@ -1086,7 +1085,7 @@ impl<'a> Program<'a> {
                 opaque,
             });
         }
-        let outer = match with_differentiated_refs_linked(term, &mut applied) {
+        let outer = match with_differentiated_refs_linked(term, &mut applied, oracle) {
             Some((arena, root)) => Held::Owned(arena, root),
             None => Held::Borrowed(BoundTerm::new(term)),
         };
@@ -1097,7 +1096,10 @@ impl<'a> Program<'a> {
                 continue;
             }
             let contract = oracle.and_then(|o| o.contract(key));
-            if referent.body().is_none() || contract.as_ref().is_some_and(|c| !c.inlineable) {
+            if referent.body().is_none()
+                || contract.as_ref().is_some_and(|c| !c.inlineable)
+                || oracle.and_then(|o| o.selected(key)).is_some()
+            {
                 let variance = contract.map_or_else(|| referent.variance(), |c| c.variance);
                 assert!(
                     variance.without(Variance::COORDS).is_const(),
@@ -1115,7 +1117,7 @@ impl<'a> Program<'a> {
                 continue;
             }
             let kernel = referent.kernel().clone();
-            let linked = with_differentiated_refs_linked(kernel.term(), &mut applied);
+            let linked = with_differentiated_refs_linked(kernel.term(), &mut applied, oracle);
             let body = match linked {
                 Some((arena, root)) => Held::Owned(arena, root),
                 None => Held::Kernel(kernel),
@@ -1250,8 +1252,9 @@ fn refs_reachable(term: Term<'_>) -> Vec<KernelRef> {
 fn with_differentiated_refs_linked(
     term: Term<'_>,
     applied: &mut BTreeMap<KernelKey, (ExprArena, ExprId)>,
+    oracle: Option<&dyn tiles::invocation::LinkOracle>,
 ) -> Option<(ExprArena, ExprId)> {
-    let held = with_applies_held(term, applied);
+    let held = with_applies_held(term, applied, oracle);
     let current = match &held {
         Some((arena, root)) => arena.term(*root),
         None => term,
@@ -1290,6 +1293,7 @@ fn with_differentiated_refs_linked(
 fn with_applies_held(
     term: Term<'_>,
     applied: &mut BTreeMap<KernelKey, (ExprArena, ExprId)>,
+    oracle: Option<&dyn tiles::invocation::LinkOracle>,
 ) -> Option<(ExprArena, ExprId)> {
     let applies = term
         .node()
@@ -1300,6 +1304,19 @@ fn with_applies_held(
     }
     let mut held = ExprArena::new();
     let root = held.splice_term(term);
+    // An application that reads a local fold index cannot be extracted
+    // outside its binder. Substitute the selected implementation at that
+    // site, never its original, unoptimized dependency tree.
+    let root = if let Some(oracle) = oracle {
+        crate::ir::passes::rebuild_arena(&mut held, root, |arena, data, args| {
+            let (ExprData::Apply(k), &[x, y]) = (data, args) else { return None };
+            let selected = oracle.selected(k.key())?;
+            let name = crate::ir::KernelStore::intern(selected);
+            Some(arena.push_apply(name, x, y))
+        })
+    } else {
+        root
+    };
     let (held_root, lifted) = crate::ir::passes::lift_applies(&mut held, root);
     applied.extend(lifted.into_iter().map(|l| (l.leaf.key(), l.apply)));
     let expanded_root = crate::ir::passes::expand_applies(&mut held, held_root);
@@ -2641,6 +2658,35 @@ mod tests {
     /// its slots.
     fn canonical_of(optimized: &(ExprArena, ExprId)) -> Canonical {
         optimized.0.term(optimized.1).canonical()
+    }
+
+    #[test]
+    fn fold_jobs_do_not_reextract_selected_definitions() {
+        use tiles::invocation::{LinkOracle, Protocol, RefContract};
+        static JOBS: AtomicUsize = AtomicUsize::new(0);
+        fn counted(job: &Job<'_>, optimizer: &mut Optimizer) -> Result<Obtained, Declined> {
+            JOBS.fetch_add(1, Ordering::Relaxed);
+            saturate_fresh(job, optimizer)
+        }
+        struct Selected(Kernel);
+        impl LinkOracle for Selected {
+            fn selected(&self, key: KernelKey) -> Option<&Kernel> {
+                (key == self.0.term().key()).then_some(&self.0)
+            }
+            fn contract(&self, _: KernelKey) -> Option<RefContract> { None }
+            fn protocol(&self, _: KernelKey) -> Option<Protocol> { None }
+        }
+        let oracle = Selected(busy_body(0.5).by_ref().add(&Kernel::x()));
+        let named = oracle.0.by_ref();
+        let field = Kernel::sum_over(9, |i| named.at([i.clone(), Kernel::y()])).add(&named);
+        assert!(field.root().descendants().any(|n| {
+            matches!(n.get(), ExprData::Apply(_)) && n.free_index().is_some()
+        }));
+        let program = Program::of_bound_with_oracle(BoundTerm::new(field.term()), Some(&oracle)).unwrap();
+        let run = Run::new(bounds::fixed([16, 2]), counted).with_oracle(Some(&oracle));
+        let (arena, root) = program.optimize(run).unwrap();
+        assert!(arena.at(root).names_a_kernel());
+        assert_eq!(JOBS.load(Ordering::Relaxed), 1, "only the caller needs a job");
     }
 
     /// **Law U at a lone unit, to the bit.** A kernel named and nothing
