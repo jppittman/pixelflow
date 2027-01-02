@@ -31,17 +31,6 @@ pub enum PolyForm {
     Estrin,
 }
 
-impl PolyForm {
-    /// Short lowercase name, for table headers and JSONL records.
-    #[must_use]
-    pub fn name(self) -> &'static str {
-        match self {
-            PolyForm::Horner => "horner",
-            PolyForm::Estrin => "estrin",
-        }
-    }
-}
-
 /// Emit `Σ coeffs[i]·xⁱ` into `arena` under `form`, returning its root.
 ///
 /// `coeffs` is **ascending** in degree (`coeffs[0]` is the constant term),

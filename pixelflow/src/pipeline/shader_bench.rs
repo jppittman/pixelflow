@@ -979,34 +979,6 @@ pub fn pixel_shader_64(name: &str) -> Option<Kernel> {
     named_in(name, Domain::Pixel64)
 }
 
-/// The five authored shaders of the 64×64 native evaluation set.
-/// Map pixel 32 to the center. The positive endpoint is excluded.
-#[must_use]
-pub fn held_shader_64(name: &str) -> Option<Kernel> {
-    match name {
-        "kaleidoscope_fold" | "metaballs" | "julia_set" | "smoothstep_vignette" | "torus_slice" => {
-            named_in(name, Domain::Pixel64)
-        }
-        _ => None,
-    }
-}
-
-/// Corrected and original viewport, sharing physical input declarations.
-#[must_use]
-pub fn held_pair_64(name: &str) -> Option<(Kernel, Kernel)> {
-    if name == "torus_slice" {
-        let z = Uniform::new(0.0).kernel();
-        return Some((
-            torus_slice(Domain::Pixel64, z.clone()),
-            torus_slice(Domain::Authored, z),
-        ));
-    }
-    Some((
-        held_shader_64(name)?,
-        named_shadertoy_kernel(name).expect("held shader"),
-    ))
-}
-
 fn named_in(name: &str, domain: Domain) -> Option<Kernel> {
     match name {
         "cosine_palette" => Some(cosine_palette(domain)),

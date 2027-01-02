@@ -102,103 +102,6 @@ impl RuleGrowth {
     pub fn applications(&self) -> u64 {
         self.applications
     }
-
-    /// Fraction of applications that changed nothing at all (zero nodes
-    /// created, no class merge) — the strict "idempotent re-fire" share. See
-    /// [`Self::zero_growth_fraction`] for the looser "added zero nodes"
-    /// share, which a merge-only application still clears.
-    #[must_use]
-    pub fn no_op_fraction(&self) -> f64 {
-        if self.applications == 0 {
-            0.0
-        } else {
-            self.no_op as f64 / self.applications as f64
-        }
-    }
-
-    /// Fraction of applications that added zero e-nodes. A merge into an
-    /// already-fully-present RHS counts as "added zero" here even when the
-    /// merge itself changed the graph — [`Self::no_op_fraction`] is the
-    /// stricter "changed nothing at all" count.
-    #[must_use]
-    pub fn zero_growth_fraction(&self) -> f64 {
-        if self.applications == 0 {
-            return 0.0;
-        }
-        let zero = self.growth_hist.get(&0).copied().unwrap_or(0);
-        zero as f64 / self.applications as f64
-    }
-
-    /// Median e-nodes added per application (equivalently, median e-classes
-    /// added — see the module doc).
-    #[must_use]
-    pub fn median_nodes_added(&self) -> usize {
-        self.quantile_nodes_added(0.5)
-    }
-
-    /// Same distribution as [`Self::median_nodes_added`]; named separately
-    /// because the measurement this module answers asks for e-classes
-    /// explicitly, and the module doc explains why the two numbers coincide
-    /// rather than leaving that as an unstated assumption at the call site.
-    #[must_use]
-    pub fn median_classes_added(&self) -> usize {
-        self.median_nodes_added()
-    }
-
-    /// Maximum e-nodes added by a single application of this rule.
-    #[must_use]
-    pub fn max_nodes_added(&self) -> usize {
-        self.growth_hist.keys().next_back().copied().unwrap_or(0)
-    }
-
-    /// See [`Self::median_classes_added`].
-    #[must_use]
-    pub fn max_classes_added(&self) -> usize {
-        self.max_nodes_added()
-    }
-
-    /// Fold `other`'s recordings into `self` — the sum of the two runs'
-    /// histograms. Exact: a histogram sums exactly, unlike averaging two
-    /// already-reduced medians would. For a caller combining growth
-    /// telemetry from several separately-run kernels into one distribution
-    /// (e.g. a corpus sweep, one [`super::graph::EGraph`] per expression).
-    pub fn merge(&mut self, other: &Self) {
-        self.applications += other.applications;
-        self.no_op += other.no_op;
-        for (&value, &count) in &other.growth_hist {
-            *self.growth_hist.entry(value).or_insert(0) += count;
-        }
-    }
-
-    /// The value at quantile `q` (`0.5` for the median) of the
-    /// `nodes_added` distribution, read off the histogram by cumulative
-    /// count — exact, since the histogram holds every recorded application,
-    /// never a sample of them.
-    fn quantile_nodes_added(&self, q: f64) -> usize {
-        if self.applications == 0 {
-            return 0;
-        }
-        // 1-indexed rank, ceiling: the smallest value whose cumulative share
-        // is >= q. `q=0.5, n=1` picks rank 1 (the only sample); `q=0.5, n=4`
-        // picks rank 2 (the lower of the two middle samples — the
-        // conventional discrete median).
-        let rank = ((self.applications as f64) * q).ceil().max(1.0) as u64;
-        let mut cumulative = 0u64;
-        for (&value, &count) in &self.growth_hist {
-            cumulative += count;
-            if cumulative >= rank {
-                return value;
-            }
-        }
-        // Unreachable: `growth_hist`'s counts sum to `applications` by
-        // construction (every `record` call increments both together), so
-        // the loop above always returns before falling off the end. Kept as
-        // a defined fallback rather than `unreachable!()` — this is a
-        // measurement path, not a correctness-critical one, and a wrong
-        // number here should never be a panic that takes a research harness
-        // down with it.
-        self.growth_hist.keys().next_back().copied().unwrap_or(0)
-    }
 }
 
 /// Per-rule growth, accumulated across one
@@ -220,15 +123,5 @@ impl GrowthTelemetry {
     /// itself, e.g. by [`RuleGrowth::applications`]).
     pub fn by_rule(&self) -> impl Iterator<Item = (RuleId, &RuleGrowth)> {
         self.by_rule.iter().map(|(&id, g)| (id, g))
-    }
-
-    /// Fold `other`'s per-rule recordings into `self`, rule by rule (see
-    /// [`RuleGrowth::merge`]) — combines growth telemetry collected on
-    /// separate [`Saturation`](super::graph::Saturation)s (e.g. one per expression
-    /// in a corpus sweep) into one distribution per rule.
-    pub fn merge(&mut self, other: &Self) {
-        for (id, g) in &other.by_rule {
-            self.by_rule.entry(*id).or_default().merge(g);
-        }
     }
 }

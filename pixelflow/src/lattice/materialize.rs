@@ -189,17 +189,6 @@ pub struct Decisions {
 
 #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 impl Decisions {
-    /// Transfer the selected producers into a build-local scene image.
-    #[must_use]
-    #[expect(dead_code, reason = "unused since CellGrid extraction")]
-    pub fn into_recipes(self) -> Vec<(super::manifold::DiscreteParam, Kernel, [u32; 2])> {
-        assert!(
-            self.indices.is_empty(),
-            "use the frame binder for indexed plans"
-        );
-        self.recipes
-    }
-
     /// Reserve fresh destinations with no samples published. Explicit
     /// preparation keeps independent instances cold even for the same plan.
     #[must_use]
@@ -238,17 +227,6 @@ impl Decisions {
         } else {
             bounded.sharing(&rows)
         }
-    }
-
-    /// The arguments the selected planes read when they bake, which the
-    /// residual field need not.
-    #[expect(dead_code, reason = "unused since CellGrid extraction")]
-    pub fn uniforms(&self) -> impl Iterator<Item = &crate::ir::arena::UniformDecl> {
-        self.recipes
-            .iter()
-            .map(|(_, body, _)| body)
-            .chain(self.indices.iter().map(|(_, body)| body))
-            .flat_map(|body| &body.link_signature().expanded.uniforms)
     }
 }
 
@@ -384,7 +362,7 @@ impl<'a> Plan<'a> {
         // implementation. Never add a precision choice to an exact class.
         let resolved;
         let field = if field.term().has_precision() {
-            resolved = if exact && matches!(storage, Domains::WithIndices | Domains::Paged(_)) {
+            resolved = if exact && storage == Domains::WithIndices {
                 crate::search::runtime::resolve_frame_precision(
                     field,
                     FramePrices {
@@ -570,18 +548,7 @@ impl<'a> Plan<'a> {
         let placement = Frontier::frame(
             FrameInput {
                 field,
-                params: match (guards, storage) {
-                    (false, _) => &[],
-                    (true, Domains::Paged(ids)) => {
-                        let (args, camera) = varying.split_at(varying.len() - ids.len());
-                        assert!(
-                            camera.iter().map(|u| u.identity()).eq(ids),
-                            "wrong schedule ABI"
-                        );
-                        args
-                    }
-                    (true, _) => varying,
-                },
+                params: if guards { varying } else { &[] },
                 collect: if allowed { Some(&mut collect) } else { None },
                 exact_enabled: exact,
                 domains: storage,
@@ -628,13 +595,6 @@ impl<'a> Plan<'a> {
             decisions.filtered_recipes += 1;
         }
         Ok((result, decisions, placement.rank, placement.guards))
-    }
-
-    /// Static frontier, highest expected savings first.
-    #[must_use]
-    #[expect(dead_code, reason = "unused since CellGrid extraction")]
-    pub fn candidates(&self) -> &[Candidate] {
-        self.0.candidates()
     }
 
     /// Analyze the linked graph, counting shared work once.

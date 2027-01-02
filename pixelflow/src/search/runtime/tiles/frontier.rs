@@ -18,12 +18,8 @@ pub struct Candidate {
     spatial: Variance,
     /// Outermost operation.
     pub op: OpKind,
-    /// Distinct work up to other independently cacheable frontier nodes.
-    pub cost: u128,
     /// Priority for exploring this candidate. Final ranking prices the entire plan.
     pub priority: u128,
-    /// Incoming operand edges in the shared graph.
-    pub readers: usize,
 }
 
 impl Candidate {
@@ -43,17 +39,6 @@ pub struct BindingGuard {
 }
 
 impl BindingGuard {
-    /// Exact slot and bit pattern for ahead-of-time specialization.
-    #[must_use]
-    pub fn parts(self) -> (usize, u32) {
-        (self.slot, self.sample)
-    }
-    /// Recover the same comparison in the receiving process.
-    #[must_use]
-    pub fn from_parts(slot: usize, sample: u32) -> Self {
-        Self { slot, sample }
-    }
-
     /// The parameter removed from the specialized program.
     #[must_use]
     pub fn slot(self) -> usize {
@@ -186,7 +171,6 @@ pub struct FrameInput<'a> {
 }
 
 struct Cuts<'a> {
-    domains: super::Domains,
     extent: [u32; 2],
     chosen: &'a [(ExprId, Variance)],
     filtered: Vec<(ExprId, Kernel)>,
@@ -436,22 +420,10 @@ impl<'a> Frontier<'a> {
         &self.model
     }
 
-    /// The same model prices reuse when physical storage is prepared.
-    #[must_use]
-    pub fn model(&self) -> CacheModel {
-        self.model.calls
-    }
-
     /// Reuse horizon for derived schedules.
     #[must_use]
     pub fn frames(&self) -> NonZeroU32 {
         self.frames
-    }
-
-    /// Static frontier, most expensive first.
-    #[must_use]
-    pub fn candidates(&self) -> &[Candidate] {
-        &self.candidates
     }
 
     /// Analyze the linked graph, counting shared work once.
@@ -593,18 +565,16 @@ impl<'a> Frontier<'a> {
                 .checked_add(correction)
                 .expect("cache admission price overflow")
                 > ticks(price.materialize);
-            candidates.push((id, v, op, cost, readers[node]));
+            candidates.push((id, v, op));
         }
         let scores = model.evaluator().schedule(priority::COLUMNS, &rows);
         let mut candidates: Vec<_> = candidates
             .into_iter()
             .zip(scores)
-            .map(|((id, spatial, op, cost, readers), priority)| Candidate {
+            .map(|((id, spatial, op), priority)| Candidate {
                 id,
                 spatial,
                 op,
-                cost,
-                readers,
                 priority,
             })
             .collect();
@@ -944,7 +914,7 @@ impl Frontier<'_> {
         out
     }
 
-    fn fragment(&self, id: ExprId, domains: super::Domains) -> Kernel {
+    fn fragment(&self, id: ExprId) -> Kernel {
         let mut fragment = ExprArena::new();
         let root = fragment.splice_term(self.arena.term(id));
         assert!(
@@ -952,7 +922,7 @@ impl Frontier<'_> {
                 .term(root)
                 .node()
                 .descendants()
-                .any(|n| matches!(*n, ExprData::Uniform(u) if !domains.scheduled(fragment.uniform_decl(u).id))),
+                .any(|n| matches!(*n, ExprData::Uniform(_))),
             "a cached field reads a frame input"
         );
         Kernel::from_parts(fragment, root).with_reachable_buffers_from(&self.field)
@@ -973,7 +943,6 @@ impl Frontier<'_> {
         let sites: Vec<_> = chosen.iter().map(|c| (c.id, c.spatial)).collect();
         self.lower(
             Cuts {
-                domains: super::Domains::Spatial,
                 extent,
                 chosen: &sites,
                 filtered: Vec::new(),
@@ -987,7 +956,6 @@ impl Frontier<'_> {
     fn lower(
         &self,
         Cuts {
-            domains,
             extent,
             chosen,
             filtered,
@@ -1047,7 +1015,7 @@ impl Frontier<'_> {
         }
         for &(id, spatial) in chosen {
             let grid = spatial.project_coordinates(extent, 1);
-            let plane = read(self.fragment(id, domains), grid);
+            let plane = read(self.fragment(id), grid);
             let [x, y] =
                 spatial.project_coordinates([Kernel::x(), Kernel::y()], Kernel::constant(0.));
             let read = plane.at(x, y).linked();
@@ -1186,7 +1154,7 @@ impl FrameInput<'_> {
         let scopes = crate::ir::variance::table(arena.dag());
         let dynamic = crate::ir::variance::binding_changes(
             arena.term(root),
-            |u| !domains.scheduled(u.id),
+            |_| true,
             |b| !field.buffer_data().any(|(key, _)| key == b.id),
         );
         for n in arena.dag().iter() {
@@ -1229,9 +1197,7 @@ impl FrameInput<'_> {
         let mut projected = domains.offers(&arena, &scopes, &domain);
         let (mut cells, captures, updates) = match (mode, exact_enabled, domains) {
             (Coordinates::Off, _, _) => Default::default(),
-            (_, true, super::Domains::WithIndices | super::Domains::Paged(_)) => {
-                domain.options(&arena, root, mode)
-            }
+            (_, true, super::Domains::WithIndices) => domain.options(&arena, root, mode),
             _ => {
                 if trace {
                     eprintln!("COORDINATE_DECLINED requires exact frame and table bindings");
@@ -1439,7 +1405,6 @@ impl FrameInput<'_> {
         filtered.extend(indexed);
         let residual = view.lower(
             Cuts {
-                domains,
                 extent,
                 chosen: &exact,
                 filtered,

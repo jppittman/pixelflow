@@ -307,7 +307,6 @@ impl GuidedEpisode {
                 SearchContext {
                     expression_size: expr_node_count,
                     applications: ordinal,
-                    application_cap,
                 },
                 &candidates,
             );

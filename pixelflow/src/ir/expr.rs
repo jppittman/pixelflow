@@ -452,14 +452,6 @@ impl<D> Declarations<D> {
     pub(crate) fn into_vec(self) -> Vec<D> {
         self.entries
     }
-
-    /// Bytes held on the heap: the entries, and the index if there is one.
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.entries.capacity() * size_of::<D>()
-            + self.index.as_ref().map_or(0, |index| {
-                size_of::<Memo<u64, u64>>() + index.len() * size_of::<(u64, u64)>()
-            })
-    }
 }
 
 #[expect(
@@ -877,16 +869,6 @@ pub fn sort_of(node: Node<'_, ExprData>) -> Option<crate::ir::Sort> {
 #[must_use]
 pub fn depth(n: Node<'_, ExprData>) -> usize {
     n.depth()
-}
-
-/// Bottom-up depth analysis for an entire DAG.
-#[must_use]
-pub fn compute_dag_depth(dag: &Dag<ExprData>) -> SideTable<usize> {
-    let mut table = dag.side_table(0usize);
-    for n in dag.iter() {
-        table[n] = 1 + n.children().map(|c| table[c]).max().unwrap_or(0);
-    }
-    table
 }
 
 /// Whether any node in `n`'s reachable subgraph is a `Var`.

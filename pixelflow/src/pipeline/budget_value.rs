@@ -16,9 +16,7 @@
 //! 3. **Frontier awareness**: consumes both incumbent circuit embeddings from `P`
 //!    and live e-graph frontier statistics from `E` (never wall clock).
 
-use crate::pipeline::circuit_eval::{CircuitEvalState, CircuitMatrixCircuitEval};
 use crate::pipeline::factor_pgo::Rng;
-use crate::pipeline::global_refinement::CompactGraphView;
 
 /// Input dimension of [`PositionFeatures`] describing `(E, P)`.
 pub const BUDGET_FEAT_DIM: usize = 24;
@@ -31,96 +29,6 @@ const BASIS_COUNT: usize = 8;
 /// episodes (strictly rule applications — never wall-clock milliseconds).
 pub const DEFAULT_HORIZONS: [usize; 5] = [10, 30, 100, 300, 1000];
 
-/// Deterministic feature vector summarizing an e-graph position `(E, P)` for
-/// predicting remaining optimization headroom `h_φ(E, B)`.
-#[derive(Clone, Copy, Debug)]
-pub struct PositionFeatures {
-    pub x: [f32; BUDGET_FEAT_DIM],
-    pub matched_rewrites: usize,
-    pub total_classes: usize,
-    pub total_nodes: usize,
-    pub active_classes: usize,
-}
-
-impl PositionFeatures {
-    /// Extract deterministic `(E, P)` features from the current incumbent
-    /// [`CircuitEvalState`], [`CompactGraphView`], and live rewrite match count.
-    #[must_use]
-    pub fn extract(
-        view: &CompactGraphView,
-        state: &CircuitEvalState,
-        ce: &CircuitMatrixCircuitEval<'_>,
-        matched_rewrites: usize,
-    ) -> Self {
-        let active_n = state.active.len().max(1) as f32;
-        let mut mean_fwd = [0.0f32; 8];
-        let mut mean_bwd = [0.0f32; 8];
-        for &id in &state.active {
-            for d in 0..8 {
-                mean_fwd[d] += state.h_fwd[id.0][d];
-                mean_bwd[d] += state.h_bwd[id.0][d];
-            }
-        }
-        for d in 0..8 {
-            mean_fwd[d] /= active_n;
-            mean_bwd[d] /= active_n;
-        }
-
-        let total_classes = view.num_classes();
-        let total_nodes: usize = view.class_nodes.iter().map(Vec::len).sum();
-        let active_enodes: usize = state
-            .active
-            .iter()
-            .map(|id| view.class_nodes[id.0].len())
-            .sum();
-        let mean_alts = (active_enodes as f32 / active_n - 1.0).max(0.0);
-
-        let grad = ce.gradient_raw_sum(state);
-        let mut grad_l2_sq = 0.0f32;
-        let mut max_grad_norm = 0.0f32;
-        for &id in &state.active {
-            let mut n2 = 0.0f32;
-            for &v in &grad.d_h_fwd[id.0] {
-                n2 += v * v;
-            }
-            grad_l2_sq += n2;
-            max_grad_norm = max_grad_norm.max(n2.sqrt());
-        }
-        let raw_cost = CircuitMatrixCircuitEval::raw_sum_cost(state) as f32;
-
-        let mut x = [0.0f32; BUDGET_FEAT_DIM];
-        x[0..8].copy_from_slice(&mean_fwd);
-        x[8..16].copy_from_slice(&mean_bwd);
-        x[16] = (1.0 + raw_cost.max(0.0)).ln();
-        x[17] = (1.0 + state.active.len() as f32).ln();
-        x[18] = (1.0 + total_classes as f32).ln();
-        x[19] = (1.0 + total_nodes as f32).ln();
-        x[20] = (1.0 + matched_rewrites as f32).ln();
-        x[21] = (1.0 + mean_alts).ln();
-        x[22] = (1.0 + max_grad_norm).ln();
-        x[23] = (1.0 + grad_l2_sq.sqrt()).ln();
-
-        Self {
-            x,
-            matched_rewrites,
-            total_classes,
-            total_nodes,
-            active_classes: state.active.len(),
-        }
-    }
-}
-
-/// One checkpoint along a generous-budget saturation episode.
-#[derive(Clone, Debug)]
-pub struct EpisodeStep {
-    /// Cumulative deterministic rule applications spent up to this checkpoint.
-    pub cumulative_apps: usize,
-    /// Best incumbent neural execution cost `V(P_t)` at this checkpoint.
-    pub best_cost: f64,
-    /// Deterministic `(E_t, P_t)` feature summary at this checkpoint.
-    pub features: PositionFeatures,
-}
-
 /// One hindsight supervision sample `(E_t, B) -> true fractional headroom`.
 #[derive(Clone, Copy, Debug)]
 pub struct HorizonSample {
@@ -129,36 +37,6 @@ pub struct HorizonSample {
     /// True hindsight fractional cost drop `(V_t - min_{τ<=B} V_τ) / V_t >= 0`.
     pub target_headroom: f32,
     pub matched_rewrites: usize,
-}
-
-/// Label every checkpoint in an episode with exact hindsight fractional headroom
-/// across all requested deterministic application `horizons`.
-#[must_use]
-pub fn label_episode_horizons(steps: &[EpisodeStep], horizons: &[usize]) -> Vec<HorizonSample> {
-    let mut samples = Vec::with_capacity(steps.len() * horizons.len());
-    for (t, step) in steps.iter().enumerate() {
-        let v_t = step.best_cost.max(1e-9);
-        for &b in horizons {
-            let cap = step.cumulative_apps.saturating_add(b);
-            let mut best_future = v_t;
-            for fut in &steps[t..] {
-                if fut.cumulative_apps > cap {
-                    break;
-                }
-                if fut.best_cost < best_future {
-                    best_future = fut.best_cost;
-                }
-            }
-            let headroom = ((v_t - best_future) / v_t).clamp(0.0, 1.0) as f32;
-            samples.push(HorizonSample {
-                features: step.features.x,
-                budget: b as f32,
-                target_headroom: headroom,
-                matched_rewrites: step.features.matched_rewrites,
-            });
-        }
-    }
-    samples
 }
 
 #[inline]
@@ -514,83 +392,6 @@ impl BudgetHeadroomModel {
             }
         }
     }
-}
-
-/// Pearson correlation helper for held-out headroom calibration reporting.
-#[must_use]
-pub fn pearson_r(xs: &[f64], ys: &[f64]) -> f64 {
-    let n = xs.len().min(ys.len());
-    if n < 2 {
-        return 0.0;
-    }
-    let mx = xs[..n].iter().sum::<f64>() / n as f64;
-    let my = ys[..n].iter().sum::<f64>() / n as f64;
-    let mut num = 0.0;
-    let mut dx2 = 0.0;
-    let mut dy2 = 0.0;
-    for i in 0..n {
-        let dx = xs[i] - mx;
-        let dy = ys[i] - my;
-        num += dx * dy;
-        dx2 += dx * dx;
-        dy2 += dy * dy;
-    }
-    let denom = (dx2 * dy2).sqrt();
-    if denom < 1e-12 { 0.0 } else { num / denom }
-}
-
-/// Evaluate an early-stopping policy on held-out episodes: stop each episode at
-/// the first checkpoint `t` where `model.predict_headroom(E_t, lookahead_b) < threshold`
-/// (or at the final checkpoint if never below `threshold`).
-///
-/// Returns `(apps_saved_frac, mean_cost_regret_frac, stopped_early_count)`.
-#[must_use]
-pub fn evaluate_early_stopping(
-    episodes: &[Vec<EpisodeStep>],
-    model: &BudgetHeadroomModel,
-    lookahead_b: f32,
-    threshold: f32,
-) -> (f64, f64, usize) {
-    let mut total_full_apps = 0usize;
-    let mut total_spent_apps = 0usize;
-    let mut regret_sum = 0.0f64;
-    let mut stopped_early = 0usize;
-
-    for ep in episodes {
-        if ep.is_empty() {
-            continue;
-        }
-        let last = ep.last().unwrap();
-        let full_apps = last.cumulative_apps;
-        let full_best = ep.iter().map(|s| s.best_cost).fold(f64::INFINITY, f64::min);
-        total_full_apps += full_apps;
-
-        let mut stop_idx = ep.len() - 1;
-        for (idx, step) in ep.iter().enumerate() {
-            if idx + 1 < ep.len()
-                && model.predict_headroom(&step.features.x, lookahead_b) < threshold
-            {
-                stop_idx = idx;
-                stopped_early += 1;
-                break;
-            }
-        }
-        let spent_apps = ep[stop_idx].cumulative_apps;
-        let achieved_best = ep[..=stop_idx]
-            .iter()
-            .map(|s| s.best_cost)
-            .fold(f64::INFINITY, f64::min);
-        total_spent_apps += spent_apps;
-        regret_sum += (achieved_best - full_best) / full_best.max(1e-9);
-    }
-
-    let saved_frac = if total_full_apps == 0 {
-        0.0
-    } else {
-        1.0 - (total_spent_apps as f64 / total_full_apps as f64)
-    };
-    let mean_regret = regret_sum / episodes.len().max(1) as f64;
-    (saved_frac, mean_regret, stopped_early)
 }
 
 #[cfg(test)]

@@ -641,30 +641,6 @@ pub fn repeated_sites(
     Sites::for_placement(term, extent, model)?.with_search(extent, model, offer)
 }
 
-/// Use a custom decision matrix to price repeated applications.
-///
-/// # Errors
-/// Propagates admission and differentiation errors from the parent search.
-///
-/// # Panics
-/// Requires closed calls after differentiation.
-pub fn repeated_with_model(
-    term: Term<'_>,
-    extent: [u32; 2],
-    model: CacheModel,
-    offer: impl FnMut(&KernelRef, &ExprArena, [ExprId; 2]) -> Option<Bake>,
-) -> Result<ApplicationPlan, OptimizationError> {
-    repeated_with_search(
-        term,
-        extent,
-        &SearchModel {
-            calls: model,
-            ..SearchModel::default()
-        },
-        offer,
-    )
-}
-
 /// Price repeated applications with explicit search and call policies.
 ///
 /// # Errors

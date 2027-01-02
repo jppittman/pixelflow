@@ -684,5 +684,3 @@ mod tests {
 }
 
 mod monoid;
-#[cfg(feature = "native-api")]
-pub use monoid::MonoidRewrite;

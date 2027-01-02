@@ -56,12 +56,8 @@ pub mod witness;
 // Shared names used by native modules and by the public facade.
 pub use crate::search::math::all_rules;
 pub use candidate::CandidateFeatures;
-pub use cost::{
-    CostFunction, CostModel, CostNode, DEFAULT_UNKNOWN_TRIPS, FactorCostModel, OracleCostModel,
-};
-pub use extract::{
-    ChoiceCost, ClaimAudit, CostScale, ExtractionObjective, ExtractionReport, SharedPassStats,
-};
+pub use cost::{CostFunction, CostModel, CostNode, DEFAULT_UNKNOWN_TRIPS, FactorCostModel};
+pub use extract::{ChoiceCost, ExtractionObjective, ExtractionReport};
 pub(crate) use graph::FrozenGraph;
 pub use graph::{
     EGraph, HARD_MINTED_LIMIT, Limits, RankTable, RewriteTarget, Saturation, SaturationStop,
@@ -80,38 +76,29 @@ pub use shift::ShiftDirection;
 
 #[cfg(feature = "native-api")]
 pub use self::{
-    anytime::{
-        APP_CHECKPOINT_GRID, AnytimeCheckpoint, AnytimeCurve, AnytimeCurveOutput, run_anytime_curve,
-    },
-    candidate::{CandidateKey, ClassContentKey, Firing, REGISTERED_PRIMARY_BUDGET_APPLICATIONS},
-    derivative::{ChainRule, derivative_rules},
-    extract::{ExtractedDAG, Extraction, SHARED_DAG_PASS_BYTE_BUDGET, extract, extract_dag},
-    fold_rules::{EmptyFold, FactorFold, HalveFold, PeelFold, fold_rules},
-    graph::{
-        ApplicationMask, MaskScope, MatrixAudit, MatrixCounts, PredictedRewrite, SaturationStats,
-    },
+    anytime::{APP_CHECKPOINT_GRID, AnytimeCurveOutput, run_anytime_curve},
+    candidate::{CandidateKey, Firing, REGISTERED_PRIMARY_BUDGET_APPLICATIONS},
+    derivative::derivative_rules,
+    extract::{Extraction, extract, extract_dag},
+    fold_rules::{HalveFold, PeelFold, fold_rules},
+    graph::{ApplicationMask, MaskScope, PredictedRewrite},
     insert::{InsertedWitness, insert_with_witness, inserted_class_count},
     node::Operands,
     optimizer::{Budget, Optimized},
-    provenance::{ApplicationId, Provenance},
+    provenance::ApplicationId,
     rules::{Fingerprint, rule_label},
     saturate::{
         APPLICATIONS_PER_CLASS, CLASSICAL_CLASS_CEILING, CLASSICAL_CLASS_FLOOR,
-        CLASSICAL_CLASSES_PER_INSERTED_CLASS, SaturationConfig, config_for_input,
-        config_for_node_count,
+        CLASSICAL_CLASSES_PER_INSERTED_CLASS, SaturationConfig, config_for_node_count,
     },
     template::TemplateRewrite,
 };
 #[cfg(feature = "provenance-journal")]
 pub use self::{
-    labeler::{EpisodeLabels, EpisodeResult, Label, RuleStats, run_episode},
-    optimizer::{KeepJournal, Observer},
-    provenance::{
-        ApplicationRecord, Origin, UnionEvent, derivation_ancestors, format_derivation_trace,
-    },
+    labeler::{EpisodeLabels, Label},
+    optimizer::KeepJournal,
+    provenance::{ApplicationRecord, Origin},
 };
-#[cfg(all(feature = "saturation-telemetry", feature = "native-api"))]
-pub use growth::{GrowthTelemetry, RuleGrowth};
 
 /// Build `RuleTemplates` from all registered rules.
 ///
@@ -140,4 +127,4 @@ pub fn collect_rule_templates() -> crate::search::nnue::RuleTemplates {
 }
 
 #[cfg(feature = "provenance-journal")]
-pub use graph::{BoundEdit, Disposition};
+pub use graph::BoundEdit;

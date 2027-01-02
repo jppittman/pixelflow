@@ -65,11 +65,6 @@ impl Program {
             scratch: vec![0; plan.work().scratch_words],
         }
     }
-    /// The selected traversal and factorization.
-    #[must_use]
-    pub fn plan(&self) -> Plan {
-        self.plan
-    }
 
     /// Multiply packed rows, overwriting the supplied output.
     ///

@@ -590,28 +590,6 @@ pub struct SamplingGrid {
     pub origin: [f32; 2],
 }
 
-impl RowPricing<'_> {
-    /// Reprice the closed expression selected by the frame placement pass.
-    /// No row layout has been scheduled at this point.
-    #[must_use]
-    pub fn placed_key(
-        self,
-        field: &crate::ir::Kernel,
-        SamplingGrid { shape, origin }: SamplingGrid,
-    ) -> Option<crate::search::representation::JointKey> {
-        if !field.buffers().is_empty() || !field.uniforms().is_empty() {
-            return None;
-        }
-        let key = crate::search::representation::JointKey::prove(field.term(), shape, origin)?;
-        tiles::JointWork {
-            kernel: field,
-            lanes: self.lanes,
-            settled: None,
-        }
-        .choose(key, self.model)
-    }
-}
-
 impl tiles::JointWork<'_> {
     fn choose(
         self,
@@ -788,12 +766,6 @@ impl<'a> RowSearch<'a> {
     #[must_use]
     pub fn shape(&self) -> LatticeShape {
         self.shape
-    }
-
-    /// Policy used by both extraction and target legalization.
-    #[must_use]
-    pub fn model(&self) -> &'a SearchModel {
-        self.model
     }
 
     /// A target with a native batch-call ABI can keep the named leaves
@@ -1928,7 +1900,6 @@ fn saturation_cache() -> std::sync::MutexGuard<'static, SaturationCache> {
 pub fn saturation_cache_stats() -> SaturationCacheStats {
     saturation_cache().stats()
 }
-
 /// The saturated graph for `job`'s structure, saturating `job`'s term if
 /// this process has not seen the structure before. The decline is memoized
 /// like a result.
@@ -2171,15 +2142,6 @@ impl Job<'_> {
             extraction,
         })
     }
-}
-
-/// Whether the runtime tier can represent `kind` in its e-graph — i.e.,
-/// whether an arena containing it still optimizes rather than bailing.
-/// Test hook for the representability guards; the semantics live in
-/// [`Vocabulary::Runtime`](crate::search::egraph::Vocabulary).
-#[must_use]
-pub fn is_egraph_representable(kind: OpKind) -> bool {
-    crate::search::egraph::Vocabulary::Runtime.admits(kind)
 }
 
 /// Ids of every node reachable from `root`, discovery order: the arena's own

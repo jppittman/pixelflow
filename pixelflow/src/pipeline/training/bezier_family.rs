@@ -266,15 +266,6 @@ impl Form {
         }
     }
 
-    /// Polynomial degree of this form.
-    #[must_use]
-    pub fn degree(self) -> usize {
-        match self {
-            Form::BernsteinCubic | Form::CasteljauCubic | Form::Patch => 3,
-            Form::BernsteinQuartic | Form::CasteljauQuartic => 4,
-        }
-    }
-
     /// Build one instance of this form from `rng`.
     #[must_use]
     pub fn build(self, rng: &mut Lcg) -> (ExprArena, ExprId) {
@@ -306,7 +297,6 @@ pub fn draw(rng: &mut Lcg) -> (Form, ExprArena, ExprId) {
 
 #[cfg(test)]
 mod oracle_tests {
-
     #[test]
     fn de_casteljau_reduces_correct_lerp_count() {
         // Registration §3b: 6 lerps for cubic, 10 for quartic, per

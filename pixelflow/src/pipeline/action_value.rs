@@ -770,90 +770,6 @@ pub struct SnapshotRollout {
     pub forks: Vec<ForkOutcome>,
 }
 
-/// Honest empirical census measuring whether non-greedy enabling moves
-/// ("Rewrite B") actually exist in PixelFlow's e-graph.
-#[derive(Clone, Debug)]
-pub struct ForkCensus {
-    pub total_snapshots: usize,
-    pub total_forks: usize,
-    /// Per horizon `(B, snapshots_with_any_non_greedy_win, snapshots_with_strict_flip, mean_win_adv_frac)`.
-    /// - `any_non_greedy_win`: a non-greedy fork beats the greedy fork at `B` by `> tol`.
-    /// - `strict_flip`: a fork that is strictly WORSE than greedy at `B = 0` (`cost(j,0) > cost(g,0) + tol`)
-    ///   strictly BEATS greedy at `B` (`cost(j,B) < cost(g,B) - tol`).
-    pub by_horizon: Vec<(usize, usize, usize, f64)>,
-}
-
-/// Compute an honest [`ForkCensus`] over collected [`SnapshotRollout`]s.
-#[must_use]
-pub fn compute_fork_census(snapshots: &[SnapshotRollout], tol: f64) -> ForkCensus {
-    let total_snapshots = snapshots.len();
-    let total_forks: usize = snapshots.iter().map(|s| s.forks.len()).sum();
-    let Some(first) = snapshots.first() else {
-        return ForkCensus {
-            total_snapshots: 0,
-            total_forks: 0,
-            by_horizon: Vec::new(),
-        };
-    };
-
-    let mut by_horizon = Vec::with_capacity(first.horizons.len());
-    for (hi, &b) in first.horizons.iter().enumerate() {
-        let mut any_wins = 0usize;
-        let mut strict_flips = 0usize;
-        let mut adv_sum = 0.0f64;
-
-        for snap in snapshots {
-            if snap.forks.len() < 2 || hi >= snap.horizons.len() {
-                continue;
-            }
-            let g = &snap.forks[snap.greedy_fork_idx];
-            let g_cost_0 = g.costs_by_horizon[0];
-            let g_cost_b = g.costs_by_horizon[hi];
-            let base = snap.base_cost.max(1e-9);
-
-            let mut best_adv = 0.0f64;
-            let mut has_any = false;
-            let mut has_strict = false;
-            for (fi, fork) in snap.forks.iter().enumerate() {
-                if fi == snap.greedy_fork_idx {
-                    continue;
-                }
-                let f_cost_0 = fork.costs_by_horizon[0];
-                let f_cost_b = fork.costs_by_horizon[hi];
-                if f_cost_b < g_cost_b - tol {
-                    has_any = true;
-                    let adv = (g_cost_b - f_cost_b) / base;
-                    if adv > best_adv {
-                        best_adv = adv;
-                    }
-                    if f_cost_0 > g_cost_0 + tol {
-                        has_strict = true;
-                    }
-                }
-            }
-            if has_any {
-                any_wins += 1;
-                adv_sum += best_adv;
-            }
-            if has_strict {
-                strict_flips += 1;
-            }
-        }
-        let mean_adv = if any_wins > 0 {
-            adv_sum / any_wins as f64
-        } else {
-            0.0
-        };
-        by_horizon.push((b, any_wins, strict_flips, mean_adv));
-    }
-
-    ForkCensus {
-        total_snapshots,
-        total_forks,
-        by_horizon,
-    }
-}
-
 /// Select `K` diverse candidate indices from a snapshot's proposed candidates:
 /// - Top immediate-gain moves (`imm_score`)
 /// - Top enabling/bridge probes (high sensitivity × structural delta, orthogonal
@@ -944,7 +860,7 @@ fn select_diverse_fork_indices(
 }
 
 mod episode;
-pub use episode::{BudgetedSearch, ObservedRollout, SearchPoint, Siblings};
+pub use episode::{BudgetedSearch, Siblings};
 
 /// Collect matched legal continuations under the fixed reference policy.
 pub fn collect_forked_rollouts(
@@ -1034,47 +950,6 @@ pub fn build_matched_pairs(snapshots: &[SnapshotRollout]) -> Vec<ForkPair> {
         .flat_map(SnapshotRollout::comparisons)
         .map(|c| c.circuit_label())
         .collect()
-}
-
-/// Evaluate pairwise ranking accuracy (on non-tied pairs `|Δy| > tol`) and
-/// advantage MAE at a specific horizon `B`.
-#[must_use]
-pub fn evaluate_pairs_at_horizon(
-    model: &ActionValueModel,
-    pairs: &[ForkPair],
-    budget: f32,
-    tol: f32,
-) -> (usize, usize, f64, f64) {
-    let mut total = 0usize;
-    let mut non_tied = 0usize;
-    let mut correct = 0usize;
-    let mut abs_err_sum = 0.0f64;
-
-    for p in pairs {
-        if (p.budget - budget).abs() > 0.5 {
-            continue;
-        }
-        total += 1;
-        let dq = model.predict_q(&p.move_a, p.budget) - model.predict_q(&p.move_b, p.budget);
-        abs_err_sum += f64::from((dq - p.delta_y).abs());
-        if p.delta_y.abs() > tol {
-            non_tied += 1;
-            if (dq > 0.0 && p.delta_y > 0.0) || (dq < 0.0 && p.delta_y < 0.0) {
-                correct += 1;
-            }
-        }
-    }
-    let acc = if non_tied > 0 {
-        correct as f64 / non_tied as f64
-    } else {
-        0.0
-    };
-    let mae = if total > 0 {
-        abs_err_sum / total as f64
-    } else {
-        0.0
-    };
-    (total, non_tied, acc, mae)
 }
 
 // ============================================================================

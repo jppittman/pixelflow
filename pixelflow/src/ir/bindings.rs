@@ -225,21 +225,6 @@ impl Bindings {
             arguments: Arc::clone(&self.arguments),
         })
     }
-
-    /// How many arguments the program reads.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        match &self.storage {
-            Storage::Inline { len, .. } => usize::from(*len),
-            Storage::Heap(h) => h.values.len(),
-        }
-    }
-
-    /// Whether the program reads no arguments.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
 }
 
 /// A value an argument does not take: NaN, infinite, or not one its

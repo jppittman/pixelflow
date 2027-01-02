@@ -6,7 +6,7 @@ use crate::codegen::{
 };
 use crate::ir::kind::{OpKind, OpSet};
 
-pub use crate::codegen::metal_cost::{cost_model, cost_vector};
+pub use crate::codegen::metal_cost::cost_model;
 
 use crate::ir::{ExprArena, ExprId, Kernel, LatticeShape, arena::BufferDecl};
 use std::{

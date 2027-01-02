@@ -86,13 +86,6 @@ impl BitMatrixCapacity {
     pub const fn max_seeds(&self) -> usize {
         self.word_lanes * 4
     }
-
-    /// Maximum graph nodes (`8 * max_blocks`).
-    #[inline]
-    #[must_use]
-    pub const fn max_nodes(&self) -> usize {
-        self.max_blocks * 8
-    }
 }
 
 /// How paths that meet at a node combine.
@@ -212,23 +205,6 @@ impl SelfHostedBitMatrixReachability {
             state_u32,
             next_u32,
         }
-    }
-
-    #[must_use]
-    pub const fn capacity(&self) -> BitMatrixCapacity {
-        self.cap
-    }
-
-    /// Inspect PR #1622 IR ops emitted inside the `or_of_ands` reachability kernel.
-    #[must_use]
-    pub fn or_ir_trace(&self) -> Pr1622OpTrace {
-        Pr1622OpTrace::of_kernel(&self.or_kernel)
-    }
-
-    /// Inspect PR #1622 IR ops emitted inside the labeled `xor_of_ands` control kernel.
-    #[must_use]
-    pub fn xor_control_ir_trace(&self) -> Pr1622OpTrace {
-        Pr1622OpTrace::of_kernel(&self.xor_control_kernel)
     }
 
     /// Resident compiled kernel entry addresses for verifying zero recompilation.

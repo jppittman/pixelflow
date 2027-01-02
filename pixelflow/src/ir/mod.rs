@@ -27,7 +27,7 @@ pub mod dyadic;
 /// binds, and the domain that index runs over. See the module docs for why
 /// those are a type rather than three `Const` children.
 pub mod fold;
-pub use fold::{Binder, Bound, Fold, FoldHeader, KnownRange, Monoid, Placeholder};
+pub use fold::{Binder, Bound, Fold, FoldHeader, KnownRange, Monoid};
 
 pub mod contraction;
 pub use contraction::Contraction;
@@ -66,7 +66,7 @@ pub use key::KernelKey;
 /// `std` only: a global map needs a lock. Without it nothing can mint a
 /// `Ref`, so nothing can need to resolve one — see the module's own docs.
 pub mod store;
-pub use store::{KernelRef, KernelStore, StoreStats};
+pub use store::{KernelRef, KernelStore};
 
 /// A generic arena-backed DAG whose consumers never see the arena: nodes
 /// are named by a borrowed [`dag::Node`] handle, never a raw index.
@@ -87,13 +87,10 @@ pub use store::{KernelRef, KernelStore, StoreStats};
 /// A *new* graph should reach for this rather than hand-roll another `Vec`
 /// plus index-newtype.
 pub mod dag;
-pub use dag::{Dag, Node, Rooted, Scratch, SideTable};
+pub use dag::{Dag, Node, SideTable};
 
 pub mod expr;
-pub use expr::{
-    Environment, ExprData, compute_dag_depth, depth, has_degenerate, has_var, node_count_subtree,
-    retired_axis, subtree_eq,
-};
+pub use expr::ExprData;
 
 /// IR-to-IR transforms: each takes an expression graph and returns another.
 /// Target-blind by construction — nothing here knows which ISA it is feeding.
@@ -108,10 +105,9 @@ pub use term::Term;
 /// Optimization as an endomorphism on the IR — including the identity, which
 /// is what `kernel_raw!` means and what a measurement's control arm needs.
 pub mod optimize;
-pub use optimize::{Identity, Optimize, Rewritten, Then};
+pub use optimize::{Identity, Optimize, Rewritten};
 
 pub mod kernel;
-pub use arena::BindingStage;
 pub use kernel::{
     BitMatrix, Bits, Cost, Int, Kernel, ScheduleBound, ScheduleParam, ScheduleRange, Uniform,
 };
