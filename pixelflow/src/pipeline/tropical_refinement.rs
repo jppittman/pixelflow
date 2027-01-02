@@ -210,12 +210,6 @@ impl TropicalRefinementResult {
         self.materializations += 1;
         Ok(out)
     }
-
-    /// Convenience wrapper over [`Self::try_materialize_once`].
-    pub fn materialize_once(&mut self) -> (ExprArena, ExprId) {
-        self.try_materialize_once()
-            .expect("TropicalRefinementResult::materialize_once encountered unsupported node")
-    }
 }
 
 // ============================================================================

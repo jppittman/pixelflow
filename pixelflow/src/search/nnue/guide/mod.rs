@@ -197,12 +197,6 @@ impl Guide {
         self.rule_embeds = embeds;
         self
     }
-
-    /// The op embeddings every candidate scored by this guide is pooled in.
-    #[must_use]
-    pub fn embeddings(&self) -> &OpEmbeddings {
-        &self.embeddings
-    }
 }
 
 impl SaturationGuide for Guide {

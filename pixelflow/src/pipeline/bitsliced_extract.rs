@@ -110,26 +110,6 @@ impl BitMask {
         Self(out)
     }
 
-    #[inline]
-    #[must_use]
-    pub fn or(self, rhs: Self) -> Self {
-        let mut out = [0u64; MASK_WORDS];
-        for i in 0..MASK_WORDS {
-            out[i] = self.0[i] | rhs.0[i];
-        }
-        Self(out)
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn xor(self, rhs: Self) -> Self {
-        let mut out = [0u64; MASK_WORDS];
-        for i in 0..MASK_WORDS {
-            out[i] = self.0[i] ^ rhs.0[i];
-        }
-        Self(out)
-    }
-
     /// `self & !rhs`
     #[inline]
     #[must_use]
@@ -362,30 +342,6 @@ pub fn truth_table_masks(n: usize) -> SubsetLanes {
         }
     }
     SubsetLanes { count, masks }
-}
-
-/// Build the `n <= 31` quadratic-interpolation lanes (`1 + n + n*(n-1)/2 <= 497` of them):
-/// - lane `0`: incumbent
-/// - lane `1 + i`: singleton `e_i`
-/// - lane `pair_lanes[k]`: pair `e_i + e_j` (`i < j`), returned as `(i, j, lane)`.
-#[must_use]
-pub fn quadratic_masks(n: usize) -> (SubsetLanes, Vec<(usize, usize, usize)>) {
-    debug_assert!(n <= 31);
-    let mut masks = vec![BitMask::ZERO; n];
-    for (i, mask) in masks.iter_mut().enumerate() {
-        mask.set_bit(1 + i);
-    }
-    let mut pairs = Vec::with_capacity(n * n.saturating_sub(1) / 2);
-    let mut lane = 1 + n;
-    for i in 0..n {
-        for j in (i + 1)..n {
-            masks[i].set_bit(lane);
-            masks[j].set_bit(lane);
-            pairs.push((i, j, lane));
-            lane += 1;
-        }
-    }
-    (SubsetLanes { count: lane, masks }, pairs)
 }
 
 impl BitSlicedEGraph {
@@ -926,153 +882,9 @@ impl BitSlicedEGraph {
         best
     }
 
-    /// Lightweight zero-allocation fast path for hybrid extractors:
-    /// runs ONE bit-sliced GF(2) pass over up to `511` candidate moves and
-    /// returns `valid_mask` (bit `i + 1` is `1` iff `moves[i]` is acyclic!).
-    ///
-    /// Eliminates scalar `Extraction` cloning and scalar DFS cycle checks on
-    /// rejected/cyclic candidates in `run_bitsliced_differentiable_hill_climb`.
-    pub fn check_batch_validity(
-        &self,
-        choice: &[usize],
-        moves: &[CompactMove],
-        scratch: &mut BitSlicedScratch,
-    ) -> BitMask {
-        debug_assert!(moves.len() <= MAX_BATCH_MOVES);
-        let num_moves = moves.len();
-        if num_moves == 0 {
-            return BitMask::all_lanes(1);
-        }
-        let num_lanes = num_moves + 1;
-        let all_mask = BitMask::all_lanes(num_lanes);
-
-        for &cur_n in choice {
-            scratch.sel[cur_n] = all_mask;
-        }
-        for (i, mv) in moves.iter().enumerate() {
-            let lane = i + 1;
-            scratch.sel[choice[mv.class_idx]].flip_bit(lane);
-            scratch.sel[mv.alt_node].flip_bit(lane);
-        }
-
-        // Reachability worklist.
-        scratch.active_cids.clear();
-        scratch.active_work.clear();
-        scratch.next_work.clear();
-        scratch.class_active[self.root_cid] = all_mask;
-        scratch.frontier[self.root_cid] = all_mask;
-        scratch.active_cids.push(self.root_cid);
-        scratch.active_work.push(self.root_cid);
-
-        while !scratch.active_work.is_empty() {
-            scratch.next_work.clear();
-            for wi in 0..scratch.active_work.len() {
-                let cid = scratch.active_work[wi];
-                let fmask = scratch.frontier[cid];
-                scratch.frontier[cid] = BitMask::ZERO;
-                if fmask.is_zero() {
-                    continue;
-                }
-                for n in self.class_nodes[cid].clone() {
-                    let fire = fmask.and(scratch.sel[n]);
-                    if fire.is_zero() {
-                        continue;
-                    }
-                    for &child in &self.children_buf[self.node_children[n].clone()] {
-                        let was_zero = scratch.class_active[child].is_zero();
-                        let newly = fire.and_not(scratch.class_active[child]);
-                        if !newly.is_zero() {
-                            if was_zero {
-                                scratch.active_cids.push(child);
-                            }
-                            scratch.class_active[child].or_assign(newly);
-                            if scratch.next_frontier[child].is_zero() {
-                                scratch.next_work.push(child);
-                            }
-                            scratch.next_frontier[child].or_assign(newly);
-                        }
-                    }
-                }
-            }
-            std::mem::swap(&mut scratch.frontier, &mut scratch.next_frontier);
-            std::mem::swap(&mut scratch.active_work, &mut scratch.next_work);
-        }
-
-        // Bottom-up parent-worklist acyclicity peeling.
-        scratch.active_work.clear();
-        for &cid in &scratch.active_cids {
-            let ac = scratch.class_active[cid];
-            let mut leaf_ok = BitMask::ZERO;
-            for n in self.class_nodes[cid].clone() {
-                if self.node_children[n].is_empty() {
-                    leaf_ok.or_assign(ac.and(scratch.sel[n]));
-                }
-            }
-            if !leaf_ok.is_zero() {
-                scratch.acyclic[cid] = leaf_ok;
-                for &p in &self.parents_buf[self.class_parents[cid].clone()] {
-                    if !scratch.class_active[p].is_zero() && !scratch.in_queue[p] {
-                        scratch.in_queue[p] = true;
-                        scratch.active_work.push(p);
-                    }
-                }
-            }
-        }
-
-        let mut head = 0usize;
-        while head < scratch.active_work.len() {
-            let cid = scratch.active_work[head];
-            head += 1;
-            scratch.in_queue[cid] = false;
-
-            let need = scratch.class_active[cid].and_not(scratch.acyclic[cid]);
-            if need.is_zero() {
-                continue;
-            }
-            let mut gained = BitMask::ZERO;
-            for n in self.class_nodes[cid].clone() {
-                let mut cand = need.and(scratch.sel[n]);
-                if cand.is_zero() {
-                    continue;
-                }
-                for &child in &self.children_buf[self.node_children[n].clone()] {
-                    cand.and_assign(scratch.acyclic[child]);
-                    if cand.is_zero() {
-                        break;
-                    }
-                }
-                gained.or_assign(cand);
-            }
-            if !gained.is_zero() {
-                scratch.acyclic[cid].or_assign(gained);
-                for &p in &self.parents_buf[self.class_parents[cid].clone()] {
-                    if !scratch.class_active[p].is_zero() && !scratch.in_queue[p] {
-                        scratch.in_queue[p] = true;
-                        scratch.active_work.push(p);
-                    }
-                }
-            }
-        }
-
-        let valid_mask = scratch.acyclic[self.root_cid];
-
-        for &cid in &scratch.active_cids {
-            scratch.class_active[cid] = BitMask::ZERO;
-            scratch.acyclic[cid] = BitMask::ZERO;
-        }
-        for &cur_n in choice {
-            scratch.sel[cur_n] = BitMask::ZERO;
-        }
-        for mv in moves {
-            scratch.sel[mv.alt_node] = BitMask::ZERO;
-        }
-
-        valid_mask
-    }
-
     /// **512-lane compound-move structural engine** powering both:
     /// - Experiment 8A (exhaustive `2^9 = 512` subsets via [`truth_table_masks`]),
-    /// - Experiment 8B (quadratic `1 + 31 + 465 = 497` singletons + pairs via [`quadratic_masks`]),
+    /// - Experiment 8B (quadratic `1 + 31 + 465 = 497` singletons + pairs via pair masks),
     /// - Arbitrary compound-move validation batches (up to 511 compound subsets at once).
     ///
     /// Populates `scratch.active_cids`, `scratch.class_active`, `scratch.class_enter`,

@@ -77,12 +77,6 @@ pub struct RuleTemplates {
 }
 
 impl RuleTemplates {
-    /// Create empty templates.
-    #[must_use]
-    pub fn new() -> Self {
-        Self { rules: Vec::new() }
-    }
-
     /// Create templates for a given number of rules (all `None` initially).
     #[must_use]
     pub fn with_capacity(num_rules: usize) -> Self {
@@ -105,52 +99,16 @@ impl RuleTemplates {
         }
     }
 
-    /// Get the arena-backed template for a rule, if defined.
-    #[must_use]
-    pub fn get(&self, rule_idx: usize) -> Option<&ArenaRuleTemplate> {
-        self.rules.get(rule_idx).and_then(|o| o.as_ref())
-    }
-
     /// Number of rule slots.
     #[must_use]
     pub fn len(&self) -> usize {
         self.rules.len()
     }
 
-    /// Check if empty.
+    /// `true` if there are no rules.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
-    }
-
-    /// Check if a rule has a template defined.
-    #[must_use]
-    pub fn has_templates(&self, rule_idx: usize) -> bool {
-        self.get(rule_idx).is_some()
-    }
-
-    /// Returns `true` if any template (LHS or RHS) has `op` as its root op.
-    #[must_use]
-    pub fn has_root_op(&self, op: OpKind) -> bool {
-        self.rules
-            .iter()
-            .flatten()
-            .any(|t| t.lhs_op == Some(op) || t.rhs_op == Some(op))
-    }
-
-    /// Build a precomputed O(1) set of root ops appearing in any template.
-    #[must_use]
-    pub fn root_op_set(&self) -> OpMap<bool> {
-        let mut set = OpMap::splat(false);
-        for t in self.rules.iter().flatten() {
-            if let Some(op) = t.lhs_op {
-                set[op] = true;
-            }
-            if let Some(op) = t.rhs_op {
-                set[op] = true;
-            }
-        }
-        set
     }
 }
 
@@ -382,12 +340,6 @@ impl OpEmbeddings {
     #[must_use]
     pub fn get(&self, op: OpKind) -> &[f32; K] {
         &self.e[op]
-    }
-
-    /// Total parameter count.
-    #[must_use]
-    pub const fn param_count() -> usize {
-        OpMap::<[f32; K]>::LEN * K
     }
 }
 

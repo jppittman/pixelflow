@@ -12,7 +12,7 @@ use crate::search::egraph::decision::{
     Coefficients, DecisionSchema, Observation, SearchModel, Site,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 pub type Query = [u64; 8];
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -85,42 +85,6 @@ fn frame_prior() -> FramePrior {
 
 pub use crate::search::egraph::decision::budget;
 
-/// Parse a dense checkpoint against the registered schemas. Sparse updates
-/// belong to SearchModel::reweighted and are never complete checkpoints.
-#[must_use]
-pub fn parse_prices(text: &str) -> Coefficients {
-    let mut lines = text.lines();
-    assert_eq!(
-        lines.next(),
-        Some("matrix_row\tcolumn\tweight"),
-        "invalid price header"
-    );
-    let mut edits = BTreeMap::new();
-    for line in lines {
-        let fields: Vec<_> = line.split('\t').collect();
-        let [row, col, v] = fields[..] else {
-            panic!("invalid price {line}")
-        };
-        let weight = v.parse::<u32>().expect("invalid weight");
-        assert!(
-            edits.insert((row, col), weight).is_none(),
-            "duplicate price {row}.{col}"
-        );
-    }
-    let mut table = platform_search_model().coefficients();
-    table.retain(|key, value| {
-        if let Some(price) = edits.remove(key) {
-            *value = price;
-            true
-        } else {
-            false
-        }
-    });
-    assert!(edits.is_empty(), "unknown prices {edits:?}");
-    DecisionSchema::identify(&table).expect("incomplete price table");
-    table
-}
-
 impl Policy {
     #[must_use]
     pub fn new(stock: &Coefficients, alt: &Coefficients) -> Self {
@@ -173,19 +137,6 @@ impl Policy {
                 "empty intervention {r}"
             );
         }
-    }
-    #[must_use]
-    pub fn load(path: &Path) -> Self {
-        let p: Self = serde_json::from_slice(&std::fs::read(path).expect("read GF(2) policy"))
-            .expect("parse GF(2) policy");
-        p.validate();
-        p
-    }
-    pub fn save(&self, path: &Path) {
-        self.validate();
-        let f = std::fs::File::create_new(path).expect("new attention output");
-        serde_json::to_writer(&f, self).expect("write policy");
-        f.sync_all().unwrap();
     }
     fn project(&self, q: Query) -> BTreeMap<&str, bool> {
         let vector = Vector::new(q, self.columns.len(), Prices::default());

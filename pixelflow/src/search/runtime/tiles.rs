@@ -25,31 +25,14 @@ use crate::ir::{
 };
 use crate::search::egraph::{CostModel, decision::SearchModel};
 pub(super) use applications::frame;
-pub use applications::{
-    Application, ApplicationPlan, ApplicationSearch, Bake, applications, applications_with_search,
-    repeated, repeated_sites, repeated_with_model, repeated_with_search,
-};
+pub use applications::{ApplicationSearch, Bake, applications, repeated_with_search};
 pub use frontier::{
-    BindingGuard, Candidate, Estimate, FrameInput, FramePlacement, FramePrices, Frontier,
-    LinkedCall, Order, Quote,
+    BindingGuard, Candidate, Estimate, FrameInput, FramePrices, Frontier, LinkedCall, Quote,
 };
 pub use work::{
     Frequencies, TileWork, operation_matrix, tabulation_cost, tabulation_cost_with_search,
 };
 pub(crate) use work::{JointWork, joint_price};
-
-/// Count work with the same closed fold bounds as frame placement.
-/// Only caller-supplied inputs remain symbolic in the saved price.
-pub fn scheduled_operations(
-    term: Term<'_>,
-    varies: impl Fn(&UniformDecl) -> bool,
-) -> crate::ir::operations::OperationSummary {
-    let mut a = ExprArena::new();
-    let id = a.splice_term(term);
-    let mut root = crate::ir::passes::expand_refs(&mut a, id);
-    indices::close_bounds(&mut a, core::slice::from_mut(&mut root), varies);
-    crate::ir::operations::OperationSummary::from_linked(&a, root)
-}
 
 /// A complete tiling. Invoke the inner program at each tile's global pixel
 /// center origin, supplying the integer tile indices in block order.

@@ -32,7 +32,7 @@ use crate::search::egraph::native::RuleSet;
 use crate::search::nnue::guide::linear::{LinearReturnGuide, LinearWeights, ReturnObjective};
 use serde::Deserialize;
 
-use super::guide_linear::{Model, Record};
+use super::guide_linear::Record;
 
 /// One trajectory-labelled application record — everything a
 /// [`Record`] carries (feature encoding), plus the return-to-go bookkeeping
@@ -53,10 +53,6 @@ pub struct R2gRecord {
     /// table: `"unguided"`, `"per-rule"`, `"strict-v1"`, `"random:<seed>"`,
     /// `"mix:strict-v1:<n>/<d>:<seed>"`).
     pub policy: String,
-    /// Saturation-round ordinal this application's *round* started at
-    /// (guided-family trajectories only meaningfully use this; unguided's
-    /// finest granularity is a per-rule sweep batch — §1.5).
-    pub round_ordinal: u32,
     /// This application's own ordinal within its trajectory (`t` in §1.1's
     /// `a_t`).
     pub application_ordinal: u64,
@@ -68,8 +64,6 @@ pub struct R2gRecord {
     /// Extraction cost at the B=100 checkpoint, of the trajectory this
     /// record's application belongs to.
     pub cost_b100: u64,
-    /// Extraction cost at the B=200 checkpoint, same trajectory.
-    pub cost_b200: u64,
     /// `c*_e` (§1.2): the best extraction cost seen across every trajectory
     /// of this expression, at any checkpoint — the per-expression reference
     /// every tier's regret is measured against.
@@ -319,11 +313,9 @@ mod tests {
             },
             trajectory_id,
             policy: "unguided".to_string(),
-            round_ordinal: 0,
             application_ordinal: 1,
             changed: true,
             cost_b100: 10,
-            cost_b200: 10,
             expr_best_cost: 5,
             return_b100,
             return_b200: None,
@@ -1149,22 +1141,6 @@ impl R2gCheckpoint {
     #[must_use]
     pub fn to_weights(&self) -> LinearWeights {
         crate::pipeline::training::guide_linear::linear_to_weights(
-            &<Self as crate::pipeline::training::guide_linear::LinearCheckpoint>::linear_fields(
-                self,
-            ),
-            "r2g checkpoint",
-        )
-    }
-
-    /// The trainer-side model these weights came from — the side of the skew
-    /// test that runs `Model::logit`.
-    ///
-    /// # Panics
-    ///
-    /// If the dense arrays disagree with their name tables.
-    #[must_use]
-    pub fn to_model(&self) -> Model {
-        crate::pipeline::training::guide_linear::linear_to_model(
             &<Self as crate::pipeline::training::guide_linear::LinearCheckpoint>::linear_fields(
                 self,
             ),

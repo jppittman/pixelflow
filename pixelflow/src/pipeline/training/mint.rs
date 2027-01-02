@@ -97,18 +97,6 @@ pub fn normalized_label_ns(bench: &BenchResult, context: &str) -> f64 {
     bench.corrected_session_ns(context).0.get()
 }
 
-/// The sentinel normalization factor a measurement carries, for persisting
-/// alongside the label so training can down-weight heavily-corrected samples.
-///
-/// # Panics
-///
-/// Same contract as [`normalized_label_ns`]: a missing sentinel is a hard
-/// error in label-minting paths.
-#[must_use]
-pub fn label_normalization(bench: &BenchResult, context: &str) -> f64 {
-    bench.corrected_session_ns(context).1.get()
-}
-
 /// Summary statistics of the per-label normalization factors a run applied.
 ///
 /// A run whose factors are all ~1.0 saw no drift; a run whose factors span a

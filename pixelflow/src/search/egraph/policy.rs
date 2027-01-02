@@ -10,12 +10,11 @@ pub enum Decision {
     Discard,
 }
 
-/// Counts at the start of the round. The cap includes previous checkpoints.
+/// Counts at the start of the round.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchContext {
     pub expression_size: usize,
     pub applications: u64,
-    pub application_cap: Option<u64>,
 }
 
 /// Return exactly one decision per group, in input order.

@@ -383,11 +383,6 @@ impl Resident {
         self.inputs.len() + usize::from(self.table.is_some())
     }
 
-    #[expect(dead_code, reason = "unused since CellGrid extraction")]
-    pub(super) fn table(&self) -> Option<&TileTable> {
-        self.table.as_deref()
-    }
-
     pub(super) fn prepare(&self, values: &[f32], region: PlaneRegion) {
         if let Some(first) = self
             .inputs

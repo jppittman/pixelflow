@@ -22,14 +22,11 @@ use libm::fabsf;
 /// Re-export canonical IR types as the source of truth.
 pub use crate::ir::{ExprArena, ExprId, OpKind};
 
-/// Re-export key types from factored module.
-pub use factored::OpEmbeddings;
-
 /// Re-export shared embedding-space constants and rule-template types.
 ///
 /// `RuleTemplates`/`ArenaRuleTemplates` feed `BwdGenerator`'s corpus
 /// junkification below — unrelated to `nnue::guide`'s rule encoding.
-pub use factored::{ArenaRuleTemplates, EMBED_DIM, MLP_HIDDEN, RuleTemplates};
+pub use factored::{ArenaRuleTemplates, EMBED_DIM, RuleTemplates};
 
 // Note: BwdGenConfig and BwdGenerator are already public structs defined in
 // this module - no re-export needed.

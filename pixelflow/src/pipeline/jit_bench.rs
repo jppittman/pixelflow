@@ -546,11 +546,6 @@ impl LocalNs {
         Self(ns)
     }
 
-    #[must_use]
-    pub fn get(self) -> f64 {
-        self.0
-    }
-
     /// The ONLY way to leave the local clock: re-express this reading in the
     /// session's opening clock via the drift factor the sentinel measured.
     /// Nothing else produces a [`SessionNs`] from a raw reading, so "apply
@@ -1146,9 +1141,6 @@ pub fn benchmark_jit_arena_repeated(
 /// drift history alongside minted labels (audit H4).
 #[derive(Clone, Copy, Debug)]
 pub struct SentinelSample {
-    /// How many expressions the session had benchmarked when this sample was
-    /// taken (0 for the opening calibration).
-    pub expr_index: usize,
     /// Median throughput ns/eval of the sentinel kernel.
     pub ns: f64,
 }
@@ -1283,10 +1275,7 @@ impl BenchSession {
         Self {
             sentinel_code,
             calibration_ns,
-            sentinel_samples: vec![SentinelSample {
-                expr_index: 0,
-                ns: calibration_ns,
-            }],
+            sentinel_samples: vec![SentinelSample { ns: calibration_ns }],
             overhead_throughput_ns,
             overhead_latency_ns,
             overhead_scanline_ns,
@@ -1453,10 +1442,8 @@ impl BenchSession {
         // only a step-function regime change — E-core placement, a 2–3×
         // shift — poisons everything after it in a way no scalar factor
         // repairs, and that is the one class worth killing the run over.
-        self.sentinel_samples.push(SentinelSample {
-            expr_index: self.exprs_benchmarked,
-            ns: measured_ns,
-        });
+        self.sentinel_samples
+            .push(SentinelSample { ns: measured_ns });
         if sentinel_drift_exceeded(
             self.calibration_ns,
             measured_ns,

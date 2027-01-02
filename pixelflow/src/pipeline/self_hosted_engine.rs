@@ -87,17 +87,6 @@ impl EngineCapacity {
             max_arity,
         }
     }
-
-    /// Returns `true` iff `bs` fits within this bucket capacity.
-    #[must_use]
-    pub fn fits(&self, bs: &BitSlicedEGraph) -> bool {
-        let req = Self::for_egraphs(&[bs]);
-        req.max_classes <= self.max_classes
-            && req.max_nodes <= self.max_nodes
-            && req.max_in_deg <= self.max_in_deg
-            && req.max_class_nodes <= self.max_class_nodes
-            && req.max_arity <= self.max_arity
-    }
 }
 
 /// Output of [`SelfHostedStructuralEngine::eval_batch_structural`].
@@ -308,12 +297,6 @@ impl SelfHostedStructuralEngine {
             enter_u32,
             leave_u32,
         }
-    }
-
-    /// The fixed bucket capacity this engine was compiled for.
-    #[must_use]
-    pub fn capacity(&self) -> EngineCapacity {
-        self.cap
     }
 
     /// Return the memory addresses of every resident compiled kernel across all

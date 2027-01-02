@@ -17,17 +17,15 @@ mod clock;
 pub use clock::RankTable;
 mod columns;
 mod matrices;
-#[cfg(feature = "native-api")]
-pub use matrices::{MatrixAudit, MatrixCounts};
 mod runner;
+#[cfg(feature = "provenance-journal")]
+pub use runner::BoundEdit;
 #[cfg(feature = "native-api")]
 pub use runner::MaskScope;
 pub use runner::{
     ApplicationMask, HARD_MINTED_LIMIT, Limits, RewriteTarget, Saturation, SaturationStats,
     SaturationStop,
 };
-#[cfg(feature = "provenance-journal")]
-pub use runner::{BoundEdit, Disposition};
 
 // The same literal agreement is required of native unions and imported
 // classes. Signed real zeros are interchangeable, distinct words are not.

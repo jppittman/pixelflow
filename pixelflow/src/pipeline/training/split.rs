@@ -825,13 +825,6 @@ impl<T: HoldoutSide> Fence<T> {
     pub fn entries(&self) -> usize {
         self.entries
     }
-
-    /// Node count of every fenced structure's *entry* (one per corpus
-    /// entry, not deduplicated), for size-distribution reporting.
-    #[must_use]
-    pub fn node_counts(&self) -> &[usize] {
-        &self.node_counts
-    }
 }
 
 /// Check `(arena, root)` against every held-out side (DEV and FINAL): a

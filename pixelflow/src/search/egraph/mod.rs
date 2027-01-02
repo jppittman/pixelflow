@@ -13,13 +13,6 @@
 
 static SEARCHES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Process-wide number of e-graph saturation runs started, including unsuccessful attempts.
-/// For runtime isolation checks, compare snapshots in a dedicated process.
-#[must_use]
-pub fn search_count() -> usize {
-    SEARCHES.load(core::sync::atomic::Ordering::Relaxed)
-}
-
 #[cfg(feature = "native-api")]
 #[path = "native.rs"]
 pub mod native;
@@ -31,9 +24,9 @@ pub(crate) mod native;
 // runtime's linked-unit walk. No raw handles are exported by this facade.
 pub(crate) use native::*;
 pub use native::{
-    ChoiceCost, ClaimAudit, CostFunction, CostModel, CostNode, CostScale, DEFAULT_UNKNOWN_TRIPS,
-    Declined, ExtractionObjective, ExtractionReport, FactorCostModel, Interval, OracleCostModel,
-    RankTable, RuleId, SharedPassStats, ShiftDirection, Vocabulary, decision, policy, quotient,
+    ChoiceCost, CostFunction, CostModel, CostNode, DEFAULT_UNKNOWN_TRIPS, Declined,
+    ExtractionObjective, ExtractionReport, FactorCostModel, Interval, RankTable, RuleId,
+    ShiftDirection, Vocabulary, decision, policy, quotient,
 };
 
 use crate::ir::arena::{BufferDecl, UniformDecl};

@@ -421,82 +421,9 @@ impl<T> Memo<T> {
         self.0.get_or_init(|| alloc::boxed::Box::new(build()))
     }
 
-    fn peek(&self) -> Option<&T> {
-        self.0.get()
-    }
-
     #[cfg(test)]
     fn is_built(&self) -> bool {
         self.0.get().is_some()
-    }
-}
-
-pub(crate) struct KernelHeapMeasure {
-    seen_kernels: std::collections::HashSet<usize>,
-    seen_rooted: std::collections::HashSet<usize>,
-    seen_buffers: std::collections::HashSet<usize>,
-    pub(crate) kernel_bytes: usize,
-    pub(crate) buffer_bytes: usize,
-}
-
-impl KernelHeapMeasure {
-    pub(crate) fn new() -> Self {
-        Self {
-            seen_kernels: std::collections::HashSet::new(),
-            seen_rooted: std::collections::HashSet::new(),
-            seen_buffers: std::collections::HashSet::new(),
-            kernel_bytes: 0,
-            buffer_bytes: 0,
-        }
-    }
-
-    pub(crate) fn add(&mut self, root: &Kernel) {
-        let mut stack = alloc::vec![root];
-        while let Some(k) = stack.pop() {
-            let ptr = Arc::as_ptr(&k.inner) as usize;
-            if !self.seen_kernels.insert(ptr) {
-                continue;
-            }
-            let data = &*k.inner;
-            self.kernel_bytes += core::mem::size_of::<KernelData>()
-                + data.env.buffers.heap_bytes()
-                + data.env.uniforms.heap_bytes();
-            if let Some(layout) = data.layout.peek() {
-                self.kernel_bytes += core::mem::size_of::<Rooted<ExprData>>() + layout.heap_bytes();
-            }
-            if let Some(profile) = data.operations.get() {
-                self.kernel_bytes +=
-                    core::mem::size_of::<crate::ir::operations::OperationSummary>()
-                        + profile.heap_bytes();
-            }
-            if let Some(sig) = data.signature.get() {
-                self.kernel_bytes += core::mem::size_of::<LinkSignature>()
-                    + sig.expanded.heap_bytes()
-                    + sig.composition.as_ref().map_or(0, Vec::capacity);
-            }
-            for buf in data.buffers.values() {
-                let bptr = buf.as_ptr() as usize;
-                if self.seen_buffers.insert(bptr) {
-                    self.buffer_bytes += buf.len() * core::mem::size_of::<f32>();
-                }
-            }
-            match &data.built {
-                Built::Piece => {}
-                Built::Projection(rooted, _) => {
-                    let rptr = Arc::as_ptr(rooted) as usize;
-                    if self.seen_rooted.insert(rptr) {
-                        self.kernel_bytes +=
-                            core::mem::size_of::<Rooted<ExprData>>() + rooted.heap_bytes();
-                    }
-                }
-                Built::Apply(_, operands) => {
-                    self.kernel_bytes += operands.capacity() * core::mem::size_of::<Kernel>();
-                    for op in operands {
-                        stack.push(op);
-                    }
-                }
-            }
-        }
     }
 }
 

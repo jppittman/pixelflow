@@ -268,37 +268,6 @@ impl From<crate::IndexRange> for PlaneRegion {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-mod grid {
-    use super::{Kernel, LatticeShape, PlaneRegion, jit_cache};
-    use jit_cache::grid::{Grid, GridRows, compile_grid};
-
-    impl PlaneRegion {
-        /// Price the kernel on this region's sampling lattice.
-        ///
-        /// # Errors
-        /// Reports native search and emission errors.
-        ///
-        /// # Panics
-        /// A zero or unrepresentable extent is a malformed grid.
-        #[expect(dead_code, reason = "unused since CellGrid extraction")]
-        pub fn compile(
-            self,
-            kernel: &Kernel,
-        ) -> Result<jit_cache::Linked<GridRows>, crate::codegen::CompileError> {
-            let extent =
-                [self.width, self.rows].map(|n| u32::try_from(n).expect("grid extent exceeds u32"));
-            compile_grid(
-                kernel,
-                Grid {
-                    shape: LatticeShape::new(extent),
-                    origin: [0.0, 0.0],
-                },
-                crate::codegen::platform_search_model(),
-            )
-        }
-    }
-}
 impl PlaneRegion {
     /// A region of `width × rows` samples on `[0..width, 0..rows]`.
     #[must_use]
@@ -604,19 +573,6 @@ impl Manifold {
             .iter()
             .zip(fixed)
             .filter_map(|(decl, base)| base.is_none().then_some(decl))
-    }
-
-    /// Select the snapshots read by this pass from a shared frame.
-    /// A channel or schedule variant can omit inputs read by its siblings.
-    /// Binding still requires exactly one value per open parameter.
-    pub(crate) fn project_inputs<'a>(
-        &'a self,
-        inputs: &'a [DiscreteArgument],
-    ) -> impl Iterator<Item = DiscreteArgument> + 'a {
-        inputs
-            .iter()
-            .filter(|arg| self.open_inputs().any(|slot| arg.param.matches(slot)))
-            .cloned()
     }
 
     /// Apply discrete arguments and keep this program available for other calls.

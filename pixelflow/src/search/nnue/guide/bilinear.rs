@@ -380,12 +380,6 @@ impl BilinearCandidateGuide {
             fingerprint: rules.fingerprint(),
         })
     }
-
-    /// The vocabulary these weights were trained against.
-    #[must_use]
-    pub fn fingerprint(&self) -> Fingerprint {
-        self.fingerprint
-    }
 }
 
 impl SaturationGuide for BilinearCandidateGuide {
