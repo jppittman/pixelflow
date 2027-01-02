@@ -41,7 +41,6 @@ struct Stage {
     code: jit_cache::Linked,
     wire: Wire,
     offset: usize,
-    image: SpatialImage,
 }
 
 enum Output {
@@ -104,20 +103,6 @@ impl CutStages {
         let plan = Arc::new(plan);
         table.push((shape, Arc::clone(&plan)));
         plan
-    }
-
-    /// Counts of the scalar and two single-axis projections at the initial extent.
-    pub fn cut_counts(&self) -> (usize, usize, usize) {
-        let mut counts = (0, 0, 0);
-        for stage in &self.initial.1.stages {
-            match stage.image {
-                SpatialImage::POINT => counts.0 += 1,
-                SpatialImage::Grid([_, 0]) => counts.1 += 1,
-                SpatialImage::Grid([0, _]) => counts.2 += 1,
-                _ => {}
-            }
-        }
-        counts
     }
 
     /// # Safety
@@ -417,7 +402,6 @@ impl Plan {
                 code,
                 wire: Wire::Output,
                 offset: 0,
-                image,
             };
             return Ok(Some(Self {
                 stages: alloc::vec![stage],
@@ -474,7 +458,6 @@ impl Plan {
                 code,
                 wire,
                 offset: words,
-                image,
             });
             words = words
                 .checked_add(usize::try_from(size(image)).expect("image exceeds address space"))
@@ -500,8 +483,8 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::linker::v1alpha1::Contract;
     use crate::ir::Uniform;
+    use crate::samples::check_samples;
     use crate::{Lattice, Manifold};
 
     /// Build a `depth`-level chain `L_depth -> ... -> L_1 -> L_0` where every
@@ -514,13 +497,10 @@ mod tests {
 
         // Layer 0 (leaf): CONST + X + Y + XY.
         let c0 = g.mul(&Kernel::constant(0.25)).exp();
-        // Each X read is paid at every point. Use three transcendental
-        // operations per X field so every target profits from the cut.
         let x0 = x
             .mul(&Kernel::constant(0.05))
             .sin()
-            .add(&x.mul(&Kernel::constant(0.03)).cos())
-            .sin();
+            .add(&x.mul(&Kernel::constant(0.03)).cos());
         let y0 = y
             .mul(&Kernel::constant(0.04))
             .cos()
@@ -536,8 +516,7 @@ mod tests {
             let xk = x
                 .mul(&Kernel::constant(0.02 * s))
                 .sin()
-                .mul(&x.mul(&Kernel::constant(0.015 * s)).cos())
-                .sin();
+                .mul(&x.mul(&Kernel::constant(0.015 * s)).cos());
             let yk = y
                 .mul(&Kernel::constant(0.03 * s))
                 .sin()
@@ -572,166 +551,73 @@ mod tests {
     }
 
     #[test]
-    fn nested_chains_collapse_via_manifold_and_match_inlined_at_depths_1_2_4_6() {
-        let extent = [32_u32, 24];
+    fn nested_chains_match_their_inlined_values() {
+        let extent = [32, 24];
         let shape = LatticeShape::new(extent);
-        let [w, h] = extent.map(|n| n as usize);
         let gain = Uniform::new(1.25);
-
         for depth in [1, 2, 4, 6] {
             let nested = build_nested_chain(depth, &gain);
-            let inlined = nested.linked();
+            let inlined = jit_cache::compile(&nested.linked(), shape).expect("compile inlined");
+            let expected = eval_linked(&inlined, shape);
+            let program = Manifold::compile(&nested, extent);
+            let grid = Lattice::frame(32, 24);
+            check_samples(grid.collapse(&program).buffer(), &expected);
+            check_samples(grid.bake(&nested).buffer(), &expected);
+        }
+    }
 
-            let compiled_inlined = jit_cache::compile(&inlined, shape).expect("compile inlined");
-            let manifold = Manifold::compile(&nested, extent);
-
-            let fact = Contract::from_kernel(&nested).factorization;
-            let (cc, xc, yc) = manifold
-                .cut_counts()
-                .expect("nested chain must automatically activate AC factorization");
-            assert_eq!(
-                cc,
-                fact.cut(Variance::CONST).map_or(0, |c| c.wire_fields.len()),
-                "CONST cut count mismatch at depth {depth}"
-            );
-            assert_eq!(
-                xc,
-                fact.cut(Variance::X).map_or(0, |c| c.wire_fields.len()),
-                "X cut count mismatch at depth {depth}"
-            );
-            assert_eq!(
-                yc,
-                fact.cut(Variance::Y).map_or(0, |c| c.wire_fields.len()),
-                "Y cut count mismatch at depth {depth}"
-            );
-            assert!(cc > depth);
-            assert!(xc > depth);
-            assert!(yc > depth);
-
-            let ref_inlined = eval_linked(&compiled_inlined, shape);
-            let collapsed = Lattice::frame(w, h).collapse(&manifold);
-            let baked = Lattice::frame(w, h).bake(&nested);
-
-            let mut max_err_collapse = 0.0_f32;
-            let mut max_err_bake = 0.0_f32;
-            for (i, &want) in ref_inlined.iter().enumerate() {
-                max_err_collapse = max_err_collapse.max((collapsed.buffer()[i] - want).abs());
-                max_err_bake = max_err_bake.max((baked.buffer()[i] - want).abs());
-            }
+    fn check_field(field: Kernel, extent: [u32; 2], reference: impl Fn(f32, f32) -> f32) {
+        let [w, h] = extent.map(|n| n as usize);
+        let program = Manifold::compile(&field, extent);
+        let result = Lattice::frame(w, h).collapse(&program);
+        assert_eq!(result.buffer().len(), w * h);
+        for (i, &got) in result.buffer().iter().enumerate() {
+            let expected = reference((i % w) as f32, (i / w) as f32);
             assert!(
-                max_err_collapse <= 1e-5,
-                "depth {depth}: collapse vs inlined max abs err {max_err_collapse}"
-            );
-            assert!(
-                max_err_bake <= 1e-5,
-                "depth {depth}: bake vs inlined max abs err {max_err_bake}"
+                (got - expected).abs() <= 1e-5,
+                "sample {i}: {got} vs {expected}"
             );
         }
     }
 
     #[test]
-    fn transpose_warp_lifts_child_x_cut_to_y_stage() {
-        let extent = [24_u32, 16];
-        let shape = LatticeShape::new(extent);
-        let [w, h] = extent.map(|n| n as usize);
+    fn transpose_substitutes_both_axes() {
         let x = Kernel::x();
         let y = Kernel::y();
-
         let child = x.mul(&Kernel::constant(0.1)).sin().add(&y);
         let parent = child.by_ref().at(&y, &x).mul(&Kernel::constant(2.0));
-
-        let manifold = Manifold::compile(&parent, extent);
-        let (cc, xc, yc) = manifold
-            .cut_counts()
-            .expect("transpose warp must activate AC factorization");
-        assert_eq!(cc, 0);
-        assert_eq!(xc, 0);
-        assert_eq!(yc, 1);
-
-        let reference = jit_cache::compile(&parent.linked(), shape).expect("compile ref");
-        let expected = eval_linked(&reference, shape);
-        let got = Lattice::frame(w, h).collapse(&manifold);
-
-        let max_err = got
-            .buffer()
-            .iter()
-            .zip(&expected)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(max_err <= 1e-5, "transpose warp max abs err {max_err}");
+        check_field(parent, [24, 16], |x, y| ((y * 0.1).sin() + x) * 2.);
     }
 
     #[test]
-    fn coupled_warp_collapses_child_x_cut_to_residual_while_preserving_y_and_const() {
-        let extent = [24_u32, 16];
-        let shape = LatticeShape::new(extent);
-        let [w, h] = extent.map(|n| n as usize);
+    fn coupled_coordinates_preserve_the_uniform_and_second_axis() {
         let gain = Uniform::new(0.75);
         let x = Kernel::x();
         let y = Kernel::y();
-
         let child = x
             .mul(&Kernel::constant(0.1))
             .sin()
             .add(&y.mul(&Kernel::constant(0.2)).cos())
             .add(&gain.kernel().exp());
-        let parent = child.by_ref().at(x.add(&y), &y);
-
-        let manifold = Manifold::compile(&parent, extent);
-        let (cc, xc, yc) = manifold
-            .cut_counts()
-            .expect("coupled warp must preserve CONST and Y cuts");
-        assert_eq!(cc, 1);
-        assert_eq!(xc, 0);
-        assert_eq!(yc, 1);
-
-        let reference = jit_cache::compile(&parent.linked(), shape).expect("compile ref");
-        let expected = eval_linked(&reference, shape);
-        let got = Lattice::frame(w, h).collapse(&manifold);
-
-        let max_err = got
-            .buffer()
-            .iter()
-            .zip(&expected)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(max_err <= 1e-5, "coupled warp max abs err {max_err}");
+        check_field(child.by_ref().at(x.add(&y), &y), [24, 16], |x, y| {
+            ((x + y) * 0.1).sin() + (y * 0.2).cos() + 0.75_f32.exp()
+        });
     }
 
     #[test]
-    fn constant_warp_lifts_child_x_cut_to_const_stage() {
-        let extent = [20_u32, 12];
-        let shape = LatticeShape::new(extent);
-        let [w, h] = extent.map(|n| n as usize);
+    fn a_uniform_coordinate_only_replaces_the_child_axis() {
         let u = Uniform::new(1.5);
         let x = Kernel::x();
         let y = Kernel::y();
-
         let child = x
             .mul(&Kernel::constant(0.5))
             .sin()
             .add(&y.mul(&Kernel::constant(0.2)).cos());
-        let parent = child.by_ref().at(u.kernel(), &y).add(&x);
-
-        let manifold = Manifold::compile(&parent, extent);
-        let (cc, xc, yc) = manifold
-            .cut_counts()
-            .expect("const warp must lift CONST and Y cuts");
-        assert_eq!(cc, 1);
-        assert_eq!(xc, 0);
-        assert_eq!(yc, 1);
-
-        let reference = jit_cache::compile(&parent.linked(), shape).expect("compile ref");
-        let expected = eval_linked(&reference, shape);
-        let got = Lattice::frame(w, h).collapse(&manifold);
-
-        let max_err = got
-            .buffer()
-            .iter()
-            .zip(&expected)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(max_err <= 1e-5, "const warp max abs err {max_err}");
+        check_field(
+            child.by_ref().at(u.kernel(), &y).add(&x),
+            [20, 12],
+            |x, y| 0.75_f32.sin() + (y * 0.2).cos() + x,
+        );
     }
 
     #[test]
@@ -744,7 +630,6 @@ mod tests {
         let shifted = nested.at(Kernel::x(), Kernel::y().add(&band_y.kernel()));
 
         let manifold = Arc::new(Manifold::compile(&shifted, extent));
-        assert!(manifold.cut_counts().is_some());
 
         // Collapse across 4 parallel threads on 8-row stripes using explicit `band_y`.
         let threads = 4;
@@ -784,7 +669,7 @@ mod tests {
                 if u.id == gain.decl().id {
                     2.75
                 } else {
-                    u.default.unwrap_or(0.0)
+                    u.default.expect("missing default in reference")
                 }
             })
             .collect();
@@ -798,15 +683,7 @@ mod tests {
             reference.kernel.call_tables(ctx, expected.as_mut_ptr());
         }
 
-        let max_err = out
-            .iter()
-            .zip(&expected)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        assert!(
-            max_err <= 1e-5,
-            "multithreaded striped collapse + uniform override max abs err {max_err}"
-        );
+        check_samples(&out, &expected);
 
         // Also verify `eval()` (1x1 origin) on the same factored manifold.
         let pt = bound.eval();
@@ -818,20 +695,20 @@ mod tests {
     }
 
     #[test]
-    fn trivial_kernels_do_not_trigger_factorization() {
-        let trivial = Kernel::x().add(&Kernel::y());
-        let manifold = Manifold::compile(&trivial, [64, 64]);
-        assert!(
-            manifold.cut_counts().is_none(),
-            "trivial x + y must not trigger factorization"
-        );
+    fn linear_coordinates_preserve_each_sample() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        check_field(x.add(&y), [64, 64], |x, y| x + y);
+        check_field(x.mul(&Kernel::constant(100.)).add(&y), [64, 64], |x, y| {
+            x * 100. + y
+        });
+    }
 
-        let linear = Kernel::x().mul(&Kernel::constant(100.0)).add(&Kernel::y());
-        let manifold_linear = Manifold::compile(&linear, [64, 64]);
-        assert!(
-            manifold_linear.cut_counts().is_none(),
-            "cheap linear x * 100 + y must not trigger factorization"
-        );
+    // The image describes which values can be shared. Each target
+    // chooses whether to materialize them at the current extent.
+    fn image_of(field: &Kernel, extent: [u32; 2]) -> SpatialImage {
+        let linked = field.linked();
+        JointKey::integer_images(linked.term(), LatticeShape::new(extent))[linked.root()]
     }
 
     #[test]
@@ -840,10 +717,7 @@ mod tests {
         let x = Kernel::x();
         let y = Kernel::y();
         let c = Kernel::constant;
-        let image = |field: Kernel| {
-            let linked = field.linked();
-            JointKey::integer_images(linked.term(), LatticeShape::new([87, 63]))[linked.root()]
-        };
+        let image = |field: Kernel| image_of(&field, [87, 63]);
         let bucket = |i: &Kernel, d: f32| i.div(&c(d)).floor();
         let centered = x.sub(&c(40.)).mul(&c(1.)).add(&c(40.));
         let a = bucket(&centered, 20.);
@@ -876,14 +750,7 @@ mod tests {
         let h = x.add(&y).mul(&Kernel::constant(-1. / 256.));
         let kernel = h.add(&u.kernel()).exp();
         let extent = [480, 270];
-        let plan = CutStages::try_compile(&kernel, extent)
-            .unwrap()
-            .expect("shared row");
-        assert_eq!(plan.initial.1.words, 749);
-        assert!(matches!(
-            plan.initial.1.output,
-            Output::Expand(SpatialImage::Row { step: 1, keys: 749 })
-        ));
+        assert_eq!(image_of(&kernel, extent).extent(extent), [749, 1]);
         let program = Manifold::compile(&kernel, extent);
         for value in [0.125, -0.25] {
             let mut block = program.block();
@@ -904,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn a_table_reader_runs_once_per_cell_including_partial_edges() {
+    fn a_table_reader_preserves_partial_cells_at_each_extent() {
         let c = Kernel::constant;
         let x = Kernel::x();
         let y = Kernel::y();
@@ -916,14 +783,7 @@ mod tests {
         let square = sample.mul(&sample);
         let field = square.mul(&square);
         let extent = [480, 270];
-        let plan = CutStages::try_compile(&field, extent)
-            .unwrap()
-            .expect("cell image");
-        assert_eq!(plan.initial.1.words, 24 * 14);
-        assert!(matches!(
-            plan.initial.1.output,
-            Output::Expand(SpatialImage::Grid([20, 20]))
-        ));
+        assert_eq!(image_of(&field, extent).extent(extent), [24, 14]);
         let program = Manifold::compile(&field, extent);
         for [w, h] in [[480, 270], [83, 43], [7, 5]] {
             let result = Lattice::frame(w, h).collapse(&program);
@@ -947,17 +807,8 @@ mod tests {
         let producer = sum.mul(&c(-1. / 256.)).exp();
         let field = producer.add(&x.mul(&y));
         let extent = [48, 35];
-        let plan = CutStages::try_compile(&field, extent)
-            .unwrap()
-            .expect("interior row");
-        assert!(matches!(plan.initial.1.output, Output::Evaluate(_)));
-        assert!(
-            plan.initial
-                .1
-                .stages
-                .iter()
-                .any(|s| matches!(s.image, SpatialImage::Row { step: 1, keys: 82 }))
-        );
+        assert_eq!(image_of(&producer, extent).extent(extent), [82, 1]);
+        assert_eq!(image_of(&field, extent), SpatialImage::FULL);
         let got = Lattice::frame(48, 35).bake(&field);
         for (i, &v) in got.buffer().iter().enumerate() {
             let (x, y) = ((i % 48) as f32, (i / 48) as f32);

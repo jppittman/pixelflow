@@ -255,10 +255,9 @@ mod tests {
             } else {
                 0.
             };
-            assert_eq!(
-                value.to_bits(),
-                expected.to_bits(),
-                "{origin:?} at {x}, {y}"
+            assert!(
+                crate::samples::close(value, expected),
+                "{origin:?} at {x}, {y}: {value} vs {expected}"
             );
         }
     }

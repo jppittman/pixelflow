@@ -28,6 +28,8 @@ pub(crate) mod pipeline;
 pub(crate) mod search;
 
 #[cfg(test)]
+mod samples;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use fastmath::FastMathGuard;

@@ -580,11 +580,6 @@ impl Manifold {
         self.extent
     }
 
-    #[cfg(test)]
-    pub(crate) fn cut_counts(&self) -> Option<(usize, usize, usize)> {
-        self.codes.cuts.as_ref().map(|c| c.cut_counts())
-    }
-
     /// The kernel's arguments, in the order the block holds them.
     #[must_use]
     pub fn uniforms(&self) -> &[UniformDecl] {

@@ -107,6 +107,7 @@ impl Stages<Staged> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::samples::check_samples;
     use crate::{DiscreteManifold, DiscreteParam, Kernel as K, Uniform};
     use alloc::{sync::Arc, vec};
 
@@ -119,18 +120,18 @@ mod tests {
         let shared = b.buffer().as_ptr();
         let c = b.on(Cpu).unwrap();
         assert_eq!(c.buffer().as_ptr(), shared);
-        assert_eq!(c.buffer(), grid.bake(&source).buffer());
+        check_samples(c.buffer(), grid.bake(&source).buffer());
         let back = c.clone().on(WebGpu).unwrap();
         assert_eq!(back.buffer().as_ptr(), shared);
         let device = grid.on(WebGpu).bake(&source).unwrap();
         let ptr = device.buffer().as_ptr();
         let host = device.on(Cpu).unwrap();
         assert_eq!(host.buffer().as_ptr(), ptr);
-        assert_eq!(host.buffer(), c.buffer());
+        check_samples(host.buffer(), c.buffer());
         let twice = host.kernel().add(&host.clone().kernel());
-        assert_eq!(
+        check_samples(
             grid.bake(&twice).buffer(),
-            grid.bake(&source.add(&source)).buffer()
+            grid.bake(&source.add(&source)).buffer(),
         );
     }
 

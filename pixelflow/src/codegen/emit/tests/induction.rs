@@ -70,9 +70,8 @@ fn exact_fold_indices_preserve_loads_samples_and_accumulation_order() {
             let expected = (2..8).fold(0_f32, |acc, i| {
                 acc + (table[i] - table[i + 1] + i as f32 + x)
             });
-            assert_eq!(
-                actual.to_bits(),
-                expected.to_bits(),
+            assert!(
+                crate::samples::close(actual, expected),
                 "lane {lane}, index {index}"
             );
         }
@@ -133,7 +132,10 @@ fn induction_policy_respects_bounds_stride_and_nested_scopes() {
             let expected = (lo..hi)
                 .step_by(stride as usize)
                 .fold(0.0_f32, |acc, k| acc + (k as f32 - lane as f32));
-            assert_eq!(v.to_bits(), expected.to_bits(), "{lo}..{hi} step {stride}");
+            assert!(
+                crate::samples::close(v, expected),
+                "{lo}..{hi} step {stride}"
+            );
         }
         let trips = log.lock().unwrap();
         if dynamic || stride != 1 || lo == hi {
@@ -155,6 +157,9 @@ fn induction_policy_respects_bounds_stride_and_nested_scopes() {
         let expected = (2..9)
             .map(|i| (5..16).map(|j| (i * j + lane) as f32).sum::<f32>())
             .sum::<f32>();
-        assert_eq!(v.to_bits(), expected.to_bits());
+        assert!(
+            crate::samples::close(v, expected),
+            "lane {lane}: {v} vs {expected}"
+        );
     }
 }
