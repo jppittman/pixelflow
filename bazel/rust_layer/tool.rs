@@ -3,8 +3,9 @@ use quote::quote;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::ops::Range;
 use std::process;
-use syn::{Attribute, Fields, Ident, ImplItem, Item, Visibility, parse_quote};
+use syn::{Attribute, Field, Ident, ImplItem, Item, Visibility, parse_quote};
 
 fn is_pub_crate(vis: &Visibility) -> bool {
     match vis {
@@ -13,88 +14,94 @@ fn is_pub_crate(vis: &Visibility) -> bool {
     }
 }
 
-fn promote_vis(vis: &mut Visibility, attrs: &mut Vec<Attribute>) {
-    if is_pub_crate(vis) {
-        *vis = parse_quote!(pub);
-        attrs.push(parse_quote!(#[doc(hidden)]));
-    }
-}
+/// Byte ranges of the `pub(crate)` visibilities that promotion rewrites.
+#[derive(Default)]
+struct Promotions(Vec<Range<usize>>);
 
-fn promote_fields(fields: &mut Fields) {
-    match fields {
-        Fields::Named(named) => {
-            for field in &mut named.named {
-                promote_vis(&mut field.vis, &mut field.attrs);
-            }
+impl Promotions {
+    fn vis(&mut self, vis: &Visibility) {
+        let Visibility::Restricted(r) = vis else {
+            return;
+        };
+        if !r.path.is_ident("crate") {
+            return;
         }
-        Fields::Unnamed(unnamed) => {
-            for field in &mut unnamed.unnamed {
-                promote_vis(&mut field.vis, &mut field.attrs);
-            }
-        }
-        Fields::Unit => {}
+        let start = r.pub_token.span.byte_range().start;
+        let end = r.paren_token.span.close().byte_range().end;
+        self.0.push(start..end);
     }
-}
 
-fn promote_item(item: &mut Item) {
-    match item {
-        Item::Const(x) => promote_vis(&mut x.vis, &mut x.attrs),
-        Item::Enum(x) => promote_vis(&mut x.vis, &mut x.attrs),
-        Item::Fn(x) => promote_vis(&mut x.vis, &mut x.attrs),
-        Item::Impl(x) => {
-            for impl_item in &mut x.items {
-                match impl_item {
-                    ImplItem::Const(c) => promote_vis(&mut c.vis, &mut c.attrs),
-                    ImplItem::Fn(f) => promote_vis(&mut f.vis, &mut f.attrs),
-                    ImplItem::Type(t) => promote_vis(&mut t.vis, &mut t.attrs),
-                    _ => {}
+    fn fields<'a>(&mut self, fields: impl IntoIterator<Item = &'a Field>) {
+        for field in fields {
+            self.vis(&field.vis);
+        }
+    }
+
+    fn item(&mut self, item: &Item) {
+        match item {
+            Item::Const(x) => self.vis(&x.vis),
+            Item::Enum(x) => self.vis(&x.vis),
+            Item::Fn(x) => self.vis(&x.vis),
+            Item::Impl(x) => {
+                for impl_item in &x.items {
+                    match impl_item {
+                        ImplItem::Const(c) => self.vis(&c.vis),
+                        ImplItem::Fn(f) => self.vis(&f.vis),
+                        ImplItem::Type(t) => self.vis(&t.vis),
+                        _ => {}
+                    }
                 }
             }
-        }
-        Item::Mod(x) => promote_vis(&mut x.vis, &mut x.attrs),
-        Item::Static(x) => promote_vis(&mut x.vis, &mut x.attrs),
-        Item::Struct(x) => {
-            promote_vis(&mut x.vis, &mut x.attrs);
-            promote_fields(&mut x.fields);
-        }
-        Item::Trait(x) => promote_vis(&mut x.vis, &mut x.attrs),
-        Item::TraitAlias(x) => promote_vis(&mut x.vis, &mut x.attrs),
-        Item::Type(x) => promote_vis(&mut x.vis, &mut x.attrs),
-        Item::Union(x) => {
-            promote_vis(&mut x.vis, &mut x.attrs);
-            for field in &mut x.fields.named {
-                promote_vis(&mut field.vis, &mut field.attrs);
+            Item::Mod(x) => self.vis(&x.vis),
+            Item::Static(x) => self.vis(&x.vis),
+            Item::Struct(x) => {
+                self.vis(&x.vis);
+                self.fields(&x.fields);
             }
+            Item::Trait(x) => self.vis(&x.vis),
+            Item::TraitAlias(x) => self.vis(&x.vis),
+            Item::Type(x) => self.vis(&x.vis),
+            Item::Union(x) => {
+                self.vis(&x.vis);
+                self.fields(&x.fields.named);
+            }
+            Item::Use(x) => self.vis(&x.vis),
+            _ => {}
         }
-        Item::Use(x) => promote_vis(&mut x.vis, &mut x.attrs),
-        _ => {}
     }
 }
 
-fn run_promote_mod(input: &str, output: &str, rustfmt: &std::path::Path) -> Result<(), String> {
+/// Promote visibilities by editing the source text in place, so that every
+/// other byte survives and a diagnostic in the generated file names the same
+/// line as the file it came from.
+fn promote(src: &str) -> Result<String, String> {
+    let file = syn::parse_file(src).map_err(|e| format!("parse: {e}"))?;
+    // `parse_file` strips these before it assigns offsets.
+    if file.shebang.is_some() || src.starts_with('\u{feff}') {
+        return Err("a shebang or byte-order mark would shift every span".to_owned());
+    }
+    let mut promotions = Promotions::default();
+    for item in &file.items {
+        promotions.item(item);
+    }
+    let mut out = src.to_owned();
+    // Back to front, so the ranges still to be applied stay valid.
+    for range in promotions.0.into_iter().rev() {
+        let found = src.get(range.clone());
+        if !found.is_some_and(|text| text.starts_with("pub") && text.ends_with(')')) {
+            return Err(format!(
+                "span {range:?} is not a `pub(crate)` (is proc-macro2's `span-locations` enabled?)"
+            ));
+        }
+        out.replace_range(range, "#[doc(hidden)] pub");
+    }
+    Ok(out)
+}
+
+fn run_promote_mod(input: &str, output: &str) -> Result<(), String> {
     let src = fs::read_to_string(input).map_err(|e| format!("read {input}: {e}"))?;
-    let mut file = syn::parse_file(&src).map_err(|e| format!("parse {input}: {e}"))?;
-    for item in &mut file.items {
-        promote_item(item);
-    }
-    let rendered = quote!(#file).to_string();
-    fs::write(output, rendered).map_err(|e| format!("write {output}: {e}"))?;
-    // Quoting puts the entire module on one line. Restore statement
-    // boundaries for line-sensitive lints and compiler diagnostics.
-    let status = process::Command::new(rustfmt)
-        .args([
-            "--edition",
-            "2024",
-            "--config",
-            "skip_children=true",
-            output,
-        ])
-        .status()
-        .map_err(|e| format!("run {} on {output}: {e}", rustfmt.display()))?;
-    if !status.success() {
-        return Err(format!("format {output}: {status}"));
-    }
-    Ok(())
+    let promoted = promote(&src).map_err(|e| format!("promote {input}: {e}"))?;
+    fs::write(output, promoted).map_err(|e| format!("write {output}: {e}"))
 }
 
 struct FacadeSpec {
@@ -221,7 +228,7 @@ fn main() {
     let mode = args[0].as_str();
 
     let result = match mode {
-        "promote-mod" if args.len() == 4 => run_promote_mod(&args[1], &args[2], args[3].as_ref()),
+        "promote-mod" if args.len() >= 3 => run_promote_mod(&args[1], &args[2]),
         "check-visibility" if args.len() >= 2 => run_check_visibility(&args[1], &args[2..]),
         "facade" if args.len() >= 3 => {
             let input = args[1].as_str();
