@@ -249,11 +249,11 @@ mod tests {
         let child = Kernel::x().add(&Kernel::constant(7.)).by_ref();
         let kernel = Kernel::over_schedule(crate::Monoid::SUM, count, |i| child.add(i));
         let artifact = crate::Lattice::new([16, 2])
-            .on(crate::codegen::aot::Targets)
+            .on(crate::codegen::aot::Platform::Web)
             .compile(&kernel)
             .unwrap();
         run_simd(
-            &artifact.wasm,
+            artifact.wasm(),
             r#"
             const assert = require("node:assert/strict");
             const memory = new WebAssembly.Memory({initial:1, maximum:1, shared:true});

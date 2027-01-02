@@ -414,18 +414,29 @@ impl Pixel for Bgra8 {
 // Platform-specific type aliases
 // =============================================================================
 
+#[doc(hidden)]
+pub use pixelflow::platform_kernel;
+#[doc(hidden)]
+pub use pixelflow::__private::aot;
+
 /// Expose a generic pixel field author to [`crate::platform_pixel!`].
 /// Only the target-selected specialization is invoked during expansion.
 #[macro_export]
 macro_rules! pixel_author {
     ($author:ident) => {
+        $crate::pixel_author!($author, bgra8, Bgra8);
+        $crate::pixel_author!($author, rgba8, Rgba8);
+    };
+    ($author:ident, $entry:ident, $pixel:ident) => {
         #[proc_macro]
-        pub fn bgra8(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-            $author::<$crate::render::Bgra8>(input)
-        }
-        #[proc_macro]
-        pub fn rgba8(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-            $author::<$crate::render::Rgba8>(input)
+        pub fn $entry(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+            let (platform, args) = $crate::render::color::aot::Platform::request(input.into());
+            let (grid, kernel) = $author::<$crate::render::$pixel>(args.into());
+            grid.on(platform)
+                .compile(&kernel)
+                .unwrap_or_else(|e| panic!("compiling {}: {e}", stringify!($author)))
+                .static_kernel()
+                .into()
         }
     };
 }
@@ -441,7 +452,7 @@ macro_rules! platform {
         #[macro_export]
         macro_rules! platform_pixel {
             ($compiler:ident, $field:ident) => {
-                $compiler::$entry!($field)
+                $crate::render::color::platform_kernel!($compiler::$entry, $field)
             };
         }
     };

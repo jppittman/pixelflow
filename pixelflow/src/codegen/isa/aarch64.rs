@@ -32,15 +32,27 @@ macro_rules! x86_feature {
 }
 pub(super) use x86_feature;
 
-/// The tiers an aarch64 binary links: NEON, its only one. The x86-64 tiers'
-/// bytes are dropped here, at the seam, and never reach the binary.
-///
-/// Not public API: the expansion of an ahead-of-time kernel (`crate::codegen::aot`)
-/// calls this with every tier's code, and the target keeps what it can run.
+/// Pass the consuming crate's destination to the host kernel author.
+#[cfg(feature = "metal")]
+#[macro_export]
+macro_rules! platform_kernel {
+    ($($author:ident)::+ $(, $input:tt)*) => {
+        $($author)::+!(aarch64_metal $($input)*)
+    };
+}
+
+#[cfg(not(feature = "metal"))]
+#[macro_export]
+macro_rules! platform_kernel {
+    ($($author:ident)::+ $(, $input:tt)*) => {
+        $($author)::+!(aarch64 $($input)*)
+    };
+}
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __static_tiers {
-    (avx2: $avx2:literal, avx512: $avx512:literal, neon: $neon:literal, wasm: $wasm:literal, metal: $metal:expr, wgsl: $wgsl:expr, open: $open:expr $(,)?) => {
+    (neon: $neon:literal, metal: $metal:expr, open: $open:expr $(,)?) => {
         $crate::__private::aot::LinkedTiers::__from_raw(
             &[(
                 $crate::__private::linker::IsaTag::Neon,

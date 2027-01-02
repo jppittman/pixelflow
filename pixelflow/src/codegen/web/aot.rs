@@ -58,10 +58,18 @@ impl LinkedTiers {
     }
 }
 
+/// Pass the consuming crate's destination to the host kernel author.
+#[macro_export]
+macro_rules! platform_kernel {
+    ($($author:ident)::+ $(, $input:tt)*) => {
+        $($author)::+!(wasm32 $($input)*)
+    };
+}
+
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __static_tiers {
-    (avx2: $avx2:literal, avx512: $avx512:literal, neon: $neon:literal, wasm: $wasm:literal, metal: $metal:expr, wgsl: $wgsl:expr, open: $open:expr $(,)?) => {
+    (wasm: $wasm:literal, wgsl: $wgsl:expr, open: $open:expr $(,)?) => {
         $crate::__private::aot::LinkedTiers::__from_raw($wasm, $wgsl, $open)
     };
 }

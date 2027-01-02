@@ -74,8 +74,21 @@ use pixelflow_graphics::svg::{Drawing, Library, View};
 /// producers are linked code. See the [crate documentation](crate).
 #[proc_macro]
 pub fn include_svg(input: TokenStream) -> TokenStream {
+    let input = TokenStream2::from(input);
+    quote!(::pixelflow_graphics::svg::__macro::platform_kernel!(pixelflow_svg::link_svg, (#input)))
+        .into()
+}
+
+#[doc(hidden)]
+#[proc_macro]
+pub fn link_svg(input: TokenStream) -> TokenStream {
+    let (platform, input) = aot::Platform::request(input.into());
+    let Some(proc_macro2::TokenTree::Group(args)) = input.into_iter().next() else {
+        panic!("expected SVG request")
+    };
+    let input = TokenStream::from(args.stream());
     let request = syn::parse_macro_input!(input as Request);
-    match expand(&request) {
+    match expand(&request, platform) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }
@@ -139,7 +152,7 @@ impl Parse for Request {
     }
 }
 
-fn expand(request: &Request) -> syn::Result<TokenStream2> {
+fn expand(request: &Request, platform: aot::Platform) -> syn::Result<TokenStream2> {
     let span = request.path.span();
     let fail = |message: String| syn::Error::new(span, message);
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {
@@ -221,7 +234,7 @@ fn expand(request: &Request) -> syn::Result<TokenStream2> {
     for (channel, kernel) in drawing.producers().iter().enumerate() {
         for shape in producer_shapes(frame.extent) {
             let artifact = pixelflow::Lattice::new(shape)
-                .on(aot::Targets)
+                .on(platform)
                 .compile(kernel)
                 .map_err(|e| fail(format!("{}: {e}", path.display())))?;
             let unit = artifact.static_unit(quote!(::pixelflow_graphics::svg::__macro));

@@ -568,6 +568,7 @@ pub mod __macro {
     pub use pixelflow::__private::linker::StaticUnitDesc;
     pub use pixelflow::__private::producer_shapes;
     pub use pixelflow::__static_tiers as static_tiers;
+    pub use pixelflow::platform_kernel;
 }
 
 impl Layer {

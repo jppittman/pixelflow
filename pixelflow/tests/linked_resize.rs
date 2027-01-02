@@ -4,7 +4,7 @@ use pixelflow::{IndexRange, Lattice};
 
 #[test]
 fn bind_and_resize_a_body_free_kernel() {
-    let field = linked_fixture::field!();
+    let field = pixelflow::platform_kernel!(linked_fixture::field);
     let [offset] = field.discrete_inputs()[..] else {
         panic!("expected one discrete input")
     };
@@ -44,7 +44,7 @@ fn bind_and_resize_a_body_free_kernel() {
 
 #[test]
 fn bind_and_resize_a_captured_scalar() {
-    let field = linked_fixture::scalar!();
+    let field = pixelflow::platform_kernel!(linked_fixture::scalar);
     assert!(field.discrete_inputs().is_empty());
     let mut cpu = Lattice::new([2, 1]).compile(&field);
     #[cfg(any(feature = "metal", target_arch = "wasm32"))]
@@ -76,7 +76,7 @@ mod record;
 
 #[test]
 fn bind_and_resize_a_linked_record() {
-    linked_fixture::coordinates!();
+    pixelflow::platform_kernel!(linked_fixture::coordinates);
     let field = record::field();
     for [w, h] in [[1, 1], [37, 21], [1025, 7]] {
         let grid = Lattice::new([w, h]);
@@ -101,7 +101,7 @@ fn bind_and_resize_a_linked_record() {
 
 #[test]
 fn composed_arguments_survive_static_linking_and_resize() {
-    let field = linked_fixture::moving!();
+    let field = pixelflow::platform_kernel!(linked_fixture::moving);
     for [w, h] in [[3, 2], [37, 11], [1047, 1]] {
         let grid = Lattice::new([w, h]);
         let cpu = grid.compile(&field).unwrap();

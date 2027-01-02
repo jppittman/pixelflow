@@ -907,7 +907,7 @@ mod tests {
                     option_env!("PF_PRICING") == Some("learned")
                 );
                 let artifact = crate::Lattice::new(SHAPE.extent())
-                    .on(crate::codegen::aot::Targets)
+                    .on(crate::codegen::aot::Platform::HOST)
                     .compile(&first)
                     .expect("compile all tiers");
                 let schedule = bounds::scheduled(second.link_signature().expanded.uniforms.len());

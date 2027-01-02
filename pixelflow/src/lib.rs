@@ -87,3 +87,45 @@ pub mod __private {
         };
     }
 }
+
+/// Define a host author for linked kernel definitions. The destination is
+/// supplied by the consuming crate through `platform_kernel!`.
+#[macro_export]
+macro_rules! kernel_author {
+    ($name:ident, |$lattice:ident| $body:block) => {
+        #[proc_macro]
+        pub fn $name(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+            let (platform, args) = $crate::__private::aot::Platform::request(input.into());
+            assert!(args.is_empty(), "unexpected kernel arguments");
+            let $lattice = |grid: $crate::Lattice| grid.on(platform);
+            let fields = $body;
+            $crate::__private::aot::Artifact::static_units(&fields).into()
+        }
+    };
+}
+
+/// Process-wide compiler activity. Compare snapshots around a linked draw
+/// to detect even cache hits that would hide a request for compilation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompilerActivity {
+    pub saturation_hits: u64,
+    pub saturation_misses: u64,
+    pub jit_hits: u64,
+    pub jit_misses: u64,
+    pub emissions: usize,
+}
+
+impl CompilerActivity {
+    #[must_use]
+    pub fn snapshot() -> Self {
+        let saturation = search::runtime::saturation_cache_stats();
+        let jit = codegen::jit_cache::stats();
+        Self {
+            saturation_hits: saturation.hits,
+            saturation_misses: saturation.misses as u64,
+            jit_hits: jit.hits,
+            jit_misses: jit.misses as u64,
+            emissions: codegen::emit::emission_count(),
+        }
+    }
+}

@@ -196,7 +196,7 @@ rust_layer_facade(
     }) + _DEVICE_FEATURES,
     edition = "2024",
     extra_reexports = [
-        "#[doc(hidden)] pub use pixelflow_codegen::__static_tiers;",
+        "#[doc(hidden)] pub use pixelflow_codegen::{__static_tiers, platform_kernel};",
         "#[cfg(unix)] #[doc(hidden)] pub use pixelflow_codegen::__static_text;",
         "#[doc(hidden)] pub use pixelflow_ir::pipeline;",
         "#[doc(hidden)] pub use pixelflow_search::arena_pat;",

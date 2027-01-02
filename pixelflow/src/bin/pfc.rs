@@ -163,7 +163,7 @@ fn compile_kernel_unit(
 ) -> Result<ObjectUnit, String> {
     let label = meta.entry_name.as_deref().unwrap_or("<closure>");
     let aot_artifact = pixelflow::Lattice::new(args.extent)
-        .on(aot::Targets)
+        .on(aot::Platform::Cpu(args.arch))
         .compile(kernel)
         .map_err(|e| format!("AOT compilation of `{label}` failed: {e}"))?;
     let params = param_bindings_for_kernel(kernel, meta.declared)

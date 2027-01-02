@@ -102,7 +102,7 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
         .term;
     assert!(term.0.at(term.1).names_a_kernel());
     let image = crate::Lattice::new(extent)
-        .on(aot::Targets)
+        .on(aot::Platform::Cpu(crate::codegen::linker::ObjectArch::X86_64))
         .compile(&caller)
         .unwrap();
     for tag in [
@@ -115,7 +115,11 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
             "{tag:?} AOT image must include a page-aligned batch callee"
         );
     }
-    let neon = image
+    let arm = crate::Lattice::new(extent)
+        .on(aot::Platform::Cpu(crate::codegen::linker::ObjectArch::AArch64))
+        .compile(&caller)
+        .unwrap();
+    let neon = arm
         .tier_bytes(crate::codegen::linker::IsaTag::Neon)
         .unwrap();
     // A direct BL in the outer function must land on a page-aligned

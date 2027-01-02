@@ -9,12 +9,11 @@
 //! See docs/compiler/2026-12-26-compile-ahead-schedule-at-runtime.md, law L3
 //! and §12 step 0.
 
-use pixelflow::codegen::jit_cache;
+use pixelflow::CompilerActivity;
 use pixelflow::ir::{OpKind, bounds, operations::FoldSchedule};
 use pixelflow::search::{
     egraph::CostModel,
     runtime::{
-        saturation_cache_stats,
         tiles::{
             Frequencies,
             cache_cost::{DecisionMatrix, Inputs},
@@ -24,21 +23,6 @@ use pixelflow::search::{
 };
 use pixelflow::{DiscreteParam, IndexRange, Kernel, Lattice};
 use std::sync::Arc;
-
-/// Every way this process can have asked for compilation: each lookup the
-/// two compiler caches have answered (hit or miss) and each native emission
-/// started.
-fn compiler_requests() -> [u64; 5] {
-    let saturation = saturation_cache_stats();
-    let jit = jit_cache::stats();
-    [
-        saturation.hits,
-        saturation.misses as u64,
-        jit.hits,
-        jit.misses as u64,
-        pixelflow::codegen::emit::emission_count() as u64,
-    ]
-}
 
 #[test]
 fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
@@ -52,26 +36,26 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
     let y = row_y.clone().add(&Kernel::constant(0.5));
     let k = Kernel::sum_over_values(&Kernel::constant(0.), &n.clone(), |i| x.add(i)).add(&y);
 
-    let before_build = compiler_requests();
+    let before_build = CompilerActivity::snapshot();
     let mut image = Vec::new();
     Lattice::export(&k, &mut image);
-    let after_export = compiler_requests();
+    let after_export = CompilerActivity::snapshot();
     assert!(
-        after_export[1] > before_build[1],
+        after_export.saturation_misses > before_build.saturation_misses,
         "export must saturate so the saturation counter can witness a later compile: \
          {before_build:?} -> {after_export:?}"
     );
 
     let program = Lattice::new([64, 1]).compile(&Lattice::import(&k, &image));
-    let after_link = compiler_requests();
+    let after_link = CompilerActivity::snapshot();
     assert!(
-        after_link[4] > after_export[4],
+        after_link.emissions > after_export.emissions,
         "compiling a linked extraction must emit resident spans so the emission counter can witness a later compile: \
          {after_export:?} -> {after_link:?}"
     );
     assert_eq!(
-        (after_link[0], after_link[1]),
-        (after_export[0], after_export[1]),
+        (after_link.saturation_hits, after_link.saturation_misses),
+        (after_export.saturation_hits, after_export.saturation_misses),
         "linking an exported row image must not re-saturate"
     );
 
@@ -92,7 +76,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
             }
         }
         assert_eq!(
-            compiler_requests(),
+            CompilerActivity::snapshot(),
             after_link,
             "scheduling or drawing {w}x{h} with n={count} reached the compiler \
              [saturation hits, saturation misses, jit hits, jit misses, emissions]"
@@ -117,9 +101,9 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
             .shl(8))
         .into_kernel();
     let packed_program = pixelflow::Lattice::new([64, 1]).compile(&packed);
-    let after_packed = compiler_requests();
+    let after_packed = CompilerActivity::snapshot();
     assert!(
-        after_packed[4] > after_link[4],
+        after_packed.emissions > after_link.emissions,
         "compiling packed resident spans must move the emission counter"
     );
 
@@ -154,7 +138,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
             }
         }
         assert_eq!(
-            compiler_requests(),
+            CompilerActivity::snapshot(),
             after_packed,
             "resizing packed scene to {w}x{h} reached the compiler \
              [saturation hits, saturation misses, jit hits, jit misses, emissions]"
@@ -202,9 +186,9 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
     let consume_prog =
         pixelflow::Lattice::new(extent).compile(&strip_param.nearest().mul(&Kernel::y()));
 
-    let after_poly_build = compiler_requests();
+    let after_poly_build = CompilerActivity::snapshot();
     assert!(
-        after_poly_build[4] > after_packed[4],
+        after_poly_build.emissions > after_packed.emissions,
         "compiling polynomial schedule entries must move the emission counter"
     );
 
@@ -276,7 +260,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
             }
         }
         assert_eq!(
-            compiler_requests(),
+            CompilerActivity::snapshot(),
             after_poly_build,
             "polynomial rescheduling at n={n_val} reached the compiler \
              [saturation hits, saturation misses, jit hits, jit misses, emissions]"
@@ -296,7 +280,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
         .trunc_to_int();
     let mut program = Lattice::new([32, 16]).compile(&field).unwrap();
     assert_eq!(program.uniforms().len(), 1);
-    let linked = compiler_requests();
+    let linked = CompilerActivity::snapshot();
     for [w, h] in [[37, 11], [1, 1], [1031, 5], [64, 9], [32, 16]] {
         program.set_extent([w, h]).unwrap();
         let mut out = vec![0u32; (w * h) as usize];
@@ -307,7 +291,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
             assert_eq!(pixel, 5 + i % w + 13 * (7 + i / w) + 3);
         }
         assert_eq!(
-            compiler_requests(),
+            CompilerActivity::snapshot(),
             linked,
             "packed resize {w}x{h} compiled"
         );
@@ -315,7 +299,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
 
     let scalar = Kernel::x().add(&Kernel::y().mul(&Kernel::constant(13.)));
     let mut real = Lattice::new([32, 16]).compile(&scalar);
-    let linked = compiler_requests();
+    let linked = CompilerActivity::snapshot();
     for [w, h] in [[1, 1], [1041, 2], [7, 1031]] {
         real.set_extent([w, h]).unwrap();
         let mut out = vec![0f32; (w * h) as usize];
@@ -326,7 +310,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
             assert_eq!(pixel, (5 + i % w + 13 * (7 + i / w)) as f32);
         }
         assert_eq!(
-            compiler_requests(),
+            CompilerActivity::snapshot(),
             linked,
             "scalar resize {w}x{h} compiled"
         );
