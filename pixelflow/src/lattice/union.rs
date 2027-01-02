@@ -21,7 +21,10 @@
 //! [`Lattice`]: crate::Lattice
 //! [`Lattice::scanline`]: crate::Lattice::scanline
 
-/// A rectangular sub-lattice: the index range `[x0, x0 + width) × [y0, y0 + rows)`.
+use super::AXES;
+
+/// An N-dimensional sub-lattice: the outer product of per-axis half-open index
+/// bounds `[origin[0], origin[0] + extent[0]) × ... × [origin[N-1], origin[N-1] + extent[N-1])`.
 ///
 /// Indices, never coordinates. A range says *which samples of the ambient
 /// lattice a caller means*, and where those samples are taken is the ambient
@@ -30,52 +33,74 @@
 /// a coordinate.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct IndexRange {
-    x0: usize,
-    y0: usize,
-    width: usize,
-    rows: usize,
+    origin: [usize; AXES],
+    extent: [usize; AXES],
 }
 
 impl IndexRange {
-    /// The range `[x0, x0 + width) × [y0, y0 + rows)`.
+    /// The 2D range `[x0, x0 + width) × [y0, y0 + rows)`.
     #[must_use]
     pub fn new(x0: usize, y0: usize, width: usize, rows: usize) -> Self {
-        Self {
-            x0,
-            y0,
-            width,
-            rows,
-        }
+        Self::from_axes([x0, y0], [width, rows])
     }
 
-    /// First index on X.
+    /// The outer product of per-axis `[origin[k], origin[k] + extent[k])` bounds.
+    #[must_use]
+    pub const fn from_axes(origin: [usize; AXES], extent: [usize; AXES]) -> Self {
+        Self { origin, extent }
+    }
+
+    /// First index along every axis.
+    #[must_use]
+    pub const fn origin(&self) -> [usize; AXES] {
+        self.origin
+    }
+
+    /// Index counts along every axis.
+    #[must_use]
+    pub const fn dims(&self) -> [usize; AXES] {
+        self.extent
+    }
+
+    /// Half-open index bounds `[lo, hi)` along `axis` (`0..AXES`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `axis >= AXES`.
+    #[must_use]
+    pub const fn axis_bounds(&self, axis: usize) -> core::ops::Range<usize> {
+        let lo = self.origin[axis];
+        lo..lo.saturating_add(self.extent[axis])
+    }
+
+    /// First index on X (axis 0).
     #[must_use]
     pub fn x0(&self) -> usize {
-        self.x0
+        self.origin[0]
     }
 
-    /// First index on Y.
+    /// First index on Y (axis 1).
     #[must_use]
     pub fn y0(&self) -> usize {
-        self.y0
+        self.origin[1]
     }
 
-    /// Indices along X.
+    /// Indices along X (axis 0).
     #[must_use]
     pub fn width(&self) -> usize {
-        self.width
+        self.extent[0]
     }
 
-    /// Indices along Y.
+    /// Indices along Y (axis 1).
     #[must_use]
     pub fn rows(&self) -> usize {
-        self.rows
+        self.extent[1]
     }
 
-    /// Whether the range contains no indices.
+    /// Whether the range contains no indices (any axis has extent 0).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.width == 0 || self.rows == 0
+        self.extent.contains(&0)
     }
 
     /// The range of indices in both — empty when they share none.
@@ -86,16 +111,14 @@ impl IndexRange {
     /// answer and a `None` would only be unwrapped back into one.
     #[must_use]
     pub fn intersect(&self, other: &Self) -> Self {
-        let x0 = self.x0.max(other.x0);
-        let y0 = self.y0.max(other.y0);
-        let x1 = (self.x0 + self.width).min(other.x0 + other.width);
-        let y1 = (self.y0 + self.rows).min(other.y0 + other.rows);
-        Self {
-            x0,
-            y0,
-            width: x1.saturating_sub(x0),
-            rows: y1.saturating_sub(y0),
-        }
+        let origin = core::array::from_fn(|k| self.origin[k].max(other.origin[k]));
+        let extent = core::array::from_fn(|k| {
+            let hi = self.origin[k]
+                .saturating_add(self.extent[k])
+                .min(other.origin[k].saturating_add(other.extent[k]));
+            hi.saturating_sub(origin[k])
+        });
+        Self { origin, extent }
     }
 }
 
@@ -145,5 +168,32 @@ mod tests {
                 "{b:?} ∩ {a:?} disagrees on emptiness"
             );
         }
+    }
+
+    #[test]
+    fn outer_product_axis_bounds_and_indexed_kernel_axes_agree() {
+        let range = IndexRange::from_axes([3, 7], [5, 4]);
+        assert_eq!(range, IndexRange::new(3, 7, 5, 4));
+        assert_eq!(range.origin(), [3, 7]);
+        assert_eq!(range.dims(), [5, 4]);
+        assert_eq!(range.axis_bounds(0), 3..8);
+        assert_eq!(range.axis_bounds(1), 7..11);
+
+        let lattice = crate::Lattice::new([5, 4]);
+        assert_eq!(lattice.rank(), AXES);
+        assert_eq!(lattice.dims(), &[5, 4]);
+        assert_eq!(lattice.axis(0), 5);
+        assert_eq!(lattice.axis(1), 4);
+
+        let indexed = crate::Kernel::axis(0)
+            .mul(&crate::Kernel::constant(10.0))
+            .add(&crate::Kernel::axis(1));
+        let named = crate::Kernel::x()
+            .mul(&crate::Kernel::constant(10.0))
+            .add(&crate::Kernel::y());
+        assert_eq!(
+            lattice.bake(&indexed).buffer(),
+            lattice.bake(&named).buffer()
+        );
     }
 }

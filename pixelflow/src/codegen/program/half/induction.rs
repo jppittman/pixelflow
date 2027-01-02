@@ -82,7 +82,9 @@ impl Plan<()> {
         }
         let (r, c, lanes) = col.schedule.iter().find_map(|d| match d.op {
             Write {
-                row, col, lanes, ..
+                axes: [col, row],
+                lanes,
+                ..
             } => Some((row, col, lanes)),
             _ => None,
         })?;
@@ -305,8 +307,7 @@ mod tests {
             def(
                 18,
                 Write {
-                    row,
-                    col,
+                    axes: [col, row],
                     lane,
                     lanes: 4,
                     value: V(17),

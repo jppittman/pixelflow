@@ -1240,7 +1240,9 @@ impl<B: Selection> Selector<'_, B> {
                     .iter()
                     .find_map(|def| match def.op {
                         ScheduledOp::Write {
-                            row, col, lanes, ..
+                            axes: [col, row],
+                            lanes,
+                            ..
                         } => {
                             assert_eq!(def.value, body);
                             Some((row, col, lanes))
@@ -1335,7 +1337,7 @@ impl<B: Selection> Selector<'_, B> {
                                 && self.scoped.folds.iter().any(|f| {
                                     f.parent == Scope::Fold(j)
                                         && f.schedule.iter().any(|d| {
-                                            matches!(d.op, ScheduledOp::Write { row, .. } if row == binder)
+                                            matches!(d.op, ScheduledOp::Write { axes, .. } if axes[1] == binder)
                                         })
                                 })
                         })

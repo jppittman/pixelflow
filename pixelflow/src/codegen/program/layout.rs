@@ -299,8 +299,7 @@ mod tests {
             Binary(BinaryOp::Sub, V(10), V(11)), // 0: sole reader is 1 -> SingleLocal
             Unary(UnaryOp::Abs, V(0)),           // 1: sole reader is 2 (Write) -> Shared
             Write {
-                row: Binder::from_slot(0).unwrap(),
-                col: Binder::from_slot(1).unwrap(),
+                axes: [Binder::from_slot(1).unwrap(), Binder::from_slot(0).unwrap()],
                 lane: Binder::from_slot(2).unwrap(),
                 lanes: 4,
                 value: V(1),

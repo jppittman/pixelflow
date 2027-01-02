@@ -139,7 +139,9 @@ impl Pass for AttachProduct {
             };
             let col = &scoped.folds[col_ix];
             let Some((row_binder, col_binder)) = col.schedule.iter().find_map(|d| match d.op {
-                ScheduledOp::Write { row, col, .. } => Some((row, col)),
+                ScheduledOp::Write {
+                    axes: [col, row], ..
+                } => Some((row, col)),
                 _ => None,
             }) else {
                 return false;

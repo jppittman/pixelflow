@@ -651,12 +651,27 @@ impl Kernel {
 
     // ─────────────────────────── leaves ───────────────────────────
 
-    /// The X coordinate.
+    /// The coordinate along axis `index` (`0` = X, `1` = Y, ...).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is at or beyond the lattice rank ([`crate::lattice::AXES`]).
+    #[must_use]
+    pub fn axis(index: usize) -> Self {
+        let axis = Axis::from_index(index).unwrap_or_else(|| {
+            panic!(
+                "Kernel::axis: axis {index} out of range (lattice has {} axes)",
+                crate::ir::arena::COORD_AXES
+            )
+        });
+        Self::coord(axis)
+    }
+    /// The X coordinate (axis 0).
     #[must_use]
     pub fn x() -> Self {
         Self::coord(Axis::X)
     }
-    /// The Y coordinate.
+    /// The Y coordinate (axis 1).
     #[must_use]
     pub fn y() -> Self {
         Self::coord(Axis::Y)
