@@ -395,12 +395,6 @@ impl<P: Pixel> CellGridPackedFrame<P> {
         self.frame.manifold()
     }
 
-    /// The bound packed pixel program shifted to start at row `y0`.
-    #[must_use]
-    pub fn manifold_at(&self, y0: usize) -> Manifold {
-        self.frame.manifold_at(y0)
-    }
-
     /// The frame indices the grid covers.
     #[must_use]
     pub fn grid_range(&self) -> IndexRange {

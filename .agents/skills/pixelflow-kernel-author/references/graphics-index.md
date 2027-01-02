@@ -188,7 +188,7 @@ let color = moon.select(&sky);
 **What it denotes:** An SVG document resolved to painter's-order exact-area `Layer`s with solid, linear, and radial gradient brushes, premultiplied over a background. Refuses unsupported features explicitly instead of silently dropping them.
 
 **Key items:**
-- **Runtime parsing (`feature = "svg"`):** `Drawing::parse(bytes, scale)`, `Drawing::read(bytes, View { scale, group, library })`, `Drawing::{frame, tiled, extent, layers, paint, channels, producers}`, `Frame { extent, origin, scale }`.
+- **Runtime parsing (`feature = "svg"`):** `Drawing::parse(bytes, scale)`, `Drawing::read(bytes, View { scale, group, library })`, `Drawing::{frame, extent, layers, paint, channels, producers}`, `Frame { extent, origin, scale }`.
 - **Build-time AOT (`pixelflow_svg::include_svg!`):** Compiles and links per-tile producers into the binary as a static `svg::Svg`; place via `svg.at(u, v)` (pixel frame) or `svg.place(x, y)` (user space).
 
 ---
