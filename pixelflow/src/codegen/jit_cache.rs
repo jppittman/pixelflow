@@ -81,6 +81,9 @@ impl<T: Clone> Slot<T> {
 struct CpuEntry {
     rows: Slot<Arc<CompiledKernel>>,
     extracted: Slot<Arc<CompiledKernel>>,
+    /// Memoized result of whether `CutStages::try_compile` finds a profitable
+    /// demanded-image factorization for this structural `(kernel, shape)` key.
+    factored: OnceLock<bool>,
 }
 
 /// Key lookups include requests for any of the three lazy slots. A hit can
@@ -173,6 +176,7 @@ impl Cache {
         let entry = Arc::new(CpuEntry {
             rows: Slot(linked.map_or_else(OnceLock::new, OnceLock::from)),
             extracted: Slot(OnceLock::new()),
+            factored: OnceLock::new(),
         });
         let resident = Resident {
             last_use: self.clock,
@@ -289,6 +293,37 @@ pub(crate) fn plan(kernel: &Kernel, shape: LatticeShape) -> Plan {
             as_written: signature.composition.clone(),
             row_checkpoint: crate::codegen::host_policy::checkpoint(kernel),
         },
+    }
+}
+
+/// Either a proved demanded-image factorization or a direct lattice fold.
+pub enum Compiled {
+    Direct(Linked),
+    Factored(crate::codegen::linker::factored::CutStages),
+}
+
+/// Compile `kernel` at `shape`, using the JIT cache to memoize whether
+/// `CutStages::try_compile` finds a profitable demanded-image factorization.
+///
+/// Unfactored kernels skip `CutStages::try_compile` on cache hits and reuse
+/// the already-looked-up `CpuEntry` directly (one cache lookup total).
+pub fn compile_or_factor(
+    kernel: &crate::ir::Kernel,
+    shape: LatticeShape,
+) -> Result<Compiled, CompileError> {
+    let link = lookup(kernel, shape);
+    if link.kernel.factored.get() == Some(&false) {
+        return Ok(Compiled::Direct(rows(link, kernel, shape)?));
+    }
+    match crate::codegen::linker::factored::CutStages::try_compile(kernel, shape)? {
+        Some(cuts) => {
+            link.kernel.factored.get_or_init(|| true);
+            Ok(Compiled::Factored(cuts))
+        }
+        None => {
+            link.kernel.factored.get_or_init(|| false);
+            Ok(Compiled::Direct(rows(link, kernel, shape)?))
+        }
     }
 }
 

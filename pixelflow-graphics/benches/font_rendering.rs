@@ -4,7 +4,7 @@
 
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use pixelflow_core::{Kernel, Lattice};
-use pixelflow_graphics::fonts::{Font, GlyphAtlas, text};
+use pixelflow_graphics::fonts::{Font, GlyphAtlas, GlyphProgram, text};
 
 const FONT_DATA: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf");
 
@@ -106,6 +106,36 @@ fn bench_pixelflow_with_caching(c: &mut Criterion) {
     group.finish();
 }
 
+/// Pure per-frame collapse (compilation hoisted outside `b.iter`): measures
+/// both pre-compiled multi-glyph runs and `GlyphProgram`'s runtime-bounded
+/// `ScheduleParam` piece-loop kernel.
+fn bench_pixelflow_collapse(c: &mut Criterion) {
+    let mut group = c.benchmark_group("pixelflow_collapse");
+    let font = Font::parse(FONT_DATA).unwrap();
+
+    for length in [5, 10, 26, 50] {
+        let text_str: String = SPECIMEN.chars().take(length).collect();
+        let lattice = Lattice::frame(length * 15, 24);
+        let glyph = text(&font, &text_str, 16.0);
+        let kernel = pixel_centered(&glyph.kernel());
+        let manifold = lattice.compile(&kernel);
+        group.bench_with_input(BenchmarkId::new("text", length), &length, |b, _| {
+            b.iter(|| black_box(lattice.collapse(black_box(&manifold))));
+        });
+    }
+
+    let program = GlyphProgram::centered([32, 32]);
+    for (label, ch) in [("glyph_loop_A", 'A'), ("glyph_loop_8", '8')] {
+        let id = font.cmap_lookup(ch).unwrap();
+        let outline = font.outline_scaled_by_id(id, 32.0).unwrap();
+        group.bench_function(label, |b| {
+            b.iter(|| black_box(program.bake(black_box(&outline))));
+        });
+    }
+
+    group.finish();
+}
+
 // ============================================================================
 // FreeType Comparison Benchmarks
 // ============================================================================
@@ -186,6 +216,7 @@ criterion_group!(
     bench_pixelflow_single_char,
     bench_pixelflow_text_sizes,
     bench_pixelflow_with_caching,
+    bench_pixelflow_collapse,
 );
 
 #[cfg(feature = "freetype")]
