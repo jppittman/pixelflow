@@ -44,10 +44,9 @@ jobs:
           lfs: true
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.19.2
+        uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          cache-save: ${{ github.event_name == 'push' }}
           disk-cache: ${{ github.workflow }}-bazel
           repository-cache: true
 

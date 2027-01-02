@@ -261,10 +261,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.19.2
+        uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          cache-save: false
+          disk-cache: ${{ github.workflow }}-bazel
           repository-cache: true
 
       - name: Check formatting
@@ -286,11 +286,10 @@ jobs:
           sudo apt-get install -y -qq libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config libfreetype6-dev
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.19.2
+        uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          cache-save: false
-          disk-cache: linux-bazel
+          disk-cache: ${{ github.workflow }}-bazel
           repository-cache: true
 
       - name: Run Clippy aspect
@@ -307,11 +306,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.19.2
+        uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          cache-save: false
-          disk-cache: linux-bazel
+          disk-cache: ${{ github.workflow }}-bazel
           repository-cache: true
 
       - name: Cross-compile Linux aarch64 (Zig toolchain)
@@ -335,11 +333,10 @@ jobs:
           sudo apt-get install -y -qq libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config libfreetype6-dev xvfb
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.19.2
+        uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          cache-save: false
-          disk-cache: linux-bazel
+          disk-cache: ${{ github.workflow }}-bazel
           repository-cache: true
 
       - name: Run workspace tests (with Xvfb)
@@ -356,11 +353,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.19.2
+        uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          cache-save: false
-          disk-cache: linux-bazel
+          disk-cache: ${{ github.workflow }}-bazel
           repository-cache: true
 
       - name: Run JIT tests across host-supported x86 ISA tiers
@@ -381,11 +377,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Bazel
-        uses: bazel-contrib/setup-bazel@0.19.2
+        uses: bazel-contrib/setup-bazel@0.12.0
         with:
           bazelisk-cache: true
-          cache-save: false
-          disk-cache: linux-bazel
+          disk-cache: ${{ github.workflow }}-bazel
           repository-cache: true
 
       - name: Build Web (wasm32-wasip1-threads) and deny warnings
