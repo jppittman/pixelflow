@@ -225,6 +225,28 @@ impl<B> Lattice<B> {
 
     // ───────────────────── domain queries ──────────────────────
 
+    /// Number of coordinate axes in this lattice.
+    #[must_use]
+    pub const fn rank(&self) -> usize {
+        self.extent.len()
+    }
+
+    /// Sample counts per axis (`dims()[axis]`).
+    #[must_use]
+    pub const fn dims(&self) -> &[u32] {
+        &self.extent
+    }
+
+    /// Sample count along a single axis (`0..rank()`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `axis >= self.rank()`.
+    #[must_use]
+    pub const fn axis(&self, axis: usize) -> u32 {
+        self.extent[axis]
+    }
+
     /// Number of points in this domain.
     #[must_use]
     pub fn len(&self) -> usize {

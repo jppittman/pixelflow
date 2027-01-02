@@ -226,15 +226,15 @@ pub(crate) enum ScheduledOp {
     /// and scoping keeps lane-varying values in the storing scope by it.
     Lanes,
     /// The store the lattice's folds wrap a kernel in: `value`'s first
-    /// `lanes` lanes at `out + 4·(row·pitch + col)`, `row` and `col` being
-    /// the enclosing folds' binders. This def *is* the lane fold, executed
-    /// by lanes: `lane` is that fold's binder, which it closes over the way
-    /// any `Reduce` closes over its own, and `lanes` its trip count — the
-    /// full batch, or a row's remainder — so two lane folds sharing one
-    /// arena `Write` are two defs of different widths reading one value.
+    /// `lanes` lanes at the linearized coordinate given by `axes` (`axes[0]`
+    /// is the innermost vectorized axis / col, `axes[1]` is row, ...). This
+    /// def *is* the lane fold, executed by lanes: `lane` is that fold's
+    /// binder, which it closes over the way any `Reduce` closes over its own,
+    /// and `lanes` its trip count — the full batch, or a row's remainder — so
+    /// two lane folds sharing one arena `Write` are two defs of different
+    /// widths reading one value.
     Write {
-        row: Binder,
-        col: Binder,
+        axes: [Binder; crate::ir::arena::COORD_AXES],
         lane: Binder,
         lanes: u32,
         value: ValueId,

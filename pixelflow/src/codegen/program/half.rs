@@ -259,7 +259,7 @@ impl Region<'_> {
             .schedule
             .iter()
             .find_map(|d| match d.op {
-                ScheduledOp::Write { row, .. } => Some(row),
+                ScheduledOp::Write { axes, .. } => Some(axes[1]),
                 _ => None,
             })
             .expect("column store");
@@ -568,7 +568,7 @@ pub(crate) fn layouts(
     let lanes = narrow.get() / BATCHES;
     for (j, fold) in scoped.folds.iter().enumerate() {
         let Some(col) = fold.schedule.iter().find_map(|d| match d.op {
-            ScheduledOp::Write { col, lanes: n, .. } if n == lanes => Some(col),
+            ScheduledOp::Write { axes, lanes: n, .. } if n == lanes => Some(axes[0]),
             _ => None,
         }) else {
             continue;

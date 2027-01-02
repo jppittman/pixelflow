@@ -186,8 +186,7 @@ fn write_traversal(schedule: &mut Vec<Def>, traversal: &Traversal, value: ValueI
         };
         let (write, in_lane) = push(
             ScheduledOp::Write {
-                row: traversal.row(),
-                col: traversal.col(),
+                axes: core::array::from_fn(|i| traversal.axes[i].binder),
                 lane: traversal.lane,
                 lanes: piece.lanes,
                 value,
@@ -858,14 +857,12 @@ fn remap_op(
         ScheduledOp::NibbleProduct(j, a, b, c) => ScheduledOp::NibbleProduct(j, r(a), r(b), r(c)),
         ScheduledOp::Call(c, a, b) => ScheduledOp::Call(c, r(a), r(b)),
         ScheduledOp::Write {
-            row,
-            col,
+            axes,
             lane,
             lanes,
             value,
         } => ScheduledOp::Write {
-            row,
-            col,
+            axes,
             lane,
             lanes,
             value: r(value),
