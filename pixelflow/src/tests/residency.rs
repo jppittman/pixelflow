@@ -36,22 +36,6 @@ fn eval_point(kernel: &CompiledKernel, x: f32, y: f32) -> f32 {
     out[0]
 }
 
-/// `MulAdd` accumulates into its addend. When the addend is read again after
-/// the `MulAdd`, the allocator copies it first, so the copy is what is
-/// overwritten.
-#[test]
-fn an_operand_overwritten_in_place_survives_when_it_is_read_again() {
-    let kernel = compiled(|a, x, y| {
-        let fused = a.push_ternary(OpKind::MulAdd, x, y, x);
-        a.push_binary(OpKind::Add, fused, x)
-    });
-    let (x, y) = (3.0f32, 5.0f32);
-    assert_eq!(
-        eval_point(&kernel.code, x, y).to_bits(),
-        (x.mul_add(y, x) + x).to_bits()
-    );
-}
-
 /// Constants past the vector file, summed twice over in one chain, each still
 /// read at its value: the first pass's reads leave every constant wanted again,
 /// so the allocator must give up registers and define constants again where

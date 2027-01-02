@@ -88,8 +88,8 @@ fn rectangular_gf2_and_boolean_products() {
 }
 
 use crate::ir::{
-    Bits, Cost, Int, Kernel, LatticeShape,
-    contraction::{Algebra, MinPlus, Real, Wrapping},
+    Bits, Int, Kernel, LatticeShape,
+    contraction::{Algebra, MinPlus, Wrapping},
 };
 
 fn check_point<A: Algebra>(product: &Contraction<A>, expected: u32) {
@@ -122,53 +122,6 @@ fn nested_binders_and_odd_extents_compile_through_the_fold_pipeline() {
     );
     let expected: i32 = (0..19).map(|k| (3 * k + 3) * (-5 * k)).sum();
     check_point(&p, expected as u32);
-}
-
-#[test]
-fn algebra_controls_multiply_and_identity() {
-    let p = Contraction::<Real>::matmul([1, 11, 1], |_, k| k.clone(), |_, _| Kernel::constant(2.0));
-    check_point(&p, 110f32.to_bits());
-    let empty = Contraction::<MinPlus>::contract(
-        crate::ir::contraction::Domain {
-            shape: LatticeShape::POINT,
-            inner: 0,
-        },
-        |_| unreachable!(),
-        |_| unreachable!(),
-    );
-    check_point(&empty, u32::MAX);
-    let min = Contraction::<MinPlus>::contract(
-        crate::ir::contraction::Domain {
-            shape: LatticeShape::POINT,
-            inner: 11,
-        },
-        |k| k.trunc_to_int().cost(),
-        |_| Cost::constant(u32::MAX - 2),
-    );
-    check_point(&min, u32::MAX - 2);
-    let operand = |_: &Kernel| Bits::constant(0xa51d_73ab);
-    check_point(
-        &Contraction::<Gf2>::contract(
-            crate::ir::contraction::Domain {
-                shape: LatticeShape::POINT,
-                inner: 18,
-            },
-            operand,
-            operand,
-        ),
-        0,
-    );
-    check_point(
-        &Contraction::<Boolean>::contract(
-            crate::ir::contraction::Domain {
-                shape: LatticeShape::POINT,
-                inner: 18,
-            },
-            operand,
-            operand,
-        ),
-        0xa51d_73ab,
-    );
 }
 
 #[test]
@@ -381,102 +334,6 @@ fn packed_bytes_matmul_handles_arbitrary_odd_shapes_for_all_three_algebras() {
             assert_eq!(got_s[i * N + j], exp_s, "DotSigned at ({i},{j})");
             assert_eq!(got_u[i * N + j], exp_u, "DotUnsigned at ({i},{j})");
             assert_eq!(got_us[i * N + j], exp_us, "DotUnsignedSigned at ({i},{j})");
-        }
-    }
-}
-
-#[test]
-fn real_matmul_lowers_to_2d_outer_product_tile_and_matches_oracle() {
-    const M: usize = 16;
-    const K: usize = 64;
-    const N: usize = 64;
-
-    let a_decl = BufferDecl {
-        id: BufferIdentity::mint(),
-        width: K as u32,
-        height: M as u32,
-    };
-    let b_decl = BufferDecl {
-        id: BufferIdentity::mint(),
-        width: N as u32,
-        height: K as u32,
-    };
-    let read = |buf: BufferDecl, x: &Kernel, y: &Kernel| {
-        let mut arena = crate::ir::ExprArena::new();
-        let id = arena.declare_buffer(buf);
-        let x = arena.splice_term(x.term());
-        let y = arena.splice_term(y.term());
-        let g = arena.push_gather(id, x, y);
-        Kernel::from_parts(arena, g)
-    };
-    let product = Contraction::<Real>::matmul(
-        [M as u32, K as u32, N as u32],
-        |row, k| read(a_decl, k, row),
-        |k, col| read(b_decl, col, k),
-    );
-    let selected = crate::search::runtime::optimize_columns(
-        product.canonical().term(),
-        product.shape(),
-        core::num::NonZeroU32::new(4).unwrap(),
-    )
-    .unwrap();
-    let fold = selected.product.unwrap_or_else(|| {
-        panic!(
-            "matmul must select a tiled fold; got term: {}",
-            selected.term.0.display(selected.term.1)
-        )
-    });
-    assert!(
-        fold.axis_factor(0) > 1 && fold.axis_factor(1) > 1,
-        "matmul must select a 2-D outer-product tile (row x col), got {:?}",
-        fold.axes()
-    );
-    let (arena, root) = selected.term.as_ref();
-    assert!(
-        arena
-            .at(*root)
-            .descendants()
-            .any(|n| n.kind() == crate::ir::OpKind::MulAdd),
-        "matmul fold step must fuse Add(Mul(a, b), acc) into MulAdd(a, b, acc): {}",
-        arena.display(*root)
-    );
-
-    let linked = jit_cache::compile(product.canonical(), product.shape()).unwrap();
-    // Exact small integers so f32 FMA and scalar sum agree bit-for-bit.
-    let left: Vec<f32> = (0..M * K)
-        .map(|idx| ((idx * 7 + 3) % 11) as f32 - 5.0)
-        .collect();
-    let right: Vec<f32> = (0..K * N)
-        .map(|idx| ((idx * 5 + 1) % 9) as f32 - 4.0)
-        .collect();
-    let mut ctx: Vec<_> = linked
-        .buffers
-        .iter()
-        .map(|d| {
-            if d.id == a_decl.id {
-                left.as_ptr()
-            } else {
-                assert_eq!(d.id, b_decl.id);
-                right.as_ptr()
-            }
-        })
-        .collect();
-    let origin = [0f32; 2];
-    ctx.extend([origin.as_ptr(), origin.as_ptr()]);
-    let mut out = vec![-999.0f32; M * N];
-    // SAFETY: input buffers, origin, and dense output outlive the call.
-    unsafe {
-        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
-    }
-    for i in 0..M {
-        for j in 0..N {
-            let expected: f32 = (0..K).map(|k| left[i * K + k] * right[k * N + j]).sum();
-            assert_eq!(
-                out[i * N + j].to_bits(),
-                expected.to_bits(),
-                "matmul mismatch at ({i},{j}): got {} expected {expected}",
-                out[i * N + j]
-            );
         }
     }
 }

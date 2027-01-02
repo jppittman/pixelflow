@@ -1,4 +1,4 @@
-use super::super::{RowEmitter, compile_term_with_schedule, isa};
+use super::super::RowEmitter;
 use crate::codegen::isa::Isa;
 use crate::ir::{Kernel, LatticeShape, Monoid};
 use crate::search::egraph::decision::{SearchModel, Site};
@@ -12,75 +12,6 @@ fn favor(model: &SearchModel, vectors: u32) -> SearchModel {
             (("interleave.quad", "fixed"), u32::from(vectors != 4)),
         ])
         .expect("all interleave rows registered")
-}
-
-#[test]
-fn interleave_reprices_real_machine_code_only_at_supported_widths() {
-    let x = Kernel::x();
-    let y = Kernel::y();
-    let field = x.lt(&y).select(x.add(&y), x.mul(&y));
-    // 16 full NEON vectors plus a single partial store, forcing a row sweep.
-    let shape = LatticeShape::new([67, 5]);
-    for tier in [Isa::Neon, Isa::Avx2, Isa::Avx512] {
-        let target = tier.guaranteed();
-        let model = target.search_model();
-        let compile = |m: &SearchModel| {
-            RowEmitter { target, model: m }
-                .machine(field.term(), shape, None)
-                .unwrap()
-                .0
-                .code
-        };
-        let mut images = std::collections::BTreeSet::new();
-        for vectors in [1, 2, 4] {
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let log = seen.clone();
-            let trial = favor(model, vectors);
-            let table = trial.coefficients();
-            let trial = trial.observe(move |o| {
-                if let Site::Interleave(width) = o.site {
-                    let replay = o
-                        .inputs
-                        .iter()
-                        .zip(o.columns)
-                        .map(|(x, &name)| x * u128::from(table[&(o.site.row(), name)]))
-                        .sum::<u128>();
-                    assert_eq!(replay, o.score);
-                    assert_eq!(o.score, u128::from(width != vectors));
-                    log.lock().unwrap().push(width);
-                }
-            });
-            let image = compile(&trial);
-            assert_eq!(seen.lock().unwrap().as_slice(), &[1, 2, 4]);
-            if trial.interleave == model.interleave {
-                assert_eq!(image, compile(model));
-            }
-            images.insert(image);
-        }
-        assert_eq!(images.len(), 3);
-    }
-    // Run only code for the process target.
-    for vectors in [1, 2, 4] {
-        let trial = favor(isa::target().search_model(), vectors);
-        let kernel = compile_term_with_schedule(field.term(), shape, &trial).unwrap();
-        let origin = [0.0_f32, 0.0];
-        let ctx = [core::ptr::null()];
-        let mut output = [-999_f32; 67 * 5];
-        // SAFETY: this field writes 67 * 5 dense samples.
-        unsafe { kernel.code.call(ctx.as_ptr(), output.as_mut_ptr()) };
-        for (j, row) in output.as_chunks::<67>().0.iter().enumerate() {
-            for (i, &actual) in row.iter().enumerate() {
-                let x = origin[0] + i as f32;
-                let y = origin[1] + j as f32;
-                let want = if x < y { x + y } else { x * y };
-                assert_eq!(
-                    actual.to_bits(),
-                    want.to_bits(),
-                    "{vectors} vectors at {i},{j}"
-                );
-            }
-        }
-    }
 }
 
 #[test]

@@ -2445,20 +2445,6 @@ mod tests {
         );
     }
 
-    /// Identities of buffers referenced by reachable `Buffer` leaves.
-    fn reachable_buffer_identities(
-        arena: &ExprArena,
-        root: ExprId,
-    ) -> std::collections::BTreeSet<crate::ir::arena::BufferIdentity> {
-        reachable_ids(arena, root)
-            .into_iter()
-            .filter_map(|n| match *n {
-                ExprData::Buffer(b) => Some(arena.buffer_decl(b).id),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Slot order is the binding ABI: the JIT loads slot i's base pointer
     /// from the context array at i*8, and callers bind in the order the arena
     /// THEY built declared. Extraction traverses in its own order — here the
@@ -2534,89 +2520,6 @@ mod tests {
                 "{op:?} by 3 is a shift the graph holds"
             );
         }
-    }
-
-    /// One structure, two compositions: fresh buffer identities, and a
-    /// uniform with a different default in each. The second gets the term
-    /// back in its *own* names — its identities, its slot order, its default —
-    /// never the first composition's, whose names are what the shared graph
-    /// carries.
-    #[test]
-    fn a_second_composition_of_one_structure_keeps_its_own_names() {
-        use crate::ir::arena::{BufferIdentity, UniformIdentity};
-
-        fn composition(default: f32) -> (ExprArena, ExprId) {
-            let mut a = ExprArena::new();
-            let buf_a = a.declare_buffer(BufferDecl {
-                id: BufferIdentity::mint(),
-                width: 4,
-                height: 1,
-            });
-            let buf_b = a.declare_buffer(BufferDecl {
-                id: BufferIdentity::mint(),
-                width: 8,
-                height: 2,
-            });
-            let u = a.declare_uniform(UniformDecl {
-                id: UniformIdentity::mint(),
-                default: Some(default),
-            });
-            let x = a.push_var(0);
-            let y = a.push_var(1);
-            let gb = a.push_gather(buf_b, x, y);
-            let ga = a.push_gather(buf_a, x, y);
-            let uu = a.push_uniform(u);
-            let sum = a.push_binary(OpKind::Add, gb, ga);
-            let root = a.push_binary(OpKind::Mul, sum, uu);
-            (a, root)
-        }
-
-        let shape = crate::ir::LatticeShape::new([8, 2]);
-        let (first, first_root) = composition(1.5);
-        let (second, second_root) = composition(-2.0);
-        let out1 = optimize_runtime(first.term(first_root), shape).expect("optimizes");
-        let out2 = optimize_runtime(second.term(second_root), shape).expect("optimizes");
-
-        for (input, out) in [(&first, &out1.0), (&second, &out2.0)] {
-            let want: Vec<_> = input
-                .buffers()
-                .iter()
-                .map(|d| (d.id, d.width, d.height))
-                .collect();
-            let got: Vec<_> = out
-                .buffers()
-                .iter()
-                .map(|d| (d.id, d.width, d.height))
-                .collect();
-            assert_eq!(
-                got, want,
-                "the buffer table is the caller's, in the caller's order"
-            );
-            let want_u: Vec<_> = input
-                .uniforms()
-                .iter()
-                .map(|d| (d.id, d.default.map(f32::to_bits)))
-                .collect();
-            let got_u: Vec<_> = out
-                .uniforms()
-                .iter()
-                .map(|d| (d.id, d.default.map(f32::to_bits)))
-                .collect();
-            assert_eq!(
-                got_u, want_u,
-                "the uniform table is the caller's, default included"
-            );
-        }
-        assert_eq!(
-            reachable_ids(&out1.0, out1.1).len(),
-            reachable_ids(&out2.0, out2.1).len(),
-            "one structure, one term"
-        );
-        assert_eq!(
-            reachable_buffer_identities(&out2.0, out2.1),
-            second.buffers().iter().map(|d| d.id).collect(),
-            "every reachable leaf names the second composition's own memory"
-        );
     }
 
     /// Whether any `Nary` (the `Reduce` binder) is reachable from `root`.

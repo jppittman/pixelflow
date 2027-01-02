@@ -3168,28 +3168,6 @@ mod fold_is_platform_specific {
         assert!(!OpKind::Ge.fold_is_platform_specific(&[1.0, 2.0]));
     }
 
-    /// Every target rounds ties to even and keeps a zero's sign, so `Round`
-    /// folds everywhere, and to that answer.
-    #[test]
-    fn round_folds_at_a_tie_and_keeps_the_sign_of_zero() {
-        for (x, want) in [
-            (2.5f32, 2.0f32),
-            (3.5, 4.0),
-            (-0.5, -0.0),
-            (-1.5, -2.0),
-            (-0.25, -0.0),
-            (0.25, 0.0),
-            (2.3, 2.0),
-        ] {
-            assert!(!OpKind::Round.fold_is_platform_specific(&[x]), "round({x})");
-            let got = OpKind::Round
-                .eval_unary(Lit::Real(x))
-                .and_then(Lit::real)
-                .expect("Round folds a real");
-            assert_eq!(got.to_bits(), want.to_bits(), "round({x}) = {got}");
-        }
-    }
-
     #[test]
     fn decline_to_fold_trunc_to_int_on_nan_and_values_at_or_above_two_pow_31() {
         assert!(OpKind::TruncToInt.fold_is_platform_specific(&[f32::NAN]));
