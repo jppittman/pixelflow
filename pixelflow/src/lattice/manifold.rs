@@ -884,6 +884,7 @@ impl crate::Lattice {
 
 #[cfg(test)]
 mod tests {
+    use super::super::uniform::{ArityMismatch, UnknownUniform, WrongArguments};
     use super::*;
     use crate::ir::Uniform;
     use alloc::vec;
