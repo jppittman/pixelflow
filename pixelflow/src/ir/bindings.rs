@@ -339,11 +339,13 @@ mod tests {
         of: "hero",
         name: "pose",
         admits: Admits::Finite,
+        stage: crate::ir::arena::BindingStage::Frame,
     };
     static LIFT: Parameter = Parameter {
         of: "hero",
         name: "lift",
         admits: Admits::Finite,
+        stage: crate::ir::arena::BindingStage::Frame,
     };
 
     #[test]
@@ -381,6 +383,7 @@ mod tests {
             of: "hero",
             name: "pulse",
             admits: Admits::Within([1.0, f32::INFINITY]),
+            stage: crate::ir::arena::BindingStage::Frame,
         };
         let mut block = Bindings::new(&[Uniform::open(&PULSE).decl()]);
         for value in [0.5, f32::NAN, f32::INFINITY] {

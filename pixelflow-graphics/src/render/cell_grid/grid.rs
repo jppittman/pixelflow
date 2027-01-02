@@ -70,20 +70,16 @@
 //! An extent on the domain needs no mask, no guard and no coherence
 //! question: the loop does not go there.
 
-use alloc::sync::Arc;
-use alloc::vec::Vec;
+use std::sync::Arc;
 
-use super::manifold::{Manifold, UniformBlock, UnknownUniform};
-use super::union::IndexRange;
-
-use crate::DiscreteParam;
-use crate::ir::arena::Parameter;
-use crate::ir::{Kernel, Uniform};
+use pixelflow_core::lattice::PIXEL_CENTER;
+use pixelflow_core::{
+    Admits, BindingStage, DiscreteParam, IndexRange, Kernel, Manifold, Parameter, Uniform,
+    UniformBlock, UnknownUniform,
+};
 
 /// `f32`s per cell in the cell-data buffer.
 pub const CELL_STRIDE: usize = 10;
-
-use super::PIXEL_CENTER;
 
 /// One tile in an atlas-backed grid. The origin addresses the first content
 /// texel. Colors are linear RGBA and coverage comes from the atlas.
@@ -293,7 +289,7 @@ impl CellGridShape {
     /// two of a range's four numbers are structurally zero. This is the form
     /// a frame stores; `grid_range` is the form it is asked about.
     #[must_use]
-    pub fn grid_extent(&self, metrics: &CellGridMetrics) -> [u32; crate::lattice::AXES] {
+    pub fn grid_extent(&self, metrics: &CellGridMetrics) -> [u32; 2] {
         // The same refusal `CellGridSlots::write` makes, for the same reason:
         // this is public, and an infinite `cell_w` would report a full-frame
         // range from a metric no program will accept.
@@ -417,32 +413,38 @@ impl CellGridSlots {
             Parameter {
                 of: "cell_grid",
                 name: "scale",
-                admits: crate::ir::arena::Admits::Finite,
+                admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "cell_w",
-                admits: crate::ir::arena::Admits::Finite,
+                admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "cell_h",
-                admits: crate::ir::arena::Admits::Finite,
+                admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "density",
-                admits: crate::ir::arena::Admits::Finite,
+                admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "tile_w",
-                admits: crate::ir::arena::Admits::Finite,
+                admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
             Parameter {
                 of: "cell_grid",
                 name: "tile_h",
-                admits: crate::ir::arena::Admits::Finite,
+                admits: Admits::Finite,
+                stage: BindingStage::Frame,
             },
         ];
         let [scale, cell_w, cell_h, density, tile_w, tile_h] =
@@ -559,42 +561,6 @@ fn grid_channels<T: Copy>(
     })
 }
 
-/// Compute the atlas tiles that `rows` of a frame of a cell grid sample and
-/// that are not ready, on this thread. Every way of drawing a frame whose
-/// atlas is a [`TileTable`](crate::TileTable) calls this first. An atlas of
-/// values has nothing to compute.
-///
-/// `cell_px` is the height of a cell in the frame's pixels.
-///
-/// # Panics
-///
-/// Panics if a cell names a tile outside the table.
-pub fn fill_tiles(frame: &Manifold, rows: IndexRange, cell_px: f32) {
-    // The kernel's own rounding can move a sample this close to a boundary,
-    // relative to its position, into the cell on the other side.
-    const ROUNDING: f32 = 8.0 * f32::EPSILON;
-    if rows.rows() == 0 {
-        return;
-    }
-    let Some(table) = frame.tiles() else {
-        return;
-    };
-    let (width, cells) = frame
-        .snapshots()
-        .next()
-        .expect("a cell grid reads its cells");
-    let cell = |row: usize| (row as f32 + PIXEL_CENTER) / cell_px;
-    let first = (cell(rows.y0()) * (1.0 - ROUNDING)) as usize;
-    let last = (cell(rows.y0() + rows.rows() - 1) * (1.0 + ROUNDING)) as usize;
-    let start = first.saturating_mul(width);
-    let end = cells.len().min((last + 1) * width);
-    if start >= end {
-        return;
-    }
-    let (cells, _) = cells[start..end].as_chunks::<CELL_STRIDE>();
-    table.fill(cells.iter().map(|cell| (cell[0], cell[1])));
-}
-
 /// The two blocks of memory a cell-grid program reads, identified so that
 /// composing many reads of one buffer still merges to one slot, and so binding
 /// can say which slot is which without inferring it from extents.
@@ -672,7 +638,7 @@ pub struct CellGridProgram {
     shape: CellGridShape,
     inputs: CellGridInputs,
     slots: CellGridSlots,
-    band_y: crate::Uniform,
+    band_y: Uniform,
     channels: [Manifold; 4],
 }
 
@@ -684,7 +650,7 @@ pub struct CellGridProgram {
 /// happens; a frame that reuses it costs nothing but refcounts.
 pub struct CellGridParams {
     blocks: [UniformBlock; 4],
-    grid: [u32; crate::lattice::AXES],
+    grid: [u32; 2],
 }
 
 impl CellGridParams {
@@ -697,7 +663,7 @@ impl CellGridParams {
 }
 
 /// A grid extent as the index range it names, anchored at the frame origin.
-fn grid_range_of(extent: [u32; crate::lattice::AXES]) -> IndexRange {
+fn grid_range_of(extent: [u32; 2]) -> IndexRange {
     IndexRange::new(0, 0, extent[0] as usize, extent[1] as usize)
 }
 
@@ -722,7 +688,7 @@ impl CellGridProgram {
         } = shape.channel_kernels();
         let in_grid = shape.in_grid_mask(&slots);
         let extent = [shape.frame_w, shape.frame_h];
-        let band_y = crate::Uniform::new(0.0);
+        let band_y = Uniform::new(0.0);
         let half = Kernel::constant(0.5);
         let sx = Kernel::x().add(&half);
         let sy = Kernel::y().add(&band_y.kernel()).add(&half);
@@ -806,10 +772,10 @@ impl CellGridProgram {
 #[derive(Clone)]
 pub struct CellGridFrame {
     channels: [Manifold; 4],
-    band_y: crate::Uniform,
+    band_y: Uniform,
     /// The grid's device-pixel extent — see [`CellGridShape::grid_extent`]
     /// for why a frame holds an extent rather than the range itself.
-    grid: [u32; crate::lattice::AXES],
+    grid: [u32; 2],
 }
 
 impl CellGridFrame {
@@ -831,7 +797,7 @@ impl CellGridFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
+    use pixelflow_core::Lattice;
 
     /// The 2x1 grid's shape: a 2-tile atlas of 4x4-content tiles with
     /// 1-texel aprons, laid out side by side (12x6 texels), over a 12x6
@@ -897,59 +863,6 @@ mod tests {
     /// a channel program (four cell fields — `bg` twice — plus the atlas)
     /// occupy exactly two slots: one per distinct buffer.
     ///
-    /// Nodes used to be a different story, and this pinned the gap: every
-    /// *use* of a Kernel value re-splices its whole fragment, and the display
-    /// contramap made each use of a coordinate two nodes rather than one.
-    /// Identity fixed the slots; it could not fix this — node sharing was an
-    /// inlining decision, and it belonged to the e-graph, which could not see
-    /// this arena at all while `Gather` is unrepresentable there.
-    ///
-    /// `ExprArena` now hash-conses (docs/archive/plans/2026-09-09-exprarena-on-dag.md,
-    /// Stage C): `push_*` interns structurally, so the *within-one-splice*
-    /// repetition this comment used to describe collapses for free, without
-    /// the e-graph. 157 -> 69 (56%) on this fixture the day consing landed —
-    /// still not the e-graph's sharing (a `Gather` is still opaque to it),
-    /// but the gap this test pins is smaller than it was.
-    #[test]
-    fn reads_of_one_buffer_share_a_slot_but_not_nodes() {
-        let shape = CellGridShape {
-            frame_w: 8,
-            frame_h: 4,
-            ..TINY_SHAPE
-        };
-        let CellGridKernels {
-            channels, inputs, ..
-        } = shape.channel_kernels();
-        let linked = channels[0].linked();
-
-        let slots = linked.buffers();
-        assert_eq!(
-            slots.iter().filter(|d| inputs.cells.matches(d)).count(),
-            1,
-            "five cell reads, one buffer, one slot"
-        );
-        assert_eq!(
-            slots.iter().filter(|d| inputs.atlas.matches(d)).count(),
-            1,
-            "one slot for the atlas"
-        );
-        assert_eq!(slots.len(), 2, "exactly {{Cells, Atlas}}, nothing else");
-        assert_eq!(
-            linked.root().descendants().count(),
-            CHANNEL_NODES,
-            "composed node count"
-        );
-    }
-
-    /// Reachable nodes in one channel kernel. Pinned rather than derived:
-    /// see `reads_of_one_buffer_share_a_slot_but_not_nodes`. Was 157 before
-    /// `ExprArena` hash-consed (Stage C of
-    /// docs/archive/plans/2026-09-09-exprarena-on-dag.md); consing collapsed the
-    /// repeated coordinate-contramap fragments the old doc comment described.
-    /// Six raw slots replace eight derived ones. Three divisions and two
-    /// tile offsets now live in the graph, all independent of X and Y.
-    pub(crate) const CHANNEL_NODES: usize = 72;
-
     /// Row-major index into an 8-wide plane.
     fn px(row: usize, col: usize) -> usize {
         row * 8 + col
@@ -961,15 +874,14 @@ mod tests {
     }
 
     /// Bake one channel over a w×h frame into a dense plane.
-    fn plane(frame: &CellGridFrame, channel: usize, w: usize, h: usize) -> alloc::vec::Vec<f32> {
+    fn plane(frame: &CellGridFrame, channel: usize, w: usize, h: usize) -> Vec<f32> {
         let mut dense = vec![0.0f32; h * w];
-        crate::Lattice::from_buffer(whole(w, h), &mut dense)
-            .collapse(&frame.channel_at(channel, 0));
+        Lattice::from_buffer(whole(w, h), &mut dense).collapse(&frame.channel_at(channel, 0));
         dense
     }
 
     /// `tiny_scene`'s four channel planes at `TINY_METRICS`, 8x4.
-    fn tiny_planes() -> [alloc::vec::Vec<f32>; 4] {
+    fn tiny_planes() -> [Vec<f32>; 4] {
         let (program, cells, atlas) = tiny_scene();
         let frame = program.frame(&program.params(&TINY_METRICS), cells, atlas);
         core::array::from_fn(|c| plane(&frame, c, 8, 4))
@@ -1121,7 +1033,7 @@ mod tests {
         // Binding satisfies unused_must_use; the call panics first.
         let _refused = program.frame(
             &program.params(&TINY_METRICS),
-            Arc::new(alloc::vec![0.0; 3]),
+            Arc::new(vec![0.0; 3]),
             atlas,
         );
     }
@@ -1285,7 +1197,7 @@ mod tests {
         );
 
         let mut dense = vec![0.0f32; 4 * 4];
-        crate::Lattice::from_buffer(IndexRange::new(0, 0, 4, 4), &mut dense)
+        Lattice::from_buffer(IndexRange::new(0, 0, 4, 4), &mut dense)
             .collapse(&frame.channel_at(0, 4));
         // y0 = 4 → the first collapsed row samples absolute y = 4.5, inside
         // row 1's cell (coverage 0.5, R: bg 1.0 -> fg 0.0 blends to 0.5). An
@@ -1335,19 +1247,6 @@ mod tests {
 
         let a = CellGridProgram::compile(shape, [0.9, 0.8, 0.7, 0.6]);
         let b = CellGridProgram::compile(shape, [0.9, 0.8, 0.7, 0.6]);
-        let extent = crate::ir::LatticeShape::new([shape.frame_w, shape.frame_h]);
-        let (ka, kb) = (shape.channel_kernels(), shape.channel_kernels());
-        for c in 0..4 {
-            let compiled = |k: &Kernel| {
-                crate::codegen::jit_cache::compile(k, extent)
-                    .expect("compile")
-                    .kernel
-            };
-            assert!(
-                Arc::ptr_eq(&compiled(&ka.channels[c]), &compiled(&kb.channels[c])),
-                "one shape, one compiled kernel per channel"
-            );
-        }
 
         // `a` renders `large` through a parameter write; `b` was built for
         // nothing else. Same program, same picture.
@@ -1649,7 +1548,7 @@ mod tests {
                 let mut block = manifold.block();
                 slots.write(&mut block, &metrics).expect("same slots");
                 let mut want = vec![0.0f32; w * h];
-                crate::Lattice::from_buffer(IndexRange::new(0, 0, w, h), &mut want)
+                Lattice::from_buffer(IndexRange::new(0, 0, w, h), &mut want)
                     .collapse(&manifold.with_inputs(&bound).with_uniforms(&block));
 
                 let got = plane(&ranged, c, w, h);

@@ -420,7 +420,7 @@ mod tests {
         let red = Kernel::x().mul(&Kernel::constant(1.0 / width as f32));
         let green = Kernel::y().mul(&Kernel::constant(1.0 / height as f32));
         let color = Rgba::from([red, green, Kernel::constant(0.5), Kernel::constant(1.0)]);
-        Scene::Packed(compile_platform_packed(&color, [width, height]).frame())
+        Scene::from(compile_platform_packed(&color, [width, height]).frame())
     }
 
     #[test]

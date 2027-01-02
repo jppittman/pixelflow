@@ -30,35 +30,6 @@ fn y_times_10() -> Kernel {
     Kernel::y().mul(&Kernel::constant(10.0)).add(&Kernel::x())
 }
 
-// ---- Frame coord generation ----
-
-#[test]
-fn frame_coord_generation() {
-    let lattice = Lattice::new([4, 3]);
-
-    assert_eq!(lattice.len(), 12);
-    assert!(!lattice.is_empty());
-
-    // First pixel.
-    assert_eq!(lattice.coord(0), (0.0, 0.0));
-    // End of first row.
-    assert_eq!(lattice.coord(3), (3.0, 0.0));
-    // Start of second row.
-    assert_eq!(lattice.coord(4), (0.0, 1.0));
-    // Last pixel.
-    assert_eq!(lattice.coord(11), (3.0, 2.0));
-
-    // Loop axes: X and Y
-    assert_eq!(lattice.loop_mask(), 0b0011);
-}
-
-#[test]
-#[should_panic(expected = "out of bounds")]
-fn frame_coord_oob() {
-    let lattice = Lattice::frame(4, 3);
-    let _c = lattice.coord(12);
-}
-
 // ---- Scanline: a row-range collapse ----
 
 #[test]
@@ -165,7 +136,7 @@ fn index_of_collapse_is_the_kernel_everywhere() {
     let index = collapsed.kernel();
 
     for i in 0..lattice.len() {
-        let (x, y) = lattice.coord(i);
+        let (x, y) = ((i % 13) as f32, (i / 13) as f32);
         // The left-hand side: the buffer read back at the index.
         let indexed = sample_bound(&index, x, y);
         // The right-hand side: the kernel itself, at the same point.
@@ -249,11 +220,9 @@ fn constructor_shapes() {
 
     let i = Lattice::index(132);
     assert_eq!(i.extent, [132, 1]);
-    assert_eq!(i.loop_mask(), 0b0001);
 
     let m = Lattice::index2(64, 32);
     assert_eq!(m.extent, [64, 32]);
-    assert_eq!(m.loop_mask(), 0b0011);
 }
 
 // ---- Empty lattice ----
@@ -351,7 +320,6 @@ fn bake_lays_the_plane_out_row_major() {
     // A lattice is a plane: X innermost, Y outermost, and nothing else.
     let lattice = Lattice::frame(2, 4);
     assert_eq!(lattice.len(), 8);
-    assert_eq!(lattice.loop_mask(), 0b0011);
 
     let discrete = lattice.bake(&y_times_10());
     assert_eq!(discrete.width(), 2);
@@ -709,6 +677,41 @@ fn traversal_across_a_large_column_and_a_partial_batch() {
     }
 }
 
+#[test]
+fn symbolic_exponential_residuals_replay_and_rebind_without_saturation() {
+    use crate::ir::variance::KernelInput;
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let exp = x.mul(&y).exp().by_ref();
+    for producer in [x.clone(), x.mul(&x), x.sin()] {
+        let f = exp.at(&producer, &y);
+        let (support, open) = f.factor_over(|i| i == KernelInput::X);
+        let r = open();
+        assert_eq!(support.value, [KernelInput::X].into());
+        let [port] = *r.key.as_slice() else {
+            panic!("expected one producer");
+        };
+        assert_eq!(r.source.term(port).key(), producer.term().key());
+        let mut proof = crate::ir::ExprArena::new();
+        let original = proof.splice(&r.source, port);
+        assert_eq!(
+            r.apply(&mut proof, &[original]),
+            proof.splice(&r.source, r.root)
+        );
+        let mut out = crate::ir::ExprArena::new();
+        let arg = out.push_var(0);
+        let value = r.apply(&mut out, &[arg]);
+        let residual = Kernel::from_parts(out, value);
+        for (a, b) in [(-2., 0.25), (0., -1.), (1., 0.5)] {
+            let k = Lattice::eval_at(&producer, a, b);
+            assert_eq!(
+                Lattice::eval_at(&residual, k, b),
+                Lattice::eval_at(&f, a, b)
+            );
+        }
+    }
+}
+
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal_tests {
     use super::*;
@@ -795,6 +798,7 @@ static LIFT: crate::ir::arena::Parameter = crate::ir::arena::Parameter {
     of: "hero",
     name: "lift",
     admits: crate::ir::arena::Admits::Finite,
+    stage: crate::ir::arena::BindingStage::Frame,
 };
 
 #[test]

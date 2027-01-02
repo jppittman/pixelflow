@@ -5,7 +5,7 @@ use alloc::{vec, vec::Vec};
 impl ProductBackend for Cpu {
     type Program = Manifold;
     type Error = core::convert::Infallible;
-    const RATES: Rates = crate::raster::PRODUCT_RATES;
+    const RATES: Rates = super::PRODUCT_RATES;
     fn stage(&self, kernel: &Kernel, extent: [u32; 2]) -> Result<Manifold, Self::Error> {
         Ok(Manifold::compile_output(kernel, extent, "product stage"))
     }
@@ -104,24 +104,62 @@ impl Collapse for Manifold {
     }
 }
 
-impl<T: crate::raster::Sample> Collapse<Borrowed<'_, T>> for Manifold {
+/// A destination word determines the sample convention and store ABI.
+pub(crate) trait Sample: Send + Sized {
+    fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]);
+}
+
+impl Sample for f32 {
+    fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]) {
+        // SAFETY: restore the caller's mode afterwards. Both destinations run
+        // under the same denormal mode, so one manifold renders to the same
+        // values whichever word it lands in.
+        let _guard = unsafe { crate::FastMathGuard::new() };
+        program.collapse_rows(region, out);
+    }
+}
+
+impl Sample for u32 {
+    fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]) {
+        // SAFETY: restore the caller's mode afterwards.
+        let _guard = unsafe { crate::FastMathGuard::new() };
+        program.collapse_int_rows(region, out);
+    }
+}
+
+impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
     type Table = ();
 
     fn collapse_on(&self, grid: Lattice<Borrowed<'_, T>>) {
         let [width, rows] = grid.extent.map(|e| e as usize);
-        let Borrowed {
-            origin: [x, y],
-            words,
-        } = grid.backend;
+        let Borrowed { origin_x, words } = grid.backend;
         assert_eq!(
             width.checked_mul(rows),
             Some(words.len()),
-            "invalid dense raster length"
+            "invalid dense buffer length"
         );
-        if !words.is_empty() {
-            crate::raster::Raster::at(self, [width, rows], [x, y])
-                .with_origin(self.row_x(), None)
-                .fill_all(words);
+        if words.is_empty() {
+            return;
+        }
+        if rows > 1 {
+            T::write(self, crate::PlaneRegion::new(width, rows), words);
+            return;
+        }
+        let mut x = origin_x;
+        let mut rest = words;
+        while !rest.is_empty() {
+            let count = self.row_prefix(rest.len());
+            let (chunk, tail) = rest.split_at_mut(count);
+            let region = crate::PlaneRegion::new(count, 1);
+            if let Some(ox) = self.row_x() {
+                let mut block = self.block();
+                block.set(ox, x as f32).ok();
+                T::write(&self.with_uniforms(&block), region, chunk);
+            } else {
+                T::write(self, region, chunk);
+            }
+            x = x.checked_add(count).expect("row X overflow");
+            rest = tail;
         }
     }
 }
@@ -140,13 +178,13 @@ impl Lattice {
         assert_eq!(
             range.width().checked_mul(range.rows()),
             Some(words.len()),
-            "invalid dense raster length"
+            "invalid dense buffer length"
         );
         Lattice {
             extent: [range.width(), range.rows()]
                 .map(|n| u32::try_from(n).expect("range exceeds lattice extent")),
             backend: Borrowed {
-                origin: [range.x0(), range.y0()],
+                origin_x: range.x0(),
                 words,
             },
         }

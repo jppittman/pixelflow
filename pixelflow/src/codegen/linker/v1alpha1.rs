@@ -24,7 +24,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
 
-use crate::ir::arena::{Axis, BufferDecl, ExprArena, UniformDecl};
+use crate::ir::arena::{BindingStage, BufferDecl, ExprArena, UniformDecl};
 use crate::ir::dag::{Node, SideTable};
 use crate::ir::expr::ExprData;
 use crate::ir::fold::FoldHeader;
@@ -433,6 +433,19 @@ impl UniformSort {
     }
 }
 
+/// Decode a uniform's [`BindingStage`] from its wire/metadata byte tag.
+///
+/// Only [`BindingStage::Schedule`] and [`BindingStage::Frame`] are valid for a
+/// declared uniform slot (`Static` is a literal and `Evaluation` is a lane
+/// coordinate/binder).
+#[must_use]
+pub(crate) const fn uniform_stage_from_u8(raw: u8) -> Option<BindingStage> {
+    match BindingStage::from_u8(raw) {
+        Some(stage @ (BindingStage::Schedule | BindingStage::Frame)) => Some(stage),
+        _ => None,
+    }
+}
+
 /// Portable schema for one uniform slot (no process-local minted identity).
 #[derive(Clone, Copy, Debug)]
 pub struct UniformSchema {
@@ -443,31 +456,48 @@ pub struct UniformSchema {
     pub default: Option<f32>,
     /// Portable admitted value set for this uniform slot.
     pub admits: crate::ir::arena::Admits,
+    /// When this uniform is supplied (`Frame` for ordinary uniforms,
+    /// `Schedule` for loop-bound / schedule parameters).
+    pub stage: BindingStage,
 }
 
 impl UniformSchema {
-    /// Construct a real-sorted uniform schema with `default`.
+    /// Construct a real-sorted frame-stage uniform schema with `default`.
     #[must_use]
     pub const fn real(default: Option<f32>) -> Self {
         Self {
             sort: UniformSort::Real,
             default,
             admits: crate::ir::arena::Admits::Finite,
+            stage: BindingStage::Frame,
         }
     }
 
-    /// Construct a count-sorted uniform schema with `default`.
+    /// Construct a count-sorted frame-stage uniform schema with `default`.
     #[must_use]
     pub const fn count(default: Option<f32>) -> Self {
         Self {
             sort: UniformSort::Count,
             default,
             admits: crate::ir::arena::Admits::Finite,
+            stage: BindingStage::Frame,
+        }
+    }
+
+    /// Construct a schedule-stage count uniform schema with `default`.
+    #[must_use]
+    pub const fn schedule(default: Option<f32>) -> Self {
+        Self {
+            sort: UniformSort::Count,
+            default,
+            admits: crate::ir::arena::Admits::Count([0, crate::ir::fold::Fold::EXACT_BOUND as u32]),
+            stage: BindingStage::Schedule,
         }
     }
 
     /// Project a process-local [`UniformDecl`] into a portable schema,
-    /// preserving its admitted domain without any process-local identity.
+    /// preserving its admitted domain and binding stage without any
+    /// process-local identity.
     #[must_use]
     pub fn from_decl(decl: UniformDecl) -> Self {
         let admits = decl.id.admits();
@@ -483,6 +513,7 @@ impl UniformSchema {
             sort,
             default: decl.default,
             admits,
+            stage: decl.id.stage(),
         }
     }
 
@@ -499,6 +530,7 @@ impl PartialEq for UniformSchema {
         self.sort == other.sort
             && self.default_bits() == other.default_bits()
             && self.admits.canonical_bits() == other.admits.canonical_bits()
+            && self.stage == other.stage
     }
 }
 
@@ -520,6 +552,7 @@ impl Ord for UniformSchema {
                     .canonical_bits()
                     .cmp(&other.admits.canonical_bits())
             })
+            .then_with(|| self.stage.cmp(&other.stage))
     }
 }
 
@@ -528,6 +561,7 @@ impl Hash for UniformSchema {
         self.sort.hash(state);
         self.default_bits().hash(state);
         self.admits.canonical_bits().hash(state);
+        self.stage.hash(state);
     }
 }
 
@@ -602,62 +636,13 @@ impl KernelSignature {
                 }
                 None => out.push(0),
             }
+            out.push(u.stage.to_u8());
         }
         out.extend_from_slice(&(self.buffers.len() as u32).to_le_bytes());
         for b in &self.buffers {
             out.extend_from_slice(&b.width.to_le_bytes());
             out.extend_from_slice(&b.height.to_le_bytes());
         }
-    }
-}
-
-/// Output variance and formal-coordinate pullback summary for a kernel unit.
-///
-/// Allows downstream analysis and extraction to compute exact dependencies for
-/// `Ref` and `Apply` nodes in O(1) — including opaque native units whose IR
-/// body is absent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DependencySummary {
-    /// Free variable dependencies of the kernel's output.
-    pub variance: Variance,
-    /// Per-axis cofactor masks (`[X_cofactor, Y_cofactor]`): the variables
-    /// whose presence in a caller's warp argument flows into the output.
-    pub cofactors: [Variance; 2],
-}
-
-impl DependencySummary {
-    /// Derive a dependency summary directly from a kernel's output [`Variance`].
-    #[must_use]
-    pub const fn from_variance(variance: Variance) -> Self {
-        let cx = if variance.depends_on_x() {
-            Variance::X
-        } else {
-            Variance::CONST
-        };
-        let cy = if variance.depends_on_y() {
-            Variance::Y
-        } else {
-            Variance::CONST
-        };
-        Self {
-            variance,
-            cofactors: [cx, cy],
-        }
-    }
-
-    /// Pull back this kernel's dependencies through a coordinate warp `[cx, cy]`.
-    ///
-    /// Computes `(variance \ {X, Y}) ∪ (cx if reads X) ∪ (cy if reads Y)`.
-    #[must_use]
-    pub const fn pullback(self, warp: [Variance; 2]) -> Variance {
-        let mut pulled = self.variance.without(Variance::COORDS);
-        if !self.cofactors[0].is_const() {
-            pulled = pulled.union(warp[0]);
-        }
-        if !self.cofactors[1].is_const() {
-            pulled = pulled.union(warp[1]);
-        }
-        pulled
     }
 }
 
@@ -961,15 +946,12 @@ impl Factorization {
             let apply_used = match n.get() {
                 ExprData::Apply(k) => {
                     if let Some(Some(c)) = contracts.get(&k.key()) {
-                        Some([
-                            !c.dependencies.cofactors[0].is_const(),
-                            !c.dependencies.cofactors[1].is_const(),
-                        ])
+                        Some([c.dependencies.depends_on_x(), c.dependencies.depends_on_y()])
                     } else {
                         let v = k.variance();
                         Some([
-                            v.depends_on(Axis::ALL[0].var()),
-                            v.depends_on(Axis::ALL[1].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[0].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[1].var()),
                         ])
                     }
                 }
@@ -1017,15 +999,12 @@ impl Factorization {
             let apply_used = match n.get() {
                 ExprData::Apply(k) => {
                     if let Some(Some(c)) = contracts.get(&k.key()) {
-                        Some([
-                            !c.dependencies.cofactors[0].is_const(),
-                            !c.dependencies.cofactors[1].is_const(),
-                        ])
+                        Some([c.dependencies.depends_on_x(), c.dependencies.depends_on_y()])
                     } else {
                         let v = k.variance();
                         Some([
-                            v.depends_on(Axis::ALL[0].var()),
-                            v.depends_on(Axis::ALL[1].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[0].var()),
+                            v.depends_on(crate::ir::internal::AXIS_ALL[1].var()),
                         ])
                     }
                 }
@@ -1358,15 +1337,12 @@ fn cost_matrix_with_contracts(
         let apply_used = match n.get() {
             ExprData::Apply(k) => {
                 if let Some(Some(c)) = contracts.get(&k.key()) {
-                    Some([
-                        !c.dependencies.cofactors[0].is_const(),
-                        !c.dependencies.cofactors[1].is_const(),
-                    ])
+                    Some([c.dependencies.depends_on_x(), c.dependencies.depends_on_y()])
                 } else {
                     let v = k.variance();
                     Some([
-                        v.depends_on(Axis::ALL[0].var()),
-                        v.depends_on(Axis::ALL[1].var()),
+                        v.depends_on(crate::ir::internal::AXIS_ALL[0].var()),
+                        v.depends_on(crate::ir::internal::AXIS_ALL[1].var()),
                     ])
                 }
             }
@@ -1647,7 +1623,7 @@ pub struct Contract {
     /// Typed I/O and slot schema.
     pub signature: KernelSignature,
     /// Output variance and coordinate pullback map.
-    pub dependencies: DependencySummary,
+    pub dependencies: Variance,
     /// Optional sparse cost matrix `M[S, op]` for extraction pricing.
     pub cost_matrix: Option<CostMatrix>,
     /// Canonical Ashenhurst–Curtis spatial factorization.
@@ -1711,7 +1687,7 @@ impl Contract {
                 .collect(),
         };
         let portable_key = PortableKey::derive(ABI_VERSION, &signature, &canonical.key);
-        let dependencies = DependencySummary::from_variance(term.node().variance());
+        let dependencies = term.node().variance();
         let spatial_closed = !term.has_precision()
             && term.node().free_index().is_none()
             && term.node().variance().without(Variance::COORDS).is_const();
@@ -1761,7 +1737,7 @@ impl Contract {
                 .collect(),
         };
         let portable_key = PortableKey::derive(ABI_VERSION, &signature, &canonical.key);
-        let dependencies = DependencySummary::from_variance(term.node().variance());
+        let dependencies = term.node().variance();
         let mut cache: BTreeMap<KernelKey, Option<Self>> = BTreeMap::new();
         for n in term.node().dag().iter() {
             if let ExprData::Ref(r) | ExprData::Apply(r) = n.get() {
@@ -2262,12 +2238,14 @@ pub enum WireErrorKind {
     TooManyBuffers(usize),
     /// Retired canonical tag (`11` or `12`).
     RetiredTag(u8),
-    /// Unrecognized canonical node tag (`>= 17`).
+    /// Unrecognized canonical node tag (`>= 18`).
     UnknownTag(u8),
     /// Invalid `Var` index (retired `2..=3` or `>= 64`).
     InvalidVar(u8),
     /// Invalid `Lit::Mask` byte (neither `0` nor `1`).
     InvalidMaskLit(u8),
+    /// A redundant axis mask disagrees with the declared dependency key.
+    InvalidDependencyProjection,
     /// Unknown `OpCode` byte.
     UnknownOpCode(u8),
     /// `OpKind` cannot appear as an `ExprData::Op` node or child count disagrees with arity.
@@ -2294,8 +2272,13 @@ pub enum WireErrorKind {
     InvalidUniformDefault(u8),
     /// Uniform admitted domain encoding is malformed or default is inadmissible.
     InvalidUniformAdmits,
+    /// Uniform binding-stage byte is not a valid uniform stage (`Schedule` or `Frame`)
+    /// or disagrees with the canonical node tag (`8` vs `17`).
+    InvalidUniformStage(u8),
     /// Caller's uniform domain is not a subset of the callee's assumed domain.
     IncompatibleUniformDomain(u64),
+    /// Caller's uniform binding stage disagrees with the callee's schema stage.
+    IncompatibleUniformStage(u64),
     /// `FoldHeader::from_bits` rejected the encoded header or fold bounds violated L3.
     InvalidFoldHeader,
     /// `Precision` proof record failed structural or error-budget validation.
@@ -2320,6 +2303,9 @@ impl fmt::Display for WireErrorKind {
             Self::RetiredTag(tag) => write!(f, "retired canonical node tag {tag}"),
             Self::UnknownTag(tag) => write!(f, "unknown canonical node tag {tag}"),
             Self::InvalidVar(v) => write!(f, "invalid Var index {v} (allowed: 0, 1, 4..=63)"),
+            Self::InvalidDependencyProjection => {
+                write!(f, "coordinate mask contradicts dependency key")
+            }
             Self::InvalidMaskLit(b) => write!(f, "invalid mask literal byte {b} (expected 0 or 1)"),
             Self::UnknownOpCode(c) => write!(f, "unknown OpCode byte {c}"),
             Self::InvalidOpArity { op, count } => {
@@ -2337,10 +2323,22 @@ impl fmt::Display for WireErrorKind {
             Self::InvalidUniformAdmits => {
                 f.write_str("malformed uniform admitted domain or inadmissible default")
             }
+            Self::InvalidUniformStage(s) => {
+                write!(
+                    f,
+                    "invalid or mismatched uniform binding stage byte {s} (expected Schedule=1 or Frame=2)"
+                )
+            }
             Self::IncompatibleUniformDomain(s) => {
                 write!(
                     f,
                     "caller uniform slot {s} domain is wider than callee requires"
+                )
+            }
+            Self::IncompatibleUniformStage(s) => {
+                write!(
+                    f,
+                    "caller uniform slot {s} binding stage disagrees with callee schema"
                 )
             }
             Self::InvalidFoldHeader => f.write_str("invalid FoldHeader or fold bound"),
@@ -2606,6 +2604,20 @@ mod tests {
                 "{op:?} never folded to a {sort:?}, so nothing checked that sort"
             );
         }
+    }
+
+    #[test]
+    fn eliminating_a_bitwise_port_must_preserve_the_result_sort() {
+        let mut a = ExprArena::new();
+        let real = a.push_var(0);
+        let word = a.push_unary(OpKind::Bits, real);
+        let mask = a.push_binary(OpKind::Lt, real, real);
+        let mixed = a.push_binary(OpKind::BitAnd, mask, word);
+        let projection = a.push_binary(OpKind::BitOr, mask, mixed);
+        assert_eq!(infer_range_sort(a.term(projection)), RangeSort::Int);
+        let clear = a.push_lit(Lit::Mask(false));
+        let cleared = a.push_binary(OpKind::BitAnd, real, clear);
+        assert_eq!(infer_range_sort(a.term(cleared)), RangeSort::Real);
     }
 
     /// A bitwise and, or or, of a word and a real answers in one sort

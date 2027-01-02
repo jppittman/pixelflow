@@ -67,8 +67,8 @@ fn chrome() -> Rgba {
     sphere.select(&world(&mirrored), &world(&ray))
 }
 
-fn packed_scene(color: &Rgba) -> Scene {
-    Scene::Packed(compile_packed_for::<Rgba8>(color, [WIDTH as u32, HEIGHT as u32]).frame())
+fn packed_scene(color: &Rgba) -> Scene<Rgba8> {
+    Scene::from(compile_packed_for::<Rgba8>(color, [WIDTH as u32, HEIGHT as u32]).frame())
 }
 
 /// What fraction of the frame the sphere covers — the area whose reflected
@@ -84,7 +84,7 @@ fn sphere_coverage() -> f64 {
 }
 
 /// Median ns/pixel over `runs` frames, after `warm` warm-up frames.
-fn time_ns_per_px(scene: &Scene, threads: usize, warm: usize, runs: usize) -> f64 {
+fn time_ns_per_px(scene: &Scene<Rgba8>, threads: usize, warm: usize, runs: usize) -> f64 {
     let mut frame = Frame::<Rgba8>::new(WIDTH as u32, HEIGHT as u32);
     let (reply, frames) = std::sync::mpsc::channel();
     let (renderer, _seat) = renderer::start(RunQueue::shared(), threads, reply);
@@ -132,7 +132,7 @@ fn main() {
     let compiled = Instant::now();
     let program = compile_packed_for::<Rgba8>(&color, [WIDTH as u32, HEIGHT as u32]);
     let compile_time = compiled.elapsed();
-    let packed = Scene::Packed(program.frame());
+    let packed = Scene::from(program.frame());
 
     println!("chrome sphere as a Scene, {WIDTH}x{HEIGHT}, median of {RUNS} frames (ns/pixel)\n");
     println!(

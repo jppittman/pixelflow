@@ -13,7 +13,7 @@
 //! - **`XY` residual** compiles on demand per `[W, H]` and reads the
 //!   precomputed wire uniforms and strips via `Uniform` / `Gather` indexed by
 //!   `Var(axis) - Uniform(strip_origin_axis)`, so one compiled residual serves
-//!   arbitrary [`PlaneRegion`] origins with zero
+//!   arbitrary `PlaneRegion` origins with zero
 //!   recompilation.
 //!
 //! [`CutStages`] is `Send + Sync` and `&self`-callable across parallel worker
@@ -28,14 +28,13 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use std::sync::RwLock;
 
-use crate::PlaneRegion;
 use crate::codegen::emit::CallContext;
 use crate::codegen::error::CompileError;
 use crate::codegen::jit_cache;
 use crate::codegen::linker::v1alpha1::{Factorization, strict_bound_index};
 use crate::ir::LatticeShape;
 use crate::ir::arena::{
-    Axis, BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId, UniformDecl, UniformId,
+    BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId, UniformDecl, UniformId,
     UniformIdentity,
 };
 use crate::ir::dag::{Node, SideTable};
@@ -48,17 +47,17 @@ use crate::ir::variance::{self, Variance};
 use crate::search::egraph::CostModel;
 
 /// Caller-supplied uniform and buffer bindings resolved by each cut stage.
-pub(crate) struct CallerBindings<'a> {
-    pub(crate) uniform_decls: &'a [UniformDecl],
-    pub(crate) uniform_values: &'a [f32],
-    pub(crate) buffer_decls: &'a [BufferDecl],
-    pub(crate) table_bases: *const *const f32,
+pub struct CallerBindings<'a> {
+    pub uniform_decls: &'a [UniformDecl],
+    pub uniform_values: &'a [f32],
+    pub buffer_decls: &'a [BufferDecl],
+    pub table_bases: *const *const f32,
 }
 
 /// Dense output plane written by a cut stage or final residual.
 #[derive(Clone, Copy)]
-pub(crate) struct OutputPlane {
-    pub(crate) ptr: *mut f32,
+pub struct OutputPlane {
+    pub ptr: *mut f32,
 }
 
 struct StageRunner<'a> {
@@ -174,9 +173,9 @@ std::thread_local! {
 
 /// Hoisted AC-factorization cut stages owned directly by [`Manifold`](crate::Manifold).
 ///
-/// Always `Send + Sync` and `&self`-callable for any [`PlaneRegion`]
+/// Always `Send + Sync` and `&self`-callable for any `PlaneRegion`
 /// origin and `[width, rows]` extent.
-pub(crate) struct CutStages {
+pub struct CutStages {
     strip_origin_x: UniformIdentity,
     strip_origin_y: UniformIdentity,
     const_cuts: Vec<(UniformIdentity, jit_cache::Linked)>,
@@ -195,10 +194,7 @@ impl CutStages {
     ///
     /// Returns `Ok(None)` when the extent is 1D, the kernel exposes no
     /// profitable cuts, or all cuts collapse to the residual.
-    pub(crate) fn try_compile(
-        kernel: &Kernel,
-        extent: [u32; 2],
-    ) -> Result<Option<Self>, CompileError> {
+    pub fn try_compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Option<Self>, CompileError> {
         let [width, height] = extent;
         if width <= 1 || height <= 1 {
             return Ok(None);
@@ -276,8 +272,7 @@ impl CutStages {
         }))
     }
 
-    #[cfg(test)]
-    pub(crate) fn cut_counts(&self) -> (usize, usize, usize) {
+    pub fn cut_counts(&self) -> (usize, usize, usize) {
         (
             self.const_cuts.len(),
             self.x_cut_kernels.len(),
@@ -397,14 +392,13 @@ impl CutStages {
     ///   valid buffer base pointers (matching `bindings.buffer_decls`) that outlive
     ///   this call.
     /// - `bindings.uniform_values.len()` must equal `bindings.uniform_decls.len()`.
-    pub(crate) unsafe fn collapse(
+    pub unsafe fn collapse(
         &self,
-        region: PlaneRegion,
+        extent: [usize; 2],
         bindings: CallerBindings<'_>,
         out: OutputPlane,
     ) {
-        let width = region.width;
-        let rows = region.rows;
+        let [width, rows] = extent;
         let shape = LatticeShape::new([width as u32, rows as u32]);
         let x_stages = self.x_stages_for(width as u32);
         let y_stages = self.y_stages_for(rows as u32);
@@ -628,8 +622,8 @@ impl Splitter {
                 ExprData::Apply(k) => {
                     let v = k.variance();
                     Some([
-                        v.depends_on(Axis::ALL[0].var()),
-                        v.depends_on(Axis::ALL[1].var()),
+                        v.depends_on(crate::ir::internal::AXIS_ALL[0].var()),
+                        v.depends_on(crate::ir::internal::AXIS_ALL[1].var()),
                     ])
                 }
                 _ => None,
@@ -718,10 +712,10 @@ impl Splitter {
                         top_out
                     };
                     let child_res = self.split_kernel(k.kernel(), &child_warp, child_top_out);
-                    let m_wx =
-                        mapped[wx.index() as usize].unwrap_or_else(|| res_arena.push_const(0.0));
-                    let m_wy =
-                        mapped[wy.index() as usize].unwrap_or_else(|| res_arena.push_const(0.0));
+                    let m_wx = mapped[crate::ir::internal::node_index(wx) as usize]
+                        .unwrap_or_else(|| res_arena.push_const(0.0));
+                    let m_wy = mapped[crate::ir::internal::node_index(wy) as usize]
+                        .unwrap_or_else(|| res_arena.push_const(0.0));
                     res_arena.push_apply(KernelStore::intern(&child_res), m_wx, m_wy)
                 }
                 _ => NodeRemap {
@@ -787,10 +781,11 @@ impl Splitter {
                 }
             };
 
-            mapped[n.index() as usize] = Some(final_id);
+            mapped[crate::ir::internal::node_index(n) as usize] = Some(final_id);
         }
 
-        let res_root = mapped[root.index() as usize].expect("root must be mapped");
+        let res_root =
+            mapped[crate::ir::internal::node_index(root) as usize].expect("root must be mapped");
         let (compacted, compacted_root) = res_arena.compact(res_root);
         Kernel::from_parts(compacted, compacted_root)
     }
@@ -869,8 +864,10 @@ impl StripExtents<'_> {
                 ExprData::Apply(k) => {
                     let kids = n.kids();
                     let child = self.retarget(k.kernel());
-                    let wx = mapped[kids[0].index() as usize].expect("wx mapped");
-                    let wy = mapped[kids[1].index() as usize].expect("wy mapped");
+                    let wx = mapped[crate::ir::internal::node_index(kids[0]) as usize]
+                        .expect("wx mapped");
+                    let wy = mapped[crate::ir::internal::node_index(kids[1]) as usize]
+                        .expect("wy mapped");
                     arena.push_apply(KernelStore::intern(&child), wx, wy)
                 }
                 _ => NodeRemap {
@@ -880,10 +877,10 @@ impl StripExtents<'_> {
                 }
                 .copy_node(&mut arena, n),
             };
-            mapped[n.index() as usize] = Some(id);
+            mapped[crate::ir::internal::node_index(n) as usize] = Some(id);
         }
 
-        let new_root = mapped[root.index() as usize].expect("root mapped");
+        let new_root = mapped[crate::ir::internal::node_index(root) as usize].expect("root mapped");
         let (compacted, compacted_root) = arena.compact(new_root);
         Kernel::from_parts(compacted, compacted_root)
     }
@@ -901,7 +898,7 @@ impl NodeRemap<'_> {
     /// buffer ids, and uniform ids through `self`.
     fn copy_node(&self, dst: &mut ExprArena, node: Node<'_, ExprData>) -> ExprId {
         let child_id = |c: Node<'_, ExprData>| {
-            self.nodes[c.index() as usize]
+            self.nodes[crate::ir::internal::node_index(c) as usize]
                 .expect("child must be mapped before parent in topological order")
         };
         match node.get() {
@@ -913,10 +910,10 @@ impl NodeRemap<'_> {
             ExprData::Ref(k) => dst.push_ref(k.clone()),
             ExprData::Apply(k) => {
                 let kids = node.kids();
-                let wx =
-                    self.nodes[kids[0].index() as usize].unwrap_or_else(|| dst.push_const(0.0));
-                let wy =
-                    self.nodes[kids[1].index() as usize].unwrap_or_else(|| dst.push_const(0.0));
+                let wx = self.nodes[crate::ir::internal::node_index(kids[0]) as usize]
+                    .unwrap_or_else(|| dst.push_const(0.0));
+                let wy = self.nodes[crate::ir::internal::node_index(kids[1]) as usize]
+                    .unwrap_or_else(|| dst.push_const(0.0));
                 dst.push_apply(k.clone(), wx, wy)
             }
             ExprData::Op(op) => {
@@ -935,7 +932,7 @@ impl NodeRemap<'_> {
                 let kids: Vec<ExprId> = node.children().map(child_id).collect();
                 dst.push_precision(spec.clone(), &kids)
             }
-            ExprData::Placeholder(id) => dst.push_placeholder(*id),
+            ExprData::Placeholder(id) => crate::ir::internal::push_placeholder(dst, *id),
         }
     }
 }

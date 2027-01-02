@@ -14,8 +14,8 @@ use std::time::Duration;
 /// A frame to draw (Data lane).
 pub struct RenderRequest<P: Pixel, Meta = (), M = Vec<P>> {
     /// The scene to render: four channel kernels compiled at the frame's
-    /// lattice shape.
-    pub scene: Scene,
+    /// lattice shape for pixel format `P`.
+    pub scene: Scene<P>,
     /// The frame buffer to render into, in whatever memory `M` its owner
     /// allocated it in.
     pub frame: Frame<P, M>,

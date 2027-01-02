@@ -6,7 +6,7 @@
 
 #![cfg_attr(
     not(feature = "pipeline"),
-    expect(
+    allow(
         dead_code,
         unused_imports,
         reason = "compiler internals consumed by the opt-in pipeline feature and internal tests"
@@ -21,7 +21,7 @@ pub(crate) mod codegen;
 #[doc(hidden)]
 pub mod codegen;
 
-pub mod fastmath;
+pub(crate) mod fastmath;
 
 pub(crate) mod frontend;
 
@@ -37,8 +37,6 @@ pub mod lattice;
 #[doc(hidden)]
 pub mod pipeline;
 
-pub mod raster;
-
 #[cfg(not(feature = "pipeline"))]
 pub(crate) mod search;
 #[cfg(feature = "pipeline")]
@@ -48,13 +46,17 @@ pub mod search;
 #[cfg(test)]
 mod tests;
 
-pub use fastmath::FastMathGuard;
-pub use ir::arena::UniformDecl;
+pub(crate) use fastmath::FastMathGuard;
+pub use ir::arena::{BindingStage, UniformDecl};
 pub use ir::contraction::{self, Algebra, inner_product};
-pub use ir::{BitMatrix, Bits, Cost, Int, Kernel, Monoid, Uniform};
+pub use ir::{
+    BitMatrix, Bits, Cost, Int, Kernel, Monoid, ScheduleBound, ScheduleParam, ScheduleRange,
+    Uniform,
+};
 
 pub use lattice::BilinearSampler;
 pub use lattice::exports::*;
+pub(crate) use lattice::manifold::PlaneRegion;
 pub use lattice::{
     Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, LatticeKernel, Record, RecordField,
     RecordKernel, RecordTable,

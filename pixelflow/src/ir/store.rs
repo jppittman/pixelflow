@@ -81,6 +81,7 @@ struct Interned {
 // and the summary retains neither an Arc back to its owner nor a copy of
 // any subgraph.
 struct Factors {
+    captures: OnceLock<crate::ir::variance::InputFactors>,
     result: Variance,
     roots: Box<[(u32, Variance)]>,
 }
@@ -94,56 +95,17 @@ impl Factors {
             matches!(*n, ExprData::Placeholder(_))
                 || matches!(*n,ExprData::Var(i) if i>=crate::ir::arena::REDUCE_BINDER_BASE)
         });
-        let mut live = dag.side_table(false);
-        let mut boundary = dag.side_table(false);
-        live[root] = true;
-        for n in dag.iter().rev() {
-            if !live[n] {
-                continue;
-            }
-            let inputs = match n.get() {
-                ExprData::Apply(k) => Some(k.variance()),
-                ExprData::Fold(h)
-                    if h.known_range()
-                        .is_some_and(crate::ir::fold::KnownRange::is_empty) =>
-                {
-                    if let Some(init) = n.children().next() {
-                        live[init] = true;
-                        let v = scopes[init];
-                        if v != scopes[n]
-                            && !v.depends_on_binder()
-                            && (!init.is_leaf() || matches!(init.get(), ExprData::Ref(_)))
-                        {
-                            boundary[init] = true;
-                        }
-                    }
-                    continue;
-                }
-                _ => None,
-            };
-            for (i, c) in n.children().enumerate() {
-                if inputs.is_some_and(|v| !v.depends_on(crate::ir::arena::Axis::ALL[i].var())) {
-                    continue;
-                }
-                live[c] = true;
-                // Never lift an open reduction body out of its binder.
-                let v = scopes[c];
-                if v != scopes[n]
-                    && !v.depends_on_binder()
-                    && (!c.is_leaf() || matches!(c.get(), ExprData::Ref(_)))
-                {
-                    boundary[c] = true;
-                }
-            }
-        }
-        // An unused actual argument can still mention a syntactically
-        // open index. Do not hand the caller a term outside its binder.
-        let roots = dag
-            .iter()
-            .filter(|&n| boundary[n] && (!may_have_indices || n.free_index().is_none()))
-            .map(|n| (n.index(), scopes[n]))
-            .collect();
+        let roots = crate::ir::variance::frontier(root, |parent, c| {
+            let port = parent.is_some_and(|n| scopes[c] != scopes[n])
+                && !scopes[c].depends_on_binder()
+                && (!c.is_leaf() || matches!(c.get(), ExprData::Ref(_)));
+            (port, true)
+        })
+        .filter(|&n| !may_have_indices || n.free_index().is_none())
+        .map(|n| (n.index(), scopes[n]))
+        .collect();
         Self {
+            captures: OnceLock::new(),
             result: scopes[root],
             roots,
         }
@@ -197,6 +159,13 @@ impl KernelRef {
 
     fn summary(&self) -> &Factors {
         self.0.factors.get_or_init(|| Factors::of(self.kernel()))
+    }
+
+    pub(crate) fn captures(&self) -> &crate::ir::variance::InputFactors {
+        use crate::ir::variance::KernelInput::{X, Y};
+        self.summary()
+            .captures
+            .get_or_init(|| self.kernel().factor_over(|i| !matches!(i, X | Y)).0)
     }
 
     /// Free axes of the result before the caller substitutes its arguments.
@@ -418,6 +387,17 @@ mod tests {
     use crate::ir::kernel::Kernel;
 
     #[test]
+    fn placement_keeps_nested_producers_below_the_first_cut() {
+        let scalar = crate::ir::Uniform::new(3.).kernel().sin();
+        let strip = Kernel::x().mul(&scalar);
+        let field = strip.add(&Kernel::y());
+        let def = KernelStore::intern(&field);
+        let keys: Vec<_> = def.factors().map(|(t, _)| t.key()).collect();
+        assert!(keys.contains(&scalar.term().key()));
+        assert!(keys.contains(&strip.term().key()));
+    }
+
+    #[test]
     fn a_definition_publishes_the_two_strips_behind_a_mixed_result() {
         let x = Kernel::x().sin();
         let y = Kernel::y().cos();
@@ -444,6 +424,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn arena_calls_intern_only_live_ports() {
+        let mut arena = crate::ir::ExprArena::new();
+        let x = arena.push_var(0);
+        let y = arena.push_var(1);
+        let i = arena.push_var(crate::ir::arena::REDUCE_BINDER_BASE);
+        let body = KernelStore::intern(&Kernel::y().cos());
+        let first = arena.push_apply(body.clone(), i, x);
+        assert_eq!(first, arena.push_apply(body.clone(), y, x));
+        assert!(arena.at(first).free_index().is_none());
+        let original = arena.push_ref(body.clone());
+        assert_eq!(original, arena.push_apply(body.clone(), i, y));
+        let bound = arena.push_apply(body, x, i);
+        assert!(arena.at(bound).free_index().is_some());
+    }
+
+    #[test]
+    fn applications_erase_dead_indices_before_the_fold_closes() {
+        let f = Kernel::x().sin().by_ref();
+        let u = crate::ir::Uniform::new(3.0);
+        let y = Kernel::y();
+        let expected = f.at(&y, Kernel::constant(0.0));
+        let _fold = Kernel::sum_over(4, |i| {
+            let dead = i.mul(&u.kernel());
+            let identity = f.at(Kernel::x(), &dead);
+            assert!(matches!(identity.root().get(), ExprData::Ref(_)));
+            assert_eq!(identity.uniforms(), dead.uniforms());
+            let applied = f.at(&y, &dead);
+            assert!(applied.root().free_index().is_none());
+            assert_eq!(applied.root().variance(), Variance::Y);
+            assert_eq!(
+                applied.root().kids()[1].get(),
+                expected.root().kids()[1].get()
+            );
+            assert!(f.at(i, &y).root().free_index().is_some());
+            applied
+        });
     }
 
     #[test]

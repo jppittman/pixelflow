@@ -20,12 +20,16 @@
 //! one channel and no pack — it knows lattices, buffers and bit patterns and
 //! nothing about colour. This is where byte lanes and pixel formats begin.
 
+use core::marker::PhantomData;
 use pixelflow::Kernel;
 #[cfg(test)]
 use pixelflow_core::{IndexRange, Lattice};
 use pixelflow_core::{Manifold, UniformBlock};
 
 use crate::colors::Rgba;
+use crate::render::Pixel;
+use crate::render::color::PlatformPixel;
+use crate::render::pixel::packed_shifts_of;
 
 /// A colour packed to one `u32` pixel: each leaf's four channels packed to a
 /// byte exactly as `Pixel::from_rgba` does — `(x·255).clamp(0, 255)` then
@@ -70,41 +74,45 @@ pub(crate) fn pack_scalar(rgba: [f32; 4], shifts: [u32; 4]) -> u32 {
         .fold(0, |acc, lane| acc | lane)
 }
 
-/// A colour output compiled at a frame's lattice shape: a compiled manifold
-/// with four channels, whose root is a packed `u32` pixel, so the collapse
-/// loop stores finished pixels directly.
-///
-/// Compile once per field, pixel format and extent. Capture inputs per frame.
-pub struct PackedManifold {
-    /// The byte lanes this kernel packs into. A frame stores raw words, so
-    /// whoever consumes them must confirm their format agrees.
-    pub(super) shifts: [u32; 4],
-    pub(super) program: Manifold,
-    pub(super) band_y: Option<pixelflow_core::Uniform>,
+#[derive(Clone, Copy)]
+struct BandOrigins {
+    row_x: Option<pixelflow_core::Uniform>,
+    band_y: pixelflow_core::Uniform,
 }
 
-impl PackedManifold {
+/// A colour output compiled at a frame's lattice shape: a compiled manifold
+/// with four channels, whose root is a packed `u32` pixel for pixel format `P`,
+/// so the collapse loop stores finished pixels directly.
+///
+/// Compile once per field, pixel format and extent. Capture inputs per frame.
+pub struct PackedManifold<P: Pixel = PlatformPixel> {
+    pub(super) program: Manifold,
+    origins: Option<std::sync::Arc<BandOrigins>>,
+    _pixel: PhantomData<fn() -> P>,
+}
+
+impl<P: Pixel> PackedManifold<P> {
     /// Compose and JIT-compile the packed program for a colour over an
-    /// `extent[0] × extent[1]` pixel frame.
+    /// `extent[0] × extent[1]` pixel frame in pixel format `P`.
     ///
     /// Four channel kernels are a colour with no choice in it
     /// (`Rgba::from(&channels)`), which is what a procedural shader hands over.
     ///
     /// # Panics
     ///
-    /// Panics on shifts that are not a permutation of the four byte lanes
-    /// (channels would overlap), on a degenerate extent, or for anything
-    /// [`Manifold::compile`] refuses — too many buffer slots, a buffer
-    /// past exact `f32` indexing, a `Field` width that does not match the
-    /// JIT's, or a compile failure.
+    /// Panics if `P` has no packed RGBA form, on a degenerate extent, or for
+    /// anything [`Manifold::compile`] refuses — too many buffer slots, a buffer
+    /// past exact `f32` indexing, or a compile failure.
     #[must_use]
-    pub fn compile(color: &Rgba, shifts: [u32; 4], extent: [u32; 2]) -> Self {
-        Self::compile_field(&packed_kernel(color, shifts), shifts, extent)
+    pub fn compile(color: &Rgba, extent: [u32; 2]) -> Self {
+        let shifts = packed_shifts_of::<P>("PackedManifold::compile");
+        Self::compile_field(&packed_kernel(color, shifts), extent)
     }
 
-    /// Compile a previously packed field with its pixel layout.
+    /// Compile a previously packed field whose pixel words match `P`.
     #[must_use]
-    pub fn compile_field(field: &Kernel, shifts: [u32; 4], extent: [u32; 2]) -> Self {
+    pub fn compile_field(field: &Kernel, extent: [u32; 2]) -> Self {
+        let _ = packed_shifts_of::<P>("PackedManifold::compile_field");
         let band_y = pixelflow_core::Uniform::new(0.0);
         let half = Kernel::constant(0.5);
         let shifted = field.at(
@@ -121,9 +129,56 @@ impl PackedManifold {
             shapes.push([w, h % band]);
         }
         Self {
-            shifts,
             program: Manifold::compile_regions(&shifted, extent, shapes),
-            band_y: Some(band_y),
+            origins: Some(std::sync::Arc::new(BandOrigins {
+                row_x: None,
+                band_y,
+            })),
+            _pixel: PhantomData,
+        }
+    }
+
+    /// Compile a colour into resident power-of-two row spans up to `max_span`
+    /// so any frame width and height can be rendered by rescheduling spans
+    /// without recompiling.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `P` has no packed RGBA form, `max_span` is zero, or compilation fails.
+    #[must_use]
+    pub fn compile_resizable(color: &Rgba, max_span: u32) -> Self {
+        let shifts = packed_shifts_of::<P>("PackedManifold::compile_resizable");
+        Self::compile_field_resizable(&packed_kernel(color, shifts), max_span)
+    }
+
+    /// Compile a previously packed field into resident power-of-two row spans
+    /// up to `max_span` for zero-recompile resizing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `P` has no packed RGBA form, `max_span` is zero, or compilation fails.
+    #[must_use]
+    pub fn compile_field_resizable(field: &Kernel, max_span: u32) -> Self {
+        let _ = packed_shifts_of::<P>("PackedManifold::compile_field_resizable");
+        assert!(
+            max_span > 0,
+            "PackedManifold::compile_field_resizable: empty max_span"
+        );
+        let row_x = pixelflow_core::Uniform::new(0.0);
+        let band_y = pixelflow_core::Uniform::new(0.0);
+        let half = Kernel::constant(0.5);
+        let shifted = field.at(
+            Kernel::x().add(&row_x.kernel()).add(&half),
+            Kernel::y().add(&band_y.kernel()).add(&half),
+        );
+        let spans = (0..max_span.ilog2()).map(|shift| [1 << shift, 1]);
+        Self {
+            program: Manifold::compile_regions(&shifted, [max_span, 1], spans),
+            origins: Some(std::sync::Arc::new(BandOrigins {
+                row_x: Some(row_x),
+                band_y,
+            })),
+            _pixel: PhantomData,
         }
     }
 
@@ -134,16 +189,10 @@ impl PackedManifold {
         table: std::sync::Arc<pixelflow_core::TileTable>,
     ) -> Self {
         Self {
-            shifts: self.shifts,
             program: self.program.clone().with_tiles(param, table),
-            band_y: self.band_y,
+            origins: self.origins.clone(),
+            _pixel: PhantomData,
         }
-    }
-
-    /// The byte lanes this program's kernel packs into.
-    #[must_use]
-    pub fn shifts(&self) -> [u32; 4] {
-        self.shifts
     }
 
     /// A block with every argument at its default — set what moved through
@@ -155,33 +204,36 @@ impl PackedManifold {
 
     /// Prepare a closed scene with no scalar arguments.
     #[must_use]
-    pub fn frame(&self) -> PackedFrame {
+    pub fn frame(&self) -> PackedFrame<P> {
         self.frame_for(&[])
     }
 
     /// Apply discrete snapshots to a program with fixed geometry.
     #[must_use]
-    pub fn frame_for(&self, inputs: &[pixelflow_core::DiscreteArgument]) -> PackedFrame {
+    pub fn frame_for(&self, inputs: &[pixelflow_core::DiscreteArgument]) -> PackedFrame<P> {
+        let origins = self.origins.as_deref();
+        let band_y = origins.map(|o| o.band_y.identity());
+        let row_x = origins.and_then(|o| o.row_x.map(pixelflow_core::Uniform::identity));
         let user_uniforms = self
             .program
             .uniforms()
             .iter()
-            .filter(|d| Some(d.id) != self.band_y.map(pixelflow_core::Uniform::identity))
+            .filter(|d| Some(d.id) != band_y && Some(d.id) != row_x)
             .count();
         assert!(
             user_uniforms == 0,
             "this program has {user_uniforms} argument(s); supply a uniform block",
         );
         PackedFrame {
-            shifts: self.shifts,
             frame: self.program.with_inputs(inputs),
-            band_y: self.band_y,
+            origins: self.origins.clone(),
+            _pixel: PhantomData,
         }
     }
 
     /// Apply the execution arguments for an animated scene.
     #[must_use]
-    pub fn frame_with(&self, block: &UniformBlock) -> PackedFrame {
+    pub fn frame_with(&self, block: &UniformBlock) -> PackedFrame<P> {
         self.frame_with_inputs(&[], block)
     }
 
@@ -191,31 +243,40 @@ impl PackedManifold {
         &self,
         inputs: &[pixelflow_core::DiscreteArgument],
         block: &UniformBlock,
-    ) -> PackedFrame {
+    ) -> PackedFrame<P> {
         PackedFrame {
-            shifts: self.shifts,
             frame: self.program.with_inputs(inputs).with_uniforms(block),
-            band_y: self.band_y,
+            origins: self.origins.clone(),
+            _pixel: PhantomData,
         }
     }
 }
 
 /// One frame of a packed program: the compiled manifold, the memory it reads,
 /// and the values of the arguments it was bound with. Cheap to clone.
-#[derive(Clone)]
-pub struct PackedFrame {
+pub struct PackedFrame<P: Pixel = PlatformPixel> {
     pub(crate) frame: Manifold,
-    shifts: [u32; 4],
-    band_y: Option<pixelflow_core::Uniform>,
+    origins: Option<std::sync::Arc<BandOrigins>>,
+    _pixel: PhantomData<fn() -> P>,
 }
 
-impl PackedFrame {
+impl<P: Pixel> Clone for PackedFrame<P> {
+    fn clone(&self) -> Self {
+        Self {
+            frame: self.frame.clone(),
+            origins: self.origins.clone(),
+            _pixel: PhantomData,
+        }
+    }
+}
+
+impl<P: Pixel> PackedFrame<P> {
     #[cfg(test)]
-    pub(super) fn from_bound(frame: Manifold, shifts: [u32; 4]) -> Self {
+    pub(super) fn from_bound(frame: Manifold) -> Self {
         Self {
             frame,
-            shifts,
-            band_y: None,
+            origins: None,
+            _pixel: PhantomData,
         }
     }
     /// The bound pixel program.
@@ -224,21 +285,20 @@ impl PackedFrame {
         &self.frame
     }
 
-    /// The byte lanes these words are packed into.
-    #[must_use]
-    pub fn shifts(&self) -> [u32; 4] {
-        self.shifts
-    }
-
     /// The row-offset uniform for multi-band rendering, if any.
     pub(crate) fn band_y(&self) -> Option<pixelflow_core::Uniform> {
-        self.band_y
+        self.origins.as_deref().map(|o| o.band_y)
+    }
+
+    /// The column-offset uniform for resizable row-span rendering, if any.
+    pub(crate) fn row_x(&self) -> Option<pixelflow_core::Uniform> {
+        self.origins.as_deref().and_then(|o| o.row_x)
     }
 
     /// The bound pixel program shifted to start at row `y0`.
     #[must_use]
     pub fn manifold_at(&self, y0: usize) -> Manifold {
-        if let Some(band_y) = self.band_y {
+        if let Some(band_y) = self.band_y() {
             let mut block = self.frame.block();
             block.set(band_y, y0 as f32).ok();
             self.frame.with_uniforms(&block)
@@ -272,7 +332,7 @@ mod cpu_comparison {
         let shifts = [16, 8, 0, 24];
         let kernel = packed_kernel(&color, shifts);
         let start = Instant::now();
-        let cpu = PackedManifold::compile_field(&kernel, shifts, extent);
+        let cpu = PackedManifold::<Bgra8>::compile_field(&kernel, extent);
         eprintln!("compile={:?}", start.elapsed());
         let mut args = cpu.block();
         let mut plane = vec![0; W * H];
@@ -289,7 +349,7 @@ mod cpu_comparison {
                     Lattice::from_buffer(IndexRange::new(0, 0, W, H), &mut plane)
                         .collapse(bound.manifold());
                 } else {
-                    frame = studio.draw(Scene::Packed(bound), frame);
+                    frame = studio.draw(Scene::from(bound), frame);
                 }
                 let elapsed = start.elapsed();
                 std::hint::black_box((&plane, &frame));
@@ -348,7 +408,7 @@ mod comparison {
         let kernel = packed_kernel(&color, shifts);
         let build = start.elapsed();
         let start = Instant::now();
-        let cpu = PackedManifold::compile_field(&kernel, shifts, extent);
+        let cpu = PackedManifold::<Bgra8>::compile_field(&kernel, extent);
         let cpu_compile = start.elapsed();
         let start = Instant::now();
         let mut gpu = Lattice::new(extent).on(Metal).compile_pixels(&kernel)?;
@@ -369,7 +429,7 @@ mod comparison {
             Lattice::from_buffer(IndexRange::new(0, 0, W, H), &mut plane)
                 .collapse(bound.manifold());
             let serial = start.elapsed();
-            let scene = Scene::Packed(bound);
+            let scene = Scene::from(bound);
             let start = Instant::now();
             frame = studio.draw(scene, frame);
             let parallel = start.elapsed();

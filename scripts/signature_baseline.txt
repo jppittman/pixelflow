@@ -31,7 +31,6 @@ pixelflow-graphics/src/noise.rs warp_coords like
 pixelflow-graphics/src/noise.rs warped arguments
 pixelflow-graphics/src/noise.rs warped like
 pixelflow-graphics/src/noise.rs warped_noise like
-pixelflow-graphics/src/render/cell_grid.rs frame arguments
 pixelflow-graphics/src/render/color.rs from_rgba arguments
 pixelflow-graphics/src/render/color.rs from_rgba arguments
 pixelflow-graphics/src/render/color.rs from_rgba like
@@ -48,8 +47,6 @@ pixelflow-graphics/src/render/pixel.rs from_rgba arguments
 pixelflow-graphics/src/render/pixel.rs from_rgba like
 pixelflow-graphics/src/render/pixel.rs from_rgba like
 pixelflow-graphics/src/render/pixel.rs from_rgba like
-pixelflow-graphics/src/render/psychedelic.rs channel arguments
-pixelflow-graphics/src/render/psychedelic.rs channel like
 pixelflow-graphics/src/scene3d.rs checker like
 pixelflow-graphics/src/scene3d.rs height_normal_vec3 arguments
 pixelflow-graphics/src/scene3d.rs height_normal_vec3 like

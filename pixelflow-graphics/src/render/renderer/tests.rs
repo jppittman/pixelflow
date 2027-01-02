@@ -3,7 +3,7 @@ use super::pass::{Band, Pass};
 use super::*;
 use crate::colors::Rgba;
 use crate::render::Pixel;
-use crate::render::color::{Bgra8, Rgba8};
+use crate::render::color::Rgba8;
 use crate::render::frame::Frame;
 use crate::render::packed::PackedFrame;
 use crate::render::scene::{Scene, compile_packed_for, constant_scene_for};
@@ -48,14 +48,14 @@ fn tagged<Meta>(size: u32, meta: Meta) -> RenderRequest<Rgba8, Meta> {
 }
 
 /// Every pixel's value names where it was sampled, so a band in the wrong place shows.
-fn ramp([w, h]: [u32; 2]) -> Scene {
+fn ramp([w, h]: [u32; 2]) -> Scene<Rgba8> {
     let ramp = |scale: f32| {
         Kernel::x()
             .add(&Kernel::y().mul(&Kernel::constant(scale)))
             .mul(&Kernel::constant(1.0 / 1024.0))
     };
     let color = Rgba::from(&[ramp(1.0), ramp(3.0), ramp(7.0), Kernel::constant(1.0)]);
-    Scene::Packed(compile_packed_for::<Rgba8>(&color, [w, h]).frame())
+    Scene::from(compile_packed_for::<Rgba8>(&color, [w, h]).frame())
 }
 
 /// A renderer and the thread that waits for it.
@@ -76,7 +76,7 @@ impl<P: Pixel, M: DerefMut<Target = [P]> + Send + 'static> Studio<P, M> {
         }
     }
 
-    pub(crate) fn draw(&self, scene: Scene, frame: Frame<P, M>) -> Frame<P, M> {
+    pub(crate) fn draw(&self, scene: Scene<P>, frame: Frame<P, M>) -> Frame<P, M> {
         let request = RenderRequest {
             scene,
             frame,
@@ -90,7 +90,7 @@ impl<P: Pixel, M: DerefMut<Target = [P]> + Send + 'static> Studio<P, M> {
 }
 
 /// `frame` with `scene` in it, drawn by a renderer of its own with this many threads.
-pub(crate) fn drawn_by<P, M>(threads: usize, scene: &Scene, frame: Frame<P, M>) -> Frame<P, M>
+pub(crate) fn drawn_by<P, M>(threads: usize, scene: &Scene<P>, frame: Frame<P, M>) -> Frame<P, M>
 where
     P: Pixel,
     M: DerefMut<Target = [P]> + Send + 'static,
@@ -346,7 +346,7 @@ fn a_busy_mailbox_gets_turns_between_the_bands_of_a_frame() {
     let (renderer, _seat) = start(&queue, 1, Counted(reply, turns.clone()));
     let scene = ramp([64, 1024]);
     let bands = scene
-        .bands::<Rgba8>(crate::render::scene::plane_of(&Frame::<Rgba8>::new(
+        .bands(crate::render::scene::plane_of(&Frame::<Rgba8>::new(
             64, 1024,
         )))
         .count();
@@ -383,16 +383,19 @@ impl<T> PortTarget<T> for Counted<T> {
 }
 
 /// Far more requests than any ring holds, so every edge fills and the senders feel it.
+/// The request count is what fills a ring, so the frames stay small: what a frame costs
+/// to draw is not under test, and at 200 pixels a side this took 20 seconds.
 #[test]
 fn requests_past_every_ring_are_all_answered() {
     const FRAMES: usize = 200;
+    const MAX_SIDE: u32 = 24;
     for workers in [1, 4] {
         let queue = queue(workers);
         let (reply, frames) = mpsc::channel();
         let (renderer, _seat) = start(&queue, 4, reply);
         let sender = std::thread::spawn(move || {
             for i in 0..FRAMES {
-                let size = 1 + (i as u32 * 37) % 200;
+                let size = 1 + (i as u32 * 37) % MAX_SIDE;
                 renderer
                     .send(Message::Data(tagged(size, i)))
                     .expect("a renderer");
@@ -592,18 +595,18 @@ fn a_requester_that_left_does_not_stop_the_renderer() {
 // ── failing ─────────────────────────────────────────────────────────────────
 
 /// A scene that panics when it is drawn, because an argument has no value.
-fn unbound(extent: [u32; 2]) -> Scene {
+fn unbound(extent: [u32; 2]) -> Scene<Rgba8> {
     static ABSENT: Parameter = Parameter {
         of: "hero",
         name: "pose",
         admits: pixelflow::Admits::Finite,
+        stage: pixelflow::BindingStage::Frame,
     };
     let open = Uniform::open(&ABSENT).kernel();
     let color = Rgba::from(&[(); 4].map(|()| open.clone()));
     let words = color.packed_for::<Rgba8>();
     let program = pixelflow_core::Manifold::compile(&words, extent);
-    let shifts = Rgba8::packed_shifts().expect("a packed format");
-    Scene::Packed(PackedFrame::from_bound(program, shifts))
+    Scene::from(PackedFrame::<Rgba8>::from_bound(program))
 }
 
 #[test]
@@ -635,25 +638,4 @@ fn a_pass_with_a_band_missing_is_never_finished() {
         band.draw();
     }
     drop(Arc::get_mut(&mut pass).expect("one ticket").finish());
-}
-
-#[test]
-fn a_frame_of_the_wrong_format_closes_the_reply() {
-    let queue = queue(1);
-    let (reply, frames) = mpsc::channel();
-    let (renderer, _seat) = start(&queue, 2, reply);
-    renderer
-        .send(Message::Data(RenderRequest {
-            scene: constant_scene_for::<Rgba8>(RED, [8, 8]),
-            frame: Frame::<Bgra8>::new(8, 8),
-            meta: (),
-        }))
-        .expect("a renderer");
-    assert_gone(&frames);
-    let next = RenderRequest {
-        scene: constant_scene_for::<Bgra8>(RED, [8, 8]),
-        frame: Frame::<Bgra8>::new(8, 8),
-        meta: (),
-    };
-    assert!(renderer.send(Message::Data(next)).is_err());
 }

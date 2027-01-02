@@ -78,7 +78,7 @@ impl<T: Clone> Slot<T> {
     }
 }
 
-pub(crate) use crate::codegen::program::{DensePlan, Linearize, TailPadding, dense_plan};
+pub(crate) use crate::codegen::program::Linearize;
 
 struct CpuEntry {
     rows: Slot<Arc<CompiledKernel>>,

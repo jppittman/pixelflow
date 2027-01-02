@@ -9,7 +9,7 @@
 
 - [v1alpha1.rs](v1alpha1.rs): pre-release versioned ABI (`ABI_MAGIC`, `ABI_VERSION = v1alpha4`,
   `AbiStage::{Alpha, Stable}`), `KernelFn`, `PortableKey`, `ParamBinding`, `ExportBinding`,
-  `Contract` (`KernelSignature`, `DependencySummary`, `CostMatrix` unified over
+  `Contract` (`KernelSignature`, `Variance`, `CostMatrix` unified over
   `pixelflow_ir::operations::OperationMatrix`, `AlgebraicAssumptions`), `ImplTarget`,
   `NativeImpl` (4 KiB aligned), and `#[repr(C)]` descriptors (`CParamDesc`, `CEntryPoint`,
   `ExternalKernelDesc`, `CManifest`).

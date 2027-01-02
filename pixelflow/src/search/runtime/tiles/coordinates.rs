@@ -374,12 +374,12 @@ impl Domain<'_> {
     // floor operand at the endpoint preserves scaled warps and all captures.
     fn programs(&self, a: &ExprArena, site: &Site, axes: &BTreeMap<ExprId, Axis>) -> Programs {
         let mut read = ExprArena::new();
-        let mut body = ExprArena::new();
+        let (mut body, h) = crate::ir::variance::Residual::axes(a, site.id, site.labels);
         let mut grid = ExprArena::new();
         let mut check = ExprArena::new();
         let mut addresses = [read.push_const(0.); 2];
         let mut origins = addresses;
-        let mut labels = vec![];
+
         let mut local = vec![];
         let mut inverse = vec![];
         for (axis, &cut) in site.labels.iter().enumerate() {
@@ -395,21 +395,13 @@ impl Domain<'_> {
             addresses[axis] = read.push_binary(OpKind::Sub, cell, low);
             origins[axis] = low;
             let label = body.push_var(k);
-            labels.push((cut, label));
+
             inverse.push((label, check.splice(a, cut)));
             let origin = grid.splice(&read, low);
             let index = grid.push_var(k);
             let recovered = grid.push_binary(OpKind::Add, origin, index);
             local.push((label, recovered));
         }
-        // H(Lx, Ly) must reproduce the open source, including every capture.
-        // Constructing H in its own arena excludes even unused warp arguments.
-        let h = body.splice_replacing(a, site.id, &labels);
-        assert_eq!(
-            check.splice_replacing(&body, h, &inverse),
-            check.splice(a, site.id),
-            "cell substitution lost a varying input"
-        );
         // The ordinary table and persistent reads use the same H. Relabeling
         // local indices by the two origins inverts the gather subtraction.
         let table = grid.splice_replacing(&body, h, &local);

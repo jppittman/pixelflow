@@ -1,44 +1,46 @@
 use super::*;
 
-fn key(rows: &[u8]) -> Space {
-    let mut result = Space::default();
-    for &r in rows {
-        result.insert(r);
-    }
-    result
-}
-
-fn representative(space: Space, bits: u8) -> u8 {
-    space.0.iter().enumerate().fold(0, |v, (i, row)| {
-        v | (((bits & row).count_ones() as u8 & 1) << i)
-    })
+#[test]
+fn equivalent_cuts_have_two_classes_a_second_reader_requires_four() {
+    let [a, b, c, ..] = COLUMNS;
+    let parity = a ^ b ^ c;
+    let count = |outputs: &[u32]| Partition::joint(7, outputs).blocks.len();
+    assert_eq!(
+        [
+            count(&[a ^ b, c]),
+            count(&[a, b ^ c]),
+            count(&[parity]),
+            count(&[parity, a])
+        ],
+        [4, 4, 2, 4]
+    );
 }
 
 #[test]
-fn equivalent_cuts_have_two_classes_a_second_reader_requires_four() {
-    let q1 = key(&[0b011, 0b100]);
-    let q2 = key(&[0b001, 0b110]);
-    let common = q1.common(q2, 3);
-    let shared = common.joint(key(&[1]));
-    assert_eq!(common, key(&[0b111]));
-    let count = |space| {
-        (0..8)
-            .map(|v| representative(space, v))
-            .collect::<BTreeSet<_>>()
-            .len()
-    };
-    assert_eq!([q1, q2, common, shared].map(count), [4, 4, 2, 4]);
-    for assignment in 0..8 {
-        let alone = representative(common, assignment);
-        let both = representative(shared, assignment);
-        assert_eq!(alone, assignment.count_ones() as u8 & 1);
-        assert_eq!(both & 1, assignment & 1);
-        for t in 0..=1 {
-            let residual = |x: u8| (x.count_ones() as u8 ^ t) & 1;
-            assert_eq!(residual(assignment), residual(alone));
-            assert_eq!(residual(assignment), residual(both));
-        }
-    }
+fn joint_nonlinear_classes_and_variance() {
+    let [a, b, c, ..] = COLUMNS;
+    let mut p = Partition::joint(7, &[a & b, a | b]);
+    assert_eq!(p.blocks, [0x11, 0x66, 0x88]);
+    assert_eq!(p.support(), 3);
+    p.refine(c);
+    assert_eq!(p.blocks.len(), 6);
+    assert_eq!(p.support(), 7);
+    p.refine(a);
+    assert_eq!(p.blocks.len(), 8);
+}
+
+#[test]
+fn invisible_axis_is_absent_before_search() {
+    use crate::ir::Variance;
+    let mut g = EGraph::new();
+    let [a, b, _] = words(&mut g);
+    let both = apply(&mut g, O::BitAnd, [a, b]);
+    let root = apply(&mut g, O::BitOr, [a, both]);
+    assert_eq!(g.variance(root), Variance::X);
+    assert!(seed(&mut g, root));
+    g.rebuild();
+    assert_eq!(g.find(root), g.find(a));
+    assert_eq!(g.variance(root), Variance::X);
 }
 
 fn apply(g: &mut EGraph, op: O, xy: [EClassId; 2]) -> EClassId {
@@ -91,7 +93,10 @@ fn no_projection_from_a_restricted_slice_or_a_floating_point_addition() {
     // If a were observed to be zero, a&b would not depend on b. The
     // other assignments disprove that local claim at this boundary.
     let and = apply(&mut g, O::BitAnd, [a, b]);
-    assert_eq!(Space::invariant(COLUMNS[0] & COLUMNS[1], 2).rank(), 2);
+    assert_eq!(
+        predicate_support(COLUMNS[0] & COLUMNS[1], 2).count_ones(),
+        2
+    );
     assert!(!seed(&mut g, and));
     let sum = apply(&mut g, O::Add, [a, b]);
     let x = apply(&mut g, O::BitXor, [sum, c]);
@@ -102,10 +107,16 @@ fn no_projection_from_a_restricted_slice_or_a_floating_point_addition() {
 #[test]
 fn all_packed_boolean_residuals_on_four_atoms_preserve_the_full_domain() {
     for bits in 0..=u16::MAX {
-        let proof = Space::invariant(u32::from(bits) | (u32::from(bits) << 16), 4);
-        for v in 0..16 {
-            let projected = representative(proof, v);
-            assert_eq!((bits >> v) & 1, (bits >> projected) & 1);
+        let chart = u32::from(bits) | (u32::from(bits) << 16);
+        let support = predicate_support(chart, 4);
+        for d in [1, 2, 4, 8] {
+            assert_eq!(
+                support & d != 0,
+                (0..16u8).any(|v| ((chart >> v) ^ (chart >> (v ^ d))) & 1 != 0)
+            );
+        }
+        for v in 0..16u8 {
+            assert_eq!((chart >> v) & 1, (chart >> (v & support)) & 1);
         }
     }
 }
@@ -148,4 +159,104 @@ fn typed_word_cut_changes_the_shared_extracted_program_when_xor_is_repriced() {
     };
     assert_eq!(choose(1), [0, 3]);
     assert_eq!(choose(1_000_000), [2, 1]);
+}
+
+#[test]
+fn nonlinear_cut_has_two_classes_despite_two_live_inputs() {
+    let [x, y, z, ..] = COLUMNS;
+    let bits = (x & z) ^ y;
+    let labels = [0, 1, 4, 5].map(|b| cofactor(bits, 5, b));
+    assert_eq!(labels[0], labels[1]);
+    assert_eq!(labels[0], labels[2]);
+    assert_ne!(labels[0], labels[3]);
+    assert_eq!(predicate_support(bits, 3), 7);
+    for bound in 0..32u8 {
+        for assignment in 0..32u8 {
+            let row = cofactor(bits, bound, assignment & bound);
+            assert_eq!((row >> (assignment & !bound)) & 1, (bits >> assignment) & 1);
+        }
+    }
+}
+
+#[test]
+fn nonlinear_word_cut_constructs_a_shared_or_encoder() {
+    let mut g = EGraph::new();
+    let [a, b, c] = words(&mut g);
+    let ac = apply(&mut g, O::BitAnd, [a, c]);
+    let bc = apply(&mut g, O::BitAnd, [b, c]);
+    let original = apply(&mut g, O::BitOr, [ac, bc]);
+    let [x, y, z, ..] = COLUMNS;
+    let bits = (x & z) | (y & z);
+    assert_eq!(predicate_support(bits, 3).count_ones(), 3);
+    assert_eq!(classes(bits, 3), vec![(0, 1), (z & !x & !y, 0b1110)]);
+    assert!(seed(&mut g, original));
+    g.rebuild();
+    let encoder = apply(&mut g, O::BitOr, [a, b]);
+    let residual = apply(&mut g, O::BitAnd, [encoder, c]);
+    assert_eq!(g.find(original), g.find(residual));
+}
+
+#[test]
+fn every_four_input_table_round_trips_through_the_sparse_partition() {
+    for low in 0..=u16::MAX {
+        let bits = u32::from(low) * 0x10001;
+        let partition = classes(bits, 0b0101);
+        let mut seen = 0;
+        for (i, &(row, members)) in partition.iter().enumerate() {
+            assert!(partition[..i].iter().all(|&(other, _)| row != other));
+            assert_eq!(seen & members, 0);
+            seen |= members;
+            for b in [0, 1, 4, 5] {
+                if members & (1 << b) == 0 {
+                    continue;
+                }
+                for f in [0, 2, 8, 10] {
+                    assert_eq!((row >> f) & 1, (bits >> (b | f)) & 1);
+                }
+            }
+        }
+        assert_eq!(seen, 0b110011);
+    }
+}
+
+#[test]
+fn all_joint_cuts_round_trip_over_every_free_completion() {
+    let [a, b, c, d, e] = COLUMNS;
+    let outputs = [(a & b) ^ c, (a | b) & d, (c & d) | e];
+    for bound in 0..32u8 {
+        let p = Partition::joint(bound, &outputs);
+        let stride = p.blocks.len().next_power_of_two();
+        for bits in outputs {
+            let residual = p.decoder(bits);
+            for x in 0..32u8 {
+                let code = p
+                    .blocks
+                    .iter()
+                    .position(|&m| m & (1 << (x & bound)) != 0)
+                    .unwrap();
+                let free = (0..(x & !bound)).filter(|v| v & bound == 0).count();
+                assert_eq!((bits >> x) & 1, (residual >> (code + stride * free)) & 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn readers_with_different_free_inputs_reuse_one_nonlinear_code() {
+    let mut g = EGraph::new();
+    let [a, b, c] = words(&mut g);
+    let d = g.add(ENode::Const(Lit::Int(37)));
+    let [x, y] = [c, d].map(|free| {
+        let l = apply(&mut g, O::BitAnd, [a, free]);
+        let r = apply(&mut g, O::BitAnd, [b, free]);
+        apply(&mut g, O::BitOr, [l, r])
+    });
+    let root = apply(&mut g, O::IAdd, [x, y]);
+    assert!(seed(&mut g, root));
+    g.rebuild();
+    let code = apply(&mut g, O::BitOr, [a, b]);
+    for (out, free) in [(x, c), (y, d)] {
+        let read = apply(&mut g, O::BitAnd, [code, free]);
+        assert_eq!(g.find(out), g.find(read));
+    }
 }

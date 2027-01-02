@@ -47,17 +47,17 @@ const LINEARIZE_MAX_BATCHES: u32 = 16;
 /// Contravariant linearization of a dense 2D `[width, rows]` domain onto a 1D
 /// `[len, 1]` sweep via `(x, y) = (i % width, i / width)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Linearize {
+pub struct Linearize {
     /// Original 2D row width `W` used to recover `(x, y) = (i % W, i / W)`.
-    pub(crate) width: u32,
+    pub width: u32,
     /// 1D sweep length `N` (`W * H` exact, or `(W * H).next_multiple_of(L)` padded).
-    pub(crate) len: u32,
+    pub len: u32,
 }
 
 /// Whether the caller owns the backing buffer and can round its length up to a
 /// multiple of the active SIMD lane width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum TailPadding {
+pub enum TailPadding {
     /// Caller-supplied slice of exact length `width * rows` (at most 1 tail).
     Exact,
     /// Library-owned buffer rounded up to a lane multiple (0 tails).
@@ -66,7 +66,7 @@ pub(crate) enum TailPadding {
 
 /// Strategy for a dense (`stride == width`) evaluation of a `[width, rows]` region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum DensePlan {
+pub enum DensePlan {
     /// Keep the ordinary 2D `[width, rows]` traversal.
     Rows2D,
     /// Contravariantly linearize `[width, rows]` onto a 1D `[len, 1]` sweep.
@@ -79,7 +79,7 @@ pub(crate) enum DensePlan {
 /// (and/or padded to a multiple of the active SIMD lane width `L` when the
 /// caller owns the backing allocation).
 #[must_use]
-pub(crate) fn dense_plan([width, rows]: [u32; 2], padding: TailPadding) -> DensePlan {
+pub fn dense_plan([width, rows]: [u32; 2], padding: TailPadding) -> DensePlan {
     dense_plan_for_lanes([width, rows], crate::codegen::PLATFORM_LANES.get(), padding)
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn dense_plan_for_lanes(
         TailPadding::Pad => total.next_multiple_of(u64::from(lanes)),
         TailPadding::Exact => total,
     };
-    if target_len > crate::lattice::EXACT_F32_INDEX as u64 {
+    if target_len > crate::ir::EXACT_F32_INDEX as u64 {
         return DensePlan::Rows2D;
     }
     let Ok(len) = u32::try_from(target_len) else {
@@ -729,7 +729,7 @@ mod tests {
             };
             (x as u32, y as u32)
         };
-        const MAX_I: u32 = crate::lattice::EXACT_F32_INDEX as u32;
+        const MAX_I: u32 = crate::ir::EXACT_F32_INDEX as u32;
         for w in [3u32, 5, 6, 7, 9, 11, 13, 17, 31, 37, 49, 63, 127, 255] {
             for i in 0..10_000 {
                 assert_eq!(eval(i, w), (i % w, i / w), "w={w}, i={i}");

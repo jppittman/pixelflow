@@ -9,9 +9,9 @@ whose argument snapshot can be rendered into a particular frame.
   uses [ColorCube](../colors.rs) to scale by 255, clamp, truncate, shift and
   combine channels. A whole-colour choice selects one packed word.
 - [Frame<P, M>](frame.rs) stores logical width and height in memory with
-  `pitch >= width`. [Scene](scene.rs) checks the format and hands disjoint
-  CPU claims to the [persistent team](../../../pixelflow/src/raster/intent.md).
-  The logical columns are writable. Padding must survive.
+  `pitch >= width`. [Scene](scene.rs) is parameterized by pixel format `P`,
+  so format agreement with `Frame<P, M>` is enforced at compile time, and
+  hands disjoint CPU row bands to `Lattice::from_buffer`.
 
 ## Never
 - Do not emit shader code here. [Lattice adapters](../../../pixelflow/src/lattice/backend/intent.md)
@@ -22,23 +22,22 @@ whose argument snapshot can be rendered into a particular frame.
   must hold the program lock through binding and use of the queued values.
 
 ## Contract
-- [Exports](mod.rs) include `Frame`, `Pixel` and core’s `raster`. [Scene](scene.rs)
-  exposes `Scene`, `RenderTarget`, `compile_packed_for`, `compile_platform_packed`,
+- [Exports](mod.rs) include `Frame` and `Pixel`. [Scene](scene.rs)
+  exposes `Scene<P>`, `compile_packed_for`, `compile_platform_packed`,
   `constant_scene_for`, `constant_platform_scene`, `compile_cell_grid_for` and
   `compile_platform_cell_grid`. [Manifold](../../../pixelflow/src/lattice/manifold.rs)
   snapshots the scalar and table arguments of a CPU kernel.
 - `compile_packed_for<P>` prepares general CPU rows and an optional tile,
   consulting the [tile cache](../../../pixelflow/src/codegen/jit_cache.rs).
-- [CellGridView](cell_grid.rs)
+- [CellGridView](cell_grid/intent.md)
   specializes geometry and binds changing [atlas](../fonts/intent.md) and cell
   snapshots. `CellGridPackedManifold` also supports uniform metrics.
-- [The renderer](renderer/intent.md) delegates to `RenderTarget::render_scene`.
-  CPU bands consume `Packed` and `CellGrid` frames. Surface adapters also accept
-  `Metal` and `WebGpu`.
+- [The renderer](renderer/intent.md) draws `Scene<P>` row bands in parallel
+  directly into `Frame<P, M>`.
 
 ## Enforced by
-[Scene tests](scene.rs) reject crossed formats and check padding and parallel
-agreement. [Packing tests](packed.rs) cover exact guards, shared geometry and
+[Scene tests](scene.rs) check pitched frames and parallel agreement; mismatched
+pixel formats are rejected at compile time by `Scene<P>`. [Packing tests](packed.rs) cover exact guards, shared geometry and
 word selection. [Contract tests](../../tests/rendering_contract.rs) and
 [goldens](../../tests/common/intent.md) check consumer-visible output.
 

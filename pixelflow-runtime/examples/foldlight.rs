@@ -54,7 +54,7 @@ fn main() -> anyhow::Result<()> {
             for (arg, v) in params.into_iter().zip(args) {
                 block.set(arg, v).expect("reference uniform");
             }
-            pixelflow_graphics::render::scene::Scene::Packed(cpu.frame_with(&block))
+            pixelflow_graphics::render::scene::Scene::from(cpu.frame_with(&block))
                 .render(&mut frame);
             std::fs::write(dir.join(format!("room{room}.rgba")), frame.as_bytes())?;
         }

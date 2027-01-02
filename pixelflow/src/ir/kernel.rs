@@ -100,14 +100,30 @@ impl Uniform {
     /// A new argument with no value: a program that reads it refuses to run
     /// until it is bound, naming `parameter`
     /// ([`OpenArguments`](crate::ir::OpenArguments)).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `parameter` is a schedule parameter rather than a frame
+    /// uniform (`docs/language/2026-12-23-schedule-parameters.md`).
     #[must_use]
     pub fn open(parameter: &'static Parameter) -> Self {
+        assert_eq!(
+            parameter.stage,
+            crate::ir::arena::BindingStage::Frame,
+            "Uniform::open requires a Frame-stage Parameter; use ScheduleParam::open for Schedule-stage parameters"
+        );
         Self {
             decl: UniformDecl {
                 id: UniformIdentity::of(parameter),
                 default: None,
             },
         }
+    }
+
+    /// The binding stage of this uniform ([`BindingStage::Frame`](crate::ir::arena::BindingStage::Frame)).
+    #[must_use]
+    pub fn stage(self) -> crate::ir::arena::BindingStage {
+        self.decl.id.stage()
     }
 
     /// The declaration this handle carries into every arena that reads it.
@@ -137,6 +153,163 @@ impl Uniform {
         let slot = env.slot_for_uniform(self.decl);
         let r = b.push_uniform(slot);
         Kernel::wrap(b.finish(&[r]), env, BTreeMap::new())
+    }
+}
+
+/// A count parameter supplied at setup / schedule time and held fixed for
+/// one plan (`docs/language/2026-12-23-schedule-parameters.md`).
+///
+/// Distinct from a per-frame [`Uniform`]: a `ScheduleParam` has binding stage
+/// [`BindingStage::Schedule`](crate::ir::arena::BindingStage::Schedule)
+/// (domain `0..=Fold::EXACT_BOUND`), may bound a fold
+/// ([`Kernel::over_schedule`]), and cannot be written through a frame's
+/// [`UniformBlock::set`](crate::UniformBlock::set). A frame
+/// [`Uniform`] has binding stage `Frame` and cannot silently stand in for a
+/// schedule count.
+///
+/// Two handles from two `new` calls are two distinct schedule parameters,
+/// even with equal defaults; repeating one handle shares its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScheduleParam {
+    decl: UniformDecl,
+}
+
+impl ScheduleParam {
+    /// A new schedule parameter holding `default` until bound at setup /
+    /// reschedule time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `default` exceeds `Fold::EXACT_BOUND` (`2²⁴`).
+    #[must_use]
+    #[track_caller]
+    pub fn new(default: u32) -> Self {
+        assert!(
+            u64::from(default) <= Fold::EXACT_BOUND,
+            "schedule parameter default {default} exceeds exact fold bound ({})",
+            Fold::EXACT_BOUND
+        );
+        let id = UniformIdentity::mint_schedule();
+        let default = id
+            .admit(default as f32)
+            .unwrap_or_else(|refused| panic!("{refused}"));
+        Self {
+            decl: UniformDecl {
+                id,
+                default: Some(default),
+            },
+        }
+    }
+
+    /// A new schedule parameter with no default value: must be bound before
+    /// execution.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `parameter.stage` is not `BindingStage::Schedule`.
+    #[must_use]
+    pub fn open(parameter: &'static Parameter) -> Self {
+        assert_eq!(
+            parameter.stage,
+            crate::ir::arena::BindingStage::Schedule,
+            "ScheduleParam::open requires a Schedule-stage Parameter"
+        );
+        Self {
+            decl: UniformDecl {
+                id: UniformIdentity::of(parameter),
+                default: None,
+            },
+        }
+    }
+
+    /// The declaration this handle carries into every arena that reads it.
+    #[must_use]
+    pub fn decl(self) -> UniformDecl {
+        self.decl
+    }
+
+    /// Which schedule parameter this is.
+    #[must_use]
+    pub fn identity(self) -> UniformIdentity {
+        self.decl.id
+    }
+
+    /// The binding stage of this parameter ([`BindingStage::Schedule`](crate::ir::arena::BindingStage::Schedule)).
+    #[must_use]
+    pub fn stage(self) -> crate::ir::arena::BindingStage {
+        self.decl.id.stage()
+    }
+
+    /// The default count this schedule parameter holds when nothing binds it,
+    /// or `None` when it must be bound explicitly.
+    #[must_use]
+    pub fn default_value(self) -> Option<u32> {
+        self.decl.default.map(|v| v as u32)
+    }
+
+    /// The leaf, as a fragment: may be read in ordinary arithmetic as well as
+    /// in a fold bound (`docs/language/2026-12-23-schedule-parameters.md`).
+    #[must_use]
+    pub fn kernel(self) -> Kernel {
+        let mut b = Builder::new();
+        let mut env = Environment::new();
+        let slot = env.slot_for_uniform(self.decl);
+        let r = b.push_uniform(slot);
+        Kernel::wrap(b.finish(&[r]), env, BTreeMap::new())
+    }
+}
+
+/// A loop bound known at build or schedule time: either a static literal count
+/// or a [`ScheduleParam`] fixed for the life of a plan.
+///
+/// A per-frame [`Uniform`] is deliberately unrepresentable here
+/// (`docs/language/2026-12-23-schedule-parameters.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScheduleBound {
+    /// Fixed at Rust / AOT build time.
+    Static(u32),
+    /// Fixed for one scheduled plan.
+    Param(ScheduleParam),
+}
+
+impl From<u32> for ScheduleBound {
+    fn from(count: u32) -> Self {
+        Self::Static(count)
+    }
+}
+
+impl From<ScheduleParam> for ScheduleBound {
+    fn from(param: ScheduleParam) -> Self {
+        Self::Param(param)
+    }
+}
+
+/// A half-open loop range `[lo, hi)` whose bounds are known at static or
+/// schedule time (`docs/language/2026-12-23-schedule-parameters.md`).
+///
+/// A per-frame [`Uniform`] is deliberately unrepresentable as either endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScheduleRange {
+    /// Inclusive lower bound.
+    pub lo: ScheduleBound,
+    /// Exclusive upper bound.
+    pub hi: ScheduleBound,
+}
+
+impl ScheduleRange {
+    /// The half-open range `[lo, hi)`.
+    #[must_use]
+    pub fn new(lo: impl Into<ScheduleBound>, hi: impl Into<ScheduleBound>) -> Self {
+        Self {
+            lo: lo.into(),
+            hi: hi.into(),
+        }
+    }
+}
+
+impl From<ScheduleParam> for ScheduleRange {
+    fn from(hi: ScheduleParam) -> Self {
+        Self::new(0u32, hi)
     }
 }
 
@@ -355,7 +528,8 @@ fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprDat
                     .iter()
                     .map(|k| placed[&Arc::as_ptr(&k.inner)])
                     .collect();
-                b.push_nary(*op, &children)
+                super::variance::At::compose(&mut b, *op, &children)
+                    .unwrap_or_else(|| b.push_nary(*op, &children))
             }
             Built::Apply(_, operands) => {
                 stack.push((kernel, true));
@@ -377,7 +551,8 @@ fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprDat
         .iter()
         .map(|k| placed[&Arc::as_ptr(&k.inner)])
         .collect();
-    let root = b.push_nary(op, &children);
+    let root = super::variance::At::compose(&mut b, op, &children)
+        .unwrap_or_else(|| b.push_nary(op, &children));
     b.finish(&[root])
 }
 
@@ -1259,6 +1434,28 @@ impl Kernel {
         }
     }
 
+    /// `⊕_{i ∈ range} body(i)` with bounds fixed at static or schedule time
+    /// (`docs/language/2026-12-23-schedule-parameters.md`).
+    ///
+    /// Unlike [`Kernel::over_values`], the type signature admits only static
+    /// counts (`u32`) and [`ScheduleParam`]s — a per-frame [`Uniform`] cannot
+    /// be passed as a loop bound.
+    #[must_use]
+    pub fn over_schedule(
+        monoid: Monoid,
+        range: impl Into<ScheduleRange>,
+        body: impl FnOnce(&Kernel) -> Kernel,
+    ) -> Self {
+        let to_kernel = |bound: ScheduleBound| match bound {
+            ScheduleBound::Static(n) => Self::constant(n as f32),
+            ScheduleBound::Param(param) => param.kernel(),
+        };
+        let range = range.into();
+        let lo_kernel = to_kernel(range.lo);
+        let hi_kernel = to_kernel(range.hi);
+        Self::over_values(monoid, &lo_kernel, &hi_kernel, body)
+    }
+
     /// `Σ_{i ∈ 0..extent} body(i)` — contraction, projection, and every other
     /// sum over a bounded index.
     #[must_use]
@@ -1488,9 +1685,30 @@ impl Kernel {
         // (docs/language/2026-09-09-composition-is-linking.md §8).
         let mut b = Builder::new();
         let mut env = self.inner.env.clone();
-        let x = splice(&mut b, &mut env, cx.root(), &cx.inner.env);
-        let y = splice(&mut b, &mut env, cy.root(), &cy.inner.env);
-        let root = substitute_vars(&mut b, self.root(), &[(0, x), (1, y)]);
+        // Preserve the positional binding schema even when a named body
+        // ignores an argument. Never copy its graph or capture its index.
+        let support = match self.root().get() {
+            ExprData::Ref(k) => k.variance(),
+            _ => crate::ir::Variance::COORDS,
+        };
+        let mut actual = |axis: Axis, arg: &Kernel| {
+            if support.depends_on(axis.var()) {
+                return splice(&mut b, &mut env, arg.root(), &arg.inner.env);
+            }
+            for &decl in arg.inner.env.buffers.iter() {
+                env.slot_for_buffer(decl);
+            }
+            for &decl in arg.inner.env.uniforms.iter() {
+                env.slot_for_uniform(decl);
+            }
+            b.push_lit(Lit::Real(0.0))
+        };
+        let x = actual(Axis::X, cx);
+        let y = actual(Axis::Y, cy);
+        let root = match self.root().get() {
+            ExprData::Ref(k) => b.push_apply(k.clone(), x, y),
+            _ => substitute_vars(&mut b, self.root(), &[(0, x), (1, y)]),
+        };
         let mut buffers = self.inner.buffers.clone();
         merge_buffer_data(&mut buffers, &cx.inner.buffers);
         merge_buffer_data(&mut buffers, &cy.inner.buffers);
@@ -2630,6 +2848,21 @@ mod tests {
         let z = a.push_const(0.);
         let read = a.push_gather(buf, z, z);
         Kernel::from_parts(a, read)
+    }
+
+    #[test]
+    fn a_bound_set_can_select_one_named_buffer_and_an_axis() {
+        let id = BufferIdentity::mint();
+        let field = read_buffer(id)
+            .by_ref()
+            .add(&read_buffer(BufferIdentity::mint()))
+            .add(&Kernel::x());
+        let (key, _) = field.factor_over(|input| {
+            matches!(input, crate::ir::variance::KernelInput::X)
+                || matches!(input, crate::ir::variance::KernelInput::Buffer(b) if b.id == id)
+        });
+        assert_eq!(key.value.len(), 2);
+        assert!(key.schedule.is_empty());
     }
 
     #[test]

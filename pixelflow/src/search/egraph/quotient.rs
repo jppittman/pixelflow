@@ -246,10 +246,10 @@ impl Family {
         let acc_var = fold.acc().var();
         let (op, body) = match (step_node.get(), &*step_node.kids()) {
             (ExprData::Op(kind), &[l, r]) if *l == ExprData::Var(acc_var) => {
-                (crate::ir::Monoid::of(*kind)?, r)
+                (crate::ir::internal::monoid_of(*kind)?, r)
             }
             (ExprData::Op(kind), &[l, r]) if *r == ExprData::Var(acc_var) => {
-                (crate::ir::Monoid::of(*kind)?, l)
+                (crate::ir::internal::monoid_of(*kind)?, l)
             }
             _ => return None,
         };

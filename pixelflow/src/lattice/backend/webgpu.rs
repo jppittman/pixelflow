@@ -164,3 +164,10 @@ mod tests {
         }
     }
 }
+
+impl crate::Manifold {
+    /// Compiled Wasm modules prepared up front for AudioWorklet registration.
+    pub fn wasm_modules(&self) -> impl Iterator<Item = (usize, &[u8])> {
+        self.resident_entries().map(|entry| entry.module())
+    }
+}

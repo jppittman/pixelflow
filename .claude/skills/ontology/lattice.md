@@ -255,12 +255,12 @@
 - **Follows:** "Overlap is what the select is for." `paint_complement`
   handles only a leading rectangle, an artifact of the two cases that wrote
   it.
-- **Lives:** `pixelflow_core::IndexRange`, `IndexRange::paint_complement`
-  (`pixelflow/src/lattice/union.rs`, a file still named for the deleted
-  type), `PlaneRegion`, `CellGridShape::grid_range`
-  (`pixelflow/src/lattice/cell_grid.rs`, a hand-derived region spelled
-  as a band). Decided in lattice-is-the-index §3, §7 and one-conditional
-  §5.
+- **Lives:** `pixelflow_core::IndexRange` (`pixelflow/src/lattice/union.rs`, a
+  file still named for the deleted type), `PlaneRegion`,
+  `CellGridShape::grid_range`
+  (`pixelflow-graphics/src/render/cell_grid/grid.rs`, a hand-derived region
+  spelled as a band). Decided in lattice-is-the-index §3, §7 and
+  one-conditional §5.
 
 ### Derived range and domain split (retired)
 
@@ -299,12 +299,12 @@
 - **Follows:** shared geometry is emitted once. One guard can skip a whole
   reflected world. `Pixel::packed_shifts` is the single home of byte order.
 - **Lives:** pixelflow-graphics `PackedManifold`, `PackedFrame`
-  (`src/render/packed.rs`), `Scene::Packed`, `compile_packed_for`
+  (`src/render/packed.rs`), `Scene`, `compile_packed_for`
   (`src/render/scene.rs`), `Pixel::packed_shifts` (`src/render/pixel.rs`);
   there is no `PackedProgram` type. Decided in kernel-with-a-lattice S2, S3b,
   S4a. Today `src/render/frame.rs`'s module doc still calls `Frame` "a
   Surface (read from)" written "via execute", and comments in
-  `src/render/cell_grid.rs` and `core-term/src/terminal_app.rs` still name
+  `src/render/cell_grid/mod.rs` and `core-term/src/terminal_app.rs` still name
   `ColorCube`.
 
 ### Pixel
