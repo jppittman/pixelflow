@@ -13,7 +13,7 @@
   [a native grid entry](../../../pixelflow/src/codegen/jit_cache.rs). Only a caller
   keeping that [same grid](../../../docs/language/2026-12-22-the-program-states-its-requirement.md#9-a-fixed-sampling-grid-can-remove-coordinate-conversions)
   may reuse its code. The unrestricted image cache accepts arbitrary origins.
-- [`Manifold`](manifold.rs) holds a compiled program and the shapes it can run. `compile_regions` prepares known shapes. A new band may compile on first use. [Uniforms](uniform.rs) and table declarations identify inputs across rebinding.
+- [`Manifold`](manifold.rs) holds `#1829`'s demanded-image [`CutStages`](../../../pixelflow/src/codegen/linker/factored.rs) when profitable and a fixed cacheline-aligned `[64, 1]` chunk kernel that collapses any band or sub-region without dynamic shape recompilation. [Uniforms](uniform.rs) and table declarations identify inputs across rebinding.
 - [Materialization](materialize.rs) selects producer grids and guarded reuse. `Plan::frame` supplies both projected and authorized filtered recipes to one [storage extraction](../../../pixelflow/src/search/egraph/extract/storage.rs).
   A selected lookup may live beneath a named call. Inspect the expanded ABI. The quotation and repeated-call interfaces carry the same [model](../../../pixelflow/src/search/egraph/decision.rs) into estimates and the resident index.
   [PlaneCache](manifold/cache.rs) supplies producers as discrete inputs. [Index tables](materialize/indices.rs) attach the selected ordinal and mixed-axis
