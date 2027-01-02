@@ -2,9 +2,8 @@
 //! Every shape gets its own proof and compiled schedule. A fresh binding
 //! runs the same schedule against the caller's current tables and uniforms.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::vec::Vec;
 use core::cell::RefCell;
-use std::sync::RwLock;
 
 use crate::codegen::{emit::CallContext, error::CompileError, jit_cache, platform_frame_model};
 use crate::ir::{
@@ -25,11 +24,6 @@ pub struct CallerBindings<'a> {
     pub table_bases: *const *const f32,
 }
 
-/// Dense destination in the caller's current extent.
-pub struct OutputPlane {
-    pub ptr: *mut f32,
-}
-
 #[derive(Clone, Copy)]
 enum Wire {
     Output,
@@ -48,98 +42,54 @@ enum Output {
     Expand(SpatialImage),
 }
 
-struct Plan {
+/// A schedule proved for one integer lattice. The producer layouts and
+/// expansion both depend on the same shape, including partial cells.
+pub struct CutStages {
+    shape: LatticeShape,
     stages: Vec<Stage>,
     words: usize,
     output: Output,
 }
 
-/// Each entry owns its producer shapes, slot declarations and consumer.
-pub struct CutStages {
-    source: Kernel,
-    initial: (LatticeShape, Plan),
-    other: RwLock<Vec<(LatticeShape, Arc<Plan>)>>,
-}
-
 impl CutStages {
-    /// Compile only profitable projections. A direct program remains
-    /// available for a different extent even if the initial shape shares work.
-    pub fn try_compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Option<Self>, CompileError> {
-        let shape = LatticeShape::new(extent);
-        let Some(plan) = Plan::project(kernel, shape)? else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            source: kernel.clone(),
-            initial: (shape, plan),
-            other: RwLock::default(),
-        }))
+    pub fn shape(&self) -> LatticeShape {
+        self.shape
     }
 
-    fn resized(&self, shape: LatticeShape) -> Arc<Plan> {
-        let find = |entries: &[(LatticeShape, Arc<Plan>)]| {
-            entries
-                .iter()
-                .find(|(s, _)| *s == shape)
-                .map(|(_, p)| Arc::clone(p))
-        };
-        if let Some(plan) = find(&self.other.read().expect("cut cache poisoned")) {
-            return plan;
+    /// A new shape can have a different quotient, including the full grid.
+    pub fn resized(kernel: &Kernel, shape: LatticeShape) -> Result<Self, CompileError> {
+        if let Some(plan) = Self::try_compile(kernel, shape)? {
+            return Ok(plan);
         }
-        let plan = Plan::project(&self.source, shape)
-            .expect("failed to compile resized image")
-            .unwrap_or_else(|| Plan {
-                stages: Vec::new(),
-                words: 0,
-                output: Output::Evaluate(
-                    jit_cache::compile(&self.source, shape)
-                        .expect("failed to compile direct resized program"),
-                ),
-            });
-        let mut table = self.other.write().expect("cut cache poisoned");
-        if let Some(hit) = find(&table) {
-            return hit;
-        }
-        let plan = Arc::new(plan);
-        table.push((shape, Arc::clone(&plan)));
-        plan
+        Ok(Self {
+            shape,
+            stages: Vec::new(),
+            words: 0,
+            output: Output::Evaluate(jit_cache::compile(kernel, shape)?),
+        })
     }
 
     /// # Safety
     /// The caller provides one live base pointer per declared table and
-    /// writable, disjoint storage for the full dense output.
-    pub unsafe fn collapse(
-        &self,
-        extent: [usize; 2],
-        bindings: CallerBindings<'_>,
-        out: OutputPlane,
-    ) {
-        let shape =
-            LatticeShape::new(extent.map(|n| u32::try_from(n).expect("extent exceeds lattice")));
-        let resized;
-        let plan = if shape == self.initial.0 {
-            &self.initial.1
-        } else {
-            resized = self.resized(shape);
-            &resized
-        };
+    /// writable, disjoint storage for the full dense output of `self.shape()`.
+    pub unsafe fn collapse(&self, bindings: CallerBindings<'_>, out: *mut f32) {
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            scratch.values.resize(plan.words, 0.);
+            scratch.values.resize(self.words, 0.);
             // SAFETY: the allocation stays fixed until all stages return.
             // Each producer writes its own disjoint range.
             unsafe {
-                for (i, stage) in plan.stages.iter().enumerate() {
+                for (i, stage) in self.stages.iter().enumerate() {
                     let dst = scratch.values.as_mut_ptr().add(stage.offset);
-                    let ctx = scratch.bind(&stage.code, &plan.stages[..i], &bindings);
+                    let ctx = scratch.bind(&stage.code, &self.stages[..i], &bindings);
                     stage.code.kernel.call_tables(ctx, dst);
                 }
-                match &plan.output {
+                match &self.output {
                     Output::Evaluate(code) => {
-                        let ctx = scratch.bind(code, &plan.stages, &bindings);
-                        code.kernel.call_tables(ctx, out.ptr);
+                        let ctx = scratch.bind(code, &self.stages, &bindings);
+                        code.kernel.call_tables(ctx, out);
                     }
-                    Output::Expand(image) => out.expand(extent, *image, &scratch.values),
+                    Output::Expand(image) => self.expand(out, *image, &scratch.values),
                 }
             }
         });
@@ -206,11 +156,12 @@ impl Scratch {
     }
 }
 
-impl OutputPlane {
-    unsafe fn expand(&self, [width, height]: [usize; 2], image: SpatialImage, values: &[f32]) {
+impl CutStages {
+    unsafe fn expand(&self, out: *mut f32, image: SpatialImage, values: &[f32]) {
+        let [width, height] = self.shape.extent().map(|n| n as usize);
         let len = width.checked_mul(height).expect("output size overflow");
         // SAFETY: collapse requires disjoint storage for this full extent.
-        let output = unsafe { core::slice::from_raw_parts_mut(self.ptr, len) };
+        let output = unsafe { core::slice::from_raw_parts_mut(out, len) };
         match image {
             SpatialImage::Row { step, .. } => {
                 for (i, row) in output.chunks_exact_mut(width).enumerate() {
@@ -304,8 +255,9 @@ fn lookup(image: SpatialImage, [width, height]: [u32; 2]) -> (Wire, Kernel) {
     (wire, Kernel::from_parts(a, read))
 }
 
-impl Plan {
-    fn project(kernel: &Kernel, shape: LatticeShape) -> Result<Option<Self>, CompileError> {
+impl CutStages {
+    /// Select a projection only when its estimated cost beats direct traversal.
+    pub fn try_compile(kernel: &Kernel, shape: LatticeShape) -> Result<Option<Self>, CompileError> {
         use SpatialImage as S;
         let extent = shape.extent();
         if extent
@@ -404,6 +356,7 @@ impl Plan {
                 offset: 0,
             };
             return Ok(Some(Self {
+                shape,
                 stages: alloc::vec![stage],
                 words: usize::try_from(size(image)).expect("image exceeds address space"),
                 output: Output::Expand(image),
@@ -475,6 +428,7 @@ impl Plan {
         let field = Kernel::from_parts(consumer, value);
         let code = jit_cache::compile(&field, shape)?;
         Ok(Some(Self {
+            shape,
             stages,
             words,
             output: Output::Evaluate(code),
@@ -487,6 +441,7 @@ mod tests {
     use crate::ir::Uniform;
     use crate::samples::check_samples;
     use crate::{Lattice, Manifold};
+    use alloc::sync::Arc;
 
     /// Build a `depth`-level chain `L_depth -> ... -> L_1 -> L_0` where every
     /// layer has substantial `CONST`, `X`-only, `Y`-only, and `XY` residual
@@ -825,7 +780,7 @@ mod tests {
         let images = JointKey::integer_images(bad.term(), LatticeShape::new(extent));
         assert_eq!(images[bad.root()], SpatialImage::FULL);
         assert!(
-            CutStages::try_compile(&producer.dx(), extent)
+            CutStages::try_compile(&producer.dx(), LatticeShape::new(extent))
                 .unwrap()
                 .is_none()
         );

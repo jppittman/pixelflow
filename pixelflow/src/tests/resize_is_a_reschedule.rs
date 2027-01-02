@@ -46,6 +46,7 @@ const ISOLATED: &str = "PIXELFLOW_RESIZE_ISOLATED";
 #[test]
 fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
     if std::env::var_os(ISOLATED).is_some() {
+        collapse_prepared_image();
         draw_across_resizes();
         return;
     }
@@ -67,6 +68,38 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+// An unaligned width also admits a padded, linearized sweep. Allocating
+// the result must preserve the same prepared image as borrowing storage.
+fn collapse_prepared_image() {
+    let sum = Kernel::x().add(&Kernel::y());
+    let field = sum.mul(&Kernel::constant(-1. / 256.)).exp();
+    let program = Lattice::frame(17, 65).compile(&field);
+    // Both rectangles have 1105 points but their images have 81 and 97.
+    for (w, h) in [(17, 65), (13, 85), (17, 65), (13, 85)] {
+        let before = compiler_requests();
+        let mut borrowed = vec![f32::NAN; w * h];
+        Lattice::from_buffer(IndexRange::new(0, 0, w, h), &mut borrowed).collapse(&program);
+        let prepared = compiler_requests();
+        if w == 17 {
+            assert_eq!(prepared, before, "recompiled the original projection");
+        }
+        let result = Lattice::frame(w, h).collapse(&program);
+        assert_eq!(
+            compiler_requests(),
+            prepared,
+            "owned {w}x{h} output compiled a second traversal"
+        );
+        crate::samples::check_samples(result.buffer(), &borrowed);
+        for (i, &actual) in result.buffer().iter().enumerate() {
+            let expected = (-((i % w + i / w) as f32) / 256.).exp();
+            assert!(
+                (actual - expected).abs() <= 2e-4 * expected,
+                "{w}x{h} at {i}: {actual} vs {expected}"
+            );
+        }
+    }
 }
 
 fn draw_across_resizes() {
