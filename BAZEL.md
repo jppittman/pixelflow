@@ -16,6 +16,21 @@ bazel build //pixelflow:pixelflow
 bazel test //pixelflow:pixelflow_test
 ```
 
+To tie multiple parallel agent worktrees into one size-capped local cache with
+Build without the Bytes (so intermediate `.rlib` files are not copied into each
+worktree's `output_base`), run a local `bazel-remote` daemon and pass
+`--config=remote_local`:
+
+```bash
+bazel-remote --dir=/tmp/pixelflow-bazel-remote --max_size=20 --http_address=127.0.0.1:9090
+bazel build --config=remote_local //pixelflow:pixelflow
+```
+
+Use `--config=layer_lint` to run the `syn`-based layer visibility aspect across
+targets, and `//pixelflow:pixelflow_wasi` / `//pixelflow:pixelflow_linux_arm64`
+to build or lint cross-platform targets via Bazel platform transitions in one
+invocation.
+
 ## Compiler diagnostics
 
 Use `--config=ci` to treat Rust warnings in workspace targets as errors. This applies to

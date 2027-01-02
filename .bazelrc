@@ -18,6 +18,8 @@ build --remote_cache_compression
 build --@rules_rust//rust/settings:extra_rustc_flag=-Cdebuginfo=line-tables-only
 build:macos --@rules_rust//rust/settings:extra_rustc_flag=-Csplit-debuginfo=off
 build --@rules_rust//rust/settings:per_crate_rustc_flag=//pixelflow@-Copt-level=1
+# Pipeline .rmeta generation ahead of LLVM codegen so downstream layers start compiling early.
+build --@rules_rust//rust/settings:pipelined_compilation=True
 
 # Prevent host C++ toolchain auto-detection on Linux (Zig handles Linux/cross C/C++).
 # macOS keeps the Apple toolchain for Objective-C ARC and Metal/IOSurface/Foundation frameworks.
@@ -40,6 +42,15 @@ build:clippy --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect
 build:clippy --output_groups=+clippy_checks
 build:rustfmt --aspects=@rules_rust//rust:defs.bzl%rustfmt_aspect
 build:rustfmt --output_groups=+rustfmt_checks
+build:layer_lint --aspects=//bazel/rust_layer:aspect.bzl%layer_visibility_aspect
+build:layer_lint --output_groups=+layer_visibility_checks
+
+# Local bazel-remote daemon: share one LRU-capped cache across parallel worktrees
+# and skip downloading intermediate .rlib files into per-worktree output_base.
+build:remote_local --disk_cache=
+build:remote_local --remote_cache=http://127.0.0.1:9090
+build:remote_local --remote_download_toplevel
+build:remote_local --experimental_remote_cache_async
 
 # CI settings
 common:ci --color=yes
