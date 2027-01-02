@@ -52,6 +52,7 @@ pub struct CutStages {
 }
 
 impl CutStages {
+    #[must_use]
     pub fn shape(&self) -> LatticeShape {
         self.shape
     }
