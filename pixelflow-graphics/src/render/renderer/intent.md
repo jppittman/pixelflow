@@ -36,6 +36,10 @@ borrowed memory, pauses, shutdown, backpressure and worker failures.
 [Runtime integration](../../../../pixelflow-runtime/src/coordinator_node.rs)
 checks the request and return path through the coordinator.
 
+## Behind
+Compiling a grid at a new size is one turn of the renderer, so it holds a
+worker until the whole compile is done.
+
 ## Decided in
 [Actor transducers](../../../../docs/runtime/actor-scheduler-mealy-transducer.md) ·
 [Engine mesh](../../../../docs/runtime/pixelflow-runtime-engine-mesh-migration.md) ·
