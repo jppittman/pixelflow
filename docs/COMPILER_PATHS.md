@@ -123,6 +123,17 @@ learned builds. AOT emits all native tiers, so its host and the linking
 build must agree on that option even on an x86 build host. A changed table
 or mode requires rebuilding the linked image.
 
+## Residuals before scheduling
+
+[Expression construction](../pixelflow/src/ir/expr.rs), coordinate substitution
+and [arena insertion](../pixelflow/src/ir/arena.rs) share
+[At](../pixelflow/src/ir/variance.rs). It reduces and interns the reader
+before projecting its producer tuple. Placement reads axis bits from the
+tuple. Capture and schedule queries keep named definitions opaque.
+An explicit executable cut opens names to locate the requested producers.
+[Residual identities](compiler/2027-01-01-residual-identities.md) specifies
+the replay law and the limits of structural equality.
+
 ## Frame storage
 
 The CPU scene binder offers the [index domain](../pixelflow/src/search/runtime/tiles/indices.rs)
@@ -174,10 +185,9 @@ emits the proved arithmetic through the extracted-row entry, samples integer
 indices and retains each snapshot through the last frame reader. Inputs
 without changing arguments fill once on first demand. The same
 [Boolean demand analysis](../pixelflow/src/search/runtime/tiles/cofactor.rs)
-guards both resident planes and index tables. It packs all completions of
-up to five predicate atoms, tests the XOR of paired cofactors and projects
-out insensitive inputs. Opaque predicates stay free. Wider slices retain
-demand. Reader alternatives combine by union. No floating-point operation
+guards both resident planes and index tables. It compares canonical Boolean cofactors,
+removes insensitive inputs and projects opaque predicates out by existential
+quantification. Reader alternatives combine by union. No floating-point operation
 is interpreted as a Boolean linear map.
 
 [Plan::frame](../pixelflow/src/lattice/materialize.rs) supplies the extent, reuse horizon, binding lifetimes and sampling permissions. [Applications::link](../pixelflow/src/search/runtime/tiles/frontier.rs) expands the source, names, nested call results and their coordinates with one multi-root substitution memo. [Demand](../pixelflow/src/lattice/materialize/domain.rs) intersects guards across consumers. Only an approved continuous call can offer a filtered read. A projected exact plane must have stable inputs and exactly representable indices.

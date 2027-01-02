@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena, ExprId};
 use crate::ir::{Binder, Bound, Monoid, OpKind};
 use crate::search::egraph::native::{
-    Limits, Rewrite, RuleIdx, RuleSet, Saturation, Vocabulary, all_rules, derivative_rules,
+    ENode, Limits, Rewrite, RuleIdx, RuleSet, Saturation, Vocabulary, all_rules, derivative_rules,
     fold_rules, insert,
 };
 use crate::search::math::round2_rules::experimental_rules;
@@ -192,7 +192,6 @@ fn terms(a: &mut ExprArena) -> Vec<ExprId> {
     let lt = bin(a, OpKind::Lt, x, y);
     roots.push(a.push_ternary(OpKind::If, lt, x, y));
     roots.push(a.push_ternary(OpKind::If, lt, y, x));
-    roots.push(a.push_ternary(OpKind::If, lt, z, z));
 
     // Enclosure-proven comparison and constant-mask select pruning.
     let bounded_slot = a.declare_uniform(crate::ir::arena::UniformDecl {
@@ -299,6 +298,12 @@ fn no_rule_matches_a_node_outside_its_root_shapes() {
     for root in roots {
         insert(arena.term(root), &mut eg, Vocabulary::Runtime).expect("every term inserts");
     }
+
+    // At removes identical arms during IR construction. The rule must
+    // still match when two arms become equal inside the e-graph.
+    let [x, y, z] = [0, 1, 2].map(|i| eg.add(ENode::Var(i)));
+    let lt = eg.add(ENode::apply(OpKind::Lt, &[x, y]));
+    eg.add(ENode::apply(OpKind::If, &[lt, z, z]));
 
     let mut fired: BTreeSet<RuleIdx> = BTreeSet::new();
     for iteration in 0..ITERATIONS {
