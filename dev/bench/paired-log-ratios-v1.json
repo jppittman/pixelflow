@@ -250,6 +250,13 @@
       "n": 3,
       "mean": 0.00033420230638711866,
       "sd": 0.015341737897037296
+    },
+    {
+      "head": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "base": "17fdf489799906e5b4d3e39fb8ede89ae653a4b0",
+      "n": 3,
+      "mean": -0.002222106181790782,
+      "sd": 0.0198678662607711
     }
   ],
   "[\"pixelflow-graphics\", \"frame_bake\", \"packed_vs_four_plane_2560x1584/packed_kernel_direct_write\"]": [
@@ -368,6 +375,13 @@
       "n": 3,
       "mean": -0.007550711177540235,
       "sd": 0.036703740398219616
+    },
+    {
+      "head": "cc31f289881cf3f15ec4d10d6f09355d777a5aba",
+      "base": "17fdf489799906e5b4d3e39fb8ede89ae653a4b0",
+      "n": 3,
+      "mean": -0.0030658808566620867,
+      "sd": 0.017995679778351013
     }
   ],
   "[\"pixelflow-graphics\", \"frame_bake\", \"packed_kernel_hot_loop\"]": [
