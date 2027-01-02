@@ -58,10 +58,6 @@ use crate::coord::Map;
 use crate::unit::Unit;
 use pixelflow_core::Kernel;
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "kernel! lowers each parameter to one scalar field of the program"
-)]
 mod fields {
     use pixelflow_compiler::kernel;
 
