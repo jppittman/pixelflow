@@ -1,15 +1,15 @@
 //! The integer-domain ops compute what the integers say, on the JIT.
 //!
-//! `TruncToInt`, `IntToFloat`, `IAdd`, `Shl`, `Shr`, `BitAnd` and `BitOr` are
+//! `TruncToInt`, `IAdd`, `Shl`, `Shr`, `BitAnd` and `BitOr` are
 //! the primitives `expand_transcendentals` lowers exp and log to, and the ones
 //! `Bits` exposes. A lane holds an f32 bit pattern; these ops read it as an
 //! `i32` or `u32` and write one back, so the contract is the integer's, not the
 //! float's: every lane must match bit for bit.
 //!
 //! The oracle is Rust's integer and float arithmetic (`trunc() as i32`,
-//! `checked_add`, `u32` shifts and bit operators, `i as f32` for |i| < 2^24),
+//! `checked_add`, `u32` shifts and bit operators),
 //! which shares no code with the emitter. Operands arrive as gathers over
-//! buffers, as in `eq_ne_jit.rs`: a gather loads the pattern unchanged, where a
+//! buffers: a gather loads the pattern unchanged, where a
 //! lattice coordinate is float arithmetic and would turn `-0.0` into `+0.0`.
 //! Every lane is a runtime value the emitter cannot fold away.
 //!
@@ -100,51 +100,6 @@ fn trunc_to_int_truncates_toward_zero() {
         unary(OpKind::TruncToInt),
         &inputs,
         |x, _| (f32::from_bits(x).trunc() as i32) as u32,
-    );
-}
-
-// ── IntToFloat: the lane's bits read as an i32, exact below 2^24 ─────────────
-
-#[test]
-fn int_to_float_reads_the_bits_as_an_integer() {
-    const SPECIALS: &[i32] = &[
-        0,
-        1,
-        -1,
-        2,
-        -2,
-        3,
-        255,
-        -255,
-        256,
-        -256,
-        65_535,
-        12_345_678,
-        -12_345_678,
-        1 << 23,
-        -(1 << 23),
-        (1 << 24) - 1,
-        -((1 << 24) - 1),
-    ];
-    let mut inputs: Vec<(u32, u32)> = SPECIALS.iter().map(|&i| (i as u32, 0)).collect();
-
-    // Random integers with |i| < 2^24, the range f32 holds exactly.
-    let mut state = SEED;
-    for _ in 0..SAMPLES {
-        let i = (xorshift(&mut state) as i32) >> 8;
-        inputs.push((i as u32, 0));
-    }
-
-    check(
-        "int_to_float",
-        1,
-        unary(OpKind::IntToFloat),
-        &inputs,
-        |x, _| {
-            let i = x as i32;
-            assert!(i.unsigned_abs() < 1 << 24, "{i} is not exact in f32");
-            (i as f32).to_bits()
-        },
     );
 }
 

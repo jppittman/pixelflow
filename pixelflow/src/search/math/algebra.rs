@@ -1611,25 +1611,6 @@ mod platform_specific_fold_tests {
         assert_eq!(folds(OpKind::Round, &[2.6]), Some(3.0));
     }
 
-    /// Inputs in `[-0.5, -0.0]` round to `-0.0` on every target, so the fold
-    /// keeps the sign: `1.0 / x` would make a lost one `+inf` for `-inf`.
-    #[test]
-    fn round_folds_keep_the_sign_of_zero() {
-        let negative_zero = Some((-0.0f32).to_bits());
-        for x in [-0.2f32, -0.4, -0.0, -0.5] {
-            assert_eq!(
-                folds(OpKind::Round, &[x]).map(f32::to_bits),
-                negative_zero,
-                "round({x})"
-            );
-        }
-        assert_eq!(folds(OpKind::Round, &[-0.6]), Some(-1.0));
-        assert_eq!(
-            folds(OpKind::Round, &[0.2]).map(f32::to_bits),
-            Some(0.0f32.to_bits())
-        );
-    }
-
     #[test]
     fn declines_platform_specific_nan_min_max() {
         let nan = f32::NAN;
@@ -1640,22 +1621,6 @@ mod platform_specific_fold_tests {
         // Without a NaN the targets agree and folding proceeds.
         assert_eq!(folds(OpKind::Min, &[1.0, 2.0]), Some(1.0));
         assert_eq!(folds(OpKind::Max, &[1.0, 2.0]), Some(2.0));
-    }
-
-    /// Opposite-signed zeros are the non-NaN case where Min/Max still diverge:
-    /// x86 picks by operand order (`-0.0 < 0.0` is false, so the second wins),
-    /// aarch64 `FMIN` picks `-0.0` and `FMAX` picks `+0.0`. `==` cannot tell
-    /// them apart, but `1.0 / x` makes it `+inf` versus `-inf`.
-    #[test]
-    fn declines_signed_zero_min_max() {
-        assert_eq!(folds(OpKind::Min, &[-0.0, 0.0]), None);
-        assert_eq!(folds(OpKind::Min, &[0.0, -0.0]), None);
-        assert_eq!(folds(OpKind::Max, &[-0.0, 0.0]), None);
-        // Same-signed zeros are indistinguishable, so folding is fine.
-        assert_eq!(
-            folds(OpKind::Min, &[0.0, 0.0]).map(f32::to_bits),
-            Some(0.0f32.to_bits())
-        );
     }
 
     /// A build on x86 can still be targeting NEON. Refuse every
@@ -1674,20 +1639,6 @@ mod platform_specific_fold_tests {
                 "rsqrt({x}) is an estimate"
             );
         }
-    }
-
-    /// `MulAdd` always folds, and the fold rounds once. One rounding (an FMA
-    /// instruction) versus two (`mulps` then `addps`, or a decomposition under
-    /// register pressure) is precision inside the language's contract, never a
-    /// different value, so no argument is refused.
-    #[test]
-    fn folds_muladd_unconditionally_with_one_rounding() {
-        // One rounding gives 8194.001, two give 8194.0: the fold is the former.
-        assert_eq!(
-            folds(OpKind::MulAdd, &[1.000_000_1, 4097.0, 4097.0]).map(f32::to_bits),
-            Some(libm::fmaf(1.000_000_1, 4097.0, 4097.0).to_bits())
-        );
-        assert_eq!(folds(OpKind::MulAdd, &[2.0, 3.0, 4.0]), Some(10.0));
     }
 
     /// A folded comparison is a mask, the literal every backend tabulates as

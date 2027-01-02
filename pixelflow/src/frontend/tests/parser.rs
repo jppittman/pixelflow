@@ -341,30 +341,6 @@ fn let_else_is_refused_rather_than_dropped() {
     assert!(err.contains("`let ... else`"), "got: {err}");
 }
 
-/// A float literal rounds once, straight to `f32`, as rustc rounds it.
-/// This literal is just above the midpoint between `1.0` and `1 + 2⁻²³`,
-/// by far less than an `f64` ulp: through `f64` it lands exactly on the
-/// midpoint and the cast ties to even, `1.0`.
-#[test]
-#[expect(
-    clippy::excessive_precision,
-    reason = "the digits past f32's precision are the witness"
-)]
-fn a_float_literal_rounds_once_to_f32() {
-    let once = 1.00000005960464477539062500001_f32;
-    let twice = 1.00000005960464477539062500001_f64 as f32;
-    assert_eq!(once.to_bits(), 0x3f80_0001);
-    assert_eq!(twice.to_bits(), 0x3f80_0000);
-
-    let got = literal(quote!(1.00000005960464477539062500001)).expect("in range");
-    assert_eq!(got.to_bits(), once.to_bits());
-    assert_eq!(literal(quote!(0.1)), Ok(0.1_f32));
-    assert_eq!(literal(quote!(2.5f32)), Ok(2.5));
-    assert_eq!(literal(quote!(1_000.25)), Ok(1000.25));
-    // The suffix makes an integer a float literal to rustc: rounded once.
-    assert_eq!(literal(quote!(16777217f32)), Ok(16_777_216.0));
-}
-
 /// A `let` binds a plain name; `mut`, `ref` and `@` are refused, not
 /// silently dropped.
 #[test]

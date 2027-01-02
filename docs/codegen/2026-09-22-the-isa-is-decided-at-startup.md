@@ -85,7 +85,7 @@ AVX2, and none has ever had AVX2 without FMA3 (x86-64-v3 codifies the pair).
 Keeping it as a fallback would mean keeping a two-rounding `MulAdd`, a
 scalar-insert gather and a six-register pool alive for a machine nobody runs
 this on — and every one of those was a place the tiers behaved differently
-(`tests/muladd_rounding.rs`'s `not(target_feature = "fma")` arm; the P2 in
+(the deleted `tests/muladd_rounding.rs`'s `not(target_feature = "fma")` arm; the P2 in
 `pixelflow-pipeline/src/journal.rs` where two kernels shared one fingerprint).
 A host below the floor is refused at the first `detect()`:
 
