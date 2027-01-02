@@ -54,8 +54,7 @@ impl IndexContext<'_> {
         self.traversal.filter(|t| {
             t.coordinates != Coordinates::Callee
                 && t.lanes > 0
-                && t.extent[0] > 0
-                && t.extent[1] > 0
+                && t.axes.iter().all(|axis| axis.extent > 0)
         })
     }
 
@@ -77,12 +76,12 @@ impl IndexContext<'_> {
                 let b = Binder::from_var(*i)?;
                 let form = if b == t.lane {
                     IndexForm::index(LANE_AXIS, KnownRange::new(0..u64::from(t.lanes), 1))?
-                } else if b == t.col {
+                } else if b == t.col() {
                     let l = u64::from(t.lanes);
-                    let end = u64::from(t.extent[0]).next_multiple_of(l);
+                    let end = u64::from(t.inner_axis().extent).next_multiple_of(l);
                     IndexForm::index(COL_AXIS, KnownRange::new(0..end, l))?
-                } else if b == t.row {
-                    IndexForm::index(ROW_AXIS, KnownRange::new(0..u64::from(t.extent[1]), 1))?
+                } else if b == t.row() {
+                    IndexForm::index(ROW_AXIS, KnownRange::new(0..u64::from(t.axis(1).extent), 1))?
                 } else if let FoldAxis::Known(binding) = self.fold_axes[b.slot() as usize] {
                     IndexForm::index(binding.axis, binding.range)?
                 } else {
@@ -146,7 +145,7 @@ impl IndexContext<'_> {
             _ => return None,
         };
         let start = if form.is_bare_sweep(COL_AXIS, LANE_AXIS) {
-            LoadStart::Sweep(t.col)
+            LoadStart::Sweep(t.col())
         } else {
             start
         };
@@ -1139,10 +1138,17 @@ mod tests {
         let traversal = Traversal {
             order: super::super::lattice::SweepOrder::Rows,
             coordinates: Coordinates::Flat,
-            row,
-            col,
+            axes: [
+                super::super::lattice::AxisSweep {
+                    binder: col,
+                    extent: 4,
+                },
+                super::super::lattice::AxisSweep {
+                    binder: row,
+                    extent: 1,
+                },
+            ],
             lane,
-            extent: [4, 1],
             lanes: 4,
         };
         let _ = arena_to_schedule(
@@ -1260,10 +1266,17 @@ mod tests {
         Traversal {
             order: super::super::lattice::SweepOrder::Rows,
             coordinates: Coordinates::Flat,
-            row: slot(0),
-            col: slot(1),
+            axes: [
+                super::super::lattice::AxisSweep {
+                    binder: slot(1),
+                    extent: extent[0],
+                },
+                super::super::lattice::AxisSweep {
+                    binder: slot(0),
+                    extent: extent[1],
+                },
+            ],
             lane: slot(2),
-            extent,
             lanes,
         }
     }
@@ -1326,21 +1339,24 @@ mod tests {
 
         for origin in [0., 0.5] {
             assert!(matches!(
-                load(t.col, origin, 7.),
-                ScheduledOp::LoadContiguous(LoadStart::Sweep(b), _) if b == t.col
+                load(t.col(), origin, 7.),
+                ScheduledOp::LoadContiguous(LoadStart::Sweep(b), _) if b == t.col()
             ));
             assert!(matches!(
-                load(t.row, origin, 7.),
+                load(t.row(), origin, 7.),
                 ScheduledOp::LoadContiguous(LoadStart::Sample(_), _)
             ));
-            assert!(matches!(load(t.col, origin, 6.), ScheduledOp::Gather(..)));
+            assert!(matches!(load(t.col(), origin, 6.), ScheduledOp::Gather(..)));
         }
         assert!(matches!(
-            load(t.col, 1.5, 15.),
+            load(t.col(), 1.5, 15.),
             ScheduledOp::LoadContiguous(LoadStart::Sample(_), _)
         ));
         for origin in [-0.5, 0.25] {
-            assert!(matches!(load(t.col, origin, 15.), ScheduledOp::Gather(..)));
+            assert!(matches!(
+                load(t.col(), origin, 15.),
+                ScheduledOp::Gather(..)
+            ));
         }
     }
 
@@ -1375,13 +1391,13 @@ mod tests {
                 height: 1,
             });
             let b = a.push_buffer(buf);
-            let c = a.push_var(t.col.var());
+            let c = a.push_var(t.col().var());
             let l = a.push_var(t.lane.var());
             let idx = a.push_binary(OpKind::Add, c, l);
             let root = a.push_binary(OpKind::RawGather, b, idx);
             assert!(matches!(
                 lowered_read_op(&a, root, Some(&t)),
-                ScheduledOp::LoadContiguous(LoadStart::Sweep(b), _) if b == t.col
+                ScheduledOp::LoadContiguous(LoadStart::Sweep(b), _) if b == t.col()
             ));
         }
 
@@ -1396,13 +1412,13 @@ mod tests {
                 height: 1,
             });
             let b = a.push_buffer(buf);
-            let c = a.push_var(rem_t.col.var());
+            let c = a.push_var(rem_t.col().var());
             let l = a.push_var(rem_t.lane.var());
             let idx = a.push_binary(OpKind::Add, c, l);
             let root = a.push_binary(OpKind::RawGather, b, idx);
             assert!(matches!(
                 lowered_read_op(&a, root, Some(&rem_t)),
-                ScheduledOp::LoadContiguous(LoadStart::Sweep(b), _) if b == rem_t.col
+                ScheduledOp::LoadContiguous(LoadStart::Sweep(b), _) if b == rem_t.col()
             ));
         }
 
@@ -1416,8 +1432,8 @@ mod tests {
                 height: 4,
             });
             let b = a.push_buffer(buf);
-            let r = a.push_var(t.row.var());
-            let c = a.push_var(t.col.var());
+            let r = a.push_var(t.row().var());
+            let c = a.push_var(t.col().var());
             let l = a.push_var(t.lane.var());
             let half = a.push_const(0.5);
             let ch = a.push_binary(OpKind::Add, c, half);
@@ -1439,8 +1455,8 @@ mod tests {
                 height: 4,
             });
             let b = a.push_buffer(buf);
-            let r = a.push_var(t.row.var());
-            let c = a.push_var(t.col.var());
+            let r = a.push_var(t.row().var());
+            let c = a.push_var(t.col().var());
             let l = a.push_var(t.lane.var());
             let w = a.push_const(8.0);
             let cl = a.push_binary(OpKind::Add, c, l);
@@ -1535,7 +1551,7 @@ mod tests {
                 height: 1,
             });
             let b = a.push_buffer(buf);
-            let c = a.push_var(rem_t.col.var());
+            let c = a.push_var(rem_t.col().var());
             let l = a.push_var(rem_t.lane.var());
             let idx = a.push_binary(OpKind::Add, c, l);
             let root = a.push_binary(OpKind::RawGather, b, idx);
@@ -1574,7 +1590,7 @@ mod tests {
             let u = a.declare_uniform(crate::ir::Uniform::new(0.0).decl());
             let b = a.push_buffer(buf);
             let u_node = a.push_uniform(u);
-            let c = a.push_var(t.col.var());
+            let c = a.push_var(t.col().var());
             let l = a.push_var(t.lane.var());
             let base = a.push_binary(OpKind::Add, u_node, c);
             let idx = a.push_binary(OpKind::Add, base, l);
@@ -1594,8 +1610,8 @@ mod tests {
                 height: 4,
             });
             let b = a.push_buffer(buf);
-            let r = a.push_var(t.row.var());
-            let c = a.push_var(t.col.var());
+            let r = a.push_var(t.row().var());
+            let c = a.push_var(t.col().var());
             let l = a.push_var(t.lane.var());
             let two = a.push_const(2.0);
             let shifted = a.push_binary(OpKind::Add, c, two);
@@ -1679,7 +1695,7 @@ mod tests {
                 height: 1,
             });
             let b = a.push_buffer(buf);
-            let r = a.push_var(t.row.var());
+            let r = a.push_var(t.row().var());
             let root = a.push_binary(OpKind::RawGather, b, r);
             assert!(matches!(
                 lowered_read_op(&a, root, Some(&t)),
@@ -1689,7 +1705,7 @@ mod tests {
 
         // 11. Zero-extent traversals must not underflow and must stay `Gather`.
         for extent in [[0, 4], [8, 0]] {
-            let zero_t = Traversal { extent, ..t };
+            let zero_t = t.with_extent(extent);
             let mut a = ExprArena::new();
             let buf = a.declare_buffer(BufferDecl {
                 id: BufferIdentity::mint(),
@@ -1697,8 +1713,8 @@ mod tests {
                 height: 4,
             });
             let b = a.push_buffer(buf);
-            let r = a.push_var(zero_t.row.var());
-            let c = a.push_var(zero_t.col.var());
+            let r = a.push_var(zero_t.row().var());
+            let c = a.push_var(zero_t.col().var());
             let l = a.push_var(zero_t.lane.var());
             let rc = a.push_binary(OpKind::Add, r, c);
             let idx = a.push_binary(OpKind::Add, rc, l);
@@ -1833,8 +1849,8 @@ mod tests {
         });
         let k = Binder::from_slot(3).expect("slot 3");
         let kv = a.push_var(k.var());
-        let r = a.push_var(t.row.var());
-        let c = a.push_var(t.col.var());
+        let r = a.push_var(t.row().var());
+        let c = a.push_var(t.col().var());
         let l = a.push_var(t.lane.var());
         let x = a.push_binary(OpKind::Add, c, l);
         let ba = a.push_buffer(buf_a);
@@ -1874,7 +1890,7 @@ mod tests {
         // 2. Provably true/false comparisons and If selects vanish completely.
         let mut s = ExprArena::new();
         let sv = s.push_var(k.var());
-        let sr = s.push_var(t.row.var());
+        let sr = s.push_var(t.row().var());
         let eight = s.push_const(8.0);
         let four = s.push_const(4.0);
         let cond_k = s.push_binary(OpKind::Lt, sv, eight); // always true for k in 0..8

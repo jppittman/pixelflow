@@ -1099,6 +1099,44 @@ impl LatticeShape {
         self.0
     }
 
+    /// Number of lattice dimensions.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn rank(self) -> usize {
+        self.0.len()
+    }
+
+    /// Extents as an axis-indexed slice (`dims()[axis]`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn dims(&self) -> &[u32] {
+        &self.0
+    }
+
+    /// Extent along a single coordinate axis (`0..rank()`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `axis >= self.rank()`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn axis(self, axis: usize) -> u32 {
+        self.0[axis]
+    }
+
+    /// Total number of lattice points (`∏ dims()`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn samples(self) -> u64 {
+        let mut total = 1u64;
+        let mut i = 0;
+        while i < self.0.len() {
+            total *= self.0[i] as u64;
+            i += 1;
+        }
+        total
+    }
+
     /// One exact integer domain per lattice axis, before origin and warp.
     #[must_use]
     pub fn indices(self) -> [crate::ir::fold::IndexDomain; crate::ir::arena::COORD_AXES] {
