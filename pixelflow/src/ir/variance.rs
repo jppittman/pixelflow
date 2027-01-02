@@ -905,9 +905,9 @@ impl SpatialImage {
             (Self::POINT, x) | (x, Self::POINT) => x,
             (Self::Grid(a), Self::Grid(b)) => Self::Grid(core::array::from_fn(|i| {
                 let (x, y) = (a[i], b[i]);
-                if x == 0 || (y != 0 && x % y == 0) {
+                if x.is_multiple_of(y) {
                     y
-                } else if y % x == 0 {
+                } else if y.is_multiple_of(x) {
                     x
                 } else {
                     1
@@ -921,8 +921,7 @@ impl SpatialImage {
 impl<'a> At<'a> {
     fn cell(
         &self,
-        extent: [u32; 2],
-        coordinate: &impl Fn(Node<'a, ExprData>) -> Option<usize>,
+        coordinate: &impl Fn(Node<'a, ExprData>) -> Option<(usize, u32)>,
     ) -> Option<SpatialImage> {
         use crate::ir::OpKind;
         let input = self.reader.kids()[0];
@@ -942,8 +941,7 @@ impl<'a> At<'a> {
             }
             _ => return None,
         };
-        let i = coordinate(axis)?;
-        let n = extent[i];
+        let (i, n) = coordinate(axis)?;
         // Division and multiplication by the rounded reciprocal must
         // give the same bucket. An upward reciprocal preserves each
         // exact boundary. Below 2^21 the combined two rounding errors
@@ -966,8 +964,7 @@ impl<'a> At<'a> {
 /// All opaque readers inherit equality through their live ports.
 pub(crate) fn spatial_images<'a>(
     term: Term<'a>,
-    extent: [u32; 2],
-    coordinate: impl Fn(Node<'a, ExprData>) -> Option<usize>,
+    coordinate: impl Fn(Node<'a, ExprData>) -> Option<(usize, u32)>,
     joint: impl Fn(Term<'a>) -> Option<(usize, usize)>,
 ) -> SideTable<SpatialImage> {
     use crate::ir::OpKind;
@@ -982,7 +979,7 @@ pub(crate) fn spatial_images<'a>(
             ExprData::Var(0) => S::Grid([1, 0]),
             ExprData::Var(1) => S::Grid([0, 1]),
             ExprData::Const(_) | ExprData::Buffer(_) | ExprData::Uniform(_) => S::POINT,
-            ExprData::Op(OpKind::Floor) if let Some(cells) = at.cell(extent, &coordinate) => cells,
+            ExprData::Op(OpKind::Floor) if let Some(cells) = at.cell(&coordinate) => cells,
             ExprData::Op(OpKind::Dwrt) => S::FULL,
             ExprData::Op(op) => {
                 let product = at
