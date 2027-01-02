@@ -1246,44 +1246,6 @@ mod tests {
     /// two cell extents, the sample density, and two tile extents.
     const METRIC_SLOTS: usize = 6;
 
-    /// One configuration of `the_border_range_agrees_with_the_mask_it_replaced`.
-    struct MaskCase {
-        cols: u32,
-        rows: u32,
-        cell_w: f32,
-        cell_h: f32,
-        /// Device pixels per point. The one axis of this fixture that the
-        /// rest of the module never varies.
-        scale: f32,
-        frame_w: u32,
-        frame_h: u32,
-        /// The grid extent this case must produce, stated rather than
-        /// derived — a case whose expected value came from the code under
-        /// test would pin nothing.
-        grid: [u32; 2],
-    }
-
-    impl MaskCase {
-        fn shape(&self) -> CellGridShape {
-            CellGridShape {
-                cols: self.cols,
-                rows: self.rows,
-                frame_w: self.frame_w,
-                frame_h: self.frame_h,
-                ..TINY_SHAPE
-            }
-        }
-
-        fn metrics(&self) -> CellGridMetrics {
-            CellGridMetrics {
-                cell_w: self.cell_w,
-                cell_h: self.cell_h,
-                scale: self.scale,
-                ..TINY_METRICS
-            }
-        }
-    }
-
     /// A metric whose *derived* values are not finite is refused where it is
     /// written, not where the picture is seen. A subnormal cell extent passes
     /// every check on the input — positive, finite — and then `1/cell_w`
