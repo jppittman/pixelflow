@@ -300,8 +300,8 @@ impl Manifold {
     ///
     /// `extent` is a [`Lattice`](crate::Lattice)'s own `[x, y]` — the shape,
     /// and nothing else, because the shape is what specializes the code and
-    /// where a collapse starts is a property of the collapse
-    /// ([`PlaneRegion`]), not of the manifold. A frame is `[w, h]`.
+    /// where a collapse starts is a property of the [`Lattice`](crate::Lattice)
+    /// collapse, not of the manifold. A frame is `[w, h]`.
     ///
     /// # Panics
     ///
