@@ -102,7 +102,7 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
         .term;
     assert!(term.0.at(term.1).names_a_kernel());
     let image = crate::Lattice::new(extent)
-        .on(aot::Platform::Cpu(crate::codegen::linker::ObjectArch::X86_64))
+        .on(aot::native(crate::codegen::linker::ObjectArch::X86_64))
         .compile(&caller)
         .unwrap();
     for tag in [
@@ -116,7 +116,7 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
         );
     }
     let arm = crate::Lattice::new(extent)
-        .on(aot::Platform::Cpu(crate::codegen::linker::ObjectArch::AArch64))
+        .on(aot::native(crate::codegen::linker::ObjectArch::AArch64))
         .compile(&caller)
         .unwrap();
     let neon = arm

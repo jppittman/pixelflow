@@ -6,9 +6,9 @@ pub(crate) const PRODUCT_RATES: Rates = Rates::SIMD;
 use super::{Expression, Lower};
 use crate::{
     Kernel,
-    codegen::aot::{Artifact, Output, Platform},
+    codegen::aot::{Artifact, Driver, Linker, Output},
 };
-impl<T: Output> Lower<T, Expression> for Platform
+impl<T: Output, D: Driver> Lower<T, Expression> for Linker<D>
 where
     crate::Cpu: Lower<T, Expression>,
 {

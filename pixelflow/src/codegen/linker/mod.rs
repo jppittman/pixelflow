@@ -16,7 +16,7 @@
 //!   `v1alpha5` manifests into [`LinkRegistry`].
 
 mod definitions;
-pub(crate) use definitions::Resolver;
+pub(crate) use definitions::{Resolver, Selection, Selections};
 pub(crate) use dynamic_link::DeviceTarget;
 pub mod dynamic_link;
 #[doc(hidden)]

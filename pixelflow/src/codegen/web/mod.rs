@@ -77,14 +77,8 @@ struct Browser(SimdProfile);
 impl crate::codegen::backend::Backend for Browser {
     type Program = Layout;
     type Error = Error;
-    fn extract_rows(
-        &self,
-        kernel: &Kernel,
-        shape: bounds::Axes,
-        model: &crate::search::egraph::decision::SearchModel,
-    ) -> Result<alloc::sync::Arc<(ExprArena, ExprId)>, Error> {
-        let lanes = core::num::NonZeroU32::new(wasm::LANES).expect("SIMD lanes");
-        Ok(crate::codegen::schedule::Rows::independent(lanes, model).extract(kernel, shape)?)
+    fn lanes(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::new(wasm::LANES).expect("SIMD lanes")
     }
     fn search_model(&self) -> &'static crate::search::egraph::decision::SearchModel {
         self.0.search_model()
@@ -249,7 +243,7 @@ mod tests {
         let child = Kernel::x().add(&Kernel::constant(7.)).by_ref();
         let kernel = Kernel::over_schedule(crate::Monoid::SUM, count, |i| child.add(i));
         let artifact = crate::Lattice::new([16, 2])
-            .on(crate::codegen::aot::Platform::Web)
+            .on(crate::codegen::aot::WEB)
             .compile(&kernel)
             .unwrap();
         run_simd(

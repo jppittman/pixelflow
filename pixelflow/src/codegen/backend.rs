@@ -10,13 +10,7 @@ pub(crate) trait Backend {
     /// Platform search model (op/branch cost vector + derived cache/call
     /// matrix) governing e-graph extraction before emitting for this backend.
     fn search_model(&self) -> &'static crate::search::egraph::decision::SearchModel;
-    /// Extract the row expression for this backend under `model`.
-    fn extract_rows(
-        &self,
-        kernel: &Kernel,
-        shape: bounds::Axes,
-        model: &crate::search::egraph::decision::SearchModel,
-    ) -> Result<alloc::sync::Arc<(ExprArena, ExprId)>, Self::Error>;
+    fn lanes(&self) -> core::num::NonZeroU32;
     fn emit(
         &self,
         arena: &ExprArena,
@@ -35,9 +29,7 @@ pub(crate) trait Backend {
         shape: bounds::Axes,
         model: &crate::search::egraph::decision::SearchModel,
     ) -> Result<Self::Program, Self::Error> {
-        let optimized = self.extract_rows(kernel, shape, model)?;
-        let term = linked(&optimized, &kernel.link_signature().expanded);
-        self.emit(&term.0, term.1, shape)
+        crate::codegen::linker::Selections::new(kernel).emit(self, shape, model)
     }
 }
 

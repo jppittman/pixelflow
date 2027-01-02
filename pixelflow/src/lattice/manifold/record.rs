@@ -97,12 +97,12 @@ fn split<R: Record>(record: &Fields<R>) -> Fields<R> {
 
 // A record uses exactly the same output sharing and splitting at build time.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-impl<R: Record> Lower<R, Fields<R>> for crate::codegen::aot::Platform {
+impl<R: Record, D: crate::codegen::aot::Driver> Lower<R, Fields<R>> for crate::codegen::aot::Linker<D> {
     type Program =
         Result<Vec<crate::codegen::aot::Artifact>, alloc::boxed::Box<dyn std::error::Error>>;
     type Table = RecordTable<R>;
 
-    fn lower(grid: &Lattice<crate::codegen::aot::Platform>, fields: &Fields<R>) -> Self::Program {
+    fn lower(grid: &Lattice<Self>, fields: &Fields<R>) -> Self::Program {
         split(fields)
             .outputs
             .iter()
@@ -110,7 +110,7 @@ impl<R: Record> Lower<R, Fields<R>> for crate::codegen::aot::Platform {
             .collect()
     }
 
-    fn evaluate(grid: &Lattice<crate::codegen::aot::Platform>, fields: &Fields<R>) -> Self::Table {
+    fn evaluate(grid: &Lattice<Self>, fields: &Fields<R>) -> Self::Table {
         Cpu::evaluate(&Lattice::new(grid.extent), fields)
     }
 }

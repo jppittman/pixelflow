@@ -275,6 +275,11 @@ impl RefContract {
 /// Seam providing linked-unit semantic contracts and target call protocols to
 /// `pixelflow-search` without introducing a dependency on `pixelflow-codegen`.
 pub trait LinkOracle: Send + Sync {
+    /// A local implementation already selected under the caller's schedule and prices.
+    fn selected(&self, _key: KernelKey) -> Option<&Kernel> {
+        None
+    }
+
     /// Return the semantic/cost contract for a linked kernel reference, if known.
     fn contract(&self, key: KernelKey) -> Option<RefContract>;
 
@@ -297,6 +302,10 @@ impl LinkOracle for NoLinkOracle {
 }
 
 impl<T: LinkOracle + ?Sized> LinkOracle for &T {
+    fn selected(&self, key: KernelKey) -> Option<&Kernel> {
+        (**self).selected(key)
+    }
+
     fn contract(&self, key: KernelKey) -> Option<RefContract> {
         (**self).contract(key)
     }
@@ -307,6 +316,10 @@ impl<T: LinkOracle + ?Sized> LinkOracle for &T {
 }
 
 impl<T: LinkOracle> LinkOracle for Option<T> {
+    fn selected(&self, key: KernelKey) -> Option<&Kernel> {
+        self.as_ref()?.selected(key)
+    }
+
     fn contract(&self, key: KernelKey) -> Option<RefContract> {
         self.as_ref().and_then(|oracle| oracle.contract(key))
     }

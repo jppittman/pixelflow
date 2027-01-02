@@ -52,13 +52,15 @@ macro_rules! platform_kernel {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __static_tiers {
-    (neon: $neon:literal, metal: $metal:expr, open: $open:expr $(,)?) => {
+    (@device) => { None };
+    (@device $device:expr) => { $device };
+    (neon: $neon:literal, $(device: $device:expr,)? open: $open:expr $(,)?) => {
         $crate::__private::aot::LinkedTiers::__from_raw(
             &[(
                 $crate::__private::linker::IsaTag::Neon,
                 $crate::__static_text!($neon),
             )],
-            $metal,
+            $crate::__static_tiers!(@device $($device)?),
             $open,
         )
     };

@@ -2,7 +2,7 @@
 //! Emit exactly that platform's CPU tiers and device programs. The CPU
 //! chooses among compatible tiers at startup, using only guaranteed features.
 
-use crate::codegen::{backend::Backend, linker, msl};
+use crate::codegen::linker;
 use proc_macro2::{Literal, TokenStream};
 use quote::quote;
 use std::fmt;
@@ -36,7 +36,7 @@ impl fmt::Debug for LinkedTiers {
     }
 }
 
-pub(crate) type DeviceCode = (&'static str, [u32; 2], u32);
+pub(crate) type DeviceCode = drivers::DeviceCode;
 
 impl LinkedTiers {
     /// Wrap the target's linked static tiers. Not public API: only
@@ -97,39 +97,50 @@ pub struct Artifact {
     pub digest: u64,
 }
 
-type MetalCode = (String, ([u32; 2], u32));
-type WebCode = (u32, String, [u32; 2]);
+mod drivers;
+pub use crate::__with_linker as with_linker;
+pub use drivers::{HOST, WEB, accelerated, native};
 
-#[derive(Debug, PartialEq)]
-enum Image {
-    Native {
-        arch: ObjectArch,
-        tiers: Vec<(IsaTag, Vec<u8>)>,
-        device: Option<(MetalCode, Option<MetalCode>)>,
-    },
-    Web {
-        wasm: Vec<u8>,
-        plane: WebCode,
-        surface: Option<WebCode>,
-    },
+/// A driver contributes its own static initializer. Only that driver and
+/// its corresponding loader interpret its bytes.
+#[derive(Default, Debug)]
+pub struct Image {
+    entries: TokenStream,
+    object: Option<(ObjectArch, Vec<(IsaTag, Vec<u8>)>)>,
+    #[cfg(test)]
+    module: Vec<u8>,
 }
+
+pub struct Input<'a> {
+    selections: linker::Selections<'a>,
+    sort: Sort,
+}
+
+/// The target supplies the implementation. Linkage never asks for its identity.
+pub trait Driver: Copy {
+    fn link(self, input: &mut Input<'_>, image: &mut Image) -> Result<(), Box<dyn std::error::Error>>;
+}
+
+impl<A: Driver, B: Driver> Driver for (A, B) {
+    fn link(self, input: &mut Input<'_>, image: &mut Image) -> Result<(), Box<dyn std::error::Error>> {
+        self.0.link(input, image)?;
+        self.1.link(input, image)
+    }
+}
+
+/// A build-time lattice backend. Authors receive this through the target macro.
+#[derive(Clone, Copy)]
+pub struct Linker<D>(D);
 
 impl Artifact {
     #[cfg(test)]
     pub(crate) fn wasm(&self) -> &[u8] {
-        let Image::Web { wasm, .. } = &self.image else {
-            panic!("expected a web artifact")
-        };
-        wasm
+        &self.image.module
     }
     #[cfg(test)]
     fn tiers(self) -> Vec<(IsaTag, Vec<u8>)> {
-        let Image::Native { tiers, .. } = self.image else {
-            panic!("expected a native artifact")
-        };
-        tiers
+        self.image.object.expect("missing object tiers").1
     }
-
     /// Install a set of definitions used by authored kernels with live
     /// bindings, such as a record's shared outputs.
     pub fn static_units<'a>(artifacts: impl IntoIterator<Item = &'a Artifact>) -> TokenStream {
@@ -228,47 +239,7 @@ impl Artifact {
         let uniforms = u32::try_from(contract.signature.uniforms.len())
             .expect("kernel uniform count fits u32");
 
-        let tiers = match &self.image {
-            Image::Native { arch, device, .. } => {
-                let code = |isa| {
-                    Literal::byte_string(self.tier_bytes(isa).expect("missing destination tier"))
-                };
-                let cpu = match arch {
-                    ObjectArch::AArch64 => {
-                        let neon = code(IsaTag::Neon);
-                        quote!(neon: #neon)
-                    }
-                    ObjectArch::X86_64 => {
-                        let a = code(IsaTag::Avx2);
-                        let b = code(IsaTag::Avx512);
-                        quote!(avx2: #a, avx512: #b)
-                    }
-                };
-                let gpu = match device {
-                    Some(((metal, ([x, y], lanes)), surface)) => {
-                        let texture = match surface {
-                            Some((text, ([w, h], width))) => quote!(Some((#text,[#w,#h],#width))),
-                            None => quote!(None),
-                        };
-                        quote!(Some(((#metal,[#x,#y],#lanes),#texture)))
-                    }
-                    None => quote!(None),
-                };
-                quote!(#cpu, metal: #gpu)
-            }
-            Image::Web {
-                wasm,
-                plane: (kind, wgsl, [tw, th]),
-                surface,
-            } => {
-                let wasm = Literal::byte_string(wasm);
-                let fragment = match surface {
-                    Some((tag, shader, [fw, fh])) => quote!(Some((#tag,#shader,[#fw,#fh]))),
-                    None => quote!(None),
-                };
-                quote!(wasm: #wasm, wgsl: ((#kind,#wgsl,[#tw,#th]),#fragment))
-            }
-        };
+        let tiers = &self.image.entries;
         let open = &self.open;
         quote! {
             #path::StaticUnitDesc {
@@ -295,9 +266,7 @@ impl Artifact {
     /// Look up the emitted machine-code bytes for `isa`, if present.
     #[must_use]
     pub fn tier_bytes(&self, isa: IsaTag) -> Option<&[u8]> {
-        let Image::Native { tiers, .. } = &self.image else {
-            return None;
-        };
+        let (_, tiers) = self.image.object.as_ref()?;
         tiers
             .iter()
             .find_map(|(tier, bytes)| (*tier == isa).then_some(bytes.as_slice()))
@@ -308,14 +277,7 @@ impl Artifact {
     #[must_use]
     pub fn code_entries(&self, arch: ObjectArch) -> Vec<ObjectCodeEntry> {
         let extent = ExtentSpec::Dynamic;
-        let Image::Native {
-            arch: destination,
-            tiers,
-            ..
-        } = &self.image
-        else {
-            panic!("web artifact cannot supply a native object")
-        };
+        let (destination, tiers) = self.image.object.as_ref().expect("missing object tiers");
         assert_eq!(
             arch, *destination,
             "object architecture differs from compiled lattice"
@@ -357,38 +319,6 @@ impl fmt::Display for AotError {
 
 impl std::error::Error for AotError {}
 
-/// Destination supplied by the application crate's platform macro.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Platform {
-    Cpu(ObjectArch),
-    Metal(ObjectArch),
-    Web,
-}
-
-impl Platform {
-    #[cfg(target_arch = "aarch64")]
-    pub const HOST: Self = Self::Cpu(ObjectArch::AArch64);
-    #[cfg(target_arch = "x86_64")]
-    pub const HOST: Self = Self::Cpu(ObjectArch::X86_64);
-
-    /// Consume the target inserted by the application before calling its author.
-    pub fn request(input: TokenStream) -> (Self, TokenStream) {
-        let mut tokens = input.into_iter();
-        let Some(proc_macro2::TokenTree::Ident(arch)) = tokens.next() else {
-            panic!("missing PixelFlow destination")
-        };
-        let platform = match arch.to_string().as_str() {
-            "aarch64" => Self::Cpu(ObjectArch::AArch64),
-            "x86_64" => Self::Cpu(ObjectArch::X86_64),
-            "aarch64_metal" => Self::Metal(ObjectArch::AArch64),
-            "x86_64_metal" => Self::Metal(ObjectArch::X86_64),
-            "wasm32" => Self::Web,
-            other => panic!("unsupported PixelFlow destination {other}"),
-        };
-        (platform, tokens.collect())
-    }
-}
-
 use crate::codegen::shader::Sort;
 
 pub(crate) trait Output {
@@ -402,109 +332,18 @@ impl Output for crate::ir::Word {
     const SORT: Sort = Sort::Word;
 }
 
-impl Platform {
+impl<D: Driver> Linker<D> {
     pub(crate) fn emit<T: Output>(
         self,
         field: &Kernel<T>,
     ) -> Result<Artifact, Box<dyn std::error::Error>> {
         let sort = T::SORT;
         let kernel = &field.expression();
-        use crate::codegen::wgsl_compute::ComputeKind;
-        use crate::codegen::wgsl_program::Target;
         let slots = &kernel.link_signature().expanded;
         let schedule = bounds::scheduled(slots.uniforms.len());
-        let image = match self {
-            Self::Cpu(arch) | Self::Metal(arch) => {
-                let mut search = crate::search::runtime::RowSearch::for_kernel(kernel, schedule);
-                let tiers = Isa::ALL
-                    .into_iter()
-                    .filter(|isa| arch.accepts_isa(IsaTag::from(*isa)))
-                    .map(|isa| {
-                        let (machine, tables) = crate::codegen::pipeline::rows_machine(
-                            isa.guaranteed(),
-                            &mut search,
-                            slots,
-                        )
-                        .map_err(|error| AotError {
-                            isa: IsaTag::from(isa),
-                            error,
-                        })?;
-                        assert_eq!(
-                            tables,
-                            slots.buffers.len(),
-                            "the row entry reads the tables its link declares"
-                        );
-                        Ok((IsaTag::from(isa), machine.code))
-                    })
-                    .collect::<Result<Vec<_>, AotError>>()?;
-
-                let device = if let Self::Metal(_) = self {
-                    let metal = |target: msl::Metal| -> Result<_, Box<dyn std::error::Error>> {
-                        let linked = msl::Linked::new(kernel, &target, Some(&mut Vec::new()))?;
-                        let (source, grid) = linked.compile(kernel, msl::TILE)?;
-                        Ok((source, grid.dispatch_geometry()))
-                    };
-                    let (plane, surface) = match sort {
-                        Sort::Real => (metal(msl::Metal::indices())?, None),
-                        Sort::Word => (
-                            metal(msl::Metal::words())?,
-                            Some(metal(msl::Metal {
-                                destination: msl::Destination::Texture,
-                                ..msl::Metal::words()
-                            })?),
-                        ),
-                        Sort::Mask => {
-                            return Err(
-                                "a predicate must select an output value before tabulation".into(),
-                            );
-                        }
-                    };
-                    Some((plane, surface))
-                } else {
-                    None
-                };
-                Image::Native {
-                    arch,
-                    tiers,
-                    device,
-                }
-            }
-            Self::Web => {
-                let profile = crate::codegen::web::SimdProfile::Baseline;
-                let model = profile.search_model();
-                let rows = crate::codegen::schedule::Rows::independent(
-                    core::num::NonZeroU32::new(crate::codegen::web::wasm::LANES)
-                        .expect("SIMD width"),
-                    model,
-                );
-                let selected = rows.extract(kernel, schedule)?;
-                let linked = crate::codegen::backend::linked(&selected, slots);
-                let wasm =
-                    profile.executable_with_schedule(linked.0.term(linked.1), schedule, model)?;
-
-                let shader = |target| {
-                    crate::codegen::wgsl_program::portable(
-                        kernel,
-                        crate::codegen::wgsl_program::TILE,
-                        target,
-                    )
-                };
-                let (compute, surface) = match sort {
-                    Sort::Real => (ComputeKind::RealIndices, None),
-                    Sort::Word => (ComputeKind::WordIndices, Some(shader(Target::Surface)?)),
-                    Sort::Mask => {
-                        return Err(
-                            "a predicate must select an output value before tabulation".into()
-                        );
-                    }
-                };
-                Image::Web {
-                    wasm,
-                    plane: shader(Target::Compute(compute))?,
-                    surface,
-                }
-            }
-        };
+        let mut image = Image::default();
+        let selections = linker::Selections::new(kernel);
+        self.0.link(&mut Input { selections, sort }, &mut image)?;
         let open = kernel
             .link_signature()
             .expanded
@@ -588,54 +427,17 @@ mod tests {
     #[test]
     fn packed_lattice_emits_plane_and_surface_programs() {
         let k = Kernel::x().add(&Kernel::y()).trunc_to_int();
-        for platform in [
-            Platform::Metal(ObjectArch::AArch64),
-            Platform::Metal(ObjectArch::X86_64),
-            Platform::Web,
-        ] {
-            let a = crate::Lattice::new([19, 7])
-                .on(platform)
-                .compile(&k)
-                .unwrap();
+        fn check<D: Driver>(target: Linker<D>, k: &Kernel<Word>) -> Artifact {
+            let a = crate::Lattice::new([19, 7]).on(target).compile(k).unwrap();
             let resized = crate::Lattice::new([1025, 1])
-                .on(platform)
-                .compile(&k)
+                .on(target)
+                .compile(k)
                 .unwrap();
             assert_eq!(a.digest, resized.digest);
-            assert_eq!(a.image, resized.image);
-            match &a.image {
-                Image::Native {
-                    arch,
-                    tiers,
-                    device,
-                    ..
-                } => {
-                    assert_eq!(Platform::Metal(*arch), platform);
-                    let (_, surface) = device.as_ref().expect("Metal requested");
-                    assert_eq!(
-                        tiers.len(),
-                        if *arch == ObjectArch::AArch64 { 1 } else { 2 }
-                    );
-                    assert!(tiers.iter().all(|(tag, _)| arch.accepts_isa(*tag)));
-                    assert!(
-                        surface
-                            .as_ref()
-                            .unwrap()
-                            .0
-                            .contains("texture2d<float, access::write>")
-                    );
-                }
-                Image::Web {
-                    wasm,
-                    plane,
-                    surface,
-                } => {
-                    assert_eq!(platform, Platform::Web);
-                    assert!(wasm.starts_with(b"\0asm"));
-                    assert!(plane.1.contains("@compute"));
-                    assert!(surface.as_ref().unwrap().1.contains("@fragment"));
-                }
-            }
+            assert_eq!(
+                a.image.entries.to_string(),
+                resized.image.entries.to_string()
+            );
             assert_eq!(
                 a.digest,
                 crate::codegen::jit_cache::key_digest(
@@ -643,6 +445,28 @@ mod tests {
                     bounds::scheduled(k.expression().link_signature().expanded.uniforms.len())
                 )
             );
+            a
+        }
+        for arch in [ObjectArch::AArch64, ObjectArch::X86_64] {
+            let a = check(native(arch), &k);
+            let (_, tiers) = a.image.object.unwrap();
+            assert_eq!(tiers.len(), if arch == ObjectArch::AArch64 { 1 } else { 2 });
+            assert!(tiers.iter().all(|(tag, _)| arch.accepts_isa(*tag)));
+        }
+        let web = check(WEB, &k);
+        assert!(web.wasm().starts_with(b"\0asm"));
+        let tokens = web.image.entries.to_string();
+        assert!(tokens.contains("@compute") && tokens.contains("@fragment"));
+        #[cfg(feature = "metal")]
+        for arch in [ObjectArch::AArch64, ObjectArch::X86_64] {
+            let a = check(drivers::accelerated(arch), &k);
+            assert_eq!(a.image.object.unwrap().0, arch);
+            let tokens = a.image.entries.to_string();
+            // Reflection in a compiled library may name texture2d. Check
+            // the payloads themselves instead of searching symbol names.
+            assert_eq!(tokens.matches("b\"MTLB").count(), 2);
+            assert_eq!(tokens.matches("b\"\\xCB\\xFE\\xBA\\xBE").count(), 2);
+            assert!(!tokens.contains("#include <metal_stdlib>"));
         }
     }
     const MIX: [u32; 2] = [0x9e37_79b1, 0x5bd1_e995];
@@ -878,7 +702,7 @@ mod tests {
         for (op, kernel, feature, holds) in served() {
             for arch in [ObjectArch::AArch64, ObjectArch::X86_64] {
                 for (isa, code) in crate::Lattice::new(EXTENT)
-                    .on(Platform::Cpu(arch))
+                    .on(native(arch))
                     .compile(&kernel)
                     .expect("compiles")
                     .tiers()
@@ -951,7 +775,7 @@ mod tests {
             let axes = bounds::scheduled(abi.uniforms.len());
             let jit = crate::codegen::jit_cache::compile_span(&kernel, origin).expect("compiles");
             let linked = crate::Lattice::new(EXTENT)
-                .on(Platform::HOST)
+                .on(HOST)
                 .compile(&kernel)
                 .expect("compiles")
                 .tiers();

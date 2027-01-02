@@ -16,6 +16,10 @@ unsafe extern "C" {
     fn pf_compile(
         definition: usize,
         source: *const c_char,
+        library: *const u8,
+        library_len: usize,
+        archive: *const u8,
+        archive_len: usize,
         message: *mut c_char,
         capacity: usize,
     ) -> *mut c_void;
@@ -486,8 +490,8 @@ impl<T> Program<T> {
             _ => None,
         };
         let image = target.and_then(|t| LinkRegistry::global().device(kernel, t));
-        let pipeline = if let Some((id, (source, tile, lanes))) = image {
-            Pipeline::install(id, (source.to_owned(), (tile, lanes)))?
+        let pipeline = if let Some((id, (library, archive, tile, lanes))) = image {
+            Pipeline::load(id, None, library, archive, (tile, lanes))?
         } else {
             let (source, grid) =
                 linked.compile_with_search(kernel, crate::codegen::internal::TILE, prices.frame)?;
@@ -625,13 +629,26 @@ impl<T: Copy> Program<T> {
 
 impl Pipeline {
     fn install(definition: usize, (code, grid): (String, ([u32; 2], u32))) -> Result<Self, Error> {
-        let source = CString::new(code)?;
+        Self::load(definition, Some(CString::new(code)?), &[], &[], grid)
+    }
+
+    fn load(
+        definition: usize,
+        source: Option<CString>,
+        library: &'static [u8],
+        archive: &'static [u8],
+        grid: ([u32; 2], u32),
+    ) -> Result<Self, Error> {
         let mut message = [0u8; DIAGNOSTIC_BYTES];
-        // SAFETY: source is terminated and message is writable for its stated length.
+        // SAFETY: the optional source is terminated, both images are static, and the diagnostic buffer is writable.
         let raw = unsafe {
             pf_compile(
                 definition,
-                source.as_ptr(),
+                source.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                library.as_ptr(),
+                library.len(),
+                archive.as_ptr(),
+                archive.len(),
                 message.as_mut_ptr().cast(),
                 message.len(),
             )

@@ -7,6 +7,7 @@ use crate::codegen::{
 use crate::ir::Traversal as _;
 use crate::ir::{ExprArena, ExprId, Kernel, arena::BufferDecl, bounds};
 use std::sync::Arc;
+use crate::codegen::linker::Selections;
 
 type Error = Box<dyn std::error::Error>;
 
@@ -32,16 +33,8 @@ impl Backend for WebGpuCompiler<'_> {
     type Program = (u32, String);
     type Error = Error;
 
-    fn extract_rows(
-        &self,
-        kernel: &Kernel,
-        shape: bounds::Axes,
-        model: &crate::search::egraph::decision::SearchModel,
-    ) -> Result<alloc::sync::Arc<(ExprArena, ExprId)>, Error> {
-        Ok(
-            crate::codegen::schedule::Rows::independent(core::num::NonZeroU32::MIN, model)
-                .extract(kernel, shape)?,
-        )
+    fn lanes(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::MIN
     }
     fn search_model(&self) -> &'static crate::search::egraph::decision::SearchModel {
         crate::codegen::wgsl::search_model()
@@ -117,9 +110,19 @@ impl Compilation {
     pub(crate) fn prepare(
         self,
         kernel: &Kernel,
+        open: Option<&mut Vec<BufferDecl>>,
+        image: Option<(u32, &str, [u32; 2])>,
+    ) -> Result<Shader, Error> {
+        self.prepare_with(&mut Selections::new(kernel), open, image)
+    }
+
+    fn prepare_with(
+        self,
+        selections: &mut Selections<'_>,
         mut open: Option<&mut Vec<BufferDecl>>,
         image: Option<(u32, &str, [u32; 2])>,
     ) -> Result<Shader, Error> {
+        let kernel = selections.kernel;
         let Self {
             shape,
             target,
@@ -192,7 +195,7 @@ impl Compilation {
         };
         let (kind, source) = match image {
             Some((kind, source, _)) => (kind, source.to_owned()),
-            None => compiler.compile(kernel, TILE)?,
+            None => selections.emit(&compiler, TILE, compiler.search_model())?,
         };
         Ok(Shader {
             kind,
@@ -208,12 +211,12 @@ impl Compilation {
 
 /// Cross-compile with the portable WebGPU capabilities.
 pub(crate) fn surface(kernel: &Kernel, shape: bounds::Axes) -> Result<String, Error> {
-    portable(kernel, shape, Target::Surface).map(|(_, source, _)| source)
+    portable(&mut Selections::new(kernel), shape, Target::Surface).map(|(_, source, _)| source)
 }
 
 /// Emit a portable module using the baseline capabilities.
 pub(crate) fn portable(
-    kernel: &Kernel,
+    selections: &mut Selections<'_>,
     shape: bounds::Axes,
     target: Target,
 ) -> Result<(u32, String, [u32; 2]), Error> {
@@ -224,6 +227,6 @@ pub(crate) fn portable(
         target,
         caps: WgslCaps::default(),
     }
-    .prepare(kernel, open, None)?;
+    .prepare_with(selections, open, None)?;
     Ok((shader.kind, shader.source, shader.tile))
 }

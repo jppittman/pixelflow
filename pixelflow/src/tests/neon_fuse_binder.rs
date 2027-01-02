@@ -29,7 +29,7 @@ use crate::ir::{Kernel, bounds, OpKind};
 
 fn neon_text_words(kernel: &Kernel, shape: bounds::Axes) -> Vec<u32> {
     let artifact = crate::Lattice::new(shape.extent())
-        .on(aot::Platform::Cpu(crate::codegen::linker::ObjectArch::AArch64))
+        .on(aot::native(crate::codegen::linker::ObjectArch::AArch64))
         .compile(kernel)
         .expect("aot neon");
     let code = artifact.tier_bytes(IsaTag::Neon).expect("neon tier");

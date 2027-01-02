@@ -69,7 +69,7 @@ macro_rules! platform_kernel {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __static_tiers {
-    (wasm: $wasm:literal, wgsl: $wgsl:expr, open: $open:expr $(,)?) => {
-        $crate::__private::aot::LinkedTiers::__from_raw($wasm, $wgsl, $open)
+    (wasm: $wasm:literal, device: $device:expr, open: $open:expr $(,)?) => {
+        $crate::__private::aot::LinkedTiers::__from_raw($wasm, $device, $open)
     };
 }

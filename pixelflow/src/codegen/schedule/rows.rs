@@ -96,16 +96,21 @@ impl<'m> Rows<'m> {
         origin: Option<[f32; 2]>,
         link: crate::codegen::backend::Slots<'_>,
     ) -> Result<Choice<'m>, CompileError> {
-        search.bind_oracle(Some(&crate::codegen::linker::Resolver));
         let shape = search.shape();
-        let selection = search.select_rows(self.target, |candidate, _| {
-            self.layouts(candidate, shape, link)
-        })?;
+        let mut definitions = crate::codegen::linker::Selection::new(search.model(), shape);
+        definitions.prepare(search.term())?;
+        let layouts = |candidate: &ColumnProgram, _: &SearchModel| self.layouts(candidate, shape, link);
+        let selection = if search.term().node().names_a_kernel() {
+            search.scoped(&definitions).select_rows(self.target, layouts)?
+        } else {
+            search.bind_oracle(Some(&crate::codegen::linker::Resolver));
+            search.select_rows(self.target, layouts)?
+        };
         let key = origin
             .filter(|_| link.uniforms.is_empty() && link.buffers.is_empty())
             .and_then(|origin| selection.joint_key(origin, self.model));
         let (mut program, narrow) = selection.into_parts();
-        crate::codegen::linker::Resolver.resolve(&mut program, search.model(), shape)?;
+        definitions.bind(&mut program)?;
         let prepared = narrow.map(Narrow::finish);
         Ok(Choice {
             program,

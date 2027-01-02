@@ -755,7 +755,8 @@ impl Sites {
         };
         let has_nested_inlineable = source.dag().iter().any(|n| match n.get() {
             ExprData::Apply(r) | ExprData::Ref(r) => {
-                !is_opaque(r) && r.kernel().root().names_a_kernel()
+                !is_opaque(r) && oracle.and_then(|o| o.selected(r.key())).is_none()
+                    && r.kernel().root().names_a_kernel()
             }
             _ => false,
         });
@@ -843,7 +844,7 @@ fn expand_inlineable_refs(
         if bodies.contains_key(&key) {
             continue;
         }
-        if k.body().is_none() || oracle.contract(key).is_some_and(|c| !c.inlineable) {
+        if k.body().is_none() || oracle.selected(key).is_some() || oracle.contract(key).is_some_and(|c| !c.inlineable) {
             continue;
         }
         let mut sub = ExprArena::new();
@@ -951,6 +952,8 @@ fn search_with(
     let mut leaves = BTreeMap::new();
     let mut alternatives = vec![];
     let mut deferred = BTreeSet::new();
+    let mut inline_names = BTreeMap::new();
+    let selected = |k: &KernelRef| oracle.and_then(|o| o.selected(k.key()));
     let mut decisions = BTreeMap::new();
     let mut boundaries = BTreeMap::new();
     // Cache only unwarped bodies. Argument maps and demand depend on the site. A concrete reference
@@ -961,6 +964,9 @@ fn search_with(
         definitions
             .entry(k.key())
             .or_insert_with(|| {
+                if let Some(body) = selected(k) {
+                    return (body.clone(), false);
+                }
                 let parent = k.kernel().root().descendants().any(|n| {
                     matches!(*n, ExprData::Apply(_))
                         && n.kids().iter().all(|arg| arg.free_index().is_none())
@@ -973,6 +979,7 @@ fn search_with(
         let id = a.id_of(n);
         if let ExprData::Ref(k) | ExprData::Apply(k) = n.get()
             && !is_opaque_ref(k)
+            && selected(k).is_none()
             && validated.insert(k.key())
         {
             crate::search::egraph::insert::validate_runtime_body(resolve(k).0.term()).map_err(
@@ -1078,6 +1085,21 @@ fn search_with(
                 ))
                 .or_insert_with(|| {
                     let local_model = search.focused("placement", a.term(id));
+                    if local.root().names_a_kernel() {
+                        let body_work = match &contract {
+                            Some(c) => c.factored_work([Variance::X, Variance::Y], bounds::POINT, costs),
+                            None => super::Frequencies::rows(bounds::POINT)
+                                .price(&super::operation_matrix(&local, costs), costs),
+                        };
+                        return local_model.calls.opens_with(Inputs {
+                            calls: 1,
+                            body_work,
+                            shared_factors: shared as u128,
+                            literals: u128::from(literal),
+                            coordinate_work: if composed { body_work } else { 0 },
+                            ..Inputs::default()
+                        }, &costs.extraction.evaluator);
+                    }
                     prices_expansion(
                         Expansion {
                             body: &local,
@@ -1096,7 +1118,18 @@ fn search_with(
                 deferred.insert(key);
             }
             let offer_body = has_call_abi || open;
-            if offer_body || nested {
+            if selected(callee).is_some() && local.root().names_a_kernel() {
+                // A linked body can still be spliced here, but its private
+                // children already have implementations. Quote that exact
+                // body with the same alias mechanism used by shared templates.
+                if open {
+                    let name = &leaves[&key].0;
+                    let alias = KernelStore::intern(&name.kernel().by_ref());
+                    assert!(inline_names.insert(alias.key(), key).is_none());
+                    leaves.insert(alias.key(), (alias.clone(), leaf_variance));
+                    alternatives.push((leaf, caller.push_ref(alias)));
+                }
+            } else if offer_body || nested {
                 let args = [x, y].map(|arg| caller.splice_replacing(a, arg, &cuts));
                 let r = caller.splice_term(local.term());
                 let expansion = caller.warp(r, args);
@@ -1138,10 +1171,10 @@ fn search_with(
     // calling the selected implementation, the other for splicing that
     // very same implementation, with the site's own capture map.
     let mut templates = BTreeMap::<Vec<u8>, Vec<KernelKey>>::new();
-    let mut inline_names = BTreeMap::new();
     let mut reserved = 0usize;
     if matches!(opening, Opening::Selective)
         && calls.len() > 1
+        && calls.values().all(|call| selected(&call.callee).is_none())
         && calls
             .values()
             .all(|c| oracle.and_then(|o| o.protocol(c.callee.key())).is_some())
@@ -1247,6 +1280,7 @@ fn search_with(
     // that never discovered that child. Only project and price live sites.
     let discovered = calls.len();
     calls.retain(|_, call| reached[caller.at(call.leaf)]);
+    inline_names.retain(|_, key| calls.contains_key(key));
     leaves.retain(|key, _| calls.contains_key(key) || inline_names.contains_key(key));
     let job = Job {
         input: crate::search::runtime::Prepared::new(caller.term(outer)),
@@ -1263,6 +1297,7 @@ fn search_with(
     if matches!(opening, Opening::Selective) && alternatives.is_empty() {
         for (key, call) in &calls {
             if call.callee.key() == *key
+                && selected(&call.callee).is_none()
                 && let Some(local) = &call.local
             {
                 groups

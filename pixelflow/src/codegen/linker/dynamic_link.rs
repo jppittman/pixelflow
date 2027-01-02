@@ -1075,17 +1075,23 @@ fn project_factorization(fact: &Factorization) -> RefFactorization {
     }
 }
 
+impl super::Contract {
+    pub(super) fn pricing(&self, body: Option<&Kernel>) -> Option<RefContract> {
+        let cm = self.cost_matrix.as_ref()?;
+        Some(RefContract {
+            variance: self.dependencies,
+            operations: cm.to_operation_matrix(),
+            call_overhead: cm.call_overhead,
+            inlineable: body.is_some(),
+            factorization: project_factorization(&self.factorization),
+        })
+    }
+}
+
 impl LinkOracle for LinkRegistry {
     fn contract(&self, key: KernelKey) -> Option<RefContract> {
         let unit = self.lookup_by_kernel_key(key)?;
-        let cm = unit.contract.cost_matrix.as_ref()?;
-        Some(RefContract {
-            variance: unit.contract.dependencies,
-            operations: cm.to_operation_matrix(),
-            call_overhead: cm.call_overhead,
-            inlineable: unit.body.is_some(),
-            factorization: project_factorization(&unit.contract.factorization),
-        })
+        unit.contract.pricing(unit.body.as_ref())
     }
 
     fn protocol(&self, key: KernelKey) -> Option<Protocol> {

@@ -79,6 +79,12 @@ impl SearchModel {
         }
     }
 
+    /// A callback may reprice identical inputs between requests.
+    #[must_use]
+    pub fn reusable(&self) -> bool {
+        !self.evaluator().has_scheduler()
+    }
+
     pub(crate) fn evaluator(&self) -> &Evaluator {
         &self.costs.extraction.evaluator
     }

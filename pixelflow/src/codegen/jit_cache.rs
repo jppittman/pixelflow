@@ -259,14 +259,8 @@ pub(crate) struct Cpu;
 impl Backend for Cpu {
     type Program = emit::CompileResult;
     type Error = CompileError;
-    fn extract_rows(
-        &self,
-        kernel: &Kernel,
-        shape: bounds::Axes,
-        model: &crate::search::egraph::decision::SearchModel,
-    ) -> Result<alloc::sync::Arc<(ExprArena, ExprId)>, CompileError> {
-        crate::codegen::schedule::Rows::independent(*crate::codegen::PLATFORM_LANES, model)
-            .extract(kernel, shape)
+    fn lanes(&self) -> core::num::NonZeroU32 {
+        *crate::codegen::PLATFORM_LANES
     }
     fn search_model(&self) -> &'static crate::search::egraph::decision::SearchModel {
         crate::codegen::platform_search_model()
@@ -907,7 +901,7 @@ mod tests {
                     option_env!("PF_PRICING") == Some("learned")
                 );
                 let artifact = crate::Lattice::new(SHAPE.extent())
-                    .on(crate::codegen::aot::Platform::HOST)
+                    .on(crate::codegen::aot::HOST)
                     .compile(&first)
                     .expect("compile all tiers");
                 let schedule = bounds::scheduled(second.link_signature().expanded.uniforms.len());

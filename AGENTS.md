@@ -72,6 +72,8 @@ Applications must know as little about GPU, WebGPU and Wasm as they do about Coc
 
 Before changing platform-dependent code, identify the driver and the operation it owes its callers. Reuse the existing driver. Keep concrete types, dependencies, formats, device probes and compatibility decisions private to it. A flag, capability query, enum, build rule or helper that makes callers choose different behavior still leaks the implementation. A caller may choose a CPU or GPU lattice. It must never need to know which GPU API, shader format or installation procedure that selects.
 
+**Look for implementation queries disguised as operations.** Follow the return value. If a caller asks for a backend name, tag, type ID, flag or capability and switches on the answer to do the driver's job, the abstraction has leaked. Changing the return type from an enum to a string changes nothing. Give the driver the operation and let the caller use its result.
+
 **Review by substitution.** If replacing the driver would require changing a caller, the boundary is broken. Verify the same caller through the original interface on the affected targets. Report anything unverified. A successful build alone cannot prove a runtime guarantee.
 
 Do **not** write platform-gnostic code, platform-specific forks, or new `target_os` / `target_arch` / `wasi` / `wasm32` checks without **explicit human authorization**.

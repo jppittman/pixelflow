@@ -96,7 +96,7 @@ fn dylib_cost_matrix_round_trips_identically_with_operation_matrix_including_fol
     assert_eq!(expected_matrix.row(Variance::Y)[OpKind::Abs], 1);
 
     let aot_artifact = crate::Lattice::new(extent)
-        .on(aot::Platform::HOST)
+        .on(aot::HOST)
         .compile(&folded)
         .expect("aot::compile folded kernel");
     let mut static_artifact = aot_artifact.to_static_artifact(&folded);
@@ -162,7 +162,7 @@ fn opaque_dylib_prices_via_cost_matrix_refuses_inlining_and_rejects_dwrt() {
         .matrix(|h| h.known_range().map_or(DEFAULT_UNKNOWN_TRIPS, |r| r.len()));
 
     let aot_artifact = crate::Lattice::new(extent)
-        .on(aot::Platform::HOST)
+        .on(aot::HOST)
         .compile(&heavy)
         .expect("aot::compile heavy kernel");
     let mut static_artifact = aot_artifact.to_static_artifact(&heavy);
@@ -301,7 +301,7 @@ fn ir_carrying_dylib_allows_inline_vs_call_choice_from_abi_cost_matrix() {
         .operations()
         .matrix(|h| h.known_range().map_or(DEFAULT_UNKNOWN_TRIPS, |r| r.len()));
     let aot_artifact = crate::Lattice::new(extent)
-        .on(aot::Platform::HOST)
+        .on(aot::HOST)
         .compile(&callee)
         .expect("aot::compile callee");
     let base_static = aot_artifact.to_static_artifact(&callee);

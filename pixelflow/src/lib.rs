@@ -99,22 +99,24 @@ macro_rules! kernel_author {
     ($name:ident, $grid:expr => $kernel:expr) => {
         #[proc_macro]
         pub fn $name(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-            let (platform, args) = $crate::__private::aot::Platform::request(input.into());
-            assert!(args.is_empty(), "unexpected kernel arguments");
-            ($grid).on(platform).compile(&$kernel)
-                .unwrap_or_else(|e| panic!("compiling {}: {e}", stringify!($name)))
-                .static_kernel()
-                .into()
+            $crate::__private::aot::with_linker!(input, |platform, args| {
+                assert!(args.is_empty(), "unexpected kernel arguments");
+                ($grid).on(platform).compile(&$kernel)
+                    .unwrap_or_else(|e| panic!("compiling {}: {e}", stringify!($name)))
+                    .static_kernel()
+                    .into()
+            })
         }
     };
     ($name:ident, |$lattice:ident| $body:block) => {
         #[proc_macro]
         pub fn $name(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-            let (platform, args) = $crate::__private::aot::Platform::request(input.into());
-            assert!(args.is_empty(), "unexpected kernel arguments");
-            let $lattice = |grid: $crate::Lattice| grid.on(platform);
-            let fields = $body;
-            $crate::__private::aot::Artifact::static_units(&fields).into()
+            $crate::__private::aot::with_linker!(input, |platform, args| {
+                assert!(args.is_empty(), "unexpected kernel arguments");
+                let $lattice = |grid: $crate::Lattice| grid.on(platform);
+                let fields = $body;
+                $crate::__private::aot::Artifact::static_units(&fields).into()
+            })
         }
     };
 }

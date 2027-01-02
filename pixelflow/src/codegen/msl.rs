@@ -166,16 +166,8 @@ impl<'a> Linked<'a> {
 impl Backend for Linked<'_> {
     type Program = (String, Grid);
     type Error = Error;
-    fn extract_rows(
-        &self,
-        kernel: &Kernel,
-        shape: bounds::Axes,
-        model: &crate::search::egraph::decision::SearchModel,
-    ) -> Result<alloc::sync::Arc<(ExprArena, ExprId)>, Error> {
-        Ok(
-            crate::codegen::schedule::Rows::independent(core::num::NonZeroU32::MIN, model)
-                .extract(kernel, shape)?,
-        )
+    fn lanes(&self) -> core::num::NonZeroU32 {
+        core::num::NonZeroU32::MIN
     }
     fn search_model(&self) -> &'static crate::search::egraph::decision::SearchModel {
         metal_search_model()

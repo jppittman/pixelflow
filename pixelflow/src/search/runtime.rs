@@ -456,6 +456,11 @@ impl<'a> Callees<'a> {
                 let root = arena.push_ref(k.clone());
                 return Ok((arena, root));
             }
+            if let Some(body) = self.oracle.and_then(|o| o.selected(k.key())) {
+                let mut arena = ExprArena::new();
+                let root = arena.splice_term(body.term());
+                return Ok((arena, root));
+            }
             // Recursing into another term drops any cached canonical form from
             // the outer input.
             return self
@@ -776,6 +781,22 @@ impl<'a> RowSearch<'a> {
         }
     }
 
+    /// Entry whose direct dependencies the linker must price.
+    pub fn term(&self) -> Term<'a> {
+        self.input.term()
+    }
+
+    /// Borrow this row with the definitions selected for this schedule.
+    pub fn scoped<'s>(&'s self, oracle: &'s dyn tiles::invocation::LinkOracle) -> RowSearch<'s> {
+        RowSearch {
+            input: self.input,
+            shape: self.shape,
+            model: self.model,
+            oracle: Some(oracle),
+            ordinary: None,
+        }
+    }
+
     /// The shape used for extraction and emission.
     #[must_use]
     pub fn shape(&self) -> bounds::Axes {
@@ -881,7 +902,7 @@ impl<'a> RowSearch<'a> {
                 );
                 // Model changes clear this slot. A callback has no stable
                 // identity, so it must never populate the slot or mark it ready.
-                if !self.model.evaluator().has_scheduler() {
+                if self.model.reusable() {
                     self.ordinary = Some(Arc::clone(&term));
                 }
                 term

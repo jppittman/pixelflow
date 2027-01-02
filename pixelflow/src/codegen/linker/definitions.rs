@@ -14,6 +14,62 @@ use crate::search::{
 };
 use alloc::collections::BTreeMap;
 
+/// All outputs of one link share the entry and its concrete argument identities.
+/// Only the schedule and immutable prices participate in selection. Output
+/// representation is an emitter concern. A live policy may change between calls.
+pub(crate) struct Selections<'a> {
+    pub(crate) kernel: &'a Kernel,
+    entries: Vec<Selected<'a>>,
+}
+
+struct Selected<'a> {
+    shape: bounds::Axes,
+    lanes: core::num::NonZeroU32,
+    model: &'a SearchModel,
+    term: alloc::sync::Arc<(crate::ir::ExprArena, crate::ir::ExprId)>,
+}
+
+impl<'a> Selections<'a> {
+    pub(crate) fn new(kernel: &'a Kernel) -> Self {
+        Self { kernel, entries: Vec::new() }
+    }
+
+    pub(crate) fn emit<B: crate::codegen::backend::Backend + ?Sized>(
+        &mut self, backend: &B, shape: bounds::Axes, model: &'a SearchModel,
+    ) -> Result<B::Program, B::Error> {
+        let lanes = backend.lanes();
+        let term = self.rows(lanes, shape, model)?;
+        backend.emit(&term.0, term.1, shape)
+    }
+
+    pub(crate) fn rows(
+        &mut self, lanes: core::num::NonZeroU32, shape: bounds::Axes, model: &'a SearchModel,
+    ) -> Result<alloc::sync::Arc<(crate::ir::ExprArena, crate::ir::ExprId)>, CompileError> {
+        if let Some(hit) = self.entries.iter().find(|e| {
+            e.shape == shape && e.lanes == lanes && core::ptr::eq(e.model, model)
+        }) {
+            return Ok(hit.term.clone());
+        }
+        #[cfg(test)]
+        EXTRACTIONS.set(EXTRACTIONS.get() + 1);
+        let term = crate::codegen::schedule::Rows::independent(lanes, model)
+            .extract(self.kernel, shape)?;
+        let term = match crate::codegen::backend::linked(&term, &self.kernel.link_signature().expanded) {
+            alloc::borrow::Cow::Borrowed(_) => term,
+            alloc::borrow::Cow::Owned(bound) => alloc::sync::Arc::new(bound),
+        };
+        if model.reusable() {
+            self.entries.push(Selected { shape, lanes, model, term: term.clone() });
+        }
+        Ok(term)
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static EXTRACTIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 pub(crate) struct Resolver;
 
 impl LinkOracle for Resolver {
@@ -46,11 +102,7 @@ impl Resolver {
         let slots = &entry.link_signature().expanded;
         let shape = bounds::scheduled(slots.uniforms.len());
         let search = RowSearch::for_kernel(entry, shape).with_oracle(&Resolver);
-        let program = Selection {
-            model: search.model(),
-            shape,
-            definitions: BTreeMap::new(),
-        }.select(entry)?;
+        let program = Selection::new(search.model(), shape).select(entry)?;
         let (arena, root) = &*program.term;
         let mut graph = Graph::default();
         graph.walk(arena.term(*root))?;
@@ -98,19 +150,6 @@ impl Resolver {
         Ok(crate::ir::passes::expand_refs_owned(arena, root))
     }
 
-    pub(crate) fn resolve(
-        self,
-        program: &mut crate::search::runtime::ColumnProgram,
-        model: &SearchModel,
-        shape: bounds::Axes,
-    ) -> Result<(), CompileError> {
-        Selection {
-            model,
-            shape,
-            definitions: BTreeMap::new(),
-        }
-        .bind(program)
-    }
     pub(crate) fn visit(
         self,
         entry: Term<'_>,
@@ -131,13 +170,47 @@ impl Resolver {
     }
 }
 
-struct Selection<'a> {
+pub(crate) struct Selection<'a> {
     model: &'a SearchModel,
     shape: bounds::Axes,
     definitions: BTreeMap<KernelKey, Option<KernelRef>>,
+    contracts: BTreeMap<KernelKey, super::Contract>,
 }
 
-impl Selection<'_> {
+impl LinkOracle for Selection<'_> {
+    fn selected(&self, key: KernelKey) -> Option<&Kernel> {
+        self.definitions.get(&key)?.as_ref()?.body().filter(|k| !k.term().has_dwrt())
+    }
+
+    fn contract(&self, key: KernelKey) -> Option<RefContract> {
+        let name = self.definitions.get(&key).and_then(Option::as_ref);
+        Resolver.contract(key).or_else(|| self.contracts.get(&name?.key())?.pricing(name?.body()))
+    }
+
+    fn protocol(&self, key: KernelKey) -> Option<Protocol> {
+        Resolver.protocol(key)
+    }
+}
+
+impl<'a> Selection<'a> {
+    pub(crate) fn new(model: &'a SearchModel, shape: bounds::Axes) -> Self {
+        Self { model, shape, definitions: BTreeMap::new(), contracts: BTreeMap::new() }
+    }
+
+    // Visit direct edges only. Search sees each selected definition at its
+    // own coordinates; the application supplies the actuals and demand.
+    pub(crate) fn prepare(&mut self, term: Term<'_>) -> Result<(), CompileError> {
+        if !term.node().names_a_kernel() || term.has_dwrt() || term.has_precision() {
+            return Ok(());
+        }
+        for n in term.node().descendants() {
+            if let ExprData::Ref(k) | ExprData::Apply(k) = n.get() {
+                self.resolve(k)?;
+            }
+        }
+        Ok(())
+    }
+
     // An archived reader can still receive a coordinate map. Extract its
     // independent definitions now, preserving the derivative until that map
     // is known. An executable entry has already supplied its lattice map.
@@ -150,9 +223,12 @@ impl Selection<'_> {
                 product: None,
             }
         } else {
+            self.prepare(k.term())?;
+            #[cfg(test)]
+            EXTRACTIONS.set(EXTRACTIONS.get() + 1);
             RowSearch::for_kernel(k, self.shape)
                 .with_search(self.model)
-                .with_oracle(&Resolver)
+                .with_oracle(self)
                 .extract(None)?
         };
         self.bind(&mut body)?;
@@ -174,15 +250,29 @@ impl Selection<'_> {
             return Ok(());
         }
         self.definitions.insert(key, None);
-        let body = self.select(k.kernel())?;
+        use crate::search::runtime::OptimizationError::Admission;
+        let body = self.select(k.kernel()).map_err(|error| match error {
+            CompileError::Optimization(Admission { unit: None, reason }) => {
+                CompileError::Optimization(Admission { unit: Some(key), reason })
+            }
+            other => other,
+        })?;
         let (a, r) = alloc::sync::Arc::unwrap_or_clone(body.term);
-        self.definitions
-            .insert(key, Some(KernelStore::intern(&Kernel::from_parts(a, r))));
+        let selected = KernelStore::intern(&Kernel::from_parts(a, r));
+        if !selected.kernel().term().has_dwrt() && !self.contracts.contains_key(&selected.key()) {
+            let contract = super::Contract::from_term_with_contracts(selected.kernel().term(), |child| {
+                self.contracts.get(&child.key()).cloned()
+            });
+            self.contracts.insert(selected.key(), contract);
+        }
+        // An inlined body may introduce a reference to its selected child.
+        self.definitions.entry(selected.key()).or_insert_with(|| Some(selected.clone()));
+        self.definitions.insert(key, Some(selected));
         Ok(())
     }
     // Search prices a closed application as one leaf. Recover its actual
     // coordinates before any lattice contramap, keeping the definition named.
-    fn bind(
+    pub(crate) fn bind(
         &mut self,
         program: &mut crate::search::runtime::ColumnProgram,
     ) -> Result<(), CompileError> {
@@ -307,6 +397,38 @@ pub(crate) mod tests {
         let target = crate::ir::passes::lower_dwrt(&mut arena, target).unwrap();
         let target = crate::ir::passes::expand_refs(&mut arena, target);
         assert_eq!(value, target);
+    }
+
+    #[test]
+    fn a_selection_serves_both_outputs_and_each_shared_definition_once() {
+        use core::num::NonZeroU32;
+        use crate::codegen::wgsl_program::{self, Target};
+        use crate::codegen::wgsl_compute::ComputeKind;
+
+        let field = nested(Uniform::new(2.)).trunc_to_int().expression();
+        let mut link = Selections::new(&field);
+        let before = EXTRACTIONS.get();
+        let plane = Target::Compute(ComputeKind::WordIndices);
+        let (_, compute, _) = wgsl_program::portable(&mut link, wgsl_program::TILE, plane).unwrap();
+        let (_, surface, _) = wgsl_program::portable(&mut link, wgsl_program::TILE, Target::Surface).unwrap();
+        assert!(compute.contains("@compute") && surface.contains("@fragment"));
+        // The entry, its parent and the leaf reached through both paths.
+        assert_eq!(EXTRACTIONS.get() - before, 3);
+
+        let shape = bounds::fixed([16, 2]);
+        let model = msl::metal_search_model();
+        for target in [msl::Metal::words(), msl::Metal::pixels(msl::Destination::Texture)] {
+            let output = msl::Linked::new(&field, &target, None).unwrap();
+            link.emit(&output, shape, model).unwrap();
+        }
+        assert_eq!(EXTRACTIONS.get() - before, 6);
+        let repriced = held(model);
+        let one = NonZeroU32::MIN;
+        link.rows(one, shape, &repriced).unwrap();
+        link.rows(one, bounds::fixed([32, 2]), &repriced).unwrap();
+        link.rows(NonZeroU32::new(4).unwrap(), shape, &repriced).unwrap();
+        link.rows(one, shape, &repriced).unwrap();
+        assert_eq!(EXTRACTIONS.get() - before, 15);
     }
 
     #[test]

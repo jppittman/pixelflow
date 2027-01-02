@@ -430,13 +430,14 @@ macro_rules! pixel_author {
     ($author:ident, $entry:ident, $pixel:ident) => {
         #[proc_macro]
         pub fn $entry(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-            let (platform, args) = $crate::render::color::aot::Platform::request(input.into());
-            let (grid, kernel) = $author::<$crate::render::$pixel>(args.into());
-            grid.on(platform)
-                .compile(&kernel)
-                .unwrap_or_else(|e| panic!("compiling {}: {e}", stringify!($author)))
-                .static_kernel()
-                .into()
+            $crate::render::color::aot::with_linker!(input, |platform, args| {
+                let (grid, kernel) = $author::<$crate::render::$pixel>(args);
+                grid.on(platform)
+                    .compile(&kernel)
+                    .unwrap_or_else(|e| panic!("compiling {}: {e}", stringify!($author)))
+                    .static_kernel()
+                    .into()
+            })
         }
     };
 }

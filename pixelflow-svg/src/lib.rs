@@ -82,16 +82,17 @@ pub fn include_svg(input: TokenStream) -> TokenStream {
 #[doc(hidden)]
 #[proc_macro]
 pub fn link_svg(input: TokenStream) -> TokenStream {
-    let (platform, input) = aot::Platform::request(input.into());
-    let Some(proc_macro2::TokenTree::Group(args)) = input.into_iter().next() else {
-        panic!("expected SVG request")
-    };
-    let input = TokenStream::from(args.stream());
-    let request = syn::parse_macro_input!(input as Request);
-    match expand(&request, platform) {
-        Ok(tokens) => tokens.into(),
-        Err(error) => error.to_compile_error().into(),
-    }
+    aot::with_linker!(input, |platform, input| {
+        let Some(proc_macro::TokenTree::Group(args)) = input.into_iter().next() else {
+            panic!("expected SVG request")
+        };
+        let input = args.stream();
+        let request = syn::parse_macro_input!(input as Request);
+        match expand(&request, platform) {
+            Ok(tokens) => tokens.into(),
+            Err(error) => error.to_compile_error().into(),
+        }
+    })
 }
 
 struct Request {
@@ -152,7 +153,7 @@ impl Parse for Request {
     }
 }
 
-fn expand(request: &Request, platform: aot::Platform) -> syn::Result<TokenStream2> {
+fn expand<D: aot::Driver>(request: &Request, platform: aot::Linker<D>) -> syn::Result<TokenStream2> {
     let span = request.path.span();
     let fail = |message: String| syn::Error::new(span, message);
     let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {

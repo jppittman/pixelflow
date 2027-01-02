@@ -107,7 +107,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
 
     let kernel = make_uniform_kernel();
     let aot_artifact = crate::Lattice::new(extent)
-        .on(aot::Platform::HOST)
+        .on(aot::HOST)
         .compile(&kernel)
         .expect("aot::compile succeeds");
     let static_artifact = aot_artifact.to_static_artifact(&kernel);
@@ -262,11 +262,11 @@ fn linker_rebinds_a_schedule_over_a_compiled_child() {
     let extent = [16, 2];
     let target = host_target();
     let artifact = crate::Lattice::new(extent)
-        .on(aot::Platform::HOST)
+        .on(aot::HOST)
         .compile(&kernel)
         .unwrap();
     assert_eq!(artifact.contract().signature.uniforms.len(), 2);
-    let web = crate::Lattice::new(extent).on(aot::Platform::Web).compile(&kernel).unwrap();
+    let web = crate::Lattice::new(extent).on(aot::WEB).compile(&kernel).unwrap();
     assert!(web.wasm().starts_with(b"\0asm"));
     let unit = ObjectUnit::opaque(
         artifact.contract().clone(),
@@ -306,7 +306,6 @@ fn linker_rebinds_a_schedule_over_a_compiled_child() {
 #[test]
 fn version_mismatch_and_opaque_unit_behavior() {
     let extent = [8u32, 4u32];
-    let shape = bounds::fixed(extent);
     let width = extent[0] as usize;
     let height = extent[1] as usize;
     let _pitch = width;
@@ -321,7 +320,7 @@ fn version_mismatch_and_opaque_unit_behavior() {
         .sub(&Kernel::y().mul(&Kernel::constant(0.75)))
         .add(&Kernel::constant(4.0));
     let aot_artifact = crate::Lattice::new(extent)
-        .on(aot::Platform::HOST)
+        .on(aot::HOST)
         .compile(&kernel)
         .expect("aot::compile");
     let static_artifact = aot_artifact.to_static_artifact(&kernel);
@@ -436,14 +435,14 @@ fn cross_format_emit_produces_valid_elf_and_macho_magic_headers() {
     let kernel = make_uniform_kernel();
     let extent = [8u32, 8u32];
     let aot_artifact = crate::Lattice::new(extent)
-        .on(aot::Platform::HOST)
+        .on(aot::HOST)
         .compile(&kernel)
         .expect("aot::compile");
     let static_artifact = aot_artifact.to_static_artifact(&kernel);
 
     // Emit ELF64 (both x86-64 and AArch64).
     for arch in [ObjectArch::X86_64, ObjectArch::AArch64] {
-        let aot_artifact = crate::Lattice::new(extent).on(aot::Platform::Cpu(arch)).compile(&kernel).unwrap();
+        let aot_artifact = crate::Lattice::new(extent).on(aot::native(arch)).compile(&kernel).unwrap();
         let unit = ObjectUnit::from_static_artifact(
             static_artifact.clone(),
             aot_artifact.digest,
@@ -460,7 +459,7 @@ fn cross_format_emit_produces_valid_elf_and_macho_magic_headers() {
 
     // Emit Mach-O 64-bit (both x86-64 and AArch64).
     for arch in [ObjectArch::X86_64, ObjectArch::AArch64] {
-        let aot_artifact = crate::Lattice::new(extent).on(aot::Platform::Cpu(arch)).compile(&kernel).unwrap();
+        let aot_artifact = crate::Lattice::new(extent).on(aot::native(arch)).compile(&kernel).unwrap();
         let unit = ObjectUnit::from_static_artifact(
             static_artifact.clone(),
             aot_artifact.digest,
@@ -515,7 +514,7 @@ fn failed_loads_reject_foreign_tier_bad_digest_and_tampered_key_atomically() {
         .mul(&Kernel::constant(2.25))
         .add(&Kernel::y().mul(&Kernel::constant(1.75)));
     let aot_artifact = crate::Lattice::new(extent)
-        .on(aot::Platform::HOST)
+        .on(aot::HOST)
         .compile(&kernel)
         .expect("aot::compile");
     let static_artifact = aot_artifact.to_static_artifact(&kernel);
@@ -641,7 +640,7 @@ fn object_and_dylib_round_trip_preserves_factorization_and_rejects_flag_mismatch
     let extent = [16u32, 4u32];
     let kernel = Kernel::x().sin().add(&Kernel::y().cos());
     let aot_artifact = crate::Lattice::new(extent)
-        .on(aot::Platform::HOST)
+        .on(aot::HOST)
         .compile(&kernel)
         .expect("aot::compile factored kernel");
     let static_artifact = aot_artifact.to_static_artifact(&kernel);

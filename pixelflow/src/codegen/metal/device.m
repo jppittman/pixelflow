@@ -18,7 +18,36 @@ static void failure(char *message, size_t capacity, NSString *stage, NSError *er
              error ? error.localizedDescription.UTF8String : "resource unavailable");
 }
 
-void *pf_compile(uintptr_t definition, const char *source, char *message, size_t capacity) {
+// Metal reads the archive via a URL during pipeline creation.
+static id<MTLComputePipelineState> install(id<MTLDevice> device,
+        MTLComputePipelineDescriptor *pipeline, const void *bytes,
+        size_t length, NSError **error) {
+    NSURL *url = [[[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+                  URLByAppendingPathComponent:NSUUID.UUID.UUIDString]
+                  URLByAppendingPathExtension:@"metallib"];
+    NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:length freeWhenDone:NO];
+    if (![data writeToURL:url options:NSDataWritingWithoutOverwriting error:error]) return nil;
+    MTLBinaryArchiveDescriptor *descriptor = [MTLBinaryArchiveDescriptor new];
+    descriptor.url = url;
+    id<MTLBinaryArchive> archive = [device newBinaryArchiveWithDescriptor:descriptor error:error];
+    id<MTLComputePipelineState> state = nil;
+    if (archive) {
+        pipeline.binaryArchives = @[archive];
+        state = [device newComputePipelineStateWithDescriptor:pipeline
+                    options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:error];
+    }
+    NSError *cleanup = nil;
+    if (![NSFileManager.defaultManager removeItemAtURL:url error:&cleanup]) {
+        *error = cleanup;
+        return nil;
+    }
+    return state;
+}
+
+void *pf_compile(uintptr_t definition, const char *source,
+                 const uint8_t *libraryBytes, size_t libraryLength,
+                 const uint8_t *archiveBytes, size_t archiveLength,
+                 char *message, size_t capacity) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         PFProgram *program = [PFProgram new];
@@ -39,9 +68,21 @@ void *pf_compile(uintptr_t definition, const char *source, char *message, size_t
                     return (__bridge_retained void *)program;
             }
             NSError *error = nil;
-            id<MTLLibrary> library = [device newLibraryWithSource:@(source) options:nil error:&error];
+            id<MTLLibrary> library;
+            MTLComputePipelineDescriptor *pipeline = [MTLComputePipelineDescriptor new];
+            if (source) {
+                library = [device newLibraryWithSource:@(source) options:nil error:&error];
+            } else {
+                if (!libraryLength || !archiveLength) {
+                    failure(message, capacity, @"missing Metal library or archive", nil);
+                    return NULL;
+                }
+                dispatch_data_t data = dispatch_data_create(libraryBytes, libraryLength,
+                    dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{});
+                library = [device newLibraryWithData:data error:&error];
+            }
             if (!library) {
-                failure(message, capacity, @"Metal source", error);
+                failure(message, capacity, @"Metal library", error);
                 return NULL;
             }
             id<MTLFunction> entry = [library newFunctionWithName:@"collapse"];
@@ -49,7 +90,11 @@ void *pf_compile(uintptr_t definition, const char *source, char *message, size_t
                 failure(message, capacity, @"Metal collapse entry", nil);
                 return NULL;
             }
-            program.pipeline = [device newComputePipelineStateWithFunction:entry error:&error];
+            pipeline.computeFunction = entry;
+            program.pipeline = source
+                ? [device newComputePipelineStateWithDescriptor:pipeline
+                    options:MTLPipelineOptionNone reflection:nil error:&error]
+                : install(device, pipeline, archiveBytes, archiveLength, &error);
             if (!program.pipeline) {
                 failure(message, capacity, @"Metal pipeline", error);
                 return NULL;
