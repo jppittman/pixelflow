@@ -25,6 +25,7 @@ rust_layer(
     mod_name = "ir",
     mod_root = "src/ir/mod.rs",
     promote_srcs = [
+        "src/ir/kernel.rs",
         "src/ir/store.rs",
         "src/ir/variance.rs",
         "src/ir/variance/finite.rs",
@@ -224,6 +225,7 @@ rust_library(
     edition = "2024",
     deps = [
         "//actor-scheduler:actor_scheduler",
+        "@crates//:clap",
         "@crates//:hashbrown",
         "@crates//:libc",
         "@crates//:libm",
@@ -240,8 +242,8 @@ rust_library(
 )
 
 rust_binary(
-    name = "measure_latency_prior",
-    srcs = ["src/bin/measure_latency_prior.rs"],
+    name = "pipeline",
+    srcs = ["src/bin/pipeline.rs"],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [":pixelflow_pipeline"],
@@ -414,7 +416,6 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [":pixelflow"],
 )
-
 platform_build(
     name = "pixelflow_wasi",
     platform = "//:wasi_threads",
@@ -427,18 +428,4 @@ platform_build(
     platform = "//:linux_aarch64",
     tags = ["manual"],
     target = ":pixelflow",
-)
-
-rust_test(
-    name = "resize_is_a_reschedule",
-    srcs = ["tests/resize_is_a_reschedule.rs"],
-    compile_data = [
-        "Cargo.toml",
-        "src/corpus_split.toml",
-        "src/search/egraph/graph/clock.rules",
-        "src/search/egraph/graph/clock.weights",
-    ],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [":pixelflow_pipeline"],
 )

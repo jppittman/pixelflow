@@ -653,7 +653,7 @@ impl Kernel {
     }
 
     /// The root expression node handle. Lays the term out as one graph on
-    /// the first call ([`Kernel::rooted`]).
+    /// the first call (`Kernel::rooted`).
     #[must_use]
     pub fn root(&self) -> Node<'_, ExprData> {
         self.layout().entry()
@@ -661,13 +661,13 @@ impl Kernel {
 
     /// The DAG structure.
     #[must_use]
-    pub fn dag(&self) -> &Dag<ExprData> {
+    pub(crate) fn dag(&self) -> &Dag<ExprData> {
         self.layout()
     }
 
     /// The rooted DAG.
     #[must_use]
-    pub fn rooted(&self) -> &Rooted<ExprData> {
+    pub(crate) fn rooted(&self) -> &Rooted<ExprData> {
         self.layout()
     }
 

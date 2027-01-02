@@ -42,7 +42,6 @@ NOT_CHARTER = {
     "test": "required by name in the ruleset already (Test on ubuntu-latest)",
     "cross-target-abi": "required by name in the ruleset already",
     "dependency-advisories": "turns red when the advisory database changes, not when the CL does",
-    "wasm32-status": "informational: continue-on-error, tracks a known gap",
 }
 
 JOB = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(#.*)?$")

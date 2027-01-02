@@ -33,7 +33,7 @@ and traffic that produced its time.
 ## Contract
 [Entry points](mod.rs) include `run_corpus`, `CollapseSession::measure`,
 `features_of`, `write_jsonl` and `read_jsonl`. Use `Stat` for the statistic
-and `predict::report` for the comparison. [Corpus gaps](../../bin/corpus_gaps.rs)
+and `predict::report` for the comparison. [Corpus gaps](../tools/corpus_gaps.rs)
 uses the same fixture format. Session timing shares [drift normalization](../jit_bench.rs).
 
 ## Enforced by

@@ -45,16 +45,16 @@ a baseline at specified kernels, targets and shapes. Trains experimental models.
 - No production crate depends on this harness. Search order, selection of
   equivalent expressions and backend scheduling have [different experimental
   controls](../../../docs/MASTER_PLAN.md#three-different-jobs-for-learning).
-- Never turn a sessionless result into a timing label. Normalize raw
-  `LocalNs` by sentinel drift before subtracting identity overhead in
-  `SessionNs`. Keep the mode and calibration with the result.
-- No inferred performance win from an emitted instruction count alone.
+- Never turn a sessionless result into a timing label. Normalize raw `LocalNs` by
+  sentinel drift before subtracting identity overhead in `SessionNs`, and keep
+  the mode and calibration. An instruction count alone is not a performance win.
 
 ## Contract
-[Library](../lib.rs) exposes `jit_bench`, `collapse_bench`, `journal`,
+The [library](../lib.rs) keeps this private; the `pipeline`
+binary runs [its tools](tools/mod.rs). It holds `jit_bench`, `collapse_bench`, `journal`,
 `schema`, `alloc_probe`, `shader_bench`, `poly` and the default `training`
 feature. [Manifest](../../Cargo.toml) defines tool-specific features, including
-profiling. [Compile cost](../bin/bench_jit_compile_cost.rs) and
+profiling. [Compile cost](tools/bench_jit_compile_cost.rs) and
 extraction witnesses have separate jobs.
 
 ## Enforced by
@@ -77,4 +77,4 @@ ledger](../../../docs/results/2026-09-07-claims-ledger.md) before reusing result
 [Benchmark correction](../../../docs/compiler/2026-09-07-benchmark-correction.md) ·
 [Harness audit](../../../docs/results/2026-08-05-bench-harness-integrity-audit.md) ·
 [Proposed rewrite scoring](../../../docs/compiler/2026-12-23-rewrite-rules-are-kernels.md#learn-which-directions-to-discover) · [Module index](../../../docs/MODULES.md)
-[Crate intent](../../intent.md) · [Module entry](mod.rs)
+[Crate intent](../../intent.md) · [Module entry](mod.rs) · [Tools](tools/intent.md)
