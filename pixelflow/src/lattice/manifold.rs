@@ -223,35 +223,13 @@ impl Manifold {
     /// The scheduler's preferred number of rows per CPU task.
     pub const DEFAULT_BAND_ROWS: u32 = jit_cache::DEFAULT_BAND_ROWS;
 
-    fn factored(kernel: &Kernel, extent: [u32; 2], output: &str) -> Option<Self> {
-        // Always attempt AC spatial factorization (cost-gated inside
-        // `CutStages::try_compile` so trivial kernels produce `None` and
-        // degenerate cleanly to the single residual with zero overhead).
-        match crate::codegen::internal::factored::CutStages::try_compile(kernel, extent) {
-            Ok(Some(cuts)) => {
-                let sig = &kernel.link_signature().expanded;
-                let link = jit_cache::Linked {
-                    kernel: (),
-                    buffers: sig.buffers.clone(),
-                    uniforms: sig.uniforms.clone(),
-                };
-                return Some(SourceProgram(kernel.clone()).bind(
-                    extent,
-                    link,
-                    CompiledForm::Factored(Box::new(cuts)),
-                ));
-            }
-            Ok(None) => None,
-            Err(error) => panic!("Manifold: CPU output `{output}` failed to compile: {error:?}"),
-        }
-    }
-
     pub(crate) fn spans(kernel: &Kernel, extent: [u32; 2]) -> Self {
         assert!(!extent.contains(&0), "empty lattice");
         let origin = [crate::ScheduleParam::new(0), crate::ScheduleParam::new(0)];
         let registry = crate::codegen::linker::LinkRegistry::global();
         let public = &kernel.link_signature().expanded;
         let axes = bounds::scheduled(public.uniforms.len());
+        let mut cuts = None;
         let entries = if let Some(entries) = registry.spans(kernel) {
             entries
         } else {
@@ -259,10 +237,9 @@ impl Manifold {
                 !matches!(kernel.root().get(),crate::ir::ExprData::Ref(k) if k.import().is_some()),
                 "import has no scheduled collapse entry"
             );
-            if !kernel.is_extracted()
-                && let Some(program) = Self::factored(kernel, extent, "lattice")
-            {
-                return program;
+            if !kernel.is_extracted() {
+                cuts = crate::codegen::internal::factored::CutStages::try_compile(kernel, extent)
+                    .expect("failed to compile the projected demand");
             }
             let linked = jit_cache::compile_span(kernel, origin).expect("span compilation failed");
             alloc::vec![(axes, linked.kernel)]
@@ -272,6 +249,7 @@ impl Manifold {
         link.uniforms.push(crate::ScheduleParam::new(1).decl());
         let mut program = Self::from_entries(kernel, extent, link, entries);
         let codes = Arc::get_mut(&mut program.state.codes).expect("new resident span");
+        codes.cuts = cuts;
         codes.make_resident();
         codes.spans = Some(Bindings::new(&codes.link.decls));
         program.uniforms = UniformBlock::for_kernel(kernel);
@@ -391,21 +369,12 @@ impl Manifold {
         linked: jit_cache::Linked<()>,
         compiled: Vec<(bounds::Axes, Arc<CompiledKernel>)>,
     ) -> Self {
-        SourceProgram(kernel.clone()).bind(extent, linked, CompiledForm::Entries(compiled))
+        SourceProgram(kernel.clone()).bind(extent, linked, compiled)
     }
 }
 
-enum CompiledForm {
-    Entries(Vec<(bounds::Axes, Arc<CompiledKernel>)>),
-    Factored(Box<crate::codegen::internal::factored::CutStages>),
-}
-
 impl SourceProgram {
-    fn bind(self, extent: [u32; 2], linked: jit_cache::Linked<()>, form: CompiledForm) -> Manifold {
-        let (compiled, cuts) = match form {
-            CompiledForm::Entries(entries) => (entries, None),
-            CompiledForm::Factored(cuts) => (Vec::new(), Some(*cuts)),
-        };
+    fn bind(self, extent: [u32; 2], linked: jit_cache::Linked<()>, compiled: Vec<(bounds::Axes, Arc<CompiledKernel>)>) -> Manifold {
         let source = self;
 
         let defaults = Bindings::new(&linked.uniforms);
@@ -462,7 +431,7 @@ impl SourceProgram {
                         entries: compiled,
                         linearized: Vec::new(),
                     }),
-                    cuts,
+                    cuts: None,
                 }),
                 directory,
                 cache: None,
@@ -907,6 +876,32 @@ impl Manifold {
         unsafe { self.collapse_at(region, [range.x0(), range.y0()], out.as_mut_ptr().cast()) }
     }
 
+    /// A factorization proves addresses over its finite demand. Other
+    /// regions use the resident span schedule over absolute coordinates.
+    pub(crate) fn collapse_projection<T: crate::lattice::backend::Sample>(
+        &self, range: crate::IndexRange, out: &mut [T],
+    ) -> bool {
+        let Some(cuts) = &self.state.codes.cuts else {return false};
+        if [range.x0(),range.y0()] != [0,0] || cuts.extent() != [range.width(),range.rows()] {return false}
+        assert_eq!(out.len(),range.width()*range.rows());
+        let uniforms=self.uniforms.values().unwrap_or_else(|open|panic!("Manifold: {open}"));
+        let tables=self.state.directory.bases();
+        // SAFETY: Sample is a word, the finite projection covers the checked
+        // dense output, and its bindings live until all stages return.
+        unsafe {
+            cuts.collapse(
+                crate::codegen::internal::factored::CallerBindings {
+                    uniform_decls: &self.state.codes.link.decls,
+                    uniform_values: uniforms,
+                    buffer_decls: &self.state.codes.slots,
+                    table_bases: tables,
+                },
+                crate::codegen::internal::factored::OutputPlane {ptr:out.as_mut_ptr().cast()},
+            );
+        }
+        true
+    }
+
     unsafe fn collapse_at(&self, region: PlaneRegion, origin: [usize; 2], out: *mut f32) {
         if origin == [0, 0]
             && !self.has_spans()
@@ -936,26 +931,6 @@ impl Manifold {
                 uniforms,
                 crate::IndexRange::new(origin[0], origin[1], region.width, region.rows),
             );
-        }
-        if let Some(cuts) = &self.state.codes.cuts {
-            // SAFETY: `tables` has one base pointer per `self.state.codes.slots`
-            // entry, `uniforms` has one value per `self.state.codes.link.decls`
-            // entry, and `check()` established `out` capacity for `region`
-            // at `stride`.
-            unsafe {
-                cuts.collapse(
-                    [region.width, region.rows],
-                    origin,
-                    crate::codegen::internal::factored::CallerBindings {
-                        uniform_decls: &self.state.codes.link.decls,
-                        uniform_values: uniforms,
-                        buffer_decls: &self.state.codes.slots,
-                        table_bases: tables,
-                    },
-                    crate::codegen::internal::factored::OutputPlane { ptr: out },
-                );
-            }
-            return;
         }
         let shape = bounds::fixed([region.width as u32, region.rows as u32]);
         let context = CallContext {

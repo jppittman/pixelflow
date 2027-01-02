@@ -100,6 +100,7 @@ exercises linked kernels without a source body.
 | [Native JIT](../pixelflow/src/codegen/jit_cache.rs) and [AOT](../pixelflow/src/codegen/aot.rs) | The [native driver](../pixelflow/src/codegen/pipeline.rs) uses [RowSearch](../pixelflow/src/search/runtime.rs), restores binding order and emits for the chosen target. | Ordinary extraction can be reused across tiers in a job. A product reduction can depend on the lane count. The ISA and local tile layout determine the code. Active frame dimensions are schedule arguments. |
 | [Certified choices before frame placement](../pixelflow/src/lattice/materialize.rs) | Frame and row selection lower open derivatives before choosing a representation. Frame placement prices [direct and sampled implementations](compiler/2026-12-25-bounded-transfer-tables.md) per shared site at the actual extent, then plans storage for the winner. [Transfer coordinates](compiler/2026-12-25-bounded-transfer-tables.md#discovering-coordinates-from-the-dag) from the source and derivative DAGs enter that same comparison. Selected splicing skips rejected subgraphs within each trial. [Static discovery](../pixelflow/src/search/runtime/tiles/frontier.rs) has no extent and uses a single sample. | Keep unrelated names available for placement. A linked copy serves only to price the candidate. Resolve any new choices introduced by a lookup before quoting it. Product discovery leaves unresolved fields to row selection. |
 | [Bounded nonlinear coordinates](compiler/2026-12-26-bounded-labels.md) | The default CPU frame extractor can share one closed table across different moving maps. [Grouped read trials](../pixelflow/src/search/egraph/extract/grouped.rs) price simultaneous substitutions through the whole root. |
+| [Integer demand](compiler/2027-01-01-demanded-images.md) | The [scalar CPU path](../pixelflow/src/codegen/linker/factored.rs) prices whole and interior images of a zero-based integer rectangle. It composes cell and affine witnesses through the residual ports. | Check the selected producer extents and direct results across bindings, partial cells and resized requests. |
 | [Joint coordinate classes](compiler/2026-12-25-joint-coordinate-classes.md) | A closed grid can emit one immutable row over a joint integer key. The [CPU frame extractor](../pixelflow/src/search/egraph/extract/storage.rs) also prices closed subexpressions against direct work and spatial planes. | Prove every variable path, including intermediate values on the extended producer. Compare pitched output and change just the read price in coverage tests. |
 | [Bounded entries](language/2026-12-22-the-program-states-its-requirement.md#8-when-the-target-chooses) and [NEON register maps](../pixelflow/src/codegen/packed/register_map.rs) | [Row search](../pixelflow/src/search/runtime/precision.rs) prices the settled consumer and legal widths. Revision 3 adds routing prices. JIT and AOT emit the chosen layout. | Keep the precision certificate separate from algebraic equality. Use a shape-local choice for precision rows. Test price reversal and Q14 packing over the full interval. |
 | [Host GF(2) products](../pixelflow/src/codegen/packed.rs) and [incremental root demand](../pixelflow/src/search/egraph/extract/incremental/product.rs) | One [packed row kernel](../pixelflow/src/search/contraction/rows/panel.rs) visits selected rows and accumulates whole words. | Parity uses XOR. Reachability uses OR so multiple uses stay live. The [demand scheduler](../pixelflow/src/search/contraction/rows/demand.rs) prices packed incidence panels, direct scatter and reversible reader counts. Workspace, prices and the number of trials determine the layout. |
@@ -130,6 +131,17 @@ include a fingerprint of the ordered typed weights for named kernels in
 learned builds. AOT emits all native tiers, so its host and the linking
 build must agree on that option even on an x86 build host. A changed table
 or mode requires rebuilding the linked image.
+
+## Residuals before scheduling
+
+[Expression construction](../pixelflow/src/ir/expr.rs), coordinate substitution
+and [arena insertion](../pixelflow/src/ir/arena.rs) share
+[At](../pixelflow/src/ir/variance.rs). It reduces and interns the reader
+before projecting its producer tuple. Placement reads axis bits from the
+tuple. Capture and schedule queries keep named definitions opaque.
+An explicit executable cut opens names to locate the requested producers.
+[Residual identities](compiler/2027-01-01-residual-identities.md) specifies
+the replay law and the limits of structural equality.
 
 ## Frame storage
 
@@ -182,10 +194,9 @@ emits the proved arithmetic through the extracted-row entry, samples integer
 indices and retains each snapshot through the last frame reader. Inputs
 without changing arguments fill once on first demand. The same
 [Boolean demand analysis](../pixelflow/src/search/runtime/tiles/cofactor.rs)
-guards both resident planes and index tables. It packs all completions of
-up to five predicate atoms, tests the XOR of paired cofactors and projects
-out insensitive inputs. Opaque predicates stay free. Wider slices retain
-demand. Reader alternatives combine by union. No floating-point operation
+guards both resident planes and index tables. It compares canonical Boolean cofactors,
+removes insensitive inputs and projects opaque predicates out by existential
+quantification. Reader alternatives combine by union. No floating-point operation
 is interpreted as a Boolean linear map.
 
 [Plan::frame](../pixelflow/src/lattice/materialize.rs) supplies the extent, reuse horizon, binding lifetimes and sampling permissions. [Applications::link](../pixelflow/src/search/runtime/tiles/frontier.rs) expands the source, names, nested call results and their coordinates with one multi-root substitution memo. [Demand](../pixelflow/src/lattice/materialize/domain.rs) intersects guards across consumers. Only an approved continuous call can offer a filtered read. A projected exact plane must have stable inputs and exactly representable indices.

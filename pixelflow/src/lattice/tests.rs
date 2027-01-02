@@ -684,7 +684,7 @@ fn symbolic_exponential_residuals_replay_and_rebind_without_saturation() {
     let y = Kernel::y();
     let exp = x.mul(&y).exp().by_ref();
     for producer in [x.clone(), x.mul(&x), x.sin()] {
-        let f = exp.at(&producer, &y);
+        let f = exp.at([&producer, &y]);
         let (support, open) = f.factor_over(|i| i == KernelInput::X);
         let r = open();
         assert_eq!(support.value, [KernelInput::X].into());

@@ -1,6 +1,5 @@
 //! Exact Boolean cofactors for the guarded edges of the demand pullback.
-//! One u32 packs all completions of five predicates, including repeated
-//! reads of the same predicate. Opaque predicates remain existentially free.
+//! Repeated predicates share an identity. Opaque predicates are quantified out.
 use crate::ir::arena::UniformDecl;
 use crate::ir::{ExprArena, ExprData, ExprId, OpKind, Term};
 
@@ -11,36 +10,36 @@ pub enum Arm {
     Else,
 }
 
-use crate::ir::variance::finite::{classes, predicate_support, predicates};
+use crate::ir::library::Terms;
+use crate::ir::variance::finite::{TRUE, predicates};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Test {
-    bit: u8,
     slot: usize,
     comparison: OpKind,
     limit: u32,
 }
 
 impl Test {
-    fn assignment(&self, values: &[f32]) -> u8 {
+    fn assignment(&self, values: &[f32]) -> bool {
         let x = values[self.slot];
         let limit = f32::from_bits(self.limit);
-        let yes = match self.comparison {
+        match self.comparison {
             OpKind::Lt => x < limit,
             OpKind::Le => x <= limit,
             OpKind::Gt => x > limit,
             OpKind::Ge => x >= limit,
             _ => unreachable!("invalid guard comparison"),
-        };
-        if yes { self.bit } else { 0 }
+        }
     }
 }
 
 /// An existential projection of a Boolean branch onto the arguments known at bind.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Gate {
-    accepted: u32,
-    tests: Vec<Test>,
+    root: usize,
+    tests: Vec<(Test, [usize; 2])>,
 }
 
 impl Gate {
@@ -50,28 +49,27 @@ impl Gate {
     /// The values must supply the slots passed to the projection.
     #[must_use]
     pub fn admits(&self, values: &[f32]) -> bool {
-        let assignment = self.tests.iter().fold(0, |b, t| b | t.assignment(values));
-        self.accepted & (1 << assignment) != 0
+        let mut state = self.root;
+        while state >= 2 {
+            let (test, arms) = &self.tests[state - 2];
+            state = arms[usize::from(test.assignment(values))];
+        }
+        state == 1
     }
 
     /// Construct one guarded edge. None means that every bind must
     /// conservatively preserve demand for this edge.
     #[must_use]
     pub fn project(mask: Term<'_>, arm: Arm, uniforms: &[UniformDecl]) -> Option<Self> {
-        // Beyond the exact width no exclusion is proved. The reader keeps
-        // requesting both branches, exactly as for an opaque expression.
-        let (bits, atoms) = predicates(mask.node())?;
-        // For select(p,a,b) the two Boolean derivatives wrt the data
-        // operands are p and !p. All reader paths must allow an exclusion.
-        let accepted = if arm == Arm::Then { bits } else { !bits };
-        let mut tests = Vec::new();
-        let support = predicate_support(accepted, atoms.len());
-        for (k, node) in atoms.into_iter().enumerate() {
-            let bit = 1 << k;
-            if support & bit == 0 {
-                continue;
-            }
-
+        let cut = predicates(mask.node())?;
+        let (mut d, root) = cut.diagram();
+        let accepted = if arm == Arm::Then {
+            root
+        } else {
+            d.binary(OpKind::BitXor, [root, TRUE])
+        };
+        let mut bound = BTreeMap::new();
+        for (k, node) in cut.key.into_iter().enumerate() {
             let (ExprData::Op(op @ (OpKind::Lt | OpKind::Le | OpKind::Gt | OpKind::Ge)), &[l, r]) =
                 (node.get(), &*node.kids())
             else {
@@ -88,29 +86,54 @@ impl Gate {
             if let ExprData::Const(v) = *r
                 && let Some(limit) = v.real()
             {
-                tests.push(Test {
-                    bit,
-                    slot,
-                    comparison: *op,
-                    limit: limit.to_bits(),
-                });
+                bound.insert(
+                    k,
+                    Test {
+                        slot,
+                        comparison: *op,
+                        limit: limit.to_bits(),
+                    },
+                );
             }
         }
-        let bound = tests.iter().fold(0, |b, t| b | t.bit);
-        let accepted = classes(accepted, bound)
-            .into_iter()
-            .filter(|&(residual, _)| residual != 0)
-            .fold(0, |mask, (_, members)| mask | members);
-        (accepted == 0 || !tests.is_empty()).then_some(Self { accepted, tests })
+        // Existential quantification joins the two residuals of a free port.
+        let mut projected = BTreeMap::from([(0, 0), (TRUE, TRUE)]);
+        for f in d.order(accepted) {
+            if let Some((i, [l, r])) = d.split(f) {
+                let arms = [projected[&l], projected[&r]];
+                let value = if bound.contains_key(&i) {
+                    d.branch(i, arms)
+                } else {
+                    d.binary(OpKind::BitOr, arms)
+                };
+                projected.insert(f, value);
+            }
+        }
+        let root = projected[&accepted];
+        if root == TRUE {
+            return None;
+        }
+        let mut tests = Vec::new();
+        let mut ids = BTreeMap::from([(0, 0), (TRUE, 1)]);
+        for f in d.order(root) {
+            if let Some((i, [l, r])) = d.split(f) {
+                ids.insert(f, tests.len() + 2);
+                tests.push((bound[&i].clone(), [ids[&l], ids[&r]]));
+            }
+        }
+        Some(Self {
+            root: ids[&root],
+            tests,
+        })
     }
 }
 
 // The same cofactor proof is useful before variance analysis. A mask
 // with only one possible value cannot introduce a spatial dependency.
 pub(super) fn constant(a: &ExprArena, root: ExprId) -> Option<bool> {
-    match predicates(a.at(root))?.0 {
+    match predicates(a.at(root))?.diagram().1 {
         0 => Some(false),
-        u32::MAX => Some(true),
+        TRUE => Some(true),
         _ => None,
     }
 }
@@ -152,20 +175,24 @@ mod tests {
     }
 
     #[test]
-    fn the_sixth_atom_cannot_prove_an_exclusion() {
-        let vars: [Uniform; 6] = std::array::from_fn(|_| Uniform::new(1.));
+    fn a_guard_can_depend_on_more_than_a_machine_word_of_atoms() {
+        let vars: [Uniform; 80] = std::array::from_fn(|_| Uniform::new(1.));
         let decls = vars.map(|v| v.decl());
-        let mut guards = vars.iter().map(|u| u.kernel().gt(&Kernel::constant(0.)));
-        let first = guards.next().unwrap();
-        let five = guards.by_ref().take(4).fold(first, |x, y| x.and(&y));
-        let six = five.and(&guards.next().unwrap());
-        let mut a = ExprArena::new();
-        let r = a.splice_term(five.term());
-        let gate = Gate::project(a.term(r), Arm::Then, &decls).expect("exact width");
-        assert!(gate.admits(&[1.; 6]));
-        assert!(!gate.admits(&[0.; 6]));
-        let r = a.splice_term(six.term());
-        assert!(Gate::project(a.term(r), Arm::Then, &decls).is_none());
-        assert!(Gate::project(a.term(r), Arm::Else, &decls).is_none());
+        let mask = vars
+            .iter()
+            .map(|u| u.kernel().gt(&Kernel::constant(0.)))
+            .reduce(|a, b| a.and(&b))
+            .unwrap();
+        let [yes, no] =
+            [Arm::Then, Arm::Else].map(|arm| Gate::project(mask.term(), arm, &decls).unwrap());
+        let mut values = [1.; 80];
+        assert!(yes.admits(&values));
+        assert!(!no.admits(&values));
+        for i in 0..80 {
+            values[i] = 0.;
+            assert!(!yes.admits(&values));
+            assert!(no.admits(&values));
+            values[i] = 1.;
+        }
     }
 }

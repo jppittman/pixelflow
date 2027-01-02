@@ -148,6 +148,43 @@ impl JointKey {
         out
     }
 
+    /// Exact coordinate witnesses for the current integer demand. The
+    /// same affine proof recognizes identity arguments after composition.
+    pub(crate) fn integer_images(
+        term: Term<'_>,
+        shape: bounds::Axes,
+    ) -> SideTable<crate::ir::variance::SpatialImage> {
+        let extent = shape.extent();
+        let origin = [0.; 2];
+        let grid = Grid::new(shape, origin).expect("integer demand must be exactly representable");
+        let (_, facts) = analyze(&[term.node()], [grid, grid]);
+        crate::ir::variance::spatial_images(
+            term,
+            extent,
+            |n| {
+                let fact = facts[n]?;
+                let linear = fact.form?;
+                if fact.sort != Sort::Real || linear.may_negative_zero {
+                    return None;
+                }
+                let ([base, x, y], frac) = linear.forms[0].coefficients();
+                let unit = 1_i64.checked_shl(frac)?;
+                match (base, x, y) {
+                    (0, a, 0) if a == unit => Some(0),
+                    (0, 0, b) if b == unit => Some(1),
+                    _ => None,
+                }
+            },
+            |t| {
+                let [Some(step)] = facts[t.node()]?.key? else {
+                    return None;
+                };
+                let (key, strip) = Self::strip(shape, step, origin)?;
+                (slope(t, [grid, strip])? == step).then_some((step as usize, key.keys() as usize))
+            },
+        )
+    }
+
     /// Original consumer lattice.
     #[must_use]
     pub fn shape(&self) -> bounds::Axes {

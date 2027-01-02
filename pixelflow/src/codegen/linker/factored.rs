@@ -1,47 +1,23 @@
-//! Internal Ashenhurst–Curtis (AC) spatial factorization stages for [`Manifold`](crate::Manifold).
-//!
-//! Splits a [`Kernel`] — including arbitrarily nested `Ref`/`Apply` callees,
-//! without inlining their residual bodies — along strict spatial cut boundaries
-//! (`CONST`, `X`, `Y`) using the exact pullback rules of [`Factorization`]:
-//!
-//! - **`CONST` cuts** compile once at `bounds::fixed([1, 1])` and run once
-//!   per collapse into scalar wire [`UniformIdentity`] slots.
-//! - X and Y cuts and the residual share the scheduled span ABI. A tile
-//!   binds the global sample origin and each strip's local origin. Strip
-//!   capacity is fixed, active lengths come from the caller.
-//!
-//! [`CutStages`] is `Send + Sync` and `&self`-callable across parallel worker
-//! threads; per-thread scratch storage is reused with zero steady-state heap
-//! allocation.
+//! A demanded integer lattice, its projected producers and one residual.
+//! Every shape gets its own proof and compiled schedule. A fresh binding
+//! runs the same schedule against the caller's current tables and uniforms.
 
-use crate::ir::Traversal as _;
-extern crate std;
-
-#[cfg(test)]
-use alloc::sync::Arc;
-use alloc::vec;
-use alloc::vec::Vec;
+use crate::ir::{bounds, Traversal as _};
+use alloc::{sync::Arc, vec::Vec};
 use core::cell::RefCell;
 
-use crate::codegen::emit::CallContext;
-use crate::codegen::error::CompileError;
-use crate::codegen::jit_cache;
-use crate::codegen::linker::v1alpha1::{Factorization, strict_bound_index};
-use crate::ir::arena::{
-    BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId, UniformDecl, UniformId,
-    UniformIdentity,
+use crate::codegen::{emit::CallContext, error::CompileError, jit_cache, platform_frame_model};
+use crate::ir::{
+    ExprArena, ExprData, ExprId, Kernel, OpKind, Variance,
+    arena::{BufferDecl, BufferIdentity, UniformDecl, UniformIdentity},
+    variance::{self, Residual, SpatialImage},
 };
-use crate::ir::bounds;
-use crate::ir::dag::{Node, SideTable};
-use crate::ir::expr::ExprData;
-use crate::ir::kernel::Kernel;
-use crate::ir::kind::OpKind;
-use crate::ir::store::KernelStore;
-use crate::ir::term::Term;
-use crate::ir::variance::{self, Variance};
-use crate::search::egraph::CostModel;
+use crate::search::{
+    representation::JointKey,
+    runtime::tiles::{Frequencies, cache_cost::Inputs, operation_matrix},
+};
 
-/// Caller-supplied uniform and buffer bindings resolved by each cut stage.
+/// Caller-supplied bindings in the order of the original program.
 pub struct CallerBindings<'a> {
     pub uniform_decls: &'a [UniformDecl],
     pub uniform_values: &'a [f32],
@@ -49,326 +25,102 @@ pub struct CallerBindings<'a> {
     pub table_bases: *const *const f32,
 }
 
-/// Dense output plane written by a cut stage or final residual.
-#[derive(Clone, Copy)]
+/// Dense destination in the caller's current extent.
 pub struct OutputPlane {
     pub ptr: *mut f32,
 }
 
-struct StageRunner<'a> {
-    stages: &'a CutStages,
-    tile: [usize; 2],
-    bindings: CallerBindings<'a>,
-    scratch: &'a mut StageScratch,
+#[derive(Clone, Copy)]
+enum Wire {
+    Output,
+    Scalar(UniformIdentity),
+    Table(BufferIdentity),
 }
 
-impl StageRunner<'_> {
-    unsafe fn run(
-        &mut self,
-        stage: &jit_cache::Linked,
-        out: OutputPlane,
-        span: Option<([usize; 2], usize)>,
-    ) {
-        self.scratch.uniform_values.clear();
-        for decl in &stage.uniforms {
-            let val = if decl.id == self.stages.strip_origin_x {
-                self.tile[0] as f32
-            } else if decl.id == self.stages.strip_origin_y {
-                self.tile[1] as f32
-            } else if let Some(axis) = self.stages.origin.iter().position(|&id| id == decl.id) {
-                span.expect("missing stage origin").0[axis] as f32
-            } else if let Some(&(_, v)) = self
-                .scratch
-                .const_values
-                .iter()
-                .find(|&&(id, _)| id == decl.id)
-            {
-                v
-            } else if let Some(slot) = self
-                .bindings
-                .uniform_decls
-                .iter()
-                .position(|u| u.id == decl.id)
-            {
-                self.bindings.uniform_values[slot]
-            } else {
-                decl.default.expect("missing cut argument")
-            };
-            self.scratch.uniform_values.push(val);
-        }
-
-        if let Some((_, count)) = span {
-            assert!((1..=CAPACITY).contains(&count));
-            self.scratch.uniform_values.push(count as f32);
-        }
-        self.scratch.table_ptrs.clear();
-        for decl in &stage.buffers {
-            let ptr = if let Some(i) = self
-                .stages
-                .x_cut_kernels
-                .iter()
-                .position(|(id, _)| *id == decl.id)
-            {
-                // SAFETY: `x_strips` was sized to at least `x_cut_kernels.len() * CAPACITY`.
-                unsafe { self.scratch.x_strips.as_ptr().add(i * CAPACITY) }
-            } else if let Some(i) = self
-                .stages
-                .y_cut_kernels
-                .iter()
-                .position(|(id, _)| *id == decl.id)
-            {
-                // SAFETY: `y_strips` was sized to at least `y_cut_kernels.len() * CAPACITY`.
-                unsafe { self.scratch.y_strips.as_ptr().add(i * CAPACITY) }
-            } else if let Some(slot) = self
-                .bindings
-                .buffer_decls
-                .iter()
-                .position(|b| b.id == decl.id)
-            {
-                // SAFETY: `table_bases` has `buffer_decls.len()` valid entries.
-                unsafe { *self.bindings.table_bases.add(slot) }
-            } else {
-                panic!(
-                    "Manifold: missing buffer binding for {:?} ({}x{})",
-                    decl.id, decl.width, decl.height
-                );
-            };
-            self.scratch.table_ptrs.push(ptr);
-        }
-
-        let ctx = CallContext {
-            tables: self.scratch.table_ptrs.as_ptr(),
-            uniforms: self.scratch.uniform_values.as_ptr(),
-        };
-        // SAFETY: `table_ptrs`, `uniform_values`, and `out` are live
-        // for the synchronous call and match `stage`'s linked slot schema.
-        unsafe {
-            stage.kernel.call_tables(ctx, out.ptr);
-        }
-    }
+struct Stage {
+    code: jit_cache::Linked,
+    wire: Wire,
+    offset: usize,
+    image: SpatialImage,
 }
 
-/// Per-thread reusable scratch buffers for [`CutStages::collapse`].
-///
-/// Compiled JIT stages are leaf machine code and never re-enter
-/// `CutStages::collapse`, so a thread-local `RefCell` provides zero-contention,
-/// zero-allocation scratch storage across parallel worker threads.
-struct StageScratch {
-    const_values: Vec<(UniformIdentity, f32)>,
-    x_strips: Vec<f32>,
-    y_strips: Vec<f32>,
-    uniform_values: Vec<f32>,
-    table_ptrs: Vec<*const f32>,
+enum Output {
+    Evaluate(jit_cache::Linked),
+    Expand(SpatialImage),
 }
 
-impl StageScratch {
-    const fn new() -> Self {
-        Self {
-            const_values: Vec::new(),
-            x_strips: Vec::new(),
-            y_strips: Vec::new(),
-            uniform_values: Vec::new(),
-            table_ptrs: Vec::new(),
-        }
-    }
+struct Plan {
+    stages: Vec<Stage>,
+    words: usize,
+    output: Output,
 }
 
-std::thread_local! {
-    static STAGE_SCRATCH: RefCell<StageScratch> = const { RefCell::new(StageScratch::new()) };
-}
-
-const CAPACITY: usize = crate::ir::bounds::SPAN_WORDS;
-
-/// Hoisted AC-factorization cut stages owned directly by [`Manifold`](crate::Manifold).
-///
-/// Always `Send + Sync` and `&self`-callable for any `PlaneRegion`
-/// origin and `[width, rows]` extent.
+/// Each entry owns its producer shapes, slot declarations and consumer.
 pub struct CutStages {
-    strip_origin_x: UniformIdentity,
-    strip_origin_y: UniformIdentity,
-    const_cuts: Vec<(UniformIdentity, jit_cache::Linked)>,
-    origin: [UniformIdentity; 2],
-    x_cut_kernels: Vec<(BufferIdentity, jit_cache::Linked)>,
-    y_cut_kernels: Vec<(BufferIdentity, jit_cache::Linked)>,
-    residual: jit_cache::Linked,
+    initial: (bounds::Axes, Plan),
 }
 
 impl CutStages {
-    /// Inspect `kernel` at `extent` and, if AC factorization is strictly
-    /// cheaper than unfactored execution under `CostModel::latency_prior()`,
-    /// split and compile its cut stages plus initial residual.
-    ///
-    /// Returns `Ok(None)` when the extent is 1D, the kernel exposes no
-    /// profitable cuts, or all cuts collapse to the residual.
     pub fn try_compile(kernel: &Kernel, extent: [u32; 2]) -> Result<Option<Self>, CompileError> {
-        let [width, height] = extent;
-        if width <= 1 || height <= 1 {
-            return Ok(None);
-        }
-
-        let factorization = Factorization::from_term(kernel.term());
-        if factorization.is_empty() || !worth_factoring(kernel, &factorization, extent) {
-            return Ok(None);
-        }
-
-        let shape = bounds::fixed([CAPACITY as u32; 2]);
-        let strip_origin_x = crate::ir::ScheduleParam::new(0).identity();
-        let strip_origin_y = crate::ir::ScheduleParam::new(0).identity();
-        let mut split = Splitter {
-            shape,
-            strip_origin_x,
-            strip_origin_y,
-            const_cuts: Vec::new(),
-            x_cuts: Vec::new(),
-            y_cuts: Vec::new(),
-        };
-
-        let root_warp = WarpContext {
-            warp_vars: [Variance::X, Variance::Y],
-            warp_axes: [Some(0), Some(1)],
-            warp_kernels: [Kernel::x(), Kernel::y()],
-        };
-        let root_out = variance::table(kernel.term().node().dag())[kernel.term().node()];
-        let residual_kernel = split.split_kernel(kernel, &root_warp, root_out)?;
-
-        if split.const_cuts.is_empty() && split.x_cuts.is_empty() && split.y_cuts.is_empty() {
-            return Ok(None);
-        }
-
-        let const_shape = bounds::fixed([1, 1]);
-        let mut const_cuts = Vec::with_capacity(split.const_cuts.len());
-        for (uid, cut_kernel) in split.const_cuts {
-            const_cuts.push((uid, jit_cache::compile(&cut_kernel, const_shape)?));
-        }
-
-        let origin = [
-            crate::ir::ScheduleParam::new(0),
-            crate::ir::ScheduleParam::new(0),
-        ];
-        let compile = |field: &Kernel| jit_cache::compile_span(field, origin);
-        let x_cut_kernels = split
-            .x_cuts
-            .into_iter()
-            .map(|(id, k)| Ok((id, compile(&k)?)))
-            .collect::<Result<_, CompileError>>()?;
-        let y_cut_kernels = split
-            .y_cuts
-            .into_iter()
-            .map(|(id, k)| {
-                let column = k.at([Kernel::constant(0.), Kernel::x()]);
-                Ok((id, compile(&column)?))
-            })
-            .collect::<Result<_, CompileError>>()?;
-        Ok(Some(Self {
-            strip_origin_x,
-            strip_origin_y,
-            const_cuts,
-            origin: origin.map(|p| p.identity()),
-            x_cut_kernels,
-            y_cut_kernels,
-            residual: compile(&residual_kernel)?,
+        let shape = bounds::fixed(extent);
+        Ok(Plan::project(kernel, shape)?.map(|plan| Self {
+            initial: (shape, plan),
         }))
     }
 
-    pub fn cut_counts(&self) -> (usize, usize, usize) {
-        (
-            self.const_cuts.len(),
-            self.x_cut_kernels.len(),
-            self.y_cut_kernels.len(),
-        )
+    pub fn extent(&self) -> [usize; 2] {
+        self.initial.0.extent().map(|n| n as usize)
     }
 
-    /// Execute all cut stages in topological order (`CONST` -> `X` -> `Y` ->
-    /// `XY` residual) into `out` for an arbitrary region.
-    ///
-    /// # Safety
-    ///
-    /// - `out.ptr` must be writable for `(region.rows - 1) * out.stride + region.width`
-    ///   4-byte elements.
-    /// - `bindings.table_bases` must point to at least `bindings.buffer_decls.len()`
-    ///   valid buffer base pointers (matching `bindings.buffer_decls`) that outlive
-    ///   this call.
-    /// - `bindings.uniform_values.len()` must equal `bindings.uniform_decls.len()`.
-    pub unsafe fn collapse(
-        &self,
-        [width, rows]: [usize; 2],
-        origin: [usize; 2],
-        bindings: CallerBindings<'_>,
-        out: OutputPlane,
-    ) {
-        let [x0, y0] = origin;
-        for (base, n) in origin.into_iter().zip([width, rows]) {
-            assert!(
-                base.checked_add(n)
-                    .is_some_and(|end| end as u64 <= crate::ir::Fold::EXACT_BOUND + 1)
-            );
+    /// Counts of the scalar and two single-axis projections at the initial extent.
+    pub fn cut_counts(&self) -> (usize, usize, usize) {
+        let mut counts = (0, 0, 0);
+        for stage in &self.initial.1.stages {
+            match stage.image {
+                SpatialImage::POINT => counts.0 += 1,
+                SpatialImage::Grid([_, 0]) => counts.1 += 1,
+                SpatialImage::Grid([0, _]) => counts.2 += 1,
+                _ => {}
+            }
         }
-        STAGE_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            let mut runner = StageRunner {
-                stages: self,
-                tile: [0, 0],
-                bindings,
-                scratch: &mut scratch,
-            };
+        counts
+    }
 
-            // Stage 1: CONST cuts at [1, 1].
-            runner.scratch.const_values.clear();
-            for (uid, stage) in &self.const_cuts {
-                let mut scalar = [0.0_f32; 1];
-                // SAFETY: caller pointers are valid and `scalar` holds 1 element.
-                unsafe {
-                    runner.run(
-                        stage,
-                        OutputPlane {
-                            ptr: scalar.as_mut_ptr(),
-                        },
-                        None,
+    /// # Safety
+    /// The caller provides one live base pointer per declared table and
+    /// writable, disjoint storage for the full dense output.
+    pub unsafe fn collapse(&self, bindings: CallerBindings<'_>, out: OutputPlane) {
+        let extent = self.extent();
+        let plan = &self.initial.1;
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.values.resize(plan.words, 0.);
+            // SAFETY: the allocation stays fixed until all stages return.
+            // Each producer writes its own disjoint range.
+            unsafe {
+                for (i, stage) in plan.stages.iter().enumerate() {
+                    let dst = scratch.values.as_mut_ptr().add(stage.offset);
+                    scratch.run(
+                        stage
+                            .image
+                            .extent(self.initial.0.extent())
+                            .map(|n| n as usize),
+                        &stage.code,
+                        &plan.stages[..i],
+                        &bindings,
+                        dst,
                     );
                 }
-                runner.scratch.const_values.push((*uid, scalar[0]));
-            }
-
-            // Strip storage matches the bounds declared to Gather, including
-            // lanes outside the active prefix in a partial vector.
-            runner
-                .scratch
-                .x_strips
-                .resize(self.x_cut_kernels.len() * CAPACITY, 0.);
-            runner
-                .scratch
-                .y_strips
-                .resize(self.y_cut_kernels.len() * CAPACITY, 0.);
-            for top in (0..rows).step_by(CAPACITY) {
-                let h = (rows - top).min(CAPACITY);
-                runner.tile = [x0, y0 + top];
-                for (i, (_, stage)) in self.y_cut_kernels.iter().enumerate() {
-                    // SAFETY: the column is transposed, with h <= CAPACITY.
-                    unsafe {
-                        let ptr = runner.scratch.y_strips.as_mut_ptr().add(i * CAPACITY);
-                        runner.run(stage, OutputPlane { ptr }, Some(([y0 + top, 0], h)));
+                match &plan.output {
+                    Output::Evaluate(code) => {
+                        scratch.run(extent, code, &plan.stages, &bindings, out.ptr)
                     }
-                }
-                for left in (0..width).step_by(CAPACITY) {
-                    let w = (width - left).min(CAPACITY);
-                    runner.tile[0] = x0 + left;
-                    for (i, (_, stage)) in self.x_cut_kernels.iter().enumerate() {
-                        // SAFETY: each cut owns one full strip.
-                        unsafe {
-                            let ptr = runner.scratch.x_strips.as_mut_ptr().add(i * CAPACITY);
-                            runner.run(stage, OutputPlane { ptr }, Some(([x0 + left, 0], w)));
-                        }
-                    }
-                    for y in top..top + h {
-                        // SAFETY: this tile covers [left,left+w) of row y.
-                        unsafe {
-                            let ptr = out.ptr.add(y * width + left);
-                            runner.run(
-                                &self.residual,
-                                OutputPlane { ptr },
-                                Some(([x0 + left, y0 + y], w)),
-                            );
-                        }
+                    Output::Expand(image) => {
+                        let len = extent[0]
+                            .checked_mul(extent[1])
+                            .expect("output size overflow");
+                        let output = core::slice::from_raw_parts_mut(out.ptr, len);
+                        expand(*image, &scratch.values, extent[0], output);
                     }
                 }
             }
@@ -376,449 +128,374 @@ impl CutStages {
     }
 }
 
-/// Principled cost-model gate deciding whether AC factorization is strictly
-/// cheaper than unfactored execution on `extent`.
-///
-/// - On flat kernels (no `Ref`/`Apply`), `Nest` already hoists `CONST` and `Y`
-///   into outer loops, so only `X`-cut savings justify splitting.
-/// - On kernels with `Ref`/`Apply` calls, hoisting `CONST`, `X`, and `Y` cuts
-///   out of callees before residual compilation saves across all three axes.
-fn worth_factoring(kernel: &Kernel, factorization: &Factorization, extent: [u32; 2]) -> bool {
-    let w = u128::from(extent[0]);
-    let h = u128::from(extent[1]);
-    let model = CostModel::latency_prior();
-    let gather_cost = model.cost(OpKind::Gather) as u128;
-
-    let cut_cost = |bound: Variance| -> (u128, u128) {
-        factorization.cut(bound).map_or((0, 0), |c| {
-            let cost = c
-                .ops
-                .iter()
-                .map(|e| e.count.saturating_mul(model.cost(e.op) as u128))
-                .sum();
-            (c.wire_fields.len() as u128, cost)
-        })
-    };
-
-    let (_const_wires, const_cost) = cut_cost(Variance::CONST);
-    let (x_wires, x_cost) = cut_cost(Variance::X);
-    let (y_wires, y_cost) = cut_cost(Variance::Y);
-
-    let x_wire_cost = x_wires
-        .saturating_mul(gather_cost)
-        .saturating_mul(w)
-        .saturating_mul(h);
-    let y_wire_cost = y_wires.saturating_mul(gather_cost).saturating_mul(h);
-    let x_savings = x_cost.saturating_mul(w).saturating_mul(h.saturating_sub(1));
-
-    if kernel.root().names_a_kernel() {
-        let const_savings = const_cost.saturating_mul(w.saturating_mul(h).saturating_sub(1));
-        let y_savings = y_cost.saturating_mul(h).saturating_mul(w.saturating_sub(1));
-        const_savings
-            .saturating_add(x_savings)
-            .saturating_add(y_savings)
-            > x_wire_cost.saturating_add(y_wire_cost)
-    } else {
-        x_savings > x_wire_cost.saturating_add(y_wire_cost)
-    }
+#[derive(Default)]
+struct Scratch {
+    values: Vec<f32>,
+    uniforms: Vec<f32>,
+    tables: Vec<*const f32>,
 }
 
-/// Composed coordinate warp from the top-level frame `(X_top, Y_top)` into the
-/// currently visited callee's formal coordinates `(Var(0), Var(1))`.
-struct WarpContext {
-    /// Spatial variance of the callee's formal `[X, Y]` in top-level coordinates.
-    warp_vars: [Variance; 2],
-    /// Which formal axis (`Some(0)` or `Some(1)`) of this callee is literally
-    /// top-level `X_top` (`warp_axes[0]`) or `Y_top` (`warp_axes[1]`).
-    warp_axes: [Option<u8>; 2],
-    /// Top-level [`Kernel`] expressions supplying this callee's formal `[X, Y]`.
-    warp_kernels: [Kernel; 2],
+std::thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::default();
 }
 
-impl WarpContext {
-    /// Compose this warp with a child call's warp arguments `[wx, wy]` expressed
-    /// in the current callee's term.
-    fn compose(
-        &self,
-        term: Term<'_>,
-        [wx, wy]: [Node<'_, ExprData>; 2],
-        scopes: &SideTable<Variance>,
-    ) -> Self {
-        let wx_kernel = substitute_kernel_vars(
-            &extract_subkernel_from_term(term.at(wx)),
-            &self.warp_kernels,
-        );
-        let wy_kernel = substitute_kernel_vars(
-            &extract_subkernel_from_term(term.at(wy)),
-            &self.warp_kernels,
-        );
-        let vx = scopes[wx].pullback(self.warp_vars);
-        let vy = scopes[wy].pullback(self.warp_vars);
-        let x_axis = if is_bare_var(&wx_kernel, 0) {
-            Some(0)
-        } else if is_bare_var(&wy_kernel, 0) {
-            Some(1)
-        } else {
-            None
-        };
-        let y_axis = if is_bare_var(&wx_kernel, 1) {
-            Some(0)
-        } else if is_bare_var(&wy_kernel, 1) {
-            Some(1)
-        } else {
-            None
-        };
-        Self {
-            warp_vars: [vx, vy],
-            warp_axes: [x_axis, y_axis],
-            warp_kernels: [wx_kernel, wy_kernel],
-        }
-    }
-}
-
-struct Splitter {
-    shape: bounds::Axes,
-    strip_origin_x: UniformIdentity,
-    strip_origin_y: UniformIdentity,
-    const_cuts: Vec<(UniformIdentity, Kernel)>,
-    x_cuts: Vec<(BufferIdentity, Kernel)>,
-    y_cuts: Vec<(BufferIdentity, Kernel)>,
-}
-
-impl Splitter {
-    /// Split `kernel` under `warp`, lifting its strict spatial cuts (and its
-    /// nested callees' strict spatial cuts, without inlining their residuals)
-    /// into `self.const_cuts`, `self.x_cuts`, and `self.y_cuts`, and returning
-    /// the residual [`Kernel`].
-    fn split_kernel(
+impl Scratch {
+    unsafe fn run(
         &mut self,
-        kernel: &Kernel,
-        warp: &WarpContext,
-        top_out: Variance,
-    ) -> Result<Kernel, CompileError> {
-        // Differentiate before splitting this definition. Replacing any
-        // operand with a strip read would destroy its derivative.
-        let lowered;
-        let kernel = if kernel
-            .root()
-            .descendants()
-            .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt)))
-        {
-            let mut arena = ExprArena::new();
-            let root = arena.splice_term(kernel.term());
-            let root = crate::ir::passes::link_derivative_operands(&mut arena, root);
-            let root = crate::ir::passes::lower_dwrt(&mut arena, root)
-                .map_err(crate::search::runtime::OptimizationError::Derivative)?;
-            let (arena, root) = arena.compact(root);
-            lowered = Kernel::from_parts(arena, root).with_reachable_buffers_from(kernel);
-            &lowered
-        } else {
-            kernel
-        };
-        let term = kernel.term();
-        let root = term.node();
-        let dag = root.dag();
-        let scopes = variance::table(dag);
-        let out = scopes[root];
-
-        // Mirror Factorization::from_term_with_contracts guard.
-        if term.has_precision()
-            || root.free_index().is_some()
-            || !out.without(Variance::COORDS).is_const()
-            || out == Variance::CONST
-        {
-            return Ok(kernel.clone());
-        }
-
-        // Pass 1: Top-down liveness and local spatial cut boundary discovery
-        // (matching `Factorization::from_term_with_contracts`).
-        let mut live = dag.side_table(false);
-        let mut boundary = dag.side_table(false);
-        live[root] = true;
-        for n in dag.iter().rev() {
-            if !live[n] {
-                continue;
-            }
-            if matches!(
-                n.get(),
-                ExprData::Fold(h)
-                    if h.known_range()
-                        .is_some_and(crate::ir::fold::KnownRange::is_empty)
-            ) {
-                continue;
-            }
-            let apply_used = match n.get() {
-                ExprData::Apply(k) => {
-                    let v = k.variance();
-                    Some([
-                        v.depends_on(crate::ir::internal::AXIS_ALL[0].var()),
-                        v.depends_on(crate::ir::internal::AXIS_ALL[1].var()),
-                    ])
-                }
-                _ => None,
-            };
-            let parent_spatial = scopes[n].without(Variance::BINDERS);
-            for (i, c) in n.children().enumerate() {
-                if apply_used.is_some_and(|used| i < 2 && !used[i]) {
-                    continue;
-                }
-                live[c] = true;
-                let v = scopes[c];
-                if v != parent_spatial
-                    && v != out
-                    && !v.depends_on_binder()
-                    && v.without(Variance::COORDS).is_const()
-                    && v.without(out).is_const()
-                    && c.free_index().is_none()
-                    && (!c.is_leaf() || matches!(c.get(), ExprData::Ref(_)))
-                {
-                    boundary[c] = true;
-                }
-            }
-        }
-
-        // Pass 2: Bottom-up rewrite into `res_arena`, lifting strict boundaries
-        // and recursively splitting nested `Ref`/`Apply` callees without inlining.
-        let mut res_arena = ExprArena::new();
-        let mut buf_map: Vec<BufferId> = Vec::with_capacity(term.env().buffers.len());
-        for decl in term.env().buffers.iter() {
-            buf_map.push(res_arena.declare_buffer(*decl));
-        }
-        let mut uni_map: Vec<UniformId> = Vec::with_capacity(term.env().uniforms.len());
-        for decl in term.env().uniforms.iter() {
-            uni_map.push(res_arena.declare_uniform(*decl));
-        }
-
-        // Lazily declare the two origin-offset uniforms at most once per arena.
-        let mut origin_x_slot: Option<UniformId> = None;
-        let mut origin_y_slot: Option<UniformId> = None;
-
-        let mut mapped: Vec<Option<ExprId>> = vec![None; dag.len()];
-
-        for n in dag.iter() {
-            if !live[n] {
-                continue;
-            }
-            let local_v = scopes[n];
-
-            let pulled_v = local_v.pullback(warp.warp_vars);
-            let lift_target = if boundary[n]
-                && !pulled_v.depends_on_binder()
-                && pulled_v.without(Variance::COORDS).is_const()
-                && pulled_v != Variance::COORDS
-                && pulled_v != top_out
-                && pulled_v.without(top_out).is_const()
-                && strict_bound_index(pulled_v).is_some()
+        [width, rows]: [usize; 2],
+        code: &jit_cache::Linked,
+        stages: &[Stage],
+        caller: &CallerBindings<'_>,
+        dst: *mut f32,
+    ) {
+        self.uniforms.clear();
+        for decl in &code.uniforms[..code.uniforms.len() - 2] {
+            let value = if let Some(stage) = stages
+                .iter()
+                .find(|p| matches!(p.wire, Wire::Scalar(id) if id == decl.id))
             {
-                match pulled_v {
-                    Variance::CONST => Some(LiftStage::Const),
-                    Variance::X => warp.warp_axes[0].map(LiftStage::X),
-                    Variance::Y => warp.warp_axes[1].map(LiftStage::Y),
-                    _ => None,
-                }
+                self.values[stage.offset]
             } else {
-                None
+                let slot = caller
+                    .uniform_decls
+                    .iter()
+                    .position(|u| u.id == decl.id)
+                    .expect("missing projected uniform binding");
+                caller.uniform_values[slot]
             };
-
-            let built = match n.get() {
-                ExprData::Ref(k) if k.body().is_some() => {
-                    let child_top_out = if lift_target.is_some() {
-                        pulled_v
-                    } else {
-                        top_out
-                    };
-                    let child_res = self.split_kernel(k.kernel(), warp, child_top_out)?;
-                    res_arena.push_ref(KernelStore::intern(&child_res))
-                }
-                ExprData::Apply(k) if k.body().is_some() => {
-                    let kids = n.kids();
-                    let wx = kids[0];
-                    let wy = kids[1];
-                    let child_warp = warp.compose(term, [wx, wy], &scopes);
-                    let child_top_out = if lift_target.is_some() {
-                        pulled_v
-                    } else {
-                        top_out
-                    };
-                    let child_res = self.split_kernel(k.kernel(), &child_warp, child_top_out)?;
-                    let m_wx = mapped[crate::ir::internal::node_index(wx) as usize]
-                        .unwrap_or_else(|| res_arena.push_const(0.0));
-                    let m_wy = mapped[crate::ir::internal::node_index(wy) as usize]
-                        .unwrap_or_else(|| res_arena.push_const(0.0));
-                    res_arena.push_apply(KernelStore::intern(&child_res), m_wx, m_wy)
-                }
-                _ => NodeRemap {
-                    nodes: &mapped,
-                    buffers: &buf_map,
-                    uniforms: &uni_map,
-                }
-                .copy_node(&mut res_arena, n),
-            };
-
-            let final_id = match lift_target {
-                None => built,
-                Some(LiftStage::Const) => {
-                    let cut_raw = extract_subkernel(&res_arena, built);
-                    let cut_kernel = substitute_kernel_vars(&cut_raw, &warp.warp_kernels);
-                    let uid = UniformIdentity::mint();
-                    let u_slot = res_arena.declare_uniform(UniformDecl {
-                        id: uid,
-                        default: Some(0.0),
-                    });
-                    self.const_cuts.push((uid, cut_kernel));
-                    res_arena.push_uniform(u_slot)
-                }
-                Some(LiftStage::X(x_axis)) => {
-                    let cut_raw = extract_subkernel(&res_arena, built);
-                    let cut_kernel = substitute_kernel_vars(&cut_raw, &warp.warp_kernels);
-                    let bid = BufferIdentity::mint();
-                    let b_slot = res_arena.declare_buffer(BufferDecl {
-                        id: bid,
-                        width: self.shape.extent()[0],
-                        height: 1,
-                    });
-                    self.x_cuts.push((bid, cut_kernel));
-                    let u_slot = *origin_x_slot.get_or_insert_with(|| {
-                        res_arena.declare_uniform(UniformDecl {
-                            id: self.strip_origin_x,
-                            default: Some(0.0),
-                        })
-                    });
-                    let coord = axis_index_uniform(&mut res_arena, x_axis, u_slot);
-                    let zero = res_arena.push_const(0.0);
-                    res_arena.push_gather(b_slot, coord, zero)
-                }
-                Some(LiftStage::Y(y_axis)) => {
-                    let cut_raw = extract_subkernel(&res_arena, built);
-                    let cut_kernel = substitute_kernel_vars(&cut_raw, &warp.warp_kernels);
-                    let bid = BufferIdentity::mint();
-                    let b_slot = res_arena.declare_buffer(BufferDecl {
-                        id: bid,
-                        width: 1,
-                        height: self.shape.extent()[1],
-                    });
-                    self.y_cuts.push((bid, cut_kernel));
-                    let u_slot = *origin_y_slot.get_or_insert_with(|| {
-                        res_arena.declare_uniform(UniformDecl {
-                            id: self.strip_origin_y,
-                            default: Some(0.0),
-                        })
-                    });
-                    let zero = res_arena.push_const(0.0);
-                    let coord = axis_index_uniform(&mut res_arena, y_axis, u_slot);
-                    res_arena.push_gather(b_slot, zero, coord)
-                }
-            };
-
-            mapped[crate::ir::internal::node_index(n) as usize] = Some(final_id);
+            self.uniforms.push(value);
         }
-
-        let res_root =
-            mapped[crate::ir::internal::node_index(root) as usize].expect("root must be mapped");
-        let (compacted, compacted_root) = res_arena.compact(res_root);
-        Ok(Kernel::from_parts(compacted, compacted_root))
+        self.tables.clear();
+        for decl in &code.buffers {
+            let ptr = if let Some(stage) = stages
+                .iter()
+                .find(|p| matches!(p.wire, Wire::Table(id) if id == decl.id))
+            {
+                self.values[stage.offset..].as_ptr()
+            } else {
+                let slot = caller
+                    .buffer_decls
+                    .iter()
+                    .position(|b| b.id == decl.id)
+                    .expect("missing projected table binding");
+                // SAFETY: one live base per caller declaration.
+                unsafe { *caller.table_bases.add(slot) }
+            };
+            self.tables.push(ptr);
+        }
+        let base = self.uniforms.len();
+        self.uniforms.resize(base + 3, 0.);
+        for y in 0..rows {
+            for x in (0..width).step_by(bounds::SPAN_WORDS) {
+                let count = (width - x).min(bounds::SPAN_WORDS);
+                self.uniforms[base..].copy_from_slice(&[x as f32, y as f32, count as f32]);
+                let ctx = CallContext {
+                    tables: self.tables.as_ptr(),
+                    uniforms: self.uniforms.as_ptr(),
+                };
+                // SAFETY: each scheduled span writes only its part of this dense stage.
+                unsafe { code.kernel.call_tables(ctx, dst.add(y * width + x)) };
+            }
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-enum LiftStage {
-    Const,
-    X(u8),
-    Y(u8),
+fn expand(image: SpatialImage, values: &[f32], width: usize, output: &mut [f32]) {
+    match image {
+        SpatialImage::Row { step, .. } => {
+            for (i, row) in output.chunks_exact_mut(width).enumerate() {
+                row.copy_from_slice(&values[i * step..][..width]);
+            }
+        }
+        SpatialImage::Grid([dx, dy]) => {
+            let dx = if dx == 0 { width } else { dx };
+            let dy = if dy == 0 { output.len() / width } else { dy };
+            let cols = width.div_ceil(dx);
+            assert_eq!(
+                values.len(),
+                cols * (output.len() / width).div_ceil(dy),
+                "wrong producer extent"
+            );
+            let band = width.checked_mul(dy).expect("band size overflow");
+            for (rows, cells) in output.chunks_mut(band).zip(values.chunks_exact(cols)) {
+                let (first, rest) = rows.split_at_mut(width);
+                if dx == 1 {
+                    first.copy_from_slice(cells);
+                } else {
+                    for (span, &value) in first.chunks_mut(dx).zip(cells) {
+                        span.fill(value);
+                    }
+                }
+                for row in rest.chunks_exact_mut(width) {
+                    row.copy_from_slice(first);
+                }
+            }
+        }
+    }
 }
 
-/// Build the 0-based strip index expression `Var(axis) - Uniform(origin_slot)`.
-fn axis_index_uniform(arena: &mut ExprArena, axis: u8, origin_slot: UniformId) -> ExprId {
-    let v = arena.push_var(axis);
-    let off = arena.push_uniform(origin_slot);
-    arena.push_binary(OpKind::Sub, v, off)
+fn producer(source: &ExprArena, id: ExprId, image: SpatialImage) -> Kernel {
+    let mut body = ExprArena::new();
+    let mut value = body.splice(source, id);
+    if let SpatialImage::Grid(steps) = image {
+        let mut replacements = Vec::new();
+        for (axis, d) in [0u8, 1].into_iter().zip(steps) {
+            if d > 1 {
+                let x = body.push_var(axis);
+                let scale = body.push_const(d as f32);
+                replacements.push((axis, body.push_binary(OpKind::Mul, x, scale)));
+            }
+        }
+        if !replacements.is_empty() {
+            value = body.substitute_vars_with(value, &replacements);
+        }
+    }
+    Kernel::from_parts(body, value)
 }
 
-/// Remapping tables for copying nodes from a source DAG into a target arena.
-struct NodeRemap<'a> {
-    nodes: &'a [Option<ExprId>],
-    buffers: &'a [BufferId],
-    uniforms: &'a [UniformId],
+fn address(arena: &mut ExprArena, image: SpatialImage) -> [ExprId; 2] {
+    match image {
+        SpatialImage::Row { step, .. } => {
+            let x = arena.push_var(0);
+            let y = arena.push_var(1);
+            let s = arena.push_const(step as f32);
+            let offset = arena.push_binary(OpKind::Mul, y, s);
+            [
+                arena.push_binary(OpKind::Add, x, offset),
+                arena.push_const(0.),
+            ]
+        }
+        SpatialImage::Grid(steps) => core::array::from_fn(|i| match steps[i] {
+            0 => arena.push_const(0.),
+            1 => arena.push_var(i as u8),
+            d => {
+                let x = arena.push_var(i as u8);
+                let size = arena.push_const(d as f32);
+                let pos = arena.push_binary(OpKind::Div, x, size);
+                arena.push_unary(OpKind::Floor, pos)
+            }
+        }),
+    }
 }
 
-impl NodeRemap<'_> {
-    /// Copy one node from a source DAG into `dst`, remapping its children,
-    /// buffer ids, and uniform ids through `self`.
-    fn copy_node(&self, dst: &mut ExprArena, node: Node<'_, ExprData>) -> ExprId {
-        let child_id = |c: Node<'_, ExprData>| {
-            self.nodes[crate::ir::internal::node_index(c) as usize]
-                .expect("child must be mapped before parent in topological order")
+// Compare the same operation matrix at the two schedules. A named
+// reader can call its producer at every point. An ordinary row traversal
+// already hoists its invariant and second-axis operations.
+fn profitable(
+    field: &Kernel,
+    shape: bounds::Axes,
+    image: SpatialImage,
+    named: bool,
+    read: Option<&Kernel>,
+) -> bool {
+    let model = platform_frame_model();
+    let counts = operation_matrix(field, &model.costs);
+    let grid = image.extent(shape.extent());
+    let area = shape.evals(Variance::COORDS);
+    let visits = if named {
+        Frequencies([area; 4])
+    } else {
+        Frequencies::rows(shape)
+    };
+    let removed = visits.price(&counts, &model.costs);
+    let stores = u128::from(grid[0]) * u128::from(grid[1]);
+    let fill = Frequencies::rows(bounds::fixed(grid)).price(&counts, &model.costs);
+    let mut inputs = Inputs {
+        removed,
+        ..Inputs::plane(
+            fill.checked_add(stores).expect("fill cost overflow"),
+            stores,
+        )
+    };
+    match (image, read) {
+        (_, None) => inputs.read = area.into(),
+        (SpatialImage::POINT, _) => {}
+        (SpatialImage::Grid([0, _]), _) => inputs.y_reads = shape.extent()[1].into(),
+        (SpatialImage::Grid([_, 0]), _) => inputs.x_reads = area.into(),
+        (SpatialImage::Row { .. }, _) => inputs.read = area.into(),
+        // Price the actual address program, including its gather, when
+        // replacing a read with the same repeated-index traversal.
+        (SpatialImage::Grid([dx, dy]), Some(read)) if dx > 1 && dy > 1 => {
+            let ops = operation_matrix(read, &model.costs);
+            inputs.read = Frequencies::rows(shape).price(&ops, &model.costs);
+        }
+        (SpatialImage::Grid(_), _) => inputs.xy_reads = area.into(),
+    }
+    let scores = model.calls.score(inputs);
+    scores.materialize < scores.direct
+}
+
+fn lookup(image: SpatialImage, [width, height]: [u32; 2]) -> (Wire, Kernel) {
+    let mut a = ExprArena::new();
+    let (wire, read) = if image == SpatialImage::POINT {
+        let id = UniformIdentity::mint();
+        let slot = a.declare_uniform(UniformDecl { id, default: None });
+        (Wire::Scalar(id), a.push_uniform(slot))
+    } else {
+        let id = BufferIdentity::mint();
+        let slot = a.declare_buffer(BufferDecl { id, width, height });
+        let [x, y] = address(&mut a, image);
+        (Wire::Table(id), a.push_gather(slot, x, y))
+    };
+    (wire, Kernel::from_parts(a, read))
+}
+
+impl Plan {
+    fn project(kernel: &Kernel, shape: bounds::Axes) -> Result<Option<Self>, CompileError> {
+        use SpatialImage as S;
+        let extent = shape.extent();
+        if extent
+            .iter()
+            .any(|&n| n <= 1 || u64::from(n) > crate::ir::Fold::EXACT_BOUND)
+        {
+            return Ok(None);
+        }
+        // A bare table application only changes the address. The
+        // ordinary traversal already hoists its invariant arithmetic.
+        let named = kernel.root().descendants().any(|n| match n.get() {
+            ExprData::Ref(k) | ExprData::Apply(k) => {
+                !matches!(*k.kernel().root(), ExprData::Op(OpKind::Gather))
+            }
+            _ => false,
+        });
+        let linked = kernel.linked();
+        // Substitution under a derivative would change its calculus. A
+        // raw read may require a guard that only exists in the consumer.
+        if linked.term().has_precision()
+            || linked.root().descendants().any(|n| {
+                matches!(
+                    *n,
+                    ExprData::Op(OpKind::Dwrt | OpKind::RawGather)
+                        | ExprData::Param(_)
+                        | ExprData::Placeholder(_)
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let mut source = ExprArena::new();
+        let root = source.splice_term(linked.term());
+        let term = source.term(root);
+        let images = JointKey::integer_images(term, shape);
+        let dag = source.dag();
+        let output = term.node();
+        let image = images[output];
+        let is_address = |n: crate::ir::Node<'_, ExprData>| {
+            matches!(images[n], S::Row { .. }) && n.children().all(|c| images[c] != images[n])
         };
-        match node.get() {
-            ExprData::Var(i) => dst.push_var(*i),
-            ExprData::Const(lit) => dst.push_lit(*lit),
-            ExprData::Param(i) => dst.push_param(*i),
-            ExprData::Buffer(id) => dst.push_buffer(self.buffers[id.0 as usize]),
-            ExprData::Uniform(id) => dst.push_uniform(self.uniforms[id.0 as usize]),
-            ExprData::Ref(k) => dst.push_ref(k.clone()),
-            ExprData::Apply(k) => {
-                let kids = node.kids();
-                let wx = self.nodes[crate::ir::internal::node_index(kids[0]) as usize]
-                    .unwrap_or_else(|| dst.push_const(0.0));
-                let wy = self.nodes[crate::ir::internal::node_index(kids[1]) as usize]
-                    .unwrap_or_else(|| dst.push_const(0.0));
-                dst.push_apply(k.clone(), wx, wy)
-            }
-            ExprData::Op(op) => {
-                let kids: Vec<ExprId> = node.children().map(child_id).collect();
-                dst.push_nary(*op, &kids)
-            }
-            ExprData::Fold(header) => {
-                let kids = node.kids();
-                let init = child_id(kids[0]);
-                let step = child_id(kids[1]);
-                let mut val_iter = kids[2..].iter().map(|&c| child_id(c));
-                let (lo, hi) = header.attach(&mut val_iter);
-                dst.push_fold(header.fold(), [lo, hi], [init, step])
-            }
-            ExprData::Precision(spec) => {
-                let kids: Vec<ExprId> = node.children().map(child_id).collect();
-                dst.push_precision(spec.clone(), &kids)
-            }
-            ExprData::Placeholder(id) => crate::ir::internal::push_placeholder(dst, *id),
+        let size = |image: S| {
+            let [w, h] = image.extent(extent);
+            u64::from(w) * u64::from(h)
+        };
+        if !matches!(image, S::POINT | S::FULL | S::Grid([1, 0] | [0, 1]))
+            && size(image) <= crate::ir::Fold::EXACT_BOUND
+            && !is_address(output)
+            && profitable(&linked, shape, image, false, None)
+        {
+            let field = producer(&source, root, image);
+            let code = jit_cache::compile_span(
+                &field,
+                [
+                    crate::ir::ScheduleParam::new(0),
+                    crate::ir::ScheduleParam::new(0),
+                ],
+            )?;
+            let stage = Stage {
+                code,
+                wire: Wire::Output,
+                offset: 0,
+                image,
+            };
+            return Ok(Some(Self {
+                stages: alloc::vec![stage],
+                words: usize::try_from(size(image)).expect("image exceeds address space"),
+                output: Output::Expand(image),
+            }));
         }
+
+        let mut boundary = dag.side_table(false);
+        for n in output.descendants() {
+            for c in variance::live_children(n) {
+                // Avoid separating a product from the operation that
+                // can consume it with a single rounding.
+                let fused =
+                    matches!(n.kind(), OpKind::Add | OpKind::Sub) && c.kind() == OpKind::Mul;
+                boundary[c] |= !fused && size(images[c]) < size(images[n]);
+            }
+        }
+        let mut stages = Vec::new();
+        let mut words = 0usize;
+        let mut consumer = ExprArena::new();
+        let mut residual = Residual {
+            source: &source,
+            root,
+            key: Vec::new(),
+        };
+        let mut reads = Vec::new();
+        for n in dag.iter().filter(|&n| boundary[n]) {
+            let image = images[n];
+            if image == S::FULL
+                || size(image) > crate::ir::Fold::EXACT_BOUND
+                || !matches!(*n, ExprData::Op(_))
+                || n.free_index().is_some()
+                || is_address(n)
+                || (n.kind() == OpKind::Floor && matches!(image, S::Grid([0, d] | [d, 0]) if d > 1))
+            {
+                continue;
+            }
+            let extent = image.extent(extent);
+            residual.root = source.id_of(n);
+            let id = residual.apply(&mut consumer, &reads);
+            let field = producer(&consumer, id, S::FULL);
+            let (wire, read) = lookup(image, extent);
+            if !profitable(&field, shape, image, named, Some(&read)) {
+                continue;
+            }
+            let field = if matches!(image, S::Grid([x,y]) if x>1 || y>1) {
+                producer(&consumer, id, image)
+            } else {
+                field
+            };
+            let code = jit_cache::compile_span(
+                &field,
+                [
+                    crate::ir::ScheduleParam::new(0),
+                    crate::ir::ScheduleParam::new(0),
+                ],
+            )?;
+            stages.push(Stage {
+                code,
+                wire,
+                offset: words,
+                image,
+            });
+            words = words
+                .checked_add(usize::try_from(size(image)).expect("image exceeds address space"))
+                .expect("producer scratch overflow");
+            residual.key.push(source.id_of(n));
+            reads.push(consumer.splice_term(read.term()));
+        }
+        residual.root = root;
+        if stages.is_empty() {
+            return Ok(None);
+        }
+        let value = residual.apply(&mut consumer, &reads);
+        let (consumer, value) = consumer.compact(value);
+        let field = Kernel::from_parts(consumer, value);
+        let code = jit_cache::compile_span(
+            &field,
+            [
+                crate::ir::ScheduleParam::new(0),
+                crate::ir::ScheduleParam::new(0),
+            ],
+        )?;
+        Ok(Some(Self {
+            stages,
+            words,
+            output: Output::Evaluate(code),
+        }))
     }
 }
-
-/// Extract the compacted sub-kernel rooted at `root` from `arena`.
-fn extract_subkernel(arena: &ExprArena, root: ExprId) -> Kernel {
-    extract_subkernel_from_term(arena.term(root))
-}
-
-/// Extract a compacted standalone [`Kernel`] from a [`Term`].
-fn extract_subkernel_from_term(term: Term<'_>) -> Kernel {
-    let mut sub = ExprArena::new();
-    let new_root = sub.splice_term(term);
-    let (compacted, compacted_root) = sub.compact(new_root);
-    Kernel::from_parts(compacted, compacted_root)
-}
-
-/// Substitute `Var(0) -> coords[0]` and `Var(1) -> coords[1]` inside `kernel`.
-///
-/// Fast-paths the identity substitution `(Var(0), Var(1))` with a cheap clone.
-fn substitute_kernel_vars(kernel: &Kernel, coords: &[Kernel; 2]) -> Kernel {
-    if is_bare_var(&coords[0], 0) && is_bare_var(&coords[1], 1) {
-        return kernel.clone();
-    }
-    let mut arena = ExprArena::new();
-    let root = arena.splice_term(kernel.term());
-    let x_id = arena.splice_term(coords[0].term());
-    let y_id = arena.splice_term(coords[1].term());
-    let substituted = arena.substitute_vars_with(root, &[(0, x_id), (1, y_id)]);
-    let (compacted, compacted_root) = arena.compact(substituted);
-    Kernel::from_parts(compacted, compacted_root)
-}
-
-/// True when `kernel` is a bare coordinate leaf `Var(axis)`.
-fn is_bare_var(kernel: &Kernel, axis: u8) -> bool {
-    matches!(*kernel.term().node().get(), ExprData::Var(v) if v == axis)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1153,6 +830,150 @@ mod tests {
         assert!(
             manifold_linear.cut_counts().is_none(),
             "cheap linear x * 100 + y must not trigger factorization"
+        );
+    }
+    #[test]
+    fn the_address_must_hold_for_every_input_and_every_point() {
+        use SpatialImage as S;
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let c = Kernel::constant;
+        let image = |field: Kernel| {
+            let linked = field.linked();
+            JointKey::integer_images(linked.term(), bounds::fixed([87, 63]))[linked.root()]
+        };
+        let bucket = |i: &Kernel, d: f32| i.div(&c(d)).floor();
+        let centered = x.sub(&c(40.)).mul(&c(1.)).add(&c(40.));
+        let a = bucket(&centered, 20.);
+        let b = bucket(&y, 16.);
+        assert_eq!(image(a.add(&b).sin()), S::Grid([20, 16]));
+        assert_eq!(image(a.add(&bucket(&x, 10.))), S::Grid([10, 0]));
+        assert_eq!(image(a.add(&bucket(&x, 16.))), S::Grid([1, 0]));
+        assert_eq!(image(a.add(&b).add(&x)), S::Grid([1, 16]));
+        assert_eq!(
+            image(x.add(&y.mul(&c(2.))).exp()),
+            S::Row { step: 2, keys: 211 }
+        );
+        let shift = Uniform::new(0.);
+        assert_eq!(image(bucket(&x.add(&shift.kernel()), 20.)), S::Grid([1, 0]));
+        assert_eq!(
+            image(x.div(&Uniform::new(20.).kernel()).floor()),
+            S::Grid([1, 0])
+        );
+        assert_eq!(image(x.mul(&c(1. / 25.)).floor()), S::Grid([1, 0]));
+    }
+
+    // Match the in-range approximation contract in transcendental_jit.
+    const EXP_REL_TOL: f32 = 2e-4;
+
+    #[test]
+    fn overlapping_rows_share_the_exponential_and_rebind_its_other_input() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let u = Uniform::new(0.125);
+        let h = x.add(&y).mul(&Kernel::constant(-1. / 256.));
+        let kernel = h.add(&u.kernel()).exp();
+        let extent = [480, 270];
+        let plan = CutStages::try_compile(&kernel, extent)
+            .unwrap()
+            .expect("shared row");
+        assert_eq!(plan.initial.1.words, 749);
+        assert!(matches!(
+            plan.initial.1.output,
+            Output::Expand(SpatialImage::Row { step: 1, keys: 749 })
+        ));
+        let program = Lattice::new(extent).compile(&kernel);
+        for value in [0.125, -0.25] {
+            let mut block = program.block();
+            block.set(u, value).unwrap();
+            let bound = program.with_uniforms(&block);
+            for [w, h] in [[480, 270], [17, 11], [1, 1]] {
+                let grid = Lattice::frame(w, h);
+                let actual = grid.collapse(&bound);
+                for (i, &got) in actual.buffer().iter().enumerate() {
+                    let want = (value - (i % w + i / w) as f32 / 256.).exp();
+                    assert!(
+                        (got - want).abs() <= EXP_REL_TOL * want,
+                        "{w}x{h} at {i}: {got} != {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_reader_runs_once_per_cell_including_partial_edges() {
+        let c = Kernel::constant;
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let label = |axis: &Kernel| axis.div(&c(20.)).floor();
+        let index = label(&x).add(&label(&y).mul(&c(24.)));
+        let values: Vec<f32> = (0..336).map(|i| (i % 17) as f32).collect();
+        let table = crate::DiscreteManifold::new(values.clone(), 336, 1).kernel();
+        let sample = table.at([index, c(0.)]);
+        let square = sample.mul(&sample);
+        let field = square.mul(&square);
+        let extent = [480, 270];
+        let plan = CutStages::try_compile(&field, extent)
+            .unwrap()
+            .expect("cell image");
+        assert_eq!(plan.initial.1.words, 24 * 14);
+        assert!(matches!(
+            plan.initial.1.output,
+            Output::Expand(SpatialImage::Grid([20, 20]))
+        ));
+        let program = Lattice::new(extent).compile(&field);
+        for [w, h] in [[480, 270], [83, 43], [7, 5]] {
+            let result = Lattice::frame(w, h).collapse(&program);
+            for (i, &got) in result.buffer().iter().enumerate() {
+                let q = values[(i % w) / 20 + 24 * ((i / w) / 20)];
+                let expected = q.powi(4);
+                assert!(
+                    (got - expected).abs() <= 1e-5 * expected.max(1.),
+                    "at {i}: {got} != {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_independent_reader_keeps_the_full_domain_around_a_small_image() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let c = Kernel::constant;
+        let sum = x.add(&y);
+        let producer = sum.mul(&c(-1. / 256.)).exp();
+        let field = producer.add(&x.mul(&y));
+        let extent = [48, 35];
+        let plan = CutStages::try_compile(&field, extent)
+            .unwrap()
+            .expect("interior row");
+        assert!(matches!(plan.initial.1.output, Output::Evaluate(_)));
+        assert!(
+            plan.initial
+                .1
+                .stages
+                .iter()
+                .any(|s| matches!(s.image, SpatialImage::Row { step: 1, keys: 82 }))
+        );
+        let got = Lattice::frame(48, 35).bake(&field);
+        for (i, &v) in got.buffer().iter().enumerate() {
+            let (x, y) = ((i % 48) as f32, (i / 48) as f32);
+            let e = (-(x + y) / 256.).exp();
+            let expected = e + x * y;
+            let tolerance = EXP_REL_TOL * e + f32::EPSILON * expected;
+            assert!(
+                (v - expected).abs() <= tolerance,
+                "at {i}: {v} != {expected}"
+            );
+        }
+        let bad = sum.add(&x.mul(&y)).exp();
+        let images = JointKey::integer_images(bad.term(), bounds::fixed(extent));
+        assert_eq!(images[bad.root()], SpatialImage::FULL);
+        assert!(
+            CutStages::try_compile(&producer.dx(), extent)
+                .unwrap()
+                .is_none()
         );
     }
 }

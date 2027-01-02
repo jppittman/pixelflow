@@ -11,6 +11,7 @@
   resolves retained definitions recursively under the caller's model, and visits
   the shared graph in dependency order against one entry environment. Every
   emitter receives the selected graph. A sweep quote may expand a copy.
+- [factored.rs](factored.rs) compiles [integer demand](../../../../docs/compiler/2027-01-01-demanded-images.md) into extent-specific producers and a residual. Only scratch space and code persist across calls.
 
 - [v1alpha1.rs](v1alpha1.rs): pre-release versioned ABI (`ABI_MAGIC`, `ABI_VERSION = v1alpha4`,
   `AbiStage::{Alpha, Stable}`), `KernelFn`, `PortableKey`, `ParamBinding`, `ExportBinding`,

@@ -165,7 +165,7 @@ mod tests {
     use super::Term;
     use crate::ir::arena::{BufferDecl, BufferIdentity, ExprArena};
     use crate::ir::dag::Builder;
-    use crate::ir::expr::{ExprBuilderExt, arena_of};
+    use crate::ir::expr::arena_of;
     use crate::ir::fold::Monoid;
     use crate::ir::kernel::{Kernel, Uniform};
     use crate::ir::kind::OpKind;

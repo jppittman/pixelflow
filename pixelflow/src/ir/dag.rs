@@ -326,18 +326,22 @@ impl<'a, T> Node<'a, T> {
     /// node.
     #[must_use]
     pub fn kids(self) -> Kids<'a, T> {
-        let count = self.child_count();
-        if count > KIDS_INLINE {
-            return Kids(KidsRepr::Spilled(self.children().collect()));
+        self.select_children(self.children())
+    }
+
+    /// Collect a projection of the children with the same inline storage
+    /// as the full operand list.
+    pub(crate) fn select_children(self, children: impl Iterator<Item = Self>) -> Kids<'a, T> {
+        if self.child_count() > KIDS_INLINE {
+            return Kids(KidsRepr::Spilled(children.collect()));
         }
-        // The unused slots hold `self`: any valid handle will do, since
-        // `Deref` never reads past `len`, and it spares the slots an
-        // `Option` or an `unsafe` uninitialised array.
         let mut nodes = [self; KIDS_INLINE];
-        for (slot, child) in nodes.iter_mut().zip(self.children()) {
-            *slot = child;
+        let mut len = 0;
+        for child in children {
+            nodes[len] = child;
+            len += 1;
         }
-        Kids(KidsRepr::Inline { nodes, len: count })
+        Kids(KidsRepr::Inline { nodes, len })
     }
 
     #[must_use]

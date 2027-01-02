@@ -1,32 +1,36 @@
 use super::*;
 
-#[test]
-fn equivalent_cuts_have_two_classes_a_second_reader_requires_four() {
-    let [a, b, c, ..] = COLUMNS;
-    let parity = a ^ b ^ c;
-    let count = |outputs: &[u32]| Partition::joint(7, outputs).blocks.len();
-    assert_eq!(
-        [
-            count(&[a ^ b, c]),
-            count(&[a, b ^ c]),
-            count(&[parity]),
-            count(&[parity, a])
-        ],
-        [4, 4, 2, 4]
-    );
+fn eval(d: &Diagram, mut f: Function, input: usize) -> bool {
+    while let Some((i, arms)) = d.split(f) {
+        f = arms[input >> i & 1];
+    }
+    f == TRUE
+}
+
+fn code(d: &Diagram, obs: &std::collections::BTreeSet<Function>, x: usize) -> Vec<bool> {
+    obs.iter().map(|&f| eval(d, f, x)).collect()
 }
 
 #[test]
 fn joint_nonlinear_classes_and_variance() {
-    let [a, b, c, ..] = COLUMNS;
-    let mut p = Partition::joint(7, &[a & b, a | b]);
-    assert_eq!(p.blocks, [0x11, 0x66, 0x88]);
-    assert_eq!(p.support(), 3);
-    p.refine(c);
-    assert_eq!(p.blocks.len(), 6);
-    assert_eq!(p.support(), 7);
-    p.refine(a);
-    assert_eq!(p.blocks.len(), 8);
+    let mut d = Diagram::default();
+    let [a, b, c] = [0, 1, 2].map(|i| d.variable(i));
+    let and = d.binary(O::BitAnd, [a, b]);
+    let or = d.binary(O::BitOr, [a, b]);
+    let parity = d.binary(O::BitXor, [a, b]);
+    let parity = d.binary(O::BitXor, [parity, c]);
+    let mut count = |outputs: &[Function]| {
+        let obs = d.quotient(outputs, 3);
+        (0..8)
+            .map(|x| code(&d, &obs, x))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    assert_eq!(count(&[and, or]), 3);
+    assert_eq!(count(&[and, or, c]), 6);
+    assert_eq!(count(&[and, or, c, a]), 8);
+    assert_eq!(count(&[parity]), 2);
+    assert_eq!(count(&[parity, a]), 4);
 }
 
 #[test]
@@ -93,10 +97,7 @@ fn no_projection_from_a_restricted_slice_or_a_floating_point_addition() {
     // If a were observed to be zero, a&b would not depend on b. The
     // other assignments disprove that local claim at this boundary.
     let and = apply(&mut g, O::BitAnd, [a, b]);
-    assert_eq!(
-        predicate_support(COLUMNS[0] & COLUMNS[1], 2).count_ones(),
-        2
-    );
+    assert_eq!(g.variance(and), crate::ir::Variance::COORDS);
     assert!(!seed(&mut g, and));
     let sum = apply(&mut g, O::Add, [a, b]);
     let x = apply(&mut g, O::BitXor, [sum, c]);
@@ -105,18 +106,35 @@ fn no_projection_from_a_restricted_slice_or_a_floating_point_addition() {
 }
 
 #[test]
-fn all_packed_boolean_residuals_on_four_atoms_preserve_the_full_domain() {
-    for bits in 0..=u16::MAX {
-        let chart = u32::from(bits) | (u32::from(bits) << 16);
-        let support = predicate_support(chart, 4);
-        for d in [1, 2, 4, 8] {
-            assert_eq!(
-                support & d != 0,
-                (0..16u8).any(|v| ((chart >> v) ^ (chart >> (v ^ d))) & 1 != 0)
-            );
+fn every_four_input_function_has_exact_derivatives_and_classes() {
+    use crate::ir::{arena::Axis, library};
+    let mut d = Diagram::default();
+    for chart in 0..=u16::MAX {
+        let [lo, hi] = chart.to_le_bytes();
+        let f = d.branch(3, [lo.into(), hi.into()]);
+        let support = d.support(f);
+        let obs = d.quotient(&[f], 2);
+        for i in 0..4 {
+            let diff = match i {
+                0 => library::derivative(&mut d, f, Axis::X),
+                1 => library::derivative(&mut d, f, Axis::Y),
+                _ => d.difference(f, i),
+            };
+            assert_eq!(support.contains(&i), diff != 0);
+            for x in 0..16 {
+                assert_eq!(
+                    eval(&d, diff, x),
+                    ((chart >> x) ^ (chart >> (x ^ (1 << i)))) & 1 != 0
+                );
+            }
         }
-        for v in 0..16u8 {
-            assert_eq!((chart >> v) & 1, (chart >> (v & support)) & 1);
+        for x in 0..4 {
+            for y in 0..x {
+                assert_eq!(
+                    code(&d, &obs, x) == code(&d, &obs, y),
+                    ((chart >> x) ^ (chart >> y)) & 0x1111 == 0
+                );
+            }
         }
     }
 }
@@ -162,33 +180,12 @@ fn typed_word_cut_changes_the_shared_extracted_program_when_xor_is_repriced() {
 }
 
 #[test]
-fn nonlinear_cut_has_two_classes_despite_two_live_inputs() {
-    let [x, y, z, ..] = COLUMNS;
-    let bits = (x & z) ^ y;
-    let labels = [0, 1, 4, 5].map(|b| cofactor(bits, 5, b));
-    assert_eq!(labels[0], labels[1]);
-    assert_eq!(labels[0], labels[2]);
-    assert_ne!(labels[0], labels[3]);
-    assert_eq!(predicate_support(bits, 3), 7);
-    for bound in 0..32u8 {
-        for assignment in 0..32u8 {
-            let row = cofactor(bits, bound, assignment & bound);
-            assert_eq!((row >> (assignment & !bound)) & 1, (bits >> assignment) & 1);
-        }
-    }
-}
-
-#[test]
 fn nonlinear_word_cut_constructs_a_shared_or_encoder() {
     let mut g = EGraph::new();
     let [a, b, c] = words(&mut g);
     let ac = apply(&mut g, O::BitAnd, [a, c]);
     let bc = apply(&mut g, O::BitAnd, [b, c]);
     let original = apply(&mut g, O::BitOr, [ac, bc]);
-    let [x, y, z, ..] = COLUMNS;
-    let bits = (x & z) | (y & z);
-    assert_eq!(predicate_support(bits, 3).count_ones(), 3);
-    assert_eq!(classes(bits, 3), vec![(0, 1), (z & !x & !y, 0b1110)]);
     assert!(seed(&mut g, original));
     g.rebuild();
     let encoder = apply(&mut g, O::BitOr, [a, b]);
@@ -197,48 +194,51 @@ fn nonlinear_word_cut_constructs_a_shared_or_encoder() {
 }
 
 #[test]
-fn every_four_input_table_round_trips_through_the_sparse_partition() {
-    for low in 0..=u16::MAX {
-        let bits = u32::from(low) * 0x10001;
-        let partition = classes(bits, 0b0101);
-        let mut seen = 0;
-        for (i, &(row, members)) in partition.iter().enumerate() {
-            assert!(partition[..i].iter().all(|&(other, _)| row != other));
-            assert_eq!(seen & members, 0);
-            seen |= members;
-            for b in [0, 1, 4, 5] {
-                if members & (1 << b) == 0 {
-                    continue;
-                }
-                for f in [0, 2, 8, 10] {
-                    assert_eq!((row >> f) & 1, (bits >> (b | f)) & 1);
-                }
+fn all_joint_cuts_round_trip_over_every_free_completion() {
+    for mask in 0..32usize {
+        let mut d = Diagram::default();
+        let mut positions = [0, 1, 2, 3, 4];
+        positions.sort_by_key(|i| mask & (1 << i) == 0);
+        let [a, b, c, e, h] =
+            [0, 1, 2, 3, 4].map(|i| d.variable(positions.iter().position(|&p| p == i).unwrap()));
+        let ab = d.binary(O::BitAnd, [a, b]);
+        let either = d.binary(O::BitOr, [a, b]);
+        let ce = d.binary(O::BitAnd, [c, e]);
+        let outputs = [
+            d.binary(O::BitXor, [ab, c]),
+            d.binary(O::BitAnd, [either, e]),
+            d.binary(O::BitOr, [ce, h]),
+        ];
+        let bound = mask.count_ones() as usize;
+        let obs = d.quotient(&outputs, bound);
+        for x in 0..1 << bound {
+            for y in 0..x {
+                let equal = (0..(32 >> bound)).all(|u| {
+                    outputs
+                        .iter()
+                        .all(|&f| eval(&d, f, x | (u << bound)) == eval(&d, f, y | (u << bound)))
+                });
+                assert_eq!(code(&d, &obs, x) == code(&d, &obs, y), equal);
             }
         }
-        assert_eq!(seen, 0b110011);
     }
 }
 
 #[test]
-fn all_joint_cuts_round_trip_over_every_free_completion() {
-    let [a, b, c, d, e] = COLUMNS;
-    let outputs = [(a & b) ^ c, (a | b) & d, (c & d) | e];
-    for bound in 0..32u8 {
-        let p = Partition::joint(bound, &outputs);
-        let stride = p.blocks.len().next_power_of_two();
-        for bits in outputs {
-            let residual = p.decoder(bits);
-            for x in 0..32u8 {
-                let code = p
-                    .blocks
-                    .iter()
-                    .position(|&m| m & (1 << (x & bound)) != 0)
-                    .unwrap();
-                let free = (0..(x & !bound)).filter(|v| v & bound == 0).count();
-                assert_eq!((bits >> x) & 1, (residual >> (code + stride * free)) & 1);
-            }
-        }
+fn wide_nonlinear_residuals_discharge_an_axis_before_saturation() {
+    let mut g = EGraph::new();
+    let [x, y, _] = words(&mut g);
+    let mut left = y;
+    let mut right = y;
+    for k in 1..=80 {
+        let word = g.add(ENode::Const(Lit::Int(k)));
+        left = apply(&mut g, O::BitXor, [left, word]);
+        right = apply(&mut g, O::BitXor, [word, right]);
     }
+    let a = apply(&mut g, O::BitAnd, [x, left]);
+    let b = apply(&mut g, O::BitAnd, [x, right]);
+    let zero = apply(&mut g, O::BitXor, [a, b]);
+    assert_eq!(g.variance(zero), crate::ir::Variance::CONST);
 }
 
 #[test]
