@@ -640,7 +640,7 @@ fn shared_link_walk_matches_separate_roots() {
     use crate::ir::{Kernel, Uniform};
     let input = Uniform::new(1.);
     let leaf = Kernel::x().add(&input.kernel()).by_ref();
-    let application = leaf.at(Kernel::y(), Kernel::x());
+    let application = leaf.at([Kernel::y(), Kernel::x()]);
     let field = application.mul(&leaf).add(&Kernel::y());
     let mut a = ExprArena::new();
     let root = a.splice_term(field.term());

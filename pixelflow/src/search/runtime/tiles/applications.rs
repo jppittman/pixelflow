@@ -1852,7 +1852,10 @@ mod tests {
         let (a, r) = crate::search::representation::defer(&source, sum, &req).unwrap();
         let constrained = Kernel::from_parts(a, r).by_ref();
         // The other call still gets its own placement decision.
-        let field = Kernel::x().sin().by_ref().at(&constrained, Kernel::y());
+        let field = Kernel::x()
+            .sin()
+            .by_ref()
+            .at([Kernel::from(&constrained), Kernel::from(Kernel::y())]);
         assert!(field.term().has_precision());
         let extent = [32, 8];
         let trials = Arc::new(AtomicUsize::new(0));
@@ -1921,7 +1924,7 @@ mod tests {
             (x.floor(), y.clone()),
             (y.clone(), x.clone()),
         ] {
-            let field = name.at(u, v);
+            let field = name.at([u, v]);
             let (a, root) = callees.optimize(field.term(), wide).expect("extract warp");
             assert!(!a.at(root).names_a_kernel());
             assert_eq!(a.term(root).canonical(), field.linked().term().canonical());
@@ -1945,9 +1948,9 @@ mod tests {
         for input in inputs {
             let child = x.add(&input.kernel());
             let named = child.by_ref();
-            let left = named.at(x.abs(), &y);
-            let right = named.at(x.floor(), &y);
-            let read = |k: &Kernel| k.by_ref().at(&y, &x);
+            let left = named.at([Kernel::from(x.abs()), Kernel::from(&y)]);
+            let right = named.at([Kernel::from(x.floor()), Kernel::from(&y)]);
+            let read = |k: &Kernel| k.by_ref().at([&y, &x]);
             let root = read(&left).add(&read(&right));
             let (a, r) = callees.optimize(root.term(), shape).expect("nested calls");
             assert!(!a.at(r).names_a_kernel());
@@ -1967,12 +1970,12 @@ mod tests {
         let next = x.add(&Kernel::constant(1.));
         let mut p = x.mul(&x).by_ref();
         for _ in 0..2 {
-            let shared = p.at(&next, &y);
+            let shared = p.at([&next, &y]);
             let a = shared.add(&x).by_ref();
             let b = shared.mul(&y).by_ref();
             p = a.add(&b).by_ref();
         }
-        let field = p.at(&next, &y);
+        let field = p.at([&next, &y]);
         let mut offered = vec![];
         let plan = repeated_sites(field.term(), [8, 2], |site| {
             offered.push(site.key());
@@ -2019,8 +2022,8 @@ mod tests {
         let heavy = (0..12).fold(x.clone(), |a, _| a.sin());
         let plus = heavy.add(&Kernel::constant(2.));
         let other = heavy.mul(&Kernel::constant(3.));
-        let left = plus.at(y.clone(), x.clone());
-        let right = other.at(y, x.clone());
+        let left = plus.at([y.clone(), x.clone()]);
+        let right = other.at([y, x.clone()]);
         let pair = left.add(&right);
         let unit = 32 * CostModel::latency_prior().cost(OpKind::Sin) as u128;
         let price = |k: &Kernel, both: bool, setup: u128| {
@@ -2046,8 +2049,8 @@ mod tests {
         let y = Kernel::y();
         let body = (0..12).fold(Kernel::x(), |v, _| v.sin());
         let pair = body
-            .at(y.clone(), 0.)
-            .add(&body.at(y.add(&Kernel::constant(2.)), 0.));
+            .at([Kernel::from(y.clone()), Kernel::from(0.)])
+            .add(&body.at([Kernel::from(y.add(&Kernel::constant(2.))), Kernel::from(0.)]));
         let make_read = || {
             let mut a = ExprArena::new();
             let slot = a.declare_buffer(BufferDecl {
@@ -2082,8 +2085,8 @@ mod tests {
         let x = Kernel::x();
         let y = Kernel::y();
         let base = x.sin().mul(&y.cos());
-        let first = base.at(&x, y.add(&Kernel::constant(1.)));
-        let second = base.at(&x, y.add(&Kernel::constant(2.)));
+        let first = base.at([Kernel::from(&x), Kernel::from(y.add(&Kernel::constant(1.)))]);
+        let second = base.at([Kernel::from(&x), Kernel::from(y.add(&Kernel::constant(2.)))]);
         let field = first.add(&second);
         let mut xs = Vec::new();
         let mut ys = Vec::new();
@@ -2113,8 +2116,8 @@ mod tests {
         let y = Kernel::y();
         let leaf = x.sin().by_ref();
         let k = leaf.add(&y);
-        let first = k.at(y.clone(), x.clone());
-        let second = k.at(x.add(&Kernel::constant(2.)), y);
+        let first = k.at([y.clone(), x.clone()]);
+        let second = k.at([x.add(&Kernel::constant(2.)), y]);
         let both = first.add(&second);
         let mut sites = BTreeMap::new();
         repeated_sites(both.term(), [32, 16], |site| {
@@ -2193,9 +2196,9 @@ mod tests {
         let x = Kernel::x();
         let y = Kernel::y();
         let costly = |seed| (0..6).fold(seed, |v: Kernel, _| v.sin());
-        let child = x.add(&y).at(&y, &x);
-        let parent = costly(child).at(&y, &x);
-        let composed = costly(x.clone()).at(y.abs().by_ref(), &x);
+        let child = x.add(&y).at([&y, &x]);
+        let parent = costly(child).at([&y, &x]);
+        let composed = costly(x.clone()).at([Kernel::from(y.abs().by_ref()), Kernel::from(&x)]);
         let mut hold_parent = SearchModel::default();
         hold_parent.calls.hold.parent_work = 0;
         let mut hold_coordinate = SearchModel::default();
@@ -2280,7 +2283,7 @@ mod tests {
             true,
             &CacheModel::default()
         ));
-        let call = large.at(Kernel::y(), Kernel::x());
+        let call = large.at([Kernel::y(), Kernel::x()]);
         let plan = search(call.term(), [32; 2], |_, _, _| None)
             .unwrap()
             .pop()
@@ -2341,7 +2344,9 @@ mod tests {
         ));
 
         let large = (0..64).fold(x.clone(), |k, _| k.sin());
-        let mixed = large.by_ref().add(&small.at(y, 0.));
+        let mixed = large
+            .by_ref()
+            .add(&small.at([Kernel::from(y), Kernel::from(0.)]));
         let plan = search(mixed.term(), [31, 7], |_, _, _| None)
             .expect("two calls on one traversal")
             .pop()
@@ -2425,7 +2430,7 @@ mod tests {
     fn opaque_calls_reusing_a_saturation_keep_the_current_callers_bindings() {
         use crate::ir::Uniform;
         let body = (0..12).fold(Kernel::x(), |k, _| k.sin());
-        let call = body.at(Kernel::y(), 0.);
+        let call = body.at([Kernel::from(Kernel::y()), Kernel::from(0.)]);
         let plan = |bias: Uniform, input: BufferDecl| {
             let mut a = ExprArena::new();
             let slot = a.declare_buffer(input);
@@ -2454,7 +2459,7 @@ mod tests {
     #[test]
     fn a_reference_does_not_reopen_an_expensive_nested_site() {
         let body = (0..64).fold(Kernel::x(), |v, _| v.sin());
-        let call = body.at(Kernel::y(), Kernel::x());
+        let call = body.at([Kernel::y(), Kernel::x()]);
         let field = call.by_ref();
         let plan = repeated(field.term(), [32; 2], |_, _, _| None).unwrap();
         assert_eq!(plan.held, 1);
@@ -2478,7 +2483,7 @@ mod tests {
     #[test]
     fn a_read_must_save_more_than_setup_over_the_actual_loop_domain() {
         let art = Kernel::sum_over(8, |i| Kernel::x().add(i).abs());
-        let field = art.by_ref().at(Kernel::y(), Kernel::x());
+        let field = art.by_ref().at([Kernel::y(), Kernel::x()]);
         // One precomputed entry for each row, shared by all 32 columns.
         let mut plane = ExprArena::new();
         let slot = plane.declare_buffer(BufferDecl {
@@ -2514,7 +2519,7 @@ mod tests {
         let x = Kernel::x();
         let y = Kernel::y();
         let art = Kernel::sum_over(3, |i| (0..12).fold(x.mul(&y).add(i), |v, _| v.sin()));
-        let moving = art.at(x.add(&crate::ir::Uniform::new(0.).kernel()), y);
+        let moving = art.at([x.add(&crate::ir::Uniform::new(0.).kernel()), y]);
         let mut a = ExprArena::new();
         let slot = a.declare_buffer(BufferDecl {
             id: BufferIdentity::mint(),
@@ -2556,7 +2561,9 @@ mod tests {
     fn pricing_a_warp_ignores_the_names_left_behind_by_linking() {
         let x = Kernel::x();
         let mask = x.lt(&Kernel::constant(3.)).by_ref();
-        let field = mask.select(&x, 0.).at(x.add(&Kernel::constant(1.)), 0.);
+        let field = mask
+            .select(&x, 0.)
+            .at([Kernel::from(x.add(&Kernel::constant(1.))), Kernel::from(0.)]);
         let plan = frame(
             field.term(),
             LatticeShape::new([19, 1]),
@@ -2603,7 +2610,7 @@ mod tests {
         let r = a.push_gather(slot, x, y);
         let lookup = Kernel::from_parts(a, r);
         let bucket = |k: Kernel, n| k.div(&Kernel::constant(n)).floor();
-        let call = lookup.at(bucket(Kernel::x(), 7.), bucket(Kernel::y(), 3.));
+        let call = lookup.at([bucket(Kernel::x(), 7.), bucket(Kernel::y(), 3.)]);
         let call = crate::ir::Uniform::new(3.).kernel().add(&call);
         let mut arena = ExprArena::new();
         let root = arena.splice_term(call.term());
@@ -2639,8 +2646,8 @@ mod tests {
             .mul(&Kernel::constant(10.))
             .add(&Kernel::constant(3.));
         let call = cells
-            .at(&stride, Kernel::y())
-            .at(bucket(Kernel::x(), 7.), bucket(Kernel::y(), 3.));
+            .at([Kernel::from(&stride), Kernel::from(Kernel::y())])
+            .at([bucket(Kernel::x(), 7.), bucket(Kernel::y(), 3.)]);
         let call = crate::ir::Uniform::new(3.).kernel().add(&call);
         let mut arena = ExprArena::new();
         let root = arena.splice_term(call.term());
@@ -2658,10 +2665,10 @@ mod tests {
 
         // Un-quotiented dependence on the same axis (`floor(x / 7) + x`) must
         // NOT falsely partition on X.
-        let mixed = cells.at(
+        let mixed = cells.at([
             bucket(Kernel::x(), 7.).add(&Kernel::x()),
             bucket(Kernel::y(), 3.),
-        );
+        ]);
         let mut mixed_arena = ExprArena::new();
         let mixed_root = mixed_arena.splice_term(mixed.term());
         let mixed_plans = applications(&mixed_arena, mixed_root, [112, 24]);

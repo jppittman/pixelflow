@@ -227,15 +227,15 @@ impl Map {
     #[must_use]
     pub fn then(self, next: Self) -> Self {
         Self {
-            u: next.u.at(&self.u, &self.v),
-            v: next.v.at(&self.u, &self.v),
+            u: next.u.at([&self.u, &self.v]),
+            v: next.v.at([&self.u, &self.v]),
         }
     }
 
     /// Pull a scalar [`Kernel`] back along this map (`f.at(&self.u, &self.v)`).
     #[must_use]
     pub fn apply(&self, f: &Kernel) -> Kernel {
-        f.at(&self.u, &self.v)
+        f.at([&self.u, &self.v])
     }
 
     /// Pull a [`RecordKernel`] back along this map (`r.at(&self.u, &self.v)`).
@@ -292,8 +292,8 @@ impl Map {
         let sy = sy.into();
         let div = fields::safe_div();
         Self {
-            u: div.at(Kernel::x(), sx),
-            v: div.at(Kernel::y(), sy),
+            u: div.at([Kernel::x(), sx]),
+            v: div.at([Kernel::y(), sy]),
         }
     }
 
@@ -681,7 +681,11 @@ mod tests {
         let color = Rgba::new(Kernel::x().mul(&k(0.1)), Kernel::y().mul(&k(0.1)), 0.0, 1.0);
         let pulled = m.pull(&color);
         let packed = Lattice::frame(1, 1)
-            .bake(&pulled.packed_for::<crate::Rgba8>().at(7.0, 2.0))
+            .bake(
+                &pulled
+                    .packed_for::<crate::Rgba8>()
+                    .at([Kernel::from(7.0), Kernel::from(2.0)]),
+            )
             .unwrap()[0];
         let [cr, cg, cb, ca] = packed.to_le_bytes();
         // (7 - 2) * 0.1 = 0.5 -> 127, (2 - (-3)) * 0.1 = 0.5 -> 127

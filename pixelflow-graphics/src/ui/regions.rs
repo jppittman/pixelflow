@@ -144,9 +144,9 @@ pub struct Cell {
 // Open tables enter the equations through coordinate substitution.
 fn boundary(w: &Kernel, h: &Kernel, cut: &Kernel) -> Kernel {
     let side = kernel!(|| X.abs() - Y * 0.5);
-    let u = side.at(Kernel::x(), w);
-    let v = side.at(Kernel::y(), h);
-    let bevel = kernel!(|| (X + Y) * 0.70710677).at(u.add(&v), cut);
+    let u = side.at([&Kernel::x(), w]);
+    let v = side.at([&Kernel::y(), h]);
+    let bevel = kernel!(|| (X + Y) * 0.70710677).at([&u.add(&v), cut]);
     let rect = u.max(&v).max(&bevel);
     let disc = kernel!(|| X.hypot(Y)).sub(&w.mul(&0.5.into()));
     cut.lt(&0.0.into()).select(disc, rect)
@@ -179,10 +179,10 @@ impl<const N: usize> RegionField<N> {
     /// contribute no placeholders to the keyboard focus order.
     pub fn surface(&self, paint: impl FnOnce(Cell) -> Rgba) -> Surface {
         let table = self.input.nearest();
-        let read = |row: &Kernel, col: f32| table.at(Kernel::constant(col), row.clone());
+        let read = |row: &Kernel, col: f32| table.at([Kernel::constant(col), row.clone()]);
         let distance = |row: &Kernel| {
             let [x, y, w, h, c] = [0., 1., 2., 3., 4.].map(|i| read(row, i));
-            boundary(&w, &h, &c).at(Kernel::x().sub(&x), Kernel::y().sub(&y))
+            boundary(&w, &h, &c).at([Kernel::x().sub(&x), Kernel::y().sub(&y)])
         };
         let mut top = Kernel::constant(-1.);
         // Carry the winning distance with the row. Pulling the winning row

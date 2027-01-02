@@ -2,14 +2,14 @@
 use super::{Id, Size, State, Surface};
 use crate::colors::Rgba;
 use pixelflow_compiler::kernel;
-use pixelflow_core::{Kernel, Uniform};
+use pixelflow_core::Kernel;
 
 /// Bind one button's visual state without rebuilding the menu.
 /// Use `uniform` when compiling the scene and `value` for each frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 pub struct Button {
     id: Id,
-    feedback: Uniform,
+    feedback: Kernel,
 }
 
 impl Button {
@@ -18,19 +18,19 @@ impl Button {
     pub fn new(id: Id) -> Self {
         Self {
             id,
-            feedback: Uniform::new(REST),
+            feedback: Kernel::input(REST),
         }
     }
 
     /// Handle in the color program.
     #[must_use]
-    pub fn uniform(self) -> Uniform {
-        self.feedback
+    pub fn feedback(&self) -> Kernel {
+        self.feedback.clone()
     }
 
     /// Snapshot of the feedback signal. A press takes precedence over focus.
     #[must_use]
-    pub fn value(self, state: &State) -> f32 {
+    pub fn value(&self, state: &State) -> f32 {
         if state.pressed(self.id) {
             return HELD;
         }
@@ -73,10 +73,10 @@ impl Default for Style {
 
 impl Style {
     /// Supply a centered coverage kernel for the caption, icon or both.
-    /// Bind `button.uniform()` to `button.value(state)` in the color program.
+    /// Bind `button.feedback()` to `button.value(state)` in the color program.
     pub fn button(&self, button: Button, size: Size, caption: &Kernel) -> Surface {
         let face = feedback(
-            button.uniform().kernel(),
+            button.feedback(),
             self.face.clone(),
             self.focus.clone(),
             self.pressed.clone(),

@@ -74,7 +74,7 @@ use std::sync::Arc;
 
 use pixelflow_core::lattice::PIXEL_CENTER;
 use pixelflow_core::{
-    Admits, BindingStage, DiscreteParam, IndexRange, Kernel, Manifold, Parameter, Uniform,
+    Admits, BindingStage, DiscreteParam, IndexRange, Kernel, Manifold, Parameter,
     UniformBlock, UnknownUniform,
 };
 
@@ -313,12 +313,12 @@ impl CellGridShape {
     pub fn in_grid_mask(&self, slots: &CellGridSlots) -> Kernel {
         let k = Kernel::constant;
         let grid_w = k(self.cols as f32)
-            .mul(&slots.cell_w.kernel())
-            .mul(&slots.scale.kernel())
+            .mul(&slots.cell_w.clone())
+            .mul(&slots.scale.clone())
             .min(&k(self.frame_w as f32));
         let grid_h = k(self.rows as f32)
-            .mul(&slots.cell_h.kernel())
-            .mul(&slots.scale.kernel())
+            .mul(&slots.cell_h.clone())
+            .mul(&slots.scale.clone())
             .min(&k(self.frame_h as f32));
         Kernel::x().lt(&grid_w).and(&Kernel::y().lt(&grid_h))
     }
@@ -356,7 +356,7 @@ impl CellGridShape {
         let inputs = CellGridInputs::new(self);
         let slots = CellGridSlots::mint();
         CellGridKernels {
-            channels: grid_channels(inputs, &slots, |slot| slot.kernel()),
+            channels: grid_channels(inputs, &slots, |slot| slot),
             inputs,
             slots,
         }
@@ -395,7 +395,7 @@ impl CellGridShape {
 /// One uniform per metric. Derived quantities are expressions in the field
 /// so the scheduler can lift them out of the pixel traversal.
 #[derive(Clone, Copy, Debug)]
-pub struct CellGridSlots<T = Uniform> {
+pub struct CellGridSlots<T = Kernel> {
     scale: T,
     cell_w: T,
     cell_h: T,
@@ -447,8 +447,7 @@ impl CellGridSlots {
                 stage: BindingStage::Frame,
             },
         ];
-        let [scale, cell_w, cell_h, density, tile_w, tile_h] =
-            METRICS.each_ref().map(Uniform::open);
+        let [scale, cell_w, cell_h, density, tile_w, tile_h] = METRICS.each_ref().map(Kernel::open);
         Self {
             scale,
             cell_w,
@@ -478,12 +477,12 @@ impl CellGridSlots {
     ) -> Result<(), UnknownUniform> {
         metrics.assert_writable();
         let values = [
-            (self.scale, metrics.scale),
-            (self.cell_w, metrics.cell_w),
-            (self.cell_h, metrics.cell_h),
-            (self.density, metrics.density),
-            (self.tile_w, metrics.tile_w as f32),
-            (self.tile_h, metrics.tile_h as f32),
+            (&self.scale, metrics.scale),
+            (&self.cell_w, metrics.cell_w),
+            (&self.cell_h, metrics.cell_h),
+            (&self.density, metrics.density),
+            (&self.tile_w, metrics.tile_w as f32),
+            (&self.tile_h, metrics.tile_h as f32),
         ];
         // Every slot is probed before any is written. `set` on a foreign
         // handle would otherwise leave the block half-written — the exact
@@ -502,7 +501,7 @@ impl CellGridSlots {
 }
 
 /// Project device samples into a cell and its tile once for all channels.
-fn grid_channels<T: Copy>(
+fn grid_channels<T: Clone>(
     bufs: CellGridInputs,
     slots: &CellGridSlots<T>,
     metric: impl Fn(T) -> Kernel,
@@ -510,7 +509,7 @@ fn grid_channels<T: Copy>(
     let k = Kernel::constant;
     // Exact division matters at floor boundaries. The reciprocals
     // fold for fixed geometry and lift for uniform geometry.
-    let points_per_pixel = k(1.).div(&metric(slots.scale));
+    let points_per_pixel = k(1.).div(&metric(slots.scale.clone()));
     let axis = |pixel: Kernel, size: T| {
         let point = pixel.mul(&points_per_pixel);
         let extent = metric(size);
@@ -518,8 +517,8 @@ fn grid_channels<T: Copy>(
         let local = point.sub(&cell.mul(&extent));
         (cell, local)
     };
-    let (col, lx) = axis(Kernel::x(), slots.cell_w);
-    let (row, ly) = axis(Kernel::y(), slots.cell_h);
+    let (col, lx) = axis(Kernel::x(), slots.cell_w.clone());
+    let (row, ly) = axis(Kernel::y(), slots.cell_h.clone());
 
     // Per-cell data. The gathers clamp to the buffer edge, which is why the
     // grid's own index range is the frame's business: a query outside it
@@ -532,7 +531,9 @@ fn grid_channels<T: Copy>(
         } else {
             cx.add(&k(offset as f32))
         };
-        cells.at(&idx, Kernel::y()).at(&col, &row)
+        cells
+            .at([Kernel::from(&idx), Kernel::from(Kernel::y())])
+            .at([&col, &row])
     };
     let u0 = field(0);
     let v0 = field(1);
@@ -542,7 +543,7 @@ fn grid_channels<T: Copy>(
     // the taps on this slot's apron and (at most) the neighbor's — both zero —
     // so a cell larger than its tile fades to background rather than showing
     // fragments of the adjacent tile.
-    let density = metric(slots.density);
+    let density = metric(slots.density.clone());
     let texel = |origin: Kernel, local: Kernel, tile: T| {
         let last = metric(tile).add(&k(PIXEL_CENTER));
         origin
@@ -550,7 +551,10 @@ fn grid_channels<T: Copy>(
             .sub(&k(PIXEL_CENTER))
     };
     let atlas = bufs.atlas.bilinear();
-    let cov = atlas.at(texel(u0, lx, slots.tile_w), texel(v0, ly, slots.tile_h));
+    let cov = atlas.at([
+        texel(u0, lx, slots.tile_w.clone()),
+        texel(v0, ly, slots.tile_h.clone()),
+    ]);
 
     // blended = bg + cov·(fg − bg). What lies outside the grid is not this
     // kernel's answer to give: it is an index range nothing collapses.
@@ -638,7 +642,7 @@ pub struct CellGridProgram {
     shape: CellGridShape,
     inputs: CellGridInputs,
     slots: CellGridSlots,
-    band_y: Uniform,
+    band_y: Kernel,
     channels: [Manifold; 4],
 }
 
@@ -688,13 +692,13 @@ impl CellGridProgram {
         } = shape.channel_kernels();
         let in_grid = shape.in_grid_mask(&slots);
         let extent = [shape.frame_w, shape.frame_h];
-        let band_y = Uniform::new(0.0);
+        let band_y = Kernel::input(0.0);
         let half = Kernel::constant(0.5);
         let sx = Kernel::x().add(&half);
-        let sy = Kernel::y().add(&band_y.kernel()).add(&half);
+        let sy = Kernel::y().add(&band_y.clone()).add(&half);
         let channels = core::array::from_fn(|c| {
             let masked = in_grid.select(&channels[c], Kernel::constant(default_bg[c]));
-            Manifold::compile(&masked.at(sx.clone(), sy.clone()), extent)
+            Manifold::compile(&masked.at([sx.clone(), sy.clone()]), extent)
         });
         Self {
             shape,
@@ -761,7 +765,7 @@ impl CellGridProgram {
                     .with_inputs(&bound)
                     .with_uniforms(&params.blocks[c])
             }),
-            band_y: self.band_y,
+            band_y: self.band_y.clone(),
             grid: params.grid,
         }
     }
@@ -772,7 +776,7 @@ impl CellGridProgram {
 #[derive(Clone)]
 pub struct CellGridFrame {
     channels: [Manifold; 4],
-    band_y: Uniform,
+    band_y: Kernel,
     /// The grid's device-pixel extent — see [`CellGridShape::grid_extent`]
     /// for why a frame holds an extent rather than the range itself.
     grid: [u32; 2],
@@ -789,7 +793,7 @@ impl CellGridFrame {
     #[must_use]
     pub fn channel_at(&self, channel: usize, y0: usize) -> Manifold {
         let mut block = self.channels[channel].block();
-        block.set(self.band_y, y0 as f32).ok();
+        block.set(&self.band_y, y0 as f32).ok();
         self.channels[channel].with_uniforms(&block)
     }
 }
@@ -1543,7 +1547,7 @@ mod tests {
                 let half = Kernel::constant(0.5);
                 let masked = in_grid
                     .select(channel, k(default_bg[c]))
-                    .at(Kernel::x().add(&half), Kernel::y().add(&half));
+                    .at([Kernel::x().add(&half), Kernel::y().add(&half)]);
                 let manifold = Manifold::compile(&masked, [frame_w, frame_h]);
                 let mut block = manifold.block();
                 slots.write(&mut block, &metrics).expect("same slots");

@@ -254,7 +254,7 @@ impl CutStages {
             .y_cuts
             .into_iter()
             .map(|(id, k)| {
-                let column = k.at(Kernel::constant(0.), Kernel::x());
+                let column = k.at([Kernel::constant(0.), Kernel::x()]);
                 Ok((id, compile(&column)?))
             })
             .collect::<Result<_, CompileError>>()?;
@@ -956,7 +956,7 @@ mod tests {
         let y = Kernel::y();
 
         let child = x.mul(&Kernel::constant(0.1)).sin().add(&y);
-        let parent = child.by_ref().at(&y, &x).mul(&Kernel::constant(2.0));
+        let parent = child.by_ref().at([&y, &x]).mul(&Kernel::constant(2.0));
 
         let manifold = Manifold::compile(&parent, extent);
         let (cc, xc, yc) = manifold
@@ -993,7 +993,9 @@ mod tests {
             .sin()
             .add(&y.mul(&Kernel::constant(0.2)).cos())
             .add(&gain.kernel().exp());
-        let parent = child.by_ref().at(x.add(&y), &y);
+        let parent = child
+            .by_ref()
+            .at([Kernel::from(x.add(&y)), Kernel::from(&y)]);
 
         let manifold = Manifold::compile(&parent, extent);
         let (cc, xc, yc) = manifold
@@ -1029,7 +1031,10 @@ mod tests {
             .mul(&Kernel::constant(0.5))
             .sin()
             .add(&y.mul(&Kernel::constant(0.2)).cos());
-        let parent = child.by_ref().at(u.kernel(), &y).add(&x);
+        let parent = child
+            .by_ref()
+            .at([Kernel::from(u.kernel()), Kernel::from(&y)])
+            .add(&x);
 
         let manifold = Manifold::compile(&parent, extent);
         let (cc, xc, yc) = manifold
@@ -1059,7 +1064,7 @@ mod tests {
         let gain = Uniform::new(1.0);
         let band_y = Uniform::new(0.0);
         let nested = build_nested_chain(3, &gain);
-        let shifted = nested.at(Kernel::x(), Kernel::y().add(&band_y.kernel()));
+        let shifted = nested.at([Kernel::x(), Kernel::y().add(&band_y.kernel())]);
 
         let manifold = Arc::new(Manifold::compile(&shifted, extent));
         assert!(manifold.cut_counts().is_some());

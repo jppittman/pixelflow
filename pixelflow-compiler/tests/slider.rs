@@ -196,14 +196,14 @@ mod optimized {
 #[test]
 fn a_pointer_batch_samples_the_placed_slider_without_a_frame() {
     use optimized::{Contact, slider};
-    use pixelflow_core::{DiscreteParam, Uniform};
+    use pixelflow_core::DiscreteParam;
     use std::sync::Arc;
 
     let pointers = Lattice::index(3);
     let x = DiscreteParam::new(pointers.extent);
     let y = DiscreteParam::new(pointers.extent);
-    let center = Uniform::new(10.);
-    let track = slider().at(x.nearest().sub(&center.kernel()), y.nearest());
+    let center = Kernel::input(10.);
+    let track = slider().at(x.nearest().sub(&center.clone()), y.nearest());
     let program = pointers.compile(&track);
     let xs = x.snapshot(Arc::new(vec![9., 10., 11.]));
     let ys = y.snapshot(Arc::new(vec![0., 2., 0.]));
@@ -214,7 +214,7 @@ fn a_pointer_batch_samples_the_placed_slider_without_a_frame() {
 
     let mut block = program.block();
     block
-        .set(center, 11.)
+        .set(&center, 11.)
         .expect("both fields read the placement");
     let moved = pointers.collapse(&bound.with_uniforms(&block));
     assert_eq!(moved.project(Contact::DISTANCE).buffer(), [1., 2., 0.]);
@@ -281,11 +281,17 @@ fn projection_keeps_exactly_the_scalar_dependencies_before_optimization() {
     let lower_x = Kernel::x().sub(&Kernel::constant(2.));
     let upper_y = Kernel::y().sub(&Kernel::constant(1.));
     let lower_y = Kernel::y().sub(&Kernel::constant(3.));
-    assert_same_program(&raw::volume(), &volume.at(&upper_x, 0.0));
+    assert_same_program(
+        &raw::volume(),
+        &volume.at([Kernel::from(&upper_x), Kernel::from(0.0)]),
+    );
     let mask = distance
-        .at(&upper_x, &upper_y)
-        .le(&distance.at(&lower_x, &lower_y));
-    let expected = mask.select(volume.at(&upper_x, &upper_y), volume.at(&lower_x, &lower_y));
+        .at([&upper_x, &upper_y])
+        .le(&distance.at([&lower_x, &lower_y]));
+    let expected = mask.select(
+        volume.at([&upper_x, &upper_y]),
+        volume.at([&lower_x, &lower_y]),
+    );
     assert_same_program(&raw::requested_volume(), &expected);
     assert_same_program(&raw::staged(Kernel::x()), &expected);
 }

@@ -79,10 +79,10 @@ fn outline(contours: Vec<Vec<Segment>>) -> Outline {
 /// `(i + ½ + ox, j + ½ + oy)`.
 fn ours(outline: &Outline, grid: Grid, [ox, oy]: P) -> Vec<f32> {
     let glyph = loop_blinn::glyph(outline);
-    let at_centres = glyph.kernel().at(
+    let at_centres = glyph.kernel().at([
         Kernel::x().add(&Kernel::constant(0.5 + ox)),
         Kernel::y().add(&Kernel::constant(0.5 + oy)),
-    );
+    ]);
     glyph
         .bake(&at_centres, Lattice::frame(grid.width, grid.height))
         .into_buffer()
@@ -438,10 +438,10 @@ fn font_glyphs_past_ascii_at_5_and_64_px() {
                 width: side,
                 height: side,
             };
-            let at_centres = glyph.kernel().at(
+            let at_centres = glyph.kernel().at([
                 Kernel::x().add(&Kernel::constant(0.5 - margin)),
                 Kernel::y().add(&Kernel::constant(0.5 - margin)),
-            );
+            ]);
             let ours = glyph
                 .bake(&at_centres, Lattice::frame(side, side))
                 .into_buffer();

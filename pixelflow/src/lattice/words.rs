@@ -36,7 +36,7 @@ impl WordParam {
     /// table as any table read clamps.
     #[must_use]
     pub fn at(self, x: &Kernel, y: &Kernel) -> Kernel<Word> {
-        self.0.nearest().at(x, y).bits()
+        self.0.nearest().at([x, y]).bits()
     }
 
     /// Each byte of `x` mapped through row `row` of this table, read as

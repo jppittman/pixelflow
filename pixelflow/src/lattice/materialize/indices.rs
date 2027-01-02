@@ -127,7 +127,7 @@ impl Tables {
     /// Fails if an index would escape its loop, substitution fails to
     /// recover the original term, or a producer has no reader.
     #[must_use]
-    pub fn compile(residual: &Kernel, decisions: &Decisions, params: &[Uniform]) -> Self {
+    pub(crate) fn compile(residual: &Kernel, decisions: &Decisions, params: &[Uniform]) -> Self {
         let images = crate::codegen::jit_cache::FrameImages::new(None);
         decisions.tables(residual, params, |k, shape| images.extracted(k, shape))
     }
@@ -138,7 +138,7 @@ impl Tables {
     /// # Panics
     /// Fails on an invalid producer ABI or code generation failure.
     #[must_use]
-    pub fn compile_with_search(
+    pub(crate) fn compile_with_search(
         residual: &Kernel,
         decisions: &Decisions,
         params: &[Uniform],
@@ -178,7 +178,7 @@ impl Decisions {
                 assert_eq!(rows.len(), height, "cell support height mismatch");
                 let ux = Uniform::new(0.0);
                 let uy = Uniform::new(0.0);
-                let shifted = body.at(ux.kernel(), uy.kernel());
+                let shifted = body.at([ux.kernel(), uy.kernel()]);
                 let code = Manifold::regions_with(&shifted, [1, 1], [], compile);
                 let mut block = code.block();
                 for (y, &(start, end)) in rows.iter().enumerate() {
@@ -322,8 +322,7 @@ impl Tables {
 
     /// Whether a frame argument is consumed by any index producer.
     #[must_use]
-    #[expect(dead_code, reason = "unused since CellGrid extraction")]
-    pub fn reads(&self, arg: Uniform) -> bool {
+    pub(crate) fn reads(&self, arg: Uniform) -> bool {
         self.0.iter().any(|p| p.args.iter().any(|(_, u)| *u == arg))
     }
 
@@ -731,7 +730,7 @@ mod tests {
         );
         let half = Kernel::constant(0.5);
         let direct = Manifold::compile_output(
-            &field.at(Kernel::x().add(&half), Kernel::y().add(&half)),
+            &field.at([Kernel::x().add(&half), Kernel::y().add(&half)]),
             shape,
             "reference",
         );
@@ -743,7 +742,7 @@ mod tests {
             if expected == 2 {
                 assert_eq!(tables.size().1, 8 * (64 + 32));
             }
-            let residual_centered = residual.at(Kernel::x().add(&half), Kernel::y().add(&half));
+            let residual_centered = residual.at([Kernel::x().add(&half), Kernel::y().add(&half)]);
             let code = Manifold::compile_regions(&residual_centered, shape, []);
             for value in [0., 0.25] {
                 let inputs = tables.bind(&[value]);
@@ -951,7 +950,7 @@ fn updated_cells_keep_in_flight_frames_and_reuse_unchanged_growth() {
     let spans = CellSpans::new(shape, Arc::from([(0, 0), (2, 3), (1, 4), (2, 3), (0, 0)]));
     let field = slot
         .nearest()
-        .at(Kernel::x().add(&motion.kernel()), Kernel::y())
+        .at([Kernel::x().add(&motion.kernel()), Kernel::y()])
         .linked();
     let producer = fixed.nearest().add(&growth.kernel());
     let choices = Decisions {

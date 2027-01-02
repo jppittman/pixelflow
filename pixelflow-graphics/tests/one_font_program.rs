@@ -6,7 +6,7 @@
 //! JIT-compiled `CompiledKernel` code object — zero recompiles per glyph), and
 //! produce coverage identical to the exact winding/area reference.
 
-use pixelflow_core::{BindingStage, Kernel, Lattice, Manifold, Monoid, ScheduleParam, Uniform};
+use pixelflow_core::{BindingStage, Kernel, Lattice, Manifold, ScheduleParam};
 use pixelflow_graphics::fonts::{
     Contour, Font, GlyphAtlas, GlyphProgram, Outline, Segment, loop_blinn,
 };
@@ -214,25 +214,24 @@ fn glyph_program_matches_exact_analytic_square_coverage() {
 }
 
 /// A glyph loop bound is a `ScheduleParam` (`BindingStage::Schedule`),
-/// distinct from a per-frame `Uniform` (`BindingStage::Frame`) in stage,
+/// distinct from a per-frame `Kernel` (`BindingStage::Frame`) in stage,
 /// canonical key, and block-write access.
 #[test]
 fn loop_bound_is_a_schedule_param_distinct_from_frame_uniforms() {
     let sched = ScheduleParam::new(8);
-    let frame = Uniform::new(8.0);
+    let frame = Kernel::input(8.0);
     assert_eq!(sched.stage(), BindingStage::Schedule);
     assert_eq!(frame.stage(), BindingStage::Frame);
 
     // Distinct canonical keys: Schedule-stage bound vs Frame-stage bound.
-    let by_schedule = Kernel::over_schedule(Monoid::SUM, sched, |i| Kernel::x().add(i));
-    let by_uniform =
-        Kernel::over_values(Monoid::SUM, &Kernel::constant(0.0), &frame.kernel(), |i| {
-            Kernel::x().add(i)
-        });
+    let by_schedule = Kernel::sum_schedule(sched, |i| Kernel::x().add(i));
+    let by_uniform = Kernel::sum_over_values(&Kernel::constant(0.0), &frame.clone(), |i| {
+        Kernel::x().add(i)
+    });
     assert_ne!(
         by_schedule.link_signature().expanded.key,
         by_uniform.link_signature().expanded.key,
-        "ScheduleParam and frame Uniform must not share a canonical key"
+        "ScheduleParam and frame Kernel must not share a canonical key"
     );
 
     // GlyphProgram declares exactly one ScheduleParam (the piece count).
@@ -244,15 +243,12 @@ fn loop_bound_is_a_schedule_param_distinct_from_frame_uniforms() {
     );
 
     // Frame writers (`UniformBlock::set`) refuse schedule-stage slots even at
-    // an untyped boundary (`linked_uniforms`).
+    // an untyped boundary (the kernel input).
     let compiled = Manifold::compile(&by_schedule, [4, 4]);
     let mut block = compiled.block();
-    let leaked_handle = by_schedule
-        .linked_uniforms()
-        .next()
-        .expect("schedule param occupies a link slot");
+    let leaked_handle = sched.kernel();
     assert!(
-        block.set(leaked_handle, 3.0).is_err(),
+        block.set(&leaked_handle, 3.0).is_err(),
         "frame UniformBlock::set must refuse a Schedule-stage slot"
     );
     assert!(

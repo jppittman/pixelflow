@@ -1,8 +1,7 @@
 //! Behavioral regression tests for co-ranging sibling reductions (`noise::fbm`,
 //! `Map::curl`, `sdf::aa`, and disjoint-body independent siblings).
 
-use pixelflow::Monoid;
-use pixelflow_core::{Kernel, Lattice, Manifold, Uniform};
+use pixelflow_core::{Kernel, Lattice, Manifold};
 use pixelflow_graphics::coord::Map;
 use pixelflow_graphics::noise;
 use pixelflow_graphics::sdf;
@@ -11,17 +10,17 @@ const W: u32 = 256;
 const H: u32 = 256;
 
 fn fbm_field() -> Kernel {
-    noise::fbm_noise(1.5).at(
+    noise::fbm_noise(1.5).at([
         Kernel::x().mul(&Kernel::constant(0.02)),
         Kernel::y().mul(&Kernel::constant(0.02)),
-    )
+    ])
 }
 
 fn warped_field() -> Kernel {
-    noise::warped_noise(1.25, 0.6, 2.0).at(
+    noise::warped_noise(1.25, 0.6, 2.0).at([
         Kernel::x().mul(&Kernel::constant(0.02)),
         Kernel::y().mul(&Kernel::constant(0.02)),
-    )
+    ])
 }
 
 /// Two independent co-ranging `[0, n)` reductions in the same scope whose
@@ -31,9 +30,9 @@ fn disjoint_siblings_kernel() -> Kernel {
     let x = Kernel::x().mul(&Kernel::constant(0.02));
     let y = Kernel::y().mul(&Kernel::constant(0.02));
     let lo = Kernel::constant(0.0);
-    let hi = Uniform::new(8.0).kernel();
+    let hi = Kernel::input(8.0);
 
-    let a = Kernel::over_values(Monoid::SUM, &lo, &hi, |k| {
+    let a = Kernel::sum_over_values(&lo, &hi, |k| {
         let denom = k.add(&Kernel::constant(1.0));
         let phase = x
             .mul(&denom)
@@ -41,7 +40,7 @@ fn disjoint_siblings_kernel() -> Kernel {
             .add(&Kernel::constant(0.13));
         phase.sin().div(&denom)
     });
-    let b = Kernel::over_values(Monoid::SUM, &lo, &hi, |k| {
+    let b = Kernel::sum_over_values(&lo, &hi, |k| {
         let freq = k.mul(&Kernel::constant(0.73)).add(&Kernel::constant(2.3));
         let denom = k.mul(&Kernel::constant(0.5)).add(&Kernel::constant(1.5));
         let phase = y

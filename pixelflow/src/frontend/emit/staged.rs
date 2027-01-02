@@ -164,25 +164,13 @@ impl Staged {
         let name = &entry.name;
         Ok(emitted! {
             #(#attrs)*
-            #[derive(Clone, Copy)]
-            #[allow(non_camel_case_types, reason = "a function item is named as a function")]
-            #vis struct #name;
-            impl #name {
-                /// Apply the word kernel to scalar fields in the caller's scope.
-                #[must_use]
-                #vis fn at(self, #(#names: impl ::core::convert::Into<::pixelflow_core::Kernel>),*) -> ::pixelflow_core::Kernel<::pixelflow_core::Word> {
-                    ::pixelflow_core::Kernel::<::pixelflow_core::Word>::build_word(
-                        [#(&::core::convert::Into::<::pixelflow_core::Kernel>::into(#names)),*],
-                        |mut __arena, [#(#names),*]| {
-                            #(#statements)*
-                            (__arena, #root)
-                        })
-                }
-
-                /// The same entry as a composable N-ary function.
-                #vis fn kernel(self) -> ::pixelflow_core::KernelFn<#n, impl Fn([::pixelflow_core::Kernel; #n]) -> ::pixelflow_core::Kernel<::pixelflow_core::Word>> {
-                    ::pixelflow_core::KernelFn::new(move |[#(#names),*]| self.at(#(#names),*))
-                }
+            #[allow(non_snake_case, reason = "kernel entry name")]
+            #vis fn #name() -> ::pixelflow_core::Kernel<::pixelflow_core::Word, #n> {
+                ::pixelflow_core::Kernel::<::pixelflow_core::Word>::definition(
+                    |mut __arena, [#(#names),*]| {
+                        #(#statements)*
+                        (__arena, #root)
+                    })
             }
         })
     }

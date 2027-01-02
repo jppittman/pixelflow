@@ -3,7 +3,7 @@
 use super::{Pricing, ProductField, Schedule, Source, Stages, Use, quotient};
 use crate::ir::Fold;
 use crate::search::egraph::quotient::polynomial::Polynomial;
-use crate::{Kernel as K, Lattice, LatticeKernel, Monoid};
+use crate::{Kernel as K, Lattice, LatticeKernel};
 use alloc::vec;
 
 /// A cyclic action by endomorphisms of a componentwise commutative monoid.
@@ -19,8 +19,8 @@ pub trait Action {
     /// A positive period of this action, in the exact integer domain.
     fn period(&self) -> u32;
     /// The monoid on which this action distributes.
-    fn monoid(&self) -> Monoid {
-        Monoid::SUM
+    fn reduce(&self, extent: u32, body: impl FnOnce(&K) -> K) -> K {
+        K::sum_over(extent, body)
     }
     /// Produce component c of R(t)v, given an expression for v at any component.
     fn apply(&self, t: &K, c: &K, v: &dyn Fn(&K) -> K) -> K;
@@ -142,9 +142,6 @@ impl Residue {
 impl<A: Action> Weighted<A> {
     /// Construct a weighted reduction without sampling the input.
     pub fn new(value: K, index: &K, action: A) -> Result<Self, &'static str> {
-        if action.monoid().identity().real().is_none() {
-            return Err("the component lattice requires a real-valued monoid");
-        }
         if !(1..=Fold::EXACT_BOUND).contains(&u64::from(action.components())) {
             return Err("component count outside the exact index domain");
         }
@@ -179,7 +176,7 @@ impl<A: Action> Weighted<A> {
         let high = rem(&query, n / end).mul(&k(end));
         let lower = Residue::new(&low, stride - 1, m);
         let output = Residue::new(&query, width - 1, m);
-        Ok(K::over(self.action.monoid(), 0..radix, |digit| {
+        Ok(self.action.reduce(radix, |digit| {
             let at = low.add(&digit.mul(&k(stride))).add(&high);
             let slot = Residue::new(digit, radix - 1, m);
             let variables = [&lower, &slot, &output];
@@ -194,7 +191,7 @@ impl<A: Action> Weighted<A> {
                 exponent = exponent.add(&term, m);
             }
             self.action.apply(&exponent.value, &K::y(), &|component| {
-                source.at(&at, component)
+                source.at([&at, component])
             })
         }))
     }

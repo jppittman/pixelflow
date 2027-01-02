@@ -10,7 +10,7 @@
 //! and §12 step 0.
 
 use pixelflow::codegen::jit_cache;
-use pixelflow::ir::{LatticeShape, Monoid, OpKind, operations::FoldSchedule};
+use pixelflow::ir::{LatticeShape, OpKind, operations::FoldSchedule};
 use pixelflow::search::{
     egraph::CostModel,
     runtime::{
@@ -22,7 +22,7 @@ use pixelflow::search::{
         },
     },
 };
-use pixelflow::{DiscreteParam, IndexRange, Kernel, Lattice, Manifold, Uniform};
+use pixelflow::{DiscreteParam, IndexRange, Kernel, Lattice, Manifold};
 use std::sync::Arc;
 
 /// Every way this process can have asked for compilation: each lookup the
@@ -46,14 +46,11 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
     //
     // Explicit pixel-center shift (+0.5) and explicit `row_y` uniform replace
     // the removed runtime origin (#1772). `n` is a symbolic fold bound.
-    let n = Uniform::new(0.);
-    let row_y = Uniform::new(0.);
+    let n = Kernel::input(0.);
+    let row_y = Kernel::input(0.);
     let x = Kernel::x().add(&Kernel::constant(0.5));
-    let y = row_y.kernel().add(&Kernel::constant(0.5));
-    let k = Kernel::over_values(Monoid::SUM, &Kernel::constant(0.), &n.kernel(), |i| {
-        x.add(i)
-    })
-    .add(&y);
+    let y = row_y.clone().add(&Kernel::constant(0.5));
+    let k = Kernel::sum_over_values(&Kernel::constant(0.), &n.clone(), |i| x.add(i)).add(&y);
 
     let before_build = compiler_requests();
     let mut image = Vec::new();
@@ -80,10 +77,10 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
 
     for (w, h, count) in [(129, 7, 0), (64, 8, 3), (13, 17, 3), (191, 5, 5), (1, 1, 1)] {
         let mut block = program.block();
-        block.set(n, count as f32).unwrap();
+        block.set(&n, count as f32).unwrap();
         let mut pixels = vec![-1.; w * h];
         for (y_idx, row) in pixels.chunks_exact_mut(w).enumerate() {
-            block.set(row_y, y_idx as f32).unwrap();
+            block.set(&row_y, y_idx as f32).unwrap();
             let bound = program.with_uniforms(&block);
             Lattice::from_buffer(IndexRange::new(0, 0, w, 1), row).collapse(&bound);
         }
@@ -103,18 +100,18 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
     }
 
     // --- Part 2: Packed u32 resident-span rendering across resizes (PackedManifold path) ---
-    let px_x = Uniform::new(0.);
-    let px_y = Uniform::new(0.);
-    let view_w = Uniform::new(1.);
-    let view_h = Uniform::new(1.);
-    let sx = Kernel::x().add(&px_x.kernel()).add(&Kernel::constant(0.5));
-    let sy = Kernel::y().add(&px_y.kernel()).add(&Kernel::constant(0.5));
+    let px_x = Kernel::input(0.);
+    let px_y = Kernel::input(0.);
+    let view_w = Kernel::input(1.);
+    let view_h = Kernel::input(1.);
+    let sx = Kernel::x().add(&px_x.clone()).add(&Kernel::constant(0.5));
+    let sy = Kernel::y().add(&px_y.clone()).add(&Kernel::constant(0.5));
     let packed = sx
-        .div(&view_w.kernel())
+        .div(&view_w.clone())
         .mul(&Kernel::constant(255.))
         .trunc_to_int()
         .or(&sy
-            .div(&view_h.kernel())
+            .div(&view_h.clone())
             .mul(&Kernel::constant(255.))
             .trunc_to_int()
             .shl(8))
@@ -129,17 +126,17 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
 
     for (w, h) in [(129usize, 7usize), (64, 8), (13, 17), (191, 5), (1, 1)] {
         let mut block = packed_program.block();
-        block.set(view_w, w as f32).unwrap();
-        block.set(view_h, h as f32).unwrap();
+        block.set(&view_w, w as f32).unwrap();
+        block.set(&view_h, h as f32).unwrap();
         let mut frame = vec![0u32; w * h];
         for (y_idx, row) in frame.chunks_exact_mut(w).enumerate() {
-            block.set(px_y, y_idx as f32).unwrap();
+            block.set(&px_y, y_idx as f32).unwrap();
             let mut x = 0;
             let mut rem = row;
             while !rem.is_empty() {
                 let count = (1usize << rem.len().ilog2()).min(32);
                 let (region, rest) = rem.split_at_mut(count);
-                block.set(px_x, x as f32).unwrap();
+                block.set(&px_x, x as f32).unwrap();
                 let bound = packed_program.with_uniforms(&block);
                 Lattice::from_buffer(IndexRange::new(0, 0, count, 1), region).collapse(&bound);
                 x += count;
@@ -181,12 +178,11 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
     model.materialize.stores = 1;
     model.materialize.planes = 0;
 
-    let count = Uniform::new(0.);
-    let strip_producer =
-        Kernel::over_values(Monoid::SUM, &Kernel::constant(0.), &count.kernel(), |i| {
-            Kernel::x().sub(i).abs()
-        })
-        .neg();
+    let count = Kernel::input(0.);
+    let strip_producer = Kernel::sum_over_values(&Kernel::constant(0.), &count.clone(), |i| {
+        Kernel::x().sub(i).abs()
+    })
+    .neg();
     let full_field = strip_producer.mul(&Kernel::y());
 
     let symbolic_matrix = strip_producer
@@ -200,7 +196,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
     let extent = [8u32, 3u32];
     let [w, h] = extent.map(|v| v as usize);
     let comparison =
-        Comparison::compile(&strip_producer, count, extent, &costs, &model).expect("comparison");
+        Comparison::compile(&strip_producer, &count, extent, &costs, &model).expect("comparison");
     let strip_param = DiscreteParam::new([extent[0], 1]);
     let direct_prog = Manifold::compile(&full_field, extent);
     let fill_prog = Manifold::compile(&strip_producer, [extent[0], 1]);
@@ -221,7 +217,7 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
 
     for n_val in [0u32, 1, 2, 3, 5, 10, 1] {
         let rows = symbolic
-            .bind(|id| (id == count.identity()).then_some(n_val as f32))
+            .bind(|id| (id == count.uniforms()[0].id).then_some(n_val as f32))
             .expect("bind polynomial");
         let direct_work = Frequencies::rows(LatticeShape::new(extent))
             .contract(rows)
@@ -252,13 +248,13 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
         match route {
             Route::Direct | Route::InvalidBound => {
                 saw_direct = true;
-                direct_block.set(count, n_val as f32).unwrap();
+                direct_block.set(&count, n_val as f32).unwrap();
                 Lattice::from_buffer(IndexRange::new(0, 0, w, h), &mut out)
                     .collapse(&direct_prog.with_uniforms(&direct_block));
             }
             Route::Strip => {
                 saw_strip = true;
-                fill_block.set(count, n_val as f32).unwrap();
+                fill_block.set(&count, n_val as f32).unwrap();
                 let cells = Arc::get_mut(&mut strip_buf).expect("unique strip buffer");
                 Lattice::from_buffer(IndexRange::new(0, 0, w, 1), cells)
                     .collapse(&fill_prog.with_uniforms(&fill_block));
@@ -293,10 +289,10 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
 
     // Exercise the public packed lattice, including partial SIMD tails,
     // nonzero band origins and a width beyond one resident span.
-    let bias = Uniform::new(3.);
+    let bias = Kernel::input(3.);
     let field = Kernel::x()
         .add(&Kernel::y().mul(&Kernel::constant(13.)))
-        .add(&bias.kernel())
+        .add(&bias.clone())
         .trunc_to_int();
     let mut program = Lattice::new([32, 16]).compile(&field).unwrap();
     assert_eq!(program.uniforms().len(), 1);

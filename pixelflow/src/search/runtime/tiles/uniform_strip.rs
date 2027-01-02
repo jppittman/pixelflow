@@ -4,7 +4,7 @@ use super::{
     cache_cost::{DecisionMatrix, Inputs},
     work::Frequencies,
 };
-use crate::ir::{Bound, Fold, Kernel, Lit, Uniform, Variance, operations::UniformLoopError};
+use crate::ir::{Bound, Fold, Kernel, Lit, Variance, operations::UniformLoopError};
 use crate::search::egraph::CostModel;
 
 /// The direct entry also implements the language's invalid-bound behavior.
@@ -82,7 +82,7 @@ impl Comparison {
     /// an exact address domain and representable costs.
     pub fn compile(
         k: &Kernel,
-        n: Uniform,
+        n: &Kernel,
         [w, h]: [u32; 2],
         prices: &CostModel,
         model: &DecisionMatrix,

@@ -26,7 +26,7 @@
 
 #![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 
-use pixelflow_core::{DiscreteManifold, Kernel, Lattice, Manifold, Uniform};
+use pixelflow_core::{DiscreteManifold, Kernel, Lattice, Manifold};
 
 /// Wide enough to span several SIMD batches at every supported width.
 const WIDTH: usize = 64;
@@ -84,7 +84,7 @@ fn r_table() -> Kernel {
 
 /// `table[i]` at row 0.
 fn read(table: &Kernel, i: &Kernel) -> Kernel {
-    table.at(i, c(0.0))
+    table.at([i, &c(0.0)])
 }
 
 /// `t[X/2]`, per lane: a gather through the same pointer a fold's
@@ -186,14 +186,16 @@ fn check(name: &str, kernel: &Kernel, want: impl Fn(f64, f64) -> f64) {
 fn check_per_call(
     name: &str,
     kernel: &Kernel,
-    u: Uniform,
+    u: Kernel,
     values: &[f64],
     want: impl Fn(f64, f64, f64) -> f64,
 ) {
     let program = Manifold::compile(kernel, [WIDTH as u32, HEIGHT as u32]);
     let mut block = program.block();
     for &v in values {
-        block.set(u, v as f32).expect("u is this kernel's argument");
+        block
+            .set(&u, v as f32)
+            .expect("u is this kernel's argument");
         let bound = program.with_uniforms(&block);
         let baked = Lattice::frame(WIDTH, HEIGHT).collapse(&bound);
         compare(
@@ -409,12 +411,12 @@ const U_VALUES: [f64; 4] = [3.0, -2.0, 5.5, -0.25];
 /// with `u ≤ 0` may not skip `F`'s loop.
 #[test]
 fn a_call_guard_keeps_a_per_call_fold_a_sibling_reads() {
-    let u = Uniform::new(1.0);
-    let f = w_over_table(&t_table(), &u.kernel());
+    let u = Kernel::input(1.0);
+    let f = w_over_table(&t_table(), &u.clone());
     let k = u
-        .kernel()
+        .clone()
         .gt(&c(0.0))
-        .select(heavy_of(&f, &u.kernel()), c(0.0))
+        .select(heavy_of(&f, &u.clone()), c(0.0))
         .add(&sibling_of(&f))
         .add(&x());
     check_per_call("call guard, sibling", &k, u, &U_VALUES, |x, _, u| {
@@ -434,19 +436,19 @@ const U_STEP: f64 = 1.75;
 /// scope, which a skipped arm may not take with it.
 #[test]
 fn a_call_guard_skips_a_fold_over_roots_the_batches_read() {
-    let u = Uniform::new(1.0);
+    let u = Kernel::input(1.0);
     let t = t_table();
     let f = Kernel::sum_over(TRIPS, |j| {
-        u.kernel()
+        u.clone()
             .mul(&c(U_SCALE))
             .sub(&j.mul(&c(U_STEP)))
             .add(&read(&t, j))
             .abs()
     });
     let k = u
-        .kernel()
+        .clone()
         .gt(&c(0.0))
-        .select(heavy_of(&f, &u.kernel()), c(0.0))
+        .select(heavy_of(&f, &u.clone()), c(0.0))
         .add(&t_at_half_x(&t))
         .add(&x().mul(&c(U_STEP)));
     check_per_call("call guard over roots", &k, u, &U_VALUES, |x, _, u| {
@@ -465,13 +467,13 @@ fn a_call_guard_skips_a_fold_over_roots_the_batches_read() {
 /// non-contiguous until clustering gathers it.
 #[test]
 fn a_call_guard_over_a_fold_that_alone_reads_its_pointer() {
-    let u = Uniform::new(1.0);
-    let f = w_over_table(&t_table(), &u.kernel());
+    let u = Kernel::input(1.0);
+    let f = w_over_table(&t_table(), &u.clone());
     let k = u
-        .kernel()
+        .clone()
         .gt(&c(0.0))
-        .select(heavy_of(&f, &u.kernel()), c(0.0))
-        .add(&u.kernel().add(&c(1.0)))
+        .select(heavy_of(&f, &u.clone()), c(0.0))
+        .add(&u.clone().add(&c(1.0)))
         .add(&x());
     check_per_call("call guard, lone pointer", &k, u, &U_VALUES, |x, _, u| {
         let arm = if u > 0.0 {
@@ -489,14 +491,14 @@ fn a_call_guard_over_a_fold_that_alone_reads_its_pointer() {
 /// table through the same pointer.
 #[test]
 fn a_call_guard_keeps_a_fold_a_batch_fold_reads() {
-    let u = Uniform::new(1.0);
+    let u = Kernel::input(1.0);
     let t = t_table();
-    let f = w_over_table(&t, &u.kernel());
+    let f = w_over_table(&t, &u.clone());
     let reader = w_over_table(&t, &f.add(&x()));
     let k = u
-        .kernel()
+        .clone()
         .gt(&c(0.0))
-        .select(heavy_of(&f, &u.kernel()), c(0.0))
+        .select(heavy_of(&f, &u.clone()), c(0.0))
         .add(&reader);
     check_per_call("call guard, batch reader", &k, u, &U_VALUES, |x, _, u| {
         let f = w_over_table_ref(u);
@@ -555,12 +557,12 @@ fn a_row_arm_that_is_a_table_fold() {
 /// loop; the pointer is a root of the call scope the batches read.
 #[test]
 fn a_call_arm_that_is_a_table_fold() {
-    let u = Uniform::new(1.0);
+    let u = Kernel::input(1.0);
     let t = t_table();
     let k = u
-        .kernel()
+        .clone()
         .gt(&c(0.0))
-        .select(w_over_table(&t, &u.kernel()), c(0.0))
+        .select(w_over_table(&t, &u.clone()), c(0.0))
         .add(&t_at_half_x(&t));
     check_per_call("call arm fold", &k, u, &U_VALUES, |x, _, u| {
         let arm = if u > 0.0 { w_over_table_ref(u) } else { 0.0 };
@@ -594,12 +596,12 @@ fn a_row_arm_that_is_a_long_table_fold() {
 /// `select(u > 0, Σ_{j<512} |u − t[j]|, 0) + t[X/2]`, the long form.
 #[test]
 fn a_call_arm_that_is_a_long_table_fold() {
-    let u = Uniform::new(1.0);
+    let u = Kernel::input(1.0);
     let t = t_table_of(LONG_TRIPS);
     let k = u
-        .kernel()
+        .clone()
         .gt(&c(0.0))
-        .select(w_over_table_of(LONG_TRIPS, &t, &u.kernel()), c(0.0))
+        .select(w_over_table_of(LONG_TRIPS, &t, &u.clone()), c(0.0))
         .add(&t_at_half_x(&t));
     check_per_call("call arm long fold", &k, u, &U_VALUES, |x, _, u| {
         let arm = if u > 0.0 {

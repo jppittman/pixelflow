@@ -144,7 +144,10 @@ mod tests {
             .mul(&scale)
             .add(&q.nearest())
             .add(&Uniform::new(3.5).kernel());
-        let k = K::sum_over(n as u32, |i| i.le(&K::x()).select(v.at(i, &z), &z));
+        let k = K::sum_over(n as u32, |i| {
+            i.le(&K::x())
+                .select(v.at([Kernel::from(i), Kernel::from(&z)]), &z)
+        });
         assert!(grid.compile(&k).is_err());
         let mut plan = grid.prepare_product(&k).unwrap().expect("ordered product");
         assert!(plan.radices().len() > 1);

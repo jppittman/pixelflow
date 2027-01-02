@@ -177,7 +177,7 @@ pub(super) fn painting(paints: &[Paint], z: f32, origin: [f32; 2], back: Rgba) -
             let axis = |m, n, t| source[0].mul(&k(m)).add(&source[1].mul(&k(n))).add(&k(t));
             let (u, v) = (axis(*a, *b, *x), axis(*c, *d, *y));
             let color = paint.material([&Kernel::x(), &Kernel::y()]).at(&u, &v);
-            return color.mix(mask.at(&u, &v).mul(&k(paint.opacity)), &back);
+            return color.mix(mask.at([&u, &v]).mul(&k(paint.opacity)), &back);
         }
         let mask = plain(&paint.path.transformed(placement));
         paint

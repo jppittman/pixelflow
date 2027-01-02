@@ -270,7 +270,10 @@ fn table_loop(first: f32) -> (AudioScene, Start) {
     let start = Start::in_phase();
     let table = pixelflow_core::DiscreteManifold::new(vec![first, 0.5], 2, 1).kernel();
     let phase = (start.time() % 0.5).mul(&4.0.into());
-    (AudioScene::new(table.at(phase, 0.), [&start]), start)
+    (
+        AudioScene::new(table.at([Kernel::from(phase), Kernel::from(0.)]), [&start]),
+        start,
+    )
 }
 
 #[test]

@@ -146,7 +146,7 @@ pub struct Frame<'a> {
     /// Output extent.
     pub extent: [u32; 2],
     /// Uniforms that can change between calls.
-    pub varying: &'a [Uniform],
+    pub(crate) varying: &'a [Uniform],
     /// Authorized reconstruction, if any.
     pub sampling: Option<Sampling>,
     /// Expected uses of a prepared frame.
@@ -275,7 +275,7 @@ impl<'a> Plan<'a> {
     pub fn repeated(
         field: &Kernel,
         extent: [u32; 2],
-        varying: &[Uniform],
+        varying: &[Kernel],
         sampling: impl Into<Sampling>,
     ) -> Result<(Kernel, Decisions), crate::search::runtime::OptimizationError> {
         Self::repeated_with_search(field, extent, varying, sampling, SearchModel::production())
@@ -289,7 +289,7 @@ impl<'a> Plan<'a> {
     pub fn repeated_with_model(
         field: &Kernel,
         extent: [u32; 2],
-        varying: &[Uniform],
+        varying: &[Kernel],
         sampling: impl Into<Sampling>,
         model: CacheModel,
     ) -> Result<(Kernel, Decisions), crate::search::runtime::OptimizationError> {
@@ -313,7 +313,7 @@ impl<'a> Plan<'a> {
     pub fn repeated_with_search(
         field: &Kernel,
         extent: [u32; 2],
-        varying: &[Uniform],
+        varying: &[Kernel],
         sampling: impl Into<Sampling>,
         model: &SearchModel,
     ) -> Result<(Kernel, Decisions), crate::search::runtime::OptimizationError> {
@@ -326,7 +326,7 @@ impl<'a> Plan<'a> {
             field,
             crate::lattice::materialize::Frame {
                 extent,
-                varying,
+                varying: &varying.iter().map(Kernel::input_handle).collect::<Vec<_>>(),
                 sampling: Some(sampling),
                 frames,
                 model,
@@ -545,7 +545,7 @@ impl<'a> Plan<'a> {
                     ],
                     Kernel::constant(0.),
                 );
-                let read = param.bilinear().at(x, y).linked();
+                let read = param.bilinear().at([x, y]).linked();
                 Some(Bake { read, setup })
             };
             let mut seen = BTreeSet::new();
@@ -704,7 +704,7 @@ impl<'a> Plan<'a> {
     pub fn temporal(
         &self,
         extent: [u32; 2],
-        params: &[Uniform],
+        params: &[Kernel],
     ) -> Result<Option<(BindingGuard, Kernel)>, crate::search::runtime::OptimizationError> {
         Ok(self.temporal_field(extent, params)?.map(|(guard, k)| {
             (
@@ -722,9 +722,12 @@ impl<'a> Plan<'a> {
     pub fn temporal_field(
         &self,
         extent: [u32; 2],
-        params: &[Uniform],
+        params: &[Kernel],
     ) -> Result<Option<(BindingGuard, Kernel)>, crate::search::runtime::OptimizationError> {
-        self.0.temporal_field(extent, params)
+        self.0.temporal_field(
+            extent,
+            &params.iter().map(Kernel::input_handle).collect::<Vec<_>>(),
+        )
     }
 
     /// Fully populate selected planes for export or single-shot execution.
@@ -745,9 +748,9 @@ impl<'a> Plan<'a> {
     /// are `varying`. Substitute the other defaults in the same traversal as
     /// the selected plane reads. This leaves the plane choices unchanged.
     #[must_use]
-    pub fn deferred_frame(&self, extent: [u32; 2], varying: &[Uniform]) -> (Kernel, Decisions) {
+    pub fn deferred_frame(&self, extent: [u32; 2], varying: &[Kernel]) -> (Kernel, Decisions) {
         self.deferred(extent, |decl| {
-            varying.iter().any(|u| u.identity() == decl.id)
+            varying.iter().any(|u| u.input_id() == decl.id)
         })
     }
 
@@ -792,7 +795,7 @@ pub fn producer(callee: &Kernel, grid: [u32; 2], span: [f32; 2]) -> Kernel {
         let last = Uniform::new(grid[i] as f32 - 0.5);
         c.min(&last.kernel()).mul(&Uniform::new(factor).kernel())
     };
-    callee.linked().at(axis(0), axis(1)).linked()
+    callee.linked().at([axis(0), axis(1)]).linked()
 }
 
 #[cfg(test)]
@@ -834,7 +837,7 @@ mod tests {
         let a = Uniform::new(2.);
         let b = Uniform::new(2.);
         let original = a.kernel().sub(&b.kernel());
-        let (fixed, _) = Plan::discover(&original).deferred_frame([1, 1], &[a]);
+        let (fixed, _) = Plan::discover(&original).deferred_frame([1, 1], &[a.kernel()]);
         assert_eq!(fixed.uniforms(), &[a.decl()]);
         let m = crate::Manifold::compile(&fixed, [1, 1]);
         let mut args = m.block();
@@ -852,7 +855,7 @@ mod tests {
             .kernel()
             .lt(&Kernel::constant(0.))
             .select(input, Kernel::x());
-        let (scene, _) = Plan::discover(&field).deferred_frame([2, 3], &[time]);
+        let (scene, _) = Plan::discover(&field).deferred_frame([2, 3], &[time.kernel()]);
         assert!(scene.buffers().is_empty());
         assert_eq!(scene.uniforms(), &[time.decl()]);
         assert!(matches!(*scene.root(), ExprData::Var(0)));
@@ -877,7 +880,7 @@ mod tests {
         let plan = Plan::discover(&field);
         let (ordinary, _) = plan.deferred_pixels([5, 3]);
         assert_eq!(ordinary.linked().uniforms().len(), 2);
-        let (frame, _) = plan.deferred_frame([5, 3], &[a]);
+        let (frame, _) = plan.deferred_frame([5, 3], &[a.kernel()]);
         assert_eq!(
             frame
                 .root()
@@ -982,7 +985,8 @@ mod tests {
         let y = Kernel::y();
         let grid = [64, 32];
         let frames = 120.try_into().unwrap();
-        let moving = expensive(x.clone()).at(x.add(&time.kernel()), &y);
+        let moving =
+            expensive(x.clone()).at([Kernel::from(x.add(&time.kernel())), Kernel::from(&y)]);
         let field = moving.add(&expensive(y)).by_ref();
         let choose = |model: &SearchModel, contract| {
             let ((kernel, decisions), guard) = Plan::frame(
@@ -1026,7 +1030,7 @@ mod tests {
                 grid: size,
                 frames: 120.try_into().unwrap(),
             };
-            let (_, choices) = Plan::repeated(&f, size, &[t], contract).unwrap();
+            let (_, choices) = Plan::repeated(&f, size, &[t.kernel()], contract).unwrap();
             choices.prepare().samples()
         };
         let x = Kernel::x();
@@ -1035,10 +1039,10 @@ mod tests {
         let v = y.add(&t.kernel());
         let row = expensive(x.clone());
         let column = expensive(y.clone());
-        assert_eq!(samples(row.at(&u, &y)), (0, 64));
-        assert_eq!(samples(column.at(&x, &v)), (0, 32));
-        assert_eq!(samples(row.at(&x, &v)), (0, 0));
-        assert_eq!(samples(column.at(&u, &y)), (0, 0));
+        assert_eq!(samples(row.at([&u, &y])), (0, 64));
+        assert_eq!(samples(column.at([&x, &v])), (0, 32));
+        assert_eq!(samples(row.at([&x, &v])), (0, 0));
+        assert_eq!(samples(column.at([&u, &y])), (0, 0));
     }
 
     #[test]
@@ -1050,15 +1054,16 @@ mod tests {
             .sub(&Kernel::constant(16.))
             .abs()
             .lt(&Kernel::constant(16.));
-        let moving = art.at(Kernel::x(), &y);
+        let moving = art.at([Kernel::from(Kernel::x()), Kernel::from(&y)]);
         let field = mask.select(&moving, 0.);
         let frames = 120.try_into().unwrap();
         let size = [64, 32];
-        let (open, decisions) = Plan::repeated(&field, size, &[t], Automatic { frames }).unwrap();
+        let (open, decisions) =
+            Plan::repeated(&field, size, &[t.kernel()], Automatic { frames }).unwrap();
         let cache = decisions.prepare();
         assert_eq!(cache.samples(), (0, 32));
         assert_eq!(
-            Plan::repeated(&moving, size, &[t], Automatic { frames })
+            Plan::repeated(&moving, size, &[t.kernel()], Automatic { frames })
                 .unwrap()
                 .1
                 .planes
@@ -1090,13 +1095,17 @@ mod tests {
         let art = expensive(x.mul(&y));
         let u = x.add(&motion.kernel());
         let crop = |p: &Kernel| p.sub(&Kernel::constant(8.)).abs().lt(&Kernel::constant(8.));
-        let bounded = |body: &Kernel, p: &Kernel| crop(p).and(&crop(&y)).select(body.at(p, &y), 0.);
+        let bounded = |body: &Kernel, p: &Kernel| {
+            crop(p)
+                .and(&crop(&y))
+                .select(body.at([Kernel::from(p), Kernel::from(&y)]), 0.)
+        };
         let guarded = |p: &Kernel| bounded(&art, p);
         let priced = |field: &Kernel, model: &SearchModel| {
             Plan::repeated_with_search(
                 field,
                 [32; 2],
-                &[motion],
+                &[motion.kernel()],
                 Automatic {
                     frames: 120.try_into().unwrap(),
                 },
@@ -1109,7 +1118,7 @@ mod tests {
         };
         let count = |field: &Kernel| priced(field, SearchModel::production());
         assert_eq!(count(&guarded(&u)), 1);
-        let cheap = crop(&u).and(&crop(&y)).select(x.add(&y).at(&u, &y), 0.);
+        let cheap = crop(&u).and(&crop(&y)).select(x.add(&y).at([&u, &y]), 0.);
         assert_eq!(count(&cheap), 0);
         let rare = (0..7).fold(guarded(&u), |v, i| {
             motion
@@ -1120,10 +1129,10 @@ mod tests {
         assert_eq!(count(&rare), 0);
         let smaller = u.mul(&Kernel::constant(2.));
         assert_eq!(count(&guarded(&u).add(&guarded(&smaller))), 2);
-        assert_eq!(count(&guarded(&u).add(&art.at(&u, &y))), 0);
+        assert_eq!(count(&guarded(&u).add(&art.at([&u, &y]))), 0);
         assert_eq!(count(&guarded(&u.mul(&motion.kernel()))), 0);
         assert_eq!(count(&guarded(&u.add(&y))), 0);
-        assert_eq!(count(&guarded(&u).add(&motion.kernel()).at(&y, &x)), 1);
+        assert_eq!(count(&guarded(&u).add(&motion.kernel()).at([&y, &x])), 1);
 
         // Sibling symbolic derivatives (`DX`/`DY`) lower before extraction and
         // must not disable caching of unrelated bounded applications.
@@ -1160,12 +1169,12 @@ mod tests {
         let y = Kernel::y();
         let p = Kernel::x().mul(&y);
         let art = Kernel::sum_over(3, |i| expensive(p.add(i).mul(&ink.kernel())));
-        let moving = art.at(&x, &y);
+        let moving = art.at([&x, &y]);
         let count = |k: &Kernel, frames: u32, varying: &[Uniform]| {
             Plan::repeated(
                 k,
                 [32, 32],
-                varying,
+                &varying.iter().map(|v| v.kernel()).collect::<Vec<_>>(),
                 Reconstruction {
                     grid: [32, 32],
                     frames: frames.try_into().unwrap(),
@@ -1178,34 +1187,34 @@ mod tests {
         };
         let nested = moving.mul(&Kernel::x()).cos();
         assert_eq!(count(&nested, 120, &[angle]), 1);
-        let twice = nested.add(&art.at(&y, &x));
+        let twice = nested.add(&art.at([&y, &x]));
         assert_eq!(
             count(&twice, 120, &[angle]),
             1,
             "one plane despite two warps"
         );
-        let in_callee = nested.add(&angle.kernel()).at(Kernel::y(), Kernel::x());
+        let in_callee = nested.add(&angle.kernel()).at([Kernel::y(), Kernel::x()]);
         assert_eq!(
             count(&in_callee, 120, &[angle]),
             1,
             "inside a changing parent"
         );
-        let mask = Kernel::any_over(3, |i| expensive(p.add(i)).gt(&p)).at(&x, &y);
+        let mask = Kernel::any_over(3, |i| expensive(p.add(i)).gt(&p)).at([&x, &y]);
         assert_eq!(count(&mask, 120, &[angle]), 0);
         assert_eq!(count(&moving, 120, &[angle, ink]), 0);
         assert_eq!(count(&moving, 1, &[angle]), 0);
-        assert_eq!(count(&p.at(&x, &y), 120, &[angle]), 0);
+        assert_eq!(count(&p.at([&x, &y]), 120, &[angle]), 0);
         let table = crate::DiscreteManifold::new(vec![0.; 16], 4, 4)
             .bilinear()
             .kernel();
         assert_eq!(
-            count(&table.at(&x, &y), 120, &[angle]),
+            count(&table.at([&x, &y]), 120, &[angle]),
             0,
             "already filtered"
         );
         let open = super::super::manifold::DiscreteParam::new([4, 4]).nearest();
-        assert_eq!(count(&expensive(open).at(&x, &y), 120, &[angle]), 0);
-        assert_eq!(count(&art.dx().at(&x, &y), 120, &[angle]), 0);
+        assert_eq!(count(&expensive(open).at([&x, &y]), 120, &[angle]), 0);
+        assert_eq!(count(&art.dx().at([&x, &y]), 120, &[angle]), 0);
     }
 
     #[test]
@@ -1232,7 +1241,7 @@ mod tests {
         });
         let get = |model: &SearchModel| {
             Plan::with_search(&field, NonZeroU32::new(120).unwrap(), model)
-                .temporal(extent, &[time, scale])
+                .temporal(extent, &[time.kernel(), scale.kernel()])
                 .unwrap()
         };
         let (guard, _) = get(&m).expect("profitable guarded program");
@@ -1267,25 +1276,29 @@ mod tests {
             let plan = Plan::discover(&field);
             assert!(plan.selected(extent).is_empty());
             assert_eq!(
-                plan.temporal(extent, &[time, scale])
+                plan.temporal(extent, &[time.kernel(), scale.kernel()])
                     .unwrap()
                     .expect("repeated scale")
                     .0
                     .slot(),
                 1
             );
-            assert!(plan.temporal(extent, &[scale, scale]).unwrap().is_none());
-            assert!(plan.temporal(extent, &[time]).unwrap().is_none());
+            assert!(
+                plan.temporal(extent, &[scale.kernel(), scale.kernel()])
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(plan.temporal(extent, &[time.kernel()]).unwrap().is_none());
             let alone = expensive(xy.clone());
             assert!(
                 Plan::discover(&alone)
-                    .temporal(extent, &[scale])
+                    .temporal(extent, &[scale.kernel()])
                     .unwrap()
                     .is_none()
             );
             assert!(
                 Plan::discover(&xy)
-                    .temporal(extent, &[scale])
+                    .temporal(extent, &[scale.kernel()])
                     .unwrap()
                     .is_none()
             );
@@ -1301,7 +1314,9 @@ mod tests {
         assert!(Plan::discover(&heavy).selected([8192, 8192]).is_empty());
         assert!(Plan::discover(&heavy.dx()).selected(small).is_empty());
         let clock = Uniform::new(0.).kernel();
-        let warped = heavy.by_ref().at(&clock, Kernel::y());
+        let warped = heavy
+            .by_ref()
+            .at([Kernel::from(&clock), Kernel::from(Kernel::y())]);
         assert!(Plan::discover(&warped).selected(small).is_empty());
         let folded = Kernel::sum_over(3, |i| {
             expensive(i.add(&Kernel::x()).add(&Kernel::y())).add(&clock)
@@ -1320,7 +1335,9 @@ mod tests {
     #[test]
     fn baking_keeps_calls_outside_the_static_frontier() {
         let clock = Uniform::new(1.).kernel();
-        let moving = Kernel::x().sin().at(&clock, Kernel::y());
+        let moving = Kernel::x()
+            .sin()
+            .at([Kernel::from(&clock), Kernel::from(Kernel::y())]);
         let ExprData::Apply(key) = moving.root().get() else {
             panic!("expected an application")
         };
@@ -1446,8 +1463,8 @@ mod tests {
         let body = x.sin().mul(&y.cos()).by_ref();
         let count = |arg: &Kernel| {
             let k = body
-                .at(&x, &y)
-                .add(&body.at(arg, y.add(&Kernel::constant(1.))));
+                .at([&x, &y])
+                .add(&body.at([arg, &y.add(&Kernel::constant(1.))]));
             let plan = Plan::for_frames(&k, NonZeroU32::MIN, DecisionMatrix::default());
             let inputs = plan.boundary_inputs().expect("two applications");
             assert_eq!(inputs.calls, 2);
@@ -1559,7 +1576,10 @@ mod tests {
         let shift = Uniform::new(1.);
         let y = Kernel::y();
         let art = expensive(Kernel::x().mul(&y));
-        let field = art.at(Kernel::x().add(&shift.kernel()), &y);
+        let field = art.at([
+            Kernel::from(Kernel::x().add(&shift.kernel())),
+            Kernel::from(&y),
+        ]);
         let grid = [32, 32];
         let sample = Reconstruction {
             grid,
@@ -1578,7 +1598,7 @@ mod tests {
             }
         });
         let plan = |m: &SearchModel| {
-            Plan::repeated_with_search(&field, grid, &[shift], sample, m)
+            Plan::repeated_with_search(&field, grid, &[shift.kernel()], sample, m)
                 .expect("authorized sampling")
                 .1
                 .planes
@@ -1595,9 +1615,10 @@ mod tests {
         }
         // Even a free producer cannot create a moving argument.
         model.calls.materialize = Default::default();
-        let fixed = art.at(Kernel::x(), y);
-        let (_, decisions) = Plan::repeated_with_search(&fixed, grid, &[shift], sample, &model)
-            .expect("stationary call");
+        let fixed = art.at([Kernel::x(), y]);
+        let (_, decisions) =
+            Plan::repeated_with_search(&fixed, grid, &[shift.kernel()], sample, &model)
+                .expect("stationary call");
         assert!(decisions.planes.is_empty());
     }
 
@@ -1607,13 +1628,13 @@ mod tests {
         let x = Kernel::x().add(&angle.kernel());
         let y = Kernel::y();
         let art = expensive(Kernel::x().mul(&y));
-        let field = art.at(&x, &y);
+        let field = art.at([&x, &y]);
         let sample = Reconstruction {
             grid: [32, 32],
             frames: 120.try_into().unwrap(),
         };
         let evaluate = |m| {
-            Plan::repeated_with_model(&field, [32, 32], &[angle], sample, m)
+            Plan::repeated_with_model(&field, [32, 32], &[angle.kernel()], sample, m)
                 .expect("sampling")
                 .1
                 .planes
@@ -1643,21 +1664,21 @@ mod tests {
             frames: 120.try_into().unwrap(),
         };
         let planes = |field: Kernel| {
-            Plan::repeated(&field, [32, 32], &[angle], sample)
+            Plan::repeated(&field, [32, 32], &[angle.kernel()], sample)
                 .expect("plan")
                 .1
                 .planes
                 .len()
         };
         let art = expensive(reals.nearest());
-        let reals_only = reals.capture(art.at(&x, &y), vec![0.5; 16].into());
+        let reals_only = reals.capture(art.at([&x, &y]), vec![0.5; 16].into());
         assert_eq!(planes(reals_only), 1, "a table of reals is offered");
 
         let counted = expensive(words.at(&Kernel::x(), &Kernel::y()).popcount().to_real());
-        let counted = words.capture(counted.at(&x, &y), &[0x7f80_0001; 16]);
+        let counted = words.capture(counted.at([&x, &y]), &[0x7f80_0001; 16]);
         assert_eq!(planes(counted), 0, "a body reading a table as words");
 
-        let as_bits = art.at(&x, &y).bits().popcount().to_real();
+        let as_bits = art.at([&x, &y]).bits().popcount().to_real();
         let as_bits = reals.capture(as_bits, vec![0.5; 16].into());
         assert_eq!(planes(as_bits), 0, "a caller reading a real as a word");
 
@@ -1665,20 +1686,20 @@ mod tests {
         // argument of a callee that reads it as one.
         let chosen = Kernel::x()
             .lt(&Kernel::constant(9.0))
-            .select(art.at(&x, &y), Kernel::constant(0.0));
+            .select(art.at([&x, &y]), Kernel::constant(0.0));
         let chosen = chosen.bits().popcount().to_real();
         let chosen = reals.capture(chosen, vec![0.5; 16].into());
         assert_eq!(planes(chosen), 0, "a conditional's arm read as a word");
 
         let counts = expensive(Kernel::x().bits().popcount().to_real());
-        let argument = counts.at(art.at(&x, &y), Kernel::constant(0.0));
+        let argument = counts.at([art.at([&x, &y]), Kernel::constant(0.0)]);
         let argument = reals.capture(argument, vec![0.5; 16].into());
         assert_eq!(planes(argument), 0, "an argument read as a word");
 
         // A byte table's result, whose root is a real again. It leaves by
         // `into_kernel`, which spells no conversion to catch.
         let looked = words.lookup(&Kernel::constant(0.0), &Kernel::x().trunc_to_int());
-        let looked = expensive(looked.into_kernel()).at(&x, &y);
+        let looked = expensive(looked.into_kernel()).at([&x, &y]);
         let looked = words.capture(looked, &[0x0302_0100; 16]);
         assert_eq!(planes(looked), 0, "a body reading a byte table");
 
@@ -1730,7 +1751,7 @@ mod tests {
             ("a table's word", word.clone()),
             ("a choice of two constants", chosen),
         ] {
-            let read = expensive(word.into_kernel()).at(&x, &y);
+            let read = expensive(word.into_kernel()).at([&x, &y]);
             let read = words.capture(read, &[0x0302_0100; 16]);
             assert_eq!(planes(read), 0, "a real of {name}");
         }
@@ -1745,11 +1766,11 @@ mod tests {
             .to_real();
         let smooth = expensive(Kernel::x());
         assert_eq!(
-            planes(smooth.at(&x, &y)),
+            planes(smooth.at([&x, &y])),
             1,
             "a real of the plane is offered"
         );
         let parity = parity.add(&smooth.mul(&Kernel::constant(0.0)));
-        assert_eq!(planes(parity.at(&x, &y)), 0, "a word converted to a real");
+        assert_eq!(planes(parity.at([&x, &y])), 0, "a word converted to a real");
     }
 }

@@ -363,19 +363,25 @@ mod tests {
         }
 
         for (name, field, lo, hi, max_step) in [
-            ("value_noise", value_noise(2.0).at(&sx, &sy), 0.0, 1.0, 0.35),
-            ("value_fbm2", value_fbm2(2.0).at(&sx, &sy), 0.0, 1.0, 0.50),
+            (
+                "value_noise",
+                value_noise(2.0).at([&sx, &sy]),
+                0.0,
+                1.0,
+                0.35,
+            ),
+            ("value_fbm2", value_fbm2(2.0).at([&sx, &sy]), 0.0, 1.0, 0.50),
             (
                 "gradient_noise",
-                gradient_noise(2.0).at(&sx, &sy),
+                gradient_noise(2.0).at([&sx, &sy]),
                 -1.0,
                 1.0,
                 0.55,
             ),
-            ("fbm_noise", fbm_noise(2.0).at(&sx, &sy), -1.0, 1.0, 0.90),
+            ("fbm_noise", fbm_noise(2.0).at([&sx, &sy]), -1.0, 1.0, 0.90),
             (
                 "warped_noise",
-                warped_noise(1.25, 0.6, 2.0).at(&sx, &sy),
+                warped_noise(1.25, 0.6, 2.0).at([&sx, &sy]),
                 -1.0,
                 1.0,
                 1.25,

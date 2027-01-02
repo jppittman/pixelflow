@@ -112,9 +112,10 @@ pub use optimize::{Identity, Optimize, Rewritten, Then};
 
 pub mod kernel;
 pub use arena::BindingStage;
+pub(crate) use kernel::Uniform;
 pub use kernel::{
     BitMatrix, Cost, Int, Kernel, Real, Refinement, ScheduleBound, ScheduleParam, ScheduleRange,
-    Uniform, Word,
+    Word,
 };
 
 pub use kind::OpKind;

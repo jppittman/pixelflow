@@ -13,7 +13,7 @@ pub mod sound;
 
 use draw::{Binder, Shader};
 use game::PARAMETERS;
-use pixelflow_core::Uniform;
+use pixelflow_core::Kernel;
 use pixelflow_graphics::render::packed::PackedManifold;
 use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
 use pixelflow_graphics::scene3d::Rgba;
@@ -22,14 +22,14 @@ use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig, WindowDescript
 const SIZE: [u32; 2] = [960, 540];
 const TITLE: &str = "Foldlight";
 
-fn field(extent: [u32; 2]) -> (Rgba, [Uniform; PARAMETERS]) {
-    let params = std::array::from_fn(|_| Uniform::new(0.));
-    (art::scene(extent, params.map(Uniform::kernel)), params)
+fn field(extent: [u32; 2]) -> (Rgba, [Kernel; PARAMETERS]) {
+    let params = std::array::from_fn(|_| Kernel::input(0.));
+    (art::scene(extent, params.clone()), params)
 }
 
 struct CpuBinder {
     program: PackedManifold,
-    params: [Uniform; PARAMETERS],
+    params: [Kernel; PARAMETERS],
 }
 
 impl Binder for CpuBinder {

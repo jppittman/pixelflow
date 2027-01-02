@@ -98,3 +98,38 @@ fn bind_and_resize_a_linked_record() {
         }
     }
 }
+
+#[test]
+fn composed_arguments_survive_static_linking_and_resize() {
+    let field = linked_fixture::moving!();
+    for [w, h] in [[3, 2], [37, 11], [1047, 1]] {
+        let grid = Lattice::new([w, h]);
+        let cpu = grid.compile(&field).unwrap();
+        for values in [[3., 99., 7.], [9., 2., 1.]] {
+            let mut block = cpu.block();
+            assert!(block.snapshot([w, h], &values, &[]).is_empty());
+            let mut out = vec![0u32; (w * h) as usize];
+            let range = IndexRange::new(0, 0, w as usize, h as usize);
+            Lattice::from_buffer(range, &mut out).collapse(&cpu.with_uniforms(&block));
+            for (i, &word) in out.iter().enumerate() {
+                let x = i as u32 % w;
+                let y = i as u32 / w;
+                assert_eq!(
+                    word,
+                    x + values[2] as u32 + 10 * (y + values[0] as u32) + w + 100 * h
+                );
+            }
+            #[cfg(any(feature = "metal", target_arch = "wasm32"))]
+            {
+                let mut gpu = Lattice::new([w, h])
+                    .on(pixelflow::PlatformGpu)
+                    .compile(&field)
+                    .unwrap();
+                let mut block = gpu.block();
+                assert!(block.snapshot([w, h], &values, &[]).is_empty());
+                gpu.set_uniforms(&block);
+                assert_eq!(gpu.collapse().unwrap(), out);
+            }
+        }
+    }
+}

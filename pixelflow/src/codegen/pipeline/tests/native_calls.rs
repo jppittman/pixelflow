@@ -18,7 +18,7 @@ fn scheduled_rows_use_the_measurement_model_from_search_through_allocation() {
 
     let gain = Uniform::new(3.);
     let body = Kernel::x().mul(&gain.kernel()).add(&Kernel::y());
-    let kernel = body.by_ref().at(Kernel::y(), Kernel::x()).sin();
+    let kernel = body.by_ref().at([Kernel::y(), Kernel::x()]).sin();
     let shape = LatticeShape::new([64, 8]);
     let observed = Arc::new(Mutex::new(BTreeSet::new()));
     let rows = observed.clone();
@@ -88,7 +88,10 @@ fn aot_and_jit_keep_batch_calls_over_updated_captures() {
     let x = Kernel::x();
     let y = Kernel::y();
     let body = Kernel::sum_over(64, |i| i.mul(&x).add(&k.kernel()));
-    let caller = body.by_ref().at(y.add(&Kernel::constant(1.)), &x).add(&x);
+    let caller = body
+        .by_ref()
+        .at([Kernel::from(y.add(&Kernel::constant(1.))), Kernel::from(&x)])
+        .add(&x);
     let extent = [16, 2];
     let shape = LatticeShape::new(extent);
     let term = RowSearch::new(caller.term(), shape)

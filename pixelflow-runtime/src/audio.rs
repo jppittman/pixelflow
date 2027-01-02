@@ -87,12 +87,12 @@ impl AudioScene {
         let known: Vec<_> = starts
             .iter()
             .flat_map(start::Input::arguments)
-            .chain([*start::STEP, *start::RATE])
+            .chain([start::STEP.clone(), start::RATE.clone()])
             .collect();
         let arguments = &signal.link_signature().expanded.uniforms;
         for argument in arguments.iter().filter(|a| a.default.is_none()) {
             assert!(
-                known.iter().any(|known| known.identity() == argument.id),
+                known.iter().any(|known| argument.id == known.into()),
                 "the signal reads {}, which is not one of the scene's starts",
                 argument.id
             );

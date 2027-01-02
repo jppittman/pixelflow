@@ -10,8 +10,7 @@ mod native;
 #[path = "foldlight/sound.rs"]
 pub mod sound;
 
-use pixelflow_core::Uniform;
-
+use pixelflow_core::Kernel;
 use pixelflow_graphics::scene3d::Rgba;
 
 use pixelflow_runtime::{EngineConfig, EngineTroupe, WindowConfig, WindowDescriptor};
@@ -25,9 +24,9 @@ use draw::{Binder, Shader};
 
 use game::PARAMETERS;
 
-fn field(extent: [u32; 2]) -> (Rgba, [Uniform; PARAMETERS]) {
-    let params = std::array::from_fn(|_| Uniform::new(0.));
-    (art::scene(extent, params.map(Uniform::kernel)), params)
+fn field(extent: [u32; 2]) -> (Rgba, [Kernel; PARAMETERS]) {
+    let params = std::array::from_fn(|_| Kernel::input(0.));
+    (art::scene(extent, params.clone()), params)
 }
 #[path = "foldlight/simulation.rs"]
 mod simulation;

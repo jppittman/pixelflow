@@ -2,7 +2,7 @@
 //! Drag the brightness slider, or move focus with Tab and adjust with ←/→.
 //! Use R to reset. Run with `cargo run --release -p pixelflow-runtime --example settings`.
 use actor_scheduler::{HandlerError, mealy::Transducer};
-use pixelflow_core::Uniform;
+use pixelflow_core::Kernel;
 use pixelflow_graphics::{
     Font,
     colors::Rgba,
@@ -42,7 +42,7 @@ struct View {
 struct Settings {
     panel: Surface,
     reset: Button,
-    brightness: Uniform,
+    brightness: Kernel,
     level: f32,
     state: State,
     view: Option<View>,
@@ -55,15 +55,15 @@ impl Settings {
         ))
         .expect("font");
         let style = Style::default();
-        let brightness = Uniform::new(DEFAULT);
+        let brightness = Kernel::input(DEFAULT);
         let reset = Button::new(RESET);
         let heading = Surface::clear().ink(label(&font, "BRIGHTNESS", 17., 2.), style.text.clone());
-        let completed = brightness.kernel().mul(&7.0.into()).round();
+        let completed = brightness.clone().mul(&7.0.into()).round();
         let hud = meter(7, 26., 8., completed, &style);
-        let slider = style.slider(BRIGHTNESS, Size::new(216., 18.), brightness.kernel());
+        let slider = style.slider(BRIGHTNESS, Size::new(216., 18.), brightness.clone());
         let button = style
             .button(
-                reset,
+                reset.clone(),
                 Size::new(128., 32.),
                 &label(&font, "Reset [R]", 15., 2.),
             )
@@ -116,9 +116,9 @@ impl Settings {
         }
         view.shown = Some(next);
         let mut block = view.program.block();
-        block.set(self.brightness, values[0]).expect("brightness");
-        block.set(self.reset.uniform(), values[1]).expect("reset");
-        Some(Scene::from(view.program.frame_with(&block)))
+        block.set(&self.brightness, values[0]).expect("brightness");
+        block.set(&self.reset.feedback(), values[1]).expect("reset");
+        Some(Scene::Packed(view.program.frame_with(&block)))
     }
 
     fn pointer(&self, phase: Phase, x: u32, y: u32) -> Option<Input> {

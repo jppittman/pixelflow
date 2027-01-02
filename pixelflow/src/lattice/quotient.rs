@@ -387,17 +387,19 @@ impl Plan {
         let mut contributions = Vec::new();
         if !rest.is_empty() {
             let start = x.mul(&scale);
-            let merged = Kernel::over(op, 0..radix, |u| source.at(start.add(u), &z));
+            let merged = Kernel::over(op, 0..radix, |u| {
+                source.at([Kernel::from(start.add(u)), Kernel::from(&z)])
+            });
             let group = self.push(merged, n.div_ceil(r) + self.extension, vec![input.source]);
             let external = self.factor(group, demand.div_ceil(r), split.common, rest);
             inputs.push(external.source);
-            contributions.push(external.read.at(&parent, &z));
+            contributions.push(external.read.at([&parent, &z]));
         }
         let base = parent.mul(&scale);
         let residual = split.residual;
         let local = Kernel::over(op, residual.support(radix), |u| {
             let i = base.add(u);
-            residual.select(&i, &x, &source.at(&i, &z), &unit)
+            residual.select(&i, &x, &source.at([&i, &z]), &unit)
         });
         contributions.push(local);
         self.push(Kernel::fold(op, &contributions), demand, inputs)

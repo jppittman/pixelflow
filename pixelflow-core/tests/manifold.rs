@@ -1,23 +1,23 @@
 //! The same packed field and frame bindings on every lattice.
-use pixelflow_core::{IndexRange, Kernel, Lattice, LatticeBackend, Manifold, Uniform, Word};
+use pixelflow_core::{IndexRange, Kernel, Lattice, LatticeBackend, Manifold, Word};
 
 fn prepare<B: LatticeBackend>(grid: Lattice<B>) -> Manifold<B> {
-    let offset = Uniform::new(3.);
+    let offset = Kernel::input(3.);
     let field = Kernel::x()
         .add(&Kernel::y())
-        .add(&offset.kernel())
+        .add(&offset.clone())
         .trunc_to_int();
     let half = Kernel::constant(0.5);
-    let field: Kernel<Word> = field.at(Kernel::x().add(&half), Kernel::y().add(&half));
+    let field: Kernel<Word> = field.at([Kernel::x().add(&half), Kernel::y().add(&half)]);
     let field: Kernel<Word> = field.by_ref().linked();
     let mut compiled: Manifold<B> = grid.compile(&field).unwrap();
     assert_eq!(compiled.extent(), grid.extent);
     assert_eq!(compiled.uniforms().len(), 1);
     let mut frame = compiled.block();
-    frame.set(offset, 11.).unwrap();
+    frame.set(&offset, 11.).unwrap();
     compiled.set_uniforms(&frame);
-    frame.set(offset, 100.).unwrap();
-    assert_eq!(compiled.block().get(offset).unwrap(), Some(11.));
+    frame.set(&offset, 100.).unwrap();
+    assert_eq!(compiled.block().get(&offset).unwrap(), Some(11.));
     compiled
 }
 
@@ -65,7 +65,7 @@ fn baking_packed_words_preserves_pixel_centers() {
         .add(&Kernel::constant(11.))
         .trunc_to_int();
     let half = Kernel::constant(0.5);
-    let field: Kernel<Word> = field.at(Kernel::x().add(&half), Kernel::y().add(&half));
+    let field: Kernel<Word> = field.at([Kernel::x().add(&half), Kernel::y().add(&half)]);
     let grid: Lattice = [37, 3].into();
     assert_eq!(grid.bake(&field).unwrap(), expected());
 }

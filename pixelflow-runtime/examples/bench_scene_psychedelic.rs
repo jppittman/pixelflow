@@ -17,7 +17,7 @@
 use std::time::Instant;
 
 use actor_scheduler::{Message, RunQueue};
-use pixelflow_core::{Kernel, Uniform};
+use pixelflow_core::Kernel;
 use pixelflow_graphics::render::Frame;
 use pixelflow_graphics::render::color::Rgba8;
 use pixelflow_graphics::render::renderer::{self, RenderRequest};
@@ -30,12 +30,12 @@ const HEIGHT: usize = 1080;
 // ── the shader, as four channel kernels ──
 
 /// The `y` weight is the only thing that separates the three channels.
-fn psych_channel(y_weight: f32, clock: Uniform) -> Kernel {
+fn psych_channel(y_weight: f32, clock: Kernel) -> Kernel {
     let k = Kernel::constant;
     let scale = 2.0 / 1080.0;
     let x = Kernel::x().sub(&k(960.0)).mul(&k(scale));
     let y = k(540.0).sub(&Kernel::y()).mul(&k(scale));
-    let time = clock.kernel().add(&k(1.3));
+    let time = clock.clone().add(&k(1.3));
     let r_sq = x.mul(&x).add(&y.mul(&y));
     let radial = r_sq.sub(&k(0.7)).abs();
     let swirl_scale = k(1.0).sub(&radial).mul(&k(5.0));
@@ -65,7 +65,7 @@ fn psych_channel(y_weight: f32, clock: Uniform) -> Kernel {
 fn packed_scene() -> Scene<Rgba8> {
     // One clock, read by all three channels: one argument in the fused
     // program, and the bench holds it at its default.
-    let clock = Uniform::new(0.0);
+    let clock = Kernel::input(0.0);
     let channels = [
         psych_channel(1.0, clock),
         psych_channel(-1.0, clock),

@@ -43,7 +43,7 @@ struct Specialization {
     packed: PackedManifold,
     tiled: Tiled,
     inputs: CellGridInputs,
-    border_slots: [Uniform; 4],
+    border_slots: [Kernel; 4],
     border_block: UniformBlock,
     border: u32,
 }
@@ -142,8 +142,8 @@ impl CellGridView {
             _ => {
                 let kernels = shape.specialized_channels(metrics);
                 let grid = shape.grid_extent(&metrics);
-                let border_slots = [(); 4].map(|()| Uniform::new(0.0));
-                let border_kernels = border_slots.map(|u| u.kernel());
+                let border_slots = [(); 4].map(|()| Kernel::input(0.0));
+                let border_kernels = border_slots.clone();
                 let in_grid = shape.specialized_in_grid_mask(&metrics);
                 let color =
                     Rgba::from(&kernels.channels).select(&in_grid, &Rgba::from(&border_kernels));
@@ -152,7 +152,7 @@ impl CellGridView {
                 let mut border_block = packed.block();
                 for (slot, value) in border_slots.iter().zip(snapshot.border) {
                     border_block
-                        .set(*slot, value)
+                        .set(slot, value)
                         .expect("border slot declared by CellGridView kernel");
                 }
                 self.current.insert(Specialization {
@@ -173,7 +173,7 @@ impl CellGridView {
             let mut block = view.packed.block();
             for (slot, value) in view.border_slots.iter().zip(snapshot.border) {
                 block
-                    .set(*slot, value)
+                    .set(slot, value)
                     .expect("border slot declared by CellGridView kernel");
             }
             view.border_block = block;

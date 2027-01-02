@@ -112,7 +112,7 @@ impl Plane {
             Some(u) => Kernel::y().add(&u.kernel()).add(&half),
             None => Kernel::y().add(&half),
         };
-        let shifted = body.at(sx, sy);
+        let shifted = body.at([sx, sy]);
         let padded = match source {
             Source::Bounded => images.padded(
                 &shifted,
@@ -740,10 +740,10 @@ mod tests {
         let cache = PlaneCache::new(&[(p, source, grid)]);
         let oy = crate::Uniform::new(0.0);
         let half = Kernel::constant(0.5);
-        let read = p.nearest().at(
+        let read = p.nearest().at([
             Kernel::x().add(&half),
             Kernel::y().add(&oy.kernel()).add(&half),
-        );
+        ]);
         let program = Manifold::compile_regions(&read, [37, 8], []).with_cache(&cache);
         std::thread::scope(|scope| {
             for top in [35, 35, 34, 33] {
@@ -772,10 +772,10 @@ mod tests {
         let cache = PlaneCache::new(&[(p, Kernel::x().add(&Kernel::y()), grid)]);
         let ux = crate::Uniform::new(0.0);
         let uy = crate::Uniform::new(0.0);
-        let read = p.bilinear().at(
+        let read = p.bilinear().at([
             ux.kernel().sub(&Kernel::constant(0.5)),
             uy.kernel().sub(&Kernel::constant(0.5)),
-        );
+        ]);
         let program = Manifold::compile(&read, [1; 2]).with_cache(&cache);
         let mut block = program.block();
         block.set(ux, 16.).unwrap();

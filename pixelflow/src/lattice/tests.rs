@@ -607,7 +607,7 @@ mod uniforms {
     #[test]
     fn binding_follows_the_link_and_the_block_follows_the_buffers() {
         let (a, b) = (DiscreteParam::new([4, 1]), DiscreteParam::new([4, 1]));
-        let read = |id: DiscreteParam| id.nearest().at(Kernel::x(), Kernel::constant(0.0));
+        let read = |id: DiscreteParam| id.nearest().at([Kernel::x(), Kernel::constant(0.0)]);
         let scale = Uniform::new(10.0);
         // `b` is declared first (the receiver's arena) and read second.
         let k = read(b).add(&read(a).mul(&scale.kernel()));
@@ -642,7 +642,7 @@ mod uniforms_link_and_oracle {
         let (cx, phase) = (Uniform::new(1.0), Uniform::new(0.0));
         // Reads X and cx only; Y is warped by `phase` and never read.
         let circle = Kernel::x().sub(&cx.kernel()).abs();
-        let moving = circle.at(Kernel::x(), phase.kernel());
+        let moving = circle.at([Kernel::x(), phase.kernel()]);
         assert_eq!(
             moving.env().uniforms.len(),
             2,

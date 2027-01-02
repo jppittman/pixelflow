@@ -569,9 +569,9 @@ mod tests {
             let s = n.mul(&k(12.9898)).sin().mul(&k(43758.547));
             let hash = s.sub(&s.floor());
             let field = if div[0] == 60. {
-                hash.at(x.mul(&k(2.)), y.sub(&k(172.)).mul(&k(5.2)))
+                hash.at([x.mul(&k(2.)), y.sub(&k(172.)).mul(&k(5.2))])
             } else {
-                hash.at(&x, &y)
+                hash.at([&x, &y])
             }
             .linked();
             let p = lookup(&field, [960, 540]).expect("missing scaled cell");
@@ -617,12 +617,15 @@ mod tests {
             Kernel::constant(0.).term().canonical()
         );
         let local = h.origins[0].add(&Kernel::x());
-        let table = h.body.at(local, Kernel::y()).linked();
+        let table = h.body.at([local, Kernel::y()]).linked();
         assert_eq!(
             table.term().canonical(),
             p.producers[0].1.term().canonical()
         );
-        let restored = h.body.at(&col, Kernel::y()).linked();
+        let restored = h
+            .body
+            .at([Kernel::from(&col), Kernel::from(Kernel::y())])
+            .linked();
         assert_eq!(restored.term().canonical(), field.term().canonical());
     }
 

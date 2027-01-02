@@ -28,7 +28,7 @@ use super::pict::pairwise;
 use super::pixel::Pixel;
 use super::scene::{Scene, compile_packed_for, constant_scene_for};
 use crate::colors::Rgba;
-use pixelflow_core::Uniform;
+use pixelflow_core::Kernel;
 
 /// Representative channel values: the byte-range boundaries plus the midpoint
 /// split (127/128) where rounding and sign handling tend to break.
@@ -52,14 +52,14 @@ fn channel_values(color: Color) -> [f32; 4] {
 /// compile rather than one per color, and the pack it checks is the emitted
 /// one rather than a word the optimizer folded.
 struct FlatColor {
-    channels: [Uniform; 4],
+    channels: [Kernel; 4],
     program: PackedManifold<Rgba8>,
 }
 
 impl FlatColor {
     fn compile() -> Self {
-        let channels = [(); 4].map(|()| Uniform::new(0.0));
-        let color = Rgba::from(channels.map(|channel| channel.kernel()));
+        let channels = [(); 4].map(|()| Kernel::input(0.0));
+        let color = Rgba::from(channels.clone());
         Self {
             channels,
             program: compile_packed_for::<Rgba8>(&color, [4, 1]),
@@ -69,9 +69,7 @@ impl FlatColor {
     fn render(&self, color: Color) -> u32 {
         let mut block = self.program.block();
         for (channel, value) in self.channels.iter().zip(channel_values(color)) {
-            block
-                .set(*channel, value)
-                .expect("a channel is an argument");
+            block.set(channel, value).expect("a channel is an argument");
         }
         first_pixel(&Scene::from(self.program.frame_with(&block)))
     }

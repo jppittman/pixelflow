@@ -523,7 +523,7 @@ mod tests {
             ] {
                 assert_eq!(
                     v.pullback([u.root().variance(), w.root().variance()]),
-                    original.at(u, w).linked().root().variance()
+                    original.at([u, w]).linked().root().variance()
                 );
             }
         }
@@ -550,20 +550,25 @@ mod tests {
         let f = Kernel::x().sin().by_ref();
         let u = crate::ir::Uniform::new(3.0);
         let y = Kernel::y();
-        let expected = f.at(&y, Kernel::constant(0.0));
+        let expected = f.at([Kernel::from(&y), Kernel::from(Kernel::constant(0.0))]);
         let _fold = Kernel::sum_over(4, |i| {
             let dead = i.mul(&u.kernel());
-            let identity = f.at(Kernel::x(), &dead);
+            let identity = f.at([Kernel::from(Kernel::x()), Kernel::from(&dead)]);
             assert!(matches!(identity.root().get(), ExprData::Ref(_)));
             assert_eq!(identity.uniforms(), dead.uniforms());
-            let applied = f.at(&y, &dead);
+            let applied = f.at([&y, &dead]);
             assert!(applied.root().free_index().is_none());
             assert_eq!(applied.root().variance(), Variance::Y);
             assert_eq!(
                 applied.root().kids()[1].get(),
                 expected.root().kids()[1].get()
             );
-            assert!(f.at(i, &y).root().free_index().is_some());
+            assert!(
+                f.at([Kernel::from(i), Kernel::from(&y)])
+                    .root()
+                    .free_index()
+                    .is_some()
+            );
             applied
         });
     }
@@ -573,7 +578,7 @@ mod tests {
         let x = Kernel::x();
         let y = Kernel::y();
         let unused = y.sin().cos();
-        let k = x.sin().by_ref().at(x.clone(), unused);
+        let k = x.sin().by_ref().at([x.clone(), unused]);
         let def = KernelStore::intern(&k);
         assert_eq!(def.variance(), Variance::X);
         assert_eq!(def.factors().len(), 0);
@@ -649,7 +654,7 @@ mod tests {
                 KernelStore::resolve(expected_key).is_some(),
                 "live by_ref kernel must keep its store entry alive"
             );
-            let shifted = named.at(Kernel::x().add(&Kernel::constant(1.0)), Kernel::y());
+            let shifted = named.at([Kernel::x().add(&Kernel::constant(1.0)), Kernel::y()]);
             drop(named);
             assert!(
                 KernelStore::resolve(expected_key).is_some(),
@@ -668,8 +673,8 @@ mod tests {
     fn nested_warps_reclaim_cleanly_without_deadlock() {
         let u = crate::ir::Uniform::new(42.0).kernel();
         let inner = Kernel::x().add(&u);
-        let mid = inner.at(Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y());
-        let outer = mid.at(Kernel::x().add(&Kernel::constant(3.0)), Kernel::y());
+        let mid = inner.at([Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y()]);
+        let outer = mid.at([Kernel::x().add(&Kernel::constant(3.0)), Kernel::y()]);
         let keys: Vec<KernelKey> = outer
             .dag()
             .iter()
@@ -756,10 +761,10 @@ mod tests {
         let mut arena = crate::ir::arena::ExprArena::new();
         let mut acc = arena.push_const(0.0);
         for i in 0..270u32 {
-            let shifted = named.at(
+            let shifted = named.at([
                 Kernel::x().add(&Kernel::constant(10_000.0 + i as f32)),
                 Kernel::y(),
-            );
+            ]);
             let node = arena.splice_term(shifted.term());
             acc = arena.push_binary(crate::ir::kind::OpKind::Add, acc, node);
         }

@@ -24,7 +24,7 @@ impl PointJit {
     fn compile(k: &Kernel) -> Result<Self, crate::codegen::CompileError> {
         let ux = crate::Uniform::new(0.0);
         let uy = crate::Uniform::new(0.0);
-        let shifted = k.at(ux.kernel(), uy.kernel());
+        let shifted = k.at([ux.kernel(), uy.kernel()]);
         let linked = jit_cache::compile(&shifted, crate::ir::LatticeShape::POINT)?;
         let x_slot = linked.uniforms.iter().position(|d| d.id == ux.identity());
         let y_slot = linked.uniforms.iter().position(|d| d.id == uy.identity());

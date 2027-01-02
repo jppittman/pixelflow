@@ -289,7 +289,7 @@ impl<B: LatticeBackend> LatticeKernel<B> for crate::Kernel<crate::Word> {
 
 pub(crate) fn sample_centers(field: &Kernel) -> Kernel {
     let center = Kernel::constant(super::PIXEL_CENTER);
-    field.at(Kernel::x().add(&center), Kernel::y().add(&center))
+    field.at([Kernel::x().add(&center), Kernel::y().add(&center)])
 }
 
 mod cpu;

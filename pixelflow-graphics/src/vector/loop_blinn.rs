@@ -89,8 +89,8 @@
 use super::monotone::MonotoneQuad;
 use super::outline::{Outline, Point, Segment};
 use pixelflow_core::{
-    DiscreteManifold, DiscreteParam, IndexRange, Kernel, Lattice, Manifold, Monoid, ScheduleParam,
-    ScheduleRange, Uniform,
+    DiscreteManifold, DiscreteParam, IndexRange, Kernel, Lattice, Manifold, ScheduleParam,
+    ScheduleRange,
 };
 use std::sync::Arc;
 
@@ -284,7 +284,7 @@ impl Support {
     /// leaves is *data living in the program*: the key `canonical` builds
     /// digests a `Const`'s bits, so two glyphs alike in every other way
     /// compiled to two different regions, and 95 ASCII glyphs minted 90
-    /// distinct programs. A `Uniform` keys by its **dense slot** — "the
+    /// distinct programs. A `Kernel` keys by its **dense slot** — "the
     /// default is the block's business, not the code's" — so the same glyphs
     /// now share one region per shape and differ only in the block bound
     /// beside it.
@@ -293,14 +293,14 @@ impl Support {
     /// plain geometric value (`Copy`, comparable, `const`-constructible), and
     /// puts the mint at the one point where the box stops being host data and
     /// becomes program. Two calls on one box are therefore two argument sets,
-    /// exactly as [`Uniform`]'s own contract says; each call site below makes
+    /// exactly as [`Kernel`]'s own contract says; each call site below makes
     /// one call per box, which is the arity that means.
     ///
     /// The defaults carry the box, so nothing downstream binds a block: a
     /// `Manifold` reads its own `defaults` off the link it was compiled
     /// against, and `bind` binds every argument at its default.
     fn contains(self) -> Kernel {
-        let edges = self.0.map(Uniform::new);
+        let edges = self.0.map(Kernel::input);
         box_contains(&edges)
     }
 
@@ -328,7 +328,7 @@ impl Support {
 /// Every piece contributes at every sample whose row its band reaches, so
 /// the cost is linear in the outline's piece count. The fold's upper bound
 /// is a [`ScheduleParam`] (binding stage `Schedule`, distinct from a
-/// per-frame [`Uniform`]) and every outline up to [`PIECE_TABLE_CAPACITY`]
+/// per-frame [`Kernel`]) and every outline up to [`PIECE_TABLE_CAPACITY`]
 /// pieces shares the same table extent, so all font glyphs share ONE compiled
 /// program with zero recompiles and execute only their exact piece count.
 /// The kernel is cut to its support by a mask whose false arm is the literal
@@ -345,7 +345,7 @@ pub fn glyph(outline: &Outline) -> Glyph {
     let rows = pack_piece_rows(&glyph_pieces, height);
     let table = DiscreteManifold::new(rows, PIECE_ROW_COLS, height).kernel();
     let count_bound = ScheduleParam::new(count);
-    let area = SignedArea(Kernel::over_schedule(Monoid::SUM, count_bound, |i| {
+    let area = SignedArea(Kernel::sum_schedule(count_bound, |i| {
         piece_term(&row_at(&table, i))
     }));
     Glyph {
@@ -400,11 +400,9 @@ pub fn run(outlines: &[Outline]) -> Glyph {
         .map(|&(start, count, bounds)| {
             let lo = ScheduleParam::new(start);
             let hi = ScheduleParam::new(start + count);
-            let area = SignedArea(Kernel::over_schedule(
-                Monoid::SUM,
-                ScheduleRange::new(lo, hi),
-                |i| piece_term(&row_at(&table, i)),
-            ));
+            let area = SignedArea(Kernel::sum_schedule(ScheduleRange::new(lo, hi), |i| {
+                piece_term(&row_at(&table, i))
+            }));
             Glyph {
                 area,
                 support: Support::around(bounds),
@@ -424,8 +422,8 @@ enum SampleOrigin {
 /// extent, reused across every glyph regardless of its piece count.
 ///
 /// The piece loop's upper bound (`count`) is a [`ScheduleParam`] (binding
-/// stage `Schedule`, distinct from per-frame [`Uniform`]s), the glyph's
-/// support box (`[x0, y0, x1, y1]`) travels as [`Uniform`]s, and the oriented
+/// stage `Schedule`, distinct from per-frame [`Kernel`]s), the glyph's
+/// support box (`[x0, y0, x1, y1]`) travels as [`Kernel`]s, and the oriented
 /// monotone piece rows travel through one [`DiscreteParam`]. Baking different
 /// glyphs rebinds the schedule count, table, and support box and collapses
 /// the exact same compiled [`Manifold`] with zero recompiles.
@@ -433,7 +431,7 @@ pub struct GlyphProgram {
     manifold: Manifold,
     pieces: DiscreteParam,
     count: ScheduleParam,
-    bounds: [Uniform; 4],
+    bounds: [Kernel; 4],
     extent: [usize; 2],
     rule: FillRule,
     sample: SampleOrigin,
@@ -483,15 +481,15 @@ impl GlyphProgram {
         let pieces = DiscreteParam::new([PIECE_ROW_COLS as u32, PIECE_TABLE_CAPACITY as u32]);
         let table = pieces.nearest();
         let count = ScheduleParam::new(0);
-        let bounds = [0.0f32; 4].map(Uniform::new);
+        let bounds = [0.0f32; 4].map(Kernel::input);
 
-        let area = SignedArea(Kernel::over_schedule(Monoid::SUM, count, |i| {
+        let area = SignedArea(Kernel::sum_schedule(count, |i| {
             piece_term(&row_at(&table, i))
         }));
         let mut kernel = box_contains(&bounds).select(rule.coverage(&area), constant(0.0));
         if matches!(sample, SampleOrigin::Center) {
             let half = constant(PIXEL_HALF);
-            kernel = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
+            kernel = kernel.at([Kernel::x().add(&half), Kernel::y().add(&half)]);
         }
         let manifold = Lattice::new(extent).compile(&kernel);
         Self {
@@ -542,7 +540,7 @@ impl GlyphProgram {
             let mut kernel = glyph(outline).kernel_for(self.rule);
             if matches!(self.sample, SampleOrigin::Center) {
                 let half = constant(PIXEL_HALF);
-                kernel = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
+                kernel = kernel.at([Kernel::x().add(&half), Kernel::y().add(&half)]);
             }
             let compiled = Lattice::new(self.extent.map(|n| n as u32)).compile(&kernel);
             self.collapse_into(&compiled, out);
@@ -567,7 +565,7 @@ impl GlyphProgram {
             .manifold
             .with_schedule_params(&[(self.count, bindings.count)]);
         let mut block = scheduled.block();
-        for (uniform, edge) in self.bounds.into_iter().zip(bindings.support) {
+        for (uniform, edge) in self.bounds.iter().zip(bindings.support) {
             block
                 .set(uniform, edge)
                 .expect("glyph support bound uniform is finite");
@@ -585,13 +583,13 @@ impl GlyphProgram {
     }
 }
 
-fn box_contains(edges: &[Uniform; 4]) -> Kernel {
+fn box_contains(edges: &[Kernel; 4]) -> Kernel {
     let [x0, y0, x1, y1] = edges;
     Kernel::x()
-        .ge(&x0.kernel())
-        .and(&Kernel::x().le(&x1.kernel()))
-        .and(&Kernel::y().ge(&y0.kernel()))
-        .and(&Kernel::y().le(&y1.kernel()))
+        .ge(x0)
+        .and(&Kernel::x().le(x1))
+        .and(&Kernel::y().ge(y0))
+        .and(&Kernel::y().le(y1))
 }
 
 fn pack_piece_rows(glyph_pieces: &[Piece], height: usize) -> Vec<f32> {
@@ -731,7 +729,7 @@ impl SignedArea {
 
     fn sum(terms: &[SignedArea]) -> Self {
         let raw: Vec<Kernel> = terms.iter().map(|a| a.0.clone()).collect();
-        Self(Kernel::fold(Monoid::SUM, &raw))
+        Self(Kernel::sum(&raw))
     }
 
     /// This area where `inside` holds, [`SignedArea::zero`] elsewhere —
@@ -794,7 +792,7 @@ fn snapped(c: Kernel) -> Kernel {
 // at the fold's binder, so a glyph is one fold with a fixed body rather than
 // one arena fragment per piece: [`glyph`]'s `Kernel::over_values` is the
 // signed area, and row `i` of the table is piece `i`, bounded at runtime by
-// a `Uniform` piece count. The [`Coeff`] indirection is what keeps the read
+// a `Kernel` piece count. The [`Coeff`] indirection is what keeps the read
 // one definition regardless of which kind of row is asking.
 //
 // **A row always evaluates**, and every distinction a piece could carry is a
@@ -832,7 +830,7 @@ type Coeff<'a> = &'a dyn Fn(usize) -> Kernel;
 /// Piece `i`'s row, column by column: the one [`Coeff`] the fold reads
 /// through, `i` being the fold's own reduce binder.
 fn row_at<'a>(table: &'a Kernel, i: &'a Kernel) -> impl Fn(usize) -> Kernel + 'a {
-    move |k| table.at(Kernel::constant(k as f32), i)
+    move |k| table.at([&Kernel::constant(k as f32), i])
 }
 
 /// **One piece's term**: `σ·A(X, S·Y)` where the pixel's rows reach the
@@ -905,7 +903,7 @@ fn piece_row(piece: Piece) -> [f32; PIECE_ROW_COLS] {
 /// a monospace face — `'I'` has 2, `'@'` has ~55, `'⌨'` has 262) shares the
 /// same buffer extent and therefore the same compiled [`Manifold`] and JIT
 /// cache key. Only the first `count` rows are ever read: the fold's upper
-/// bound is a runtime [`Uniform`], so unused rows cost zero loop iterations.
+/// bound is a runtime [`Kernel`], so unused rows cost zero loop iterations.
 /// Outlines with more pieces than this fall back to an exact-fit table of
 /// their own length, still using the same runtime-bounded fold.
 const PIECE_TABLE_CAPACITY: usize = 1024;
@@ -1022,7 +1020,7 @@ mod tests {
         rows.extend_from_slice(&extra);
         let table = DiscreteManifold::new(rows, PIECE_ROW_COLS, 4).kernel();
         let count = ScheduleParam::new(1);
-        let area = Kernel::over_schedule(Monoid::SUM, count, |i| piece_term(&row_at(&table, i)));
+        let area = Kernel::sum_schedule(count, |i| piece_term(&row_at(&table, i)));
         let bound = Manifold::compile(&area, [4, 4]);
         let actual = Lattice::frame(4, 4).collapse(&bound).into_buffer();
         assert_eq!(

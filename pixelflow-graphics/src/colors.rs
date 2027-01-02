@@ -23,7 +23,7 @@
 //! ```
 use crate::render::Pixel;
 use pixelflow::Word;
-use pixelflow_core::{DiscreteManifold, Kernel, KernelFn};
+use pixelflow_core::{DiscreteManifold, Kernel};
 
 fn k(v: f32) -> Kernel {
     Kernel::constant(v)
@@ -93,15 +93,14 @@ pub fn normalize_byte(b: Byte) -> Channel {
 ///
 /// # Panics
 /// If the format does not assign four distinct byte lanes.
-pub fn color_cube_for<P: Pixel>() -> KernelFn<4, impl Fn([Kernel; 4]) -> Kernel<Word>> {
-    ColorCube
-        .kernel()
-        .at(byte_order(crate::render::pixel::packed_shifts_of::<P>(
-            "color_cube_for",
-        )))
+pub fn color_cube_for<P: Pixel>(rgba: [Kernel; 4]) -> Kernel<Word> {
+    ColorCube().at(byte_order(
+        crate::render::pixel::packed_shifts_of::<P>("color_cube_for"),
+        rgba,
+    ))
 }
 
-fn byte_order(shifts: [u32; 4]) -> KernelFn<4, impl Fn([Kernel; 4]) -> [Kernel; 4]> {
+fn byte_order(shifts: [u32; 4], rgba: [Kernel; 4]) -> [Kernel; 4] {
     let mut slots = [0, 1, 2, 3];
     slots.sort_unstable_by_key(|&i| shifts[i]);
     assert_eq!(
@@ -109,10 +108,9 @@ fn byte_order(shifts: [u32; 4]) -> KernelFn<4, impl Fn([Kernel; 4]) -> [Kernel; 
         [0, 8, 16, 24],
         "shifts {shifts:?} must be a permutation of the byte lanes"
     );
-    KernelFn::new(move |rgba| {
-        let mut channels = rgba.map(Some);
-        slots.map(|i| channels[i].take().expect("validated channel permutation"))
-    })
+
+    let mut channels = rgba.map(Some);
+    slots.map(|i| channels[i].take().expect("validated channel permutation"))
 }
 
 /// Interpolate towards a material, saturating its coverage to the unit interval.
@@ -192,8 +190,8 @@ impl Rgba {
     pub fn at(&self, x: impl Into<Kernel>, y: impl Into<Kernel>) -> Self {
         let (x, y) = (x.into(), y.into());
         self.fold(
-            &|c| Self::from(c.each_ref().map(|v| v.at(&x, &y))),
-            &|mask, yes: Self, no| yes.select(&mask.at(&x, &y), &no),
+            &|c| Self::from(c.each_ref().map(|v| v.at([&x, &y]))),
+            &|mask, yes: Self, no| yes.select(&mask.at([&x, &y]), &no),
         )
     }
 
@@ -216,42 +214,38 @@ impl Rgba {
     /// Compose a premultiplied layer over another without quantizing either.
     #[must_use]
     pub fn over(&self, background: &Self) -> Self {
-        background.premultiplied_over().apply(self.channels())
+        background.premultiplied_over(self.channels())
     }
 
     /// Pack a finished color for the caller's pixel format.
     /// Panics if the format has no valid four-byte layout.
     #[must_use]
     pub fn packed_for<P: Pixel>(&self) -> Kernel<Word> {
-        self.pack_with(color_cube_for::<P>())
+        self.pack_with(color_cube_for::<P>)
     }
 
     pub(crate) fn packed(&self, shifts: [u32; 4]) -> Kernel<Word> {
-        self.pack_with(ColorCube.kernel().at(byte_order(shifts)))
+        let cube = ColorCube();
+        self.pack_with(|rgba| cube.at(byte_order(shifts, rgba)))
     }
 
-    fn pack_with(&self, cube: KernelFn<4, impl Fn([Kernel; 4]) -> Kernel<Word>>) -> Kernel<Word> {
+    fn pack_with(&self, cube: impl Fn([Kernel; 4]) -> Kernel<Word>) -> Kernel<Word> {
         self.fold(
-            &|channels| cube.apply(channels.clone()),
+            &|channels| cube(channels.clone()),
             &|mask, yes: Kernel<Word>, no| mask.select(&yes, &no),
         )
     }
 
-    /// A straight RGBA sample over a premultiplied (or opaque) background.
-    /// Only the sample is pulled through subsequent coordinate maps. The
-    /// captured background stays in its original frame. The result is premultiplied.
-    pub fn straight_over(&self) -> KernelFn<4, impl Fn([Kernel; 4]) -> Self + '_> {
-        KernelFn::new(move |[r, g, b, alpha]| Self::new(r, g, b, 1.).mix(alpha, self))
+    /// Composite a straight sample onto this premultiplied background.
+    pub fn straight_over(&self, [r, g, b, alpha]: [Kernel; 4]) -> Self {
+        Self::new(r, g, b, 1.).mix(alpha, self)
     }
 
-    /// An already premultiplied RGBA sample over this premultiplied background.
-    /// The input alpha attenuates only the background.
-    pub fn premultiplied_over(&self) -> KernelFn<4, impl Fn([Kernel; 4]) -> Self + '_> {
-        KernelFn::new(move |front: [Kernel; 4]| {
-            let rest = k(1.).sub(&front[3]);
-            let back = self.channels();
-            Self::from(core::array::from_fn(|i| front[i].add(&back[i].mul(&rest))))
-        })
+    /// Composite a premultiplied sample onto this background.
+    pub fn premultiplied_over(&self, front: [Kernel; 4]) -> Self {
+        let rest = k(1.).sub(&front[3]);
+        let back = self.channels();
+        Self::from(core::array::from_fn(|i| front[i].add(&back[i].mul(&rest))))
     }
 
     /// Interpolate all four channels using coverage in [0, 1].
@@ -451,27 +445,23 @@ impl Texture {
     /// Sample the texture in continuous logical channels, before blending.
     #[must_use]
     pub fn at(&self, x: impl Into<Kernel>, y: impl Into<Kernel>) -> Rgba {
-        Rgba::from(self.rgba().apply([x.into(), y.into()]))
+        Rgba::from(self.rgba([x.into(), y.into()]))
     }
 
-    /// The map from texture coordinates to logical RGBA, before packing.
-    pub fn rgba(&self) -> KernelFn<2, impl Fn([Kernel; 2]) -> [Kernel; 4] + '_> {
-        KernelFn::new(move |[x, y]| self.0.each_ref().map(|plane| plane.at(&x, &y)))
+    /// Logical channels in texture coordinates.
+    pub fn rgba(&self, [x, y]: [Kernel; 2]) -> [Kernel; 4] {
+        self.0.each_ref().map(|plane| plane.at([&x, &y]))
     }
 
-    /// A crop lives in drawing coordinates. Only its colour pulls from the
-    /// atlas, and a miss returns the original, untransformed background.
-    pub fn sprite<'a>(
-        &'a self,
-        back: &'a Rgba,
-        uv: KernelFn<2, impl Fn([Kernel; 2]) -> [Kernel; 2] + 'a>,
-        contains: impl Fn(&Kernel, &Kernel) -> Kernel + 'a,
-    ) -> KernelFn<2, impl Fn([Kernel; 2]) -> Rgba + 'a> {
-        let ink = back.straight_over().at(self.rgba()).at(uv);
-        KernelFn::new(move |[x, y]| {
-            let inside = contains(&x, &y);
-            ink.apply([x, y]).select(&inside, back)
-        })
+    /// The crop and background stay in drawing coordinates.
+    pub fn sprite(
+        &self,
+        back: &Rgba,
+        uv: [Kernel; 2],
+        contains: impl Fn(&Kernel, &Kernel) -> Kernel,
+    ) -> Rgba {
+        let inside = contains(&Kernel::x(), &Kernel::y());
+        back.straight_over(self.rgba(uv)).select(&inside, back)
     }
 }
 
@@ -494,9 +484,9 @@ mod tests {
     fn a_stack_of_sprites_adds_one_choice_per_crop() {
         let sheet = Texture::from_rgba8(&[255, 0, 0, 128], 1, 1);
         let stack = (0..24).fold(Rgba::clear(), |back, i| {
-            let uv = KernelFn::new(|_| [k(0.), k(0.)]);
+            let uv = [k(0.), k(0.)];
             let sprite = sheet.sprite(&back, uv, |x, _| x.lt(&k((i % 4 + 1) as f32)));
-            sprite.apply([Kernel::x(), Kernel::y()])
+            sprite
         });
         assert_eq!(stack.fold(&|_| 0, &|_, a, b| a + b + 1), 24);
         let pixels = row::<Rgba8>(&stack.over(&Rgba::rgb(0x0000ff)));
@@ -509,9 +499,9 @@ mod tests {
     fn cropped_sprite_keeps_background_in_screen_space() {
         let texture = Texture::from_rgba8(&[255, 0, 0, 255, 255, 0, 0, 0], 2, 1);
         let back = Rgba::new(0., Kernel::x().mul(&k(0.25)), 1., 1.);
-        let uv = KernelFn::new(|[x, y]: [Kernel; 2]| [x.sub(&k(1.)).mul(&k(0.5)), y]);
+        let uv = [Kernel::x().sub(&k(1.)).mul(&k(0.5)), Kernel::y()];
         let sprite = texture.sprite(&back, uv, |x, _| x.ge(&k(1.)).and(&x.lt(&k(4.))));
-        let color = sprite.apply([Kernel::x(), Kernel::y()]);
+        let color = sprite;
         let rgba = [
             [0, 0, 255, 255],
             [255, 0, 0, 255],
@@ -526,8 +516,8 @@ mod tests {
     #[test]
     fn overlapping_layers_move_with_their_guard_and_round_only_once() {
         let clear = Rgba::clear();
-        let red = clear.straight_over().apply([k(1.), k(0.), k(0.), k(0.5)]);
-        let green = clear.straight_over().apply([k(0.), k(1.), k(0.), k(0.5)]);
+        let red = clear.straight_over([k(1.), k(0.), k(0.), k(0.5)]);
+        let green = clear.straight_over([k(0.), k(1.), k(0.), k(0.5)]);
         let layer = green.over(&red).select(&Kernel::x().lt(&k(2.)), &clear);
         let shifted = layer.at(Kernel::x().sub(&k(1.)), Kernel::y());
         let color = shifted.over(&Rgba::rgb(0x0000ff));

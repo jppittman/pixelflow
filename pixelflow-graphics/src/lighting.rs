@@ -24,8 +24,8 @@ impl Visibility {
     pub fn occlusion(&self, ambient: Kernel, direct: Kernel) -> Kernel {
         let transmit = kernel!(|| 1.0 - Y * (1.0 - X));
         let light = transmit
-            .at(&self.ambient, ambient)
-            .mul(&transmit.at(&self.direct, direct));
+            .at([Kernel::from(&self.ambient), Kernel::from(ambient)])
+            .mul(&transmit.at([Kernel::from(&self.direct), Kernel::from(direct)]));
         Kernel::constant(1.).sub(&light)
     }
 }
@@ -61,7 +61,7 @@ impl CutoutLight<'_> {
         let contour = shape
             .sample(&Kernel::x(), &Kernel::y(), self.reach)
             .distance;
-        let distance = contour.at(&u, &v);
+        let distance = contour.at([&u, &v]);
         let width = t
             .mul_add(
                 &Kernel::constant(self.spread),
@@ -69,12 +69,12 @@ impl CutoutLight<'_> {
             )
             .max(&Kernel::constant(self.footprint))
             .min(&Kernel::constant(self.reach));
-        let direct = fields::transmission().at(distance, width);
+        let direct = fields::transmission().at([distance, width]);
         let direct = parallel
             .or(&t.le(&zero))
             .select(Kernel::constant(1.), direct);
         Visibility {
-            ambient: contact(contour.at(&x, &y), &z, self.reach),
+            ambient: contact(contour.at([&x, &y]), &z, self.reach),
             direct,
         }
     }
@@ -94,7 +94,7 @@ pub fn contact_visibility(
 
 fn contact(distance: Kernel, z: &Kernel, reach: f32) -> Kernel {
     let distance = distance.max(&Kernel::constant(0.)).hypot(z);
-    fields::contact().at(distance, Kernel::constant(reach))
+    fields::contact().at([distance, Kernel::constant(reach)])
 }
 
 mod fields {
@@ -137,9 +137,9 @@ impl Normal {
     #[must_use]
     pub fn dome(x: &Kernel, y: &Kernel) -> Self {
         Self([
-            normal_x().at(x, y),
-            normal_x().at(y, x),
-            normal_z().at(x, y),
+            normal_x().at([x, y]),
+            normal_x().at([y, x]),
+            normal_z().at([x, y]),
         ])
     }
 
@@ -162,7 +162,7 @@ impl Normal {
     pub fn visibility(&self, to_center: [Kernel; 3], radius: f32) -> Kernel {
         assert!(radius.is_finite() && radius > 0.);
         let v = to_center.map(|x| x.mul(&Kernel::constant(1. / radius)));
-        sphere_visibility().at(dot(&v, &v), dot(&self.0, &v))
+        sphere_visibility().at([dot(&v, &v), dot(&self.0, &v)])
     }
 }
 
@@ -233,7 +233,7 @@ impl DiffuseSh {
 pub fn diffuse(albedo: impl Into<Rgba>, gain: [Kernel; 3]) -> Rgba {
     let light = kernel!(|| (Y * X.max(0.0).sqrt()).min(1.0));
     albedo.into().map_channels(&|channels| {
-        let [r, g, b] = core::array::from_fn(|i| light.at(&gain[i], &channels[i]));
+        let [r, g, b] = core::array::from_fn(|i| light.at([&gain[i], &channels[i]]));
         [r, g, b, channels[3].clone()]
     })
 }
@@ -388,10 +388,10 @@ mod tests {
 
     #[test]
     fn radial_and_floor_falloffs_have_compact_support_and_exact_values() {
-        let rf = radial_falloff().at(
+        let rf = radial_falloff().at([
             Kernel::x().mul(&Kernel::constant(0.1)),
             Kernel::y().mul(&Kernel::constant(0.1)),
-        );
+        ]);
         for (x, y, want) in [
             (0.0, 0.0, 1.0),
             (6.0, 0.0, (1.0 - 0.36_f32).powi(2)),
@@ -405,10 +405,10 @@ mod tests {
             );
         }
 
-        let ff = floor_falloff(0.6).at(
+        let ff = floor_falloff(0.6).at([
             Kernel::x().mul(&Kernel::constant(0.1)),
             Kernel::y().mul(&Kernel::constant(0.1)),
-        );
+        ]);
         for (x, y, want) in [
             (0.0, 0.0, (1.0 - 0.36_f32).powi(2)),
             (8.0, 0.0, 0.0),
@@ -458,10 +458,10 @@ mod tests {
         }
 
         // Range and finiteness over a non-power-of-two extent.
-        let shifted = star.at(
+        let shifted = star.at([
             Kernel::x().sub(&Kernel::constant(9.0)),
             Kernel::y().sub(&Kernel::constant(6.0)),
-        );
+        ]);
         let table = Lattice::frame(19, 13).bake(&shifted);
         for &v in table.buffer() {
             assert!(

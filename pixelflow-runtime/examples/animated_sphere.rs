@@ -16,7 +16,7 @@
 //! rays are built; that is once per resize, not once per frame.
 
 use actor_scheduler::{HandlerError, mealy::Transducer};
-use pixelflow_core::{Kernel, Uniform, UniformBlock};
+use pixelflow_core::{Kernel, UniformBlock};
 use pixelflow_graphics::render::packed::PackedManifold;
 use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
 use pixelflow_graphics::scene3d::{Plane, Ray, Rgba, Sphere, checker, sky};
@@ -48,10 +48,10 @@ fn world(ray: &Ray) -> Rgba {
 
 /// The scene, with the sphere swinging in `time`. Compiled at the frame's
 /// shape; every frame after that writes a new value into the block.
-fn compile(width: u32, height: u32) -> (PackedManifold, Uniform) {
+fn compile(width: u32, height: u32) -> (PackedManifold, Kernel) {
     let ray = Ray::through_screen(width as f32, height as f32);
-    let time = Uniform::new(0.0);
-    let swing = time.kernel().mul(&k(FREQUENCY)).sin().mul(&k(AMPLITUDE));
+    let time = Kernel::input(0.0);
+    let swing = time.clone().mul(&k(FREQUENCY)).sin().mul(&k(AMPLITUDE));
     let center = [
         k(BASE_CENTER.0).add(&swing),
         k(BASE_CENTER.1),
@@ -70,7 +70,7 @@ struct CompiledScene {
     height: u32,
     program: PackedManifold,
     /// The scene's clock, kept because a handle is the only way to write it.
-    time: Uniform,
+    time: Kernel,
     /// This program's block, reused across frames: writing a value into it
     /// touches no arena and compiles nothing.
     block: UniformBlock,

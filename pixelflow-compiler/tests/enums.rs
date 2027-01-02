@@ -115,7 +115,7 @@ fn a_record_holds_one_and_a_match_gives_one() {
 fn a_variant_varies_across_the_samples() {
     let drawn = [-1.0, 1.0, 3.0].map(|x| at(&across(), x));
     assert_eq!(drawn, [11.0, 12.0, 22.0]);
-    let word = Packed.at(Kernel::x()).into_kernel();
+    let word = Packed().at([Kernel::x()]).into_kernel();
     let bits = |x: f32| at(&word, x).to_bits();
     assert_eq!([bits(-1.0), bits(1.0)], [3, 5]);
 }
@@ -129,7 +129,7 @@ fn the_host_enum_is_an_ordinary_one() {
 
 #[test]
 fn a_program_is_rebound_to_another_variant() {
-    let shifted = lit(Element::Fire).at(Kernel::constant(8.0), Kernel::constant(0.0));
+    let shifted = lit(Element::Fire).at([Kernel::constant(8.0), Kernel::constant(0.0)]);
     let program = Manifold::compile(&shifted, [1, 1]);
     let mut block = program.block();
     for (element, glow) in EVERY.into_iter().zip([1.0, 0.5, 0.25]) {

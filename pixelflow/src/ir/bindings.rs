@@ -298,7 +298,7 @@ impl OpenArguments {
     /// # Errors
     ///
     /// The arguments left out.
-    pub fn none_beyond<'a>(
+    pub(crate) fn none_beyond<'a>(
         decls: impl IntoIterator<Item = &'a UniformDecl>,
         supplied: &[Uniform],
     ) -> Result<(), Self> {

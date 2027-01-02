@@ -43,7 +43,7 @@ fn hypot_is_kernel_hypot() {
 #[test]
 fn clamp_is_kernel_clamp() {
     let written = kernel_raw!(|lo: f32| X.clamp(lo, Y * 2.0))(0.25);
-    let lo = pixelflow::Uniform::new(0.25).kernel();
+    let lo = pixelflow::Kernel::input(0.25);
     let built = Kernel::x().clamp(&lo, &Kernel::y().mul(&k(2.0)));
     assert_same_program(&written, &built);
 }

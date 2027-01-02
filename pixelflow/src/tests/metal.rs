@@ -120,7 +120,7 @@ fn bench_metal_isa_comparison() {
             .cos()
             .mul(&Kernel::constant(4.0)),
     );
-    let gather_k = tex.kernel().at(&gx, &gy);
+    let gather_k = tex.kernel().at([&gx, &gy]);
     bench_f32(
         "gather_2d_1080p",
         &gather_k,
@@ -148,7 +148,11 @@ fn bench_metal_isa_comparison() {
         128,
         128,
     );
-    let mm_k = Kernel::sum_over(128, |k| a.kernel().at(k, &y).mul(&b.kernel().at(&x, k)));
+    let mm_k = Kernel::sum_over(128, |k| {
+        a.kernel()
+            .at([Kernel::from(k), Kernel::from(&y)])
+            .mul(&b.kernel().at([Kernel::from(&x), Kernel::from(k)]))
+    });
     bench_f32("matmul_128", &mm_k, LatticeShape::new([128, 128]));
 
     let a2 = DiscreteManifold::new(
@@ -161,7 +165,11 @@ fn bench_metal_isa_comparison() {
         256,
         256,
     );
-    let mm2_k = Kernel::sum_over(256, |k| a2.kernel().at(k, &y).mul(&b2.kernel().at(&x, k)));
+    let mm2_k = Kernel::sum_over(256, |k| {
+        a2.kernel()
+            .at([Kernel::from(k), Kernel::from(&y)])
+            .mul(&b2.kernel().at([Kernel::from(&x), Kernel::from(k)]))
+    });
     bench_f32("matmul_256", &mm2_k, LatticeShape::new([256, 256]));
 }
 
@@ -177,7 +185,11 @@ fn metal_product_fold_matmul_and_native_dot_match_rust() {
     let b = DiscreteManifold::new(b_data.clone(), 128, 128);
     let x = Kernel::x();
     let y = Kernel::y();
-    let mm = Kernel::sum_over(128, |k| a.kernel().at(k, &y).mul(&b.kernel().at(&x, k)));
+    let mm = Kernel::sum_over(128, |k| {
+        a.kernel()
+            .at([Kernel::from(k), Kernel::from(&y)])
+            .mul(&b.kernel().at([Kernel::from(&x), Kernel::from(k)]))
+    });
     let mut gpu = Program::indices(&mm, LatticeShape::new([128, 128])).unwrap();
     let got = gpu.collapse().unwrap();
     for row in [0, 3, 63, 127] {
@@ -201,8 +213,8 @@ fn metal_product_fold_matmul_and_native_dot_match_rust() {
     let db = DiscreteManifold::new(wb.iter().map(|&w| f32::from_bits(w)).collect(), 64, 16);
     let c_signed = Contraction::<DotSigned>::matmul(
         [64, 16, 64],
-        |row, k| da.kernel().at(k, row).bits(),
-        |k, col| db.kernel().at(col, k).bits(),
+        |row, k| da.kernel().at([k, row]).bits(),
+        |k, col| db.kernel().at([col, k]).bits(),
     );
     let mut gpu_s = Program::words(
         &crate::lattice::backend::sample_centers(c_signed.canonical()),
@@ -230,8 +242,8 @@ fn metal_product_fold_matmul_and_native_dot_match_rust() {
 
     let c_unsigned = Contraction::<DotUnsigned>::matmul(
         [64, 16, 64],
-        |row, k| da.kernel().at(k, row).bits(),
-        |k, col| db.kernel().at(col, k).bits(),
+        |row, k| da.kernel().at([k, row]).bits(),
+        |k, col| db.kernel().at([col, k]).bits(),
     );
     let mut gpu_u = Program::words(
         &crate::lattice::backend::sample_centers(c_unsigned.canonical()),

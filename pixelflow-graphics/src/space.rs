@@ -1,5 +1,5 @@
 //! Rigid 2D frames for composing coordinate fields.
-use pixelflow_core::{Kernel, KernelFn};
+use pixelflow_core::Kernel;
 
 /// Pull a sample back by an angle in radians about the origin.
 #[must_use]
@@ -59,31 +59,27 @@ impl<'a> Space<'a> {
     }
 
     /// Map sampling-plane coordinates into the rest drawing.
-    pub fn inverse(&self) -> KernelFn<2, impl Fn([Kernel; 2]) -> [Kernel; 2] + '_> {
-        KernelFn::new(move |[x, y]: [Kernel; 2]| {
-            let [u, v] = rotate(
-                &x.sub(&self.origin[0]),
-                &y.sub(&self.origin[1]),
-                self.angle.clone(),
-            );
-            [
-                u.add(&Kernel::constant(self.pivot[0])),
-                v.add(&Kernel::constant(self.pivot[1])),
-            ]
-        })
+    pub fn inverse(&self, [x, y]: [&Kernel; 2]) -> [Kernel; 2] {
+        let [u, v] = rotate(
+            &x.sub(&self.origin[0]),
+            &y.sub(&self.origin[1]),
+            self.angle.clone(),
+        );
+        [
+            u.add(&Kernel::constant(self.pivot[0])),
+            v.add(&Kernel::constant(self.pivot[1])),
+        ]
     }
 
     /// Pull a local drawing through the joint at the current sample.
-    pub fn sample<T>(&self, drawing: KernelFn<2, impl Fn([Kernel; 2]) -> T>) -> T {
-        drawing
-            .at(self.inverse())
-            .apply(self.sample.map(Clone::clone))
+    pub fn sample<T>(&self, drawing: &Kernel<T>) -> Kernel<T> {
+        drawing.at(self.local())
     }
 
     /// Recover drawing coordinates under the current sample.
     #[must_use]
     pub fn local(&self) -> [Kernel; 2] {
-        self.inverse().apply(self.sample.map(Clone::clone))
+        self.inverse(self.sample)
     }
 
     /// Accumulated orientation in radians.

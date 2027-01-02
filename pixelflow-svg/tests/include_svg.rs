@@ -1,6 +1,6 @@
 //! `include_svg!` compiles SVG drawings and places them into scenes.
 
-use pixelflow_core::{Kernel, Uniform};
+use pixelflow_core::Kernel;
 use pixelflow_graphics::colors::Rgba;
 use pixelflow_graphics::render::packed::PackedManifold;
 use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
@@ -14,17 +14,17 @@ static BADGE: Svg = include_svg!("tests/assets/badge.svg");
 const W: u32 = 37;
 const H: u32 = 19;
 
-fn moved(svg: &Svg) -> (PackedManifold, Uniform) {
-    let offset = Uniform::new(0.0);
+fn moved(svg: &Svg) -> (PackedManifold, Kernel) {
+    let offset = Kernel::input(0.0);
     let scene = svg.at(
-        Kernel::x().sub(&offset.kernel()),
-        Kernel::y().sub(&offset.kernel()),
+        Kernel::x().sub(&offset.clone()),
+        Kernel::y().sub(&offset.clone()),
     );
     let scene = scene.over(&Rgba::clear());
     (compile_platform_packed(&scene, [W, H]), offset)
 }
 
-fn render(program: &PackedManifold, offset_u: Uniform, offset: f32) -> Vec<u8> {
+fn render(program: &PackedManifold, offset_u: &Kernel, offset: f32) -> Vec<u8> {
     let mut block = program.block();
     block.set(offset_u, offset).expect("set offset");
     let mut frame = Frame::<PlatformPixel>::new(W, H);
@@ -36,7 +36,7 @@ fn render(program: &PackedManifold, offset_u: Uniform, offset: f32) -> Vec<u8> {
 fn a_placed_square_is_exactly_its_pixels() {
     let (program, offset_u) = moved(&SQUARE);
     for offset in [0.0, 3.0, 11.0] {
-        let pixels = render(&program, offset_u, offset);
+        let pixels = render(&program, &offset_u, offset);
         assert_eq!(pixels.len(), (W * H * 4) as usize, "offset {offset}");
     }
 }
@@ -45,7 +45,7 @@ fn a_placed_square_is_exactly_its_pixels() {
 fn a_moving_badge_stays_close_to_exact() {
     let (program, offset_u) = moved(&BADGE);
     for offset in [0.0, 1.25, 4.5] {
-        let pixels = render(&program, offset_u, offset);
+        let pixels = render(&program, &offset_u, offset);
         assert_eq!(pixels.len(), (W * H * 4) as usize, "offset {offset}");
     }
 }

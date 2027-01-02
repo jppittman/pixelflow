@@ -278,7 +278,7 @@ fn sin_cos_tan_stay_in_range_inside_the_domain_and_are_nan_outside_it() {
         ("tan", Bound::Unbounded, Kernel::x().tan()),
     ] {
         let ux = crate::Uniform::new(0.0);
-        let shifted = k.at(ux.kernel(), Kernel::constant(0.0));
+        let shifted = k.at([ux.kernel(), Kernel::constant(0.0)]);
         let jit = jit_cache::compile(&shifted, crate::ir::LatticeShape::POINT)
             .unwrap_or_else(|e| panic!("{name}: kernel failed to compile on this backend: {e}"))
             .kernel;

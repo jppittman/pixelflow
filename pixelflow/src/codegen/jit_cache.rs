@@ -511,10 +511,10 @@ pub mod grid {
         let target = if grid.origin == [0.0, 0.0] {
             kernel
         } else {
-            shifted = kernel.at(
+            shifted = kernel.at([
                 Kernel::x().add(&Kernel::constant(grid.origin[0])),
                 Kernel::y().add(&Kernel::constant(grid.origin[1])),
-            );
+            ]);
             &shifted
         };
         let (result, key) = crate::codegen::pipeline::ScheduledRows {
@@ -860,7 +860,7 @@ mod tests {
         }
 
         fn applied_kernel() -> Kernel {
-            Kernel::x().sub(&Kernel::y()).at(Kernel::y(), Kernel::x())
+            Kernel::x().sub(&Kernel::y()).at([Kernel::y(), Kernel::x()])
         }
 
         #[test]

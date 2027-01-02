@@ -104,7 +104,7 @@ impl<R: Record> RecordKernel<R> {
     #[must_use]
     pub fn at(&self, x: impl Into<Kernel>, y: impl Into<Kernel>) -> Self {
         let (x, y) = (x.into(), y.into());
-        self.map(|_, field| field.at(&x, &y))
+        self.map(|_, field| field.at([&x, &y]))
     }
 
     /// Choose a whole record with an existing scalar mask.

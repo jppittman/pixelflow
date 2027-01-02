@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use pixelflow_core::DiscreteParam;
-use pixelflow_core::{DiscreteManifold, IndexRange, Kernel, Lattice, Manifold, Uniform};
+use pixelflow_core::{DiscreteManifold, IndexRange, Kernel, Lattice, Manifold};
 
 #[path = "support/allocations.rs"]
 mod allocations;
@@ -13,14 +13,14 @@ use allocations::allocations_during;
 
 /// `gather(buf, x) · scale + cx`, over one buffer.
 fn kernel(buffer: DiscreteParam, scale: &Kernel, cx: &Kernel) -> Kernel {
-    let read = buffer.nearest().at(Kernel::x(), Kernel::constant(0.0));
+    let read = buffer.nearest().at([Kernel::x(), Kernel::constant(0.0)]);
     read.mul(scale).add(cx)
 }
 
 #[test]
 fn binding_and_collapsing_allocate_nothing_per_frame() {
     // The terminal's shape, and a moving scene's.
-    let argument = |v| Uniform::new(v).kernel();
+    let argument = |v| Kernel::input(v);
     for (label, lift) in [
         ("constants", &Kernel::constant as &dyn Fn(f32) -> Kernel),
         ("uniforms", &argument),
@@ -52,10 +52,10 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
     setting_a_sole_holders_block_allocates_nothing();
     rebinding_a_sole_holders_block_by_position_allocates_nothing();
 
-    let ox = Uniform::new(0.0);
-    let program = Manifold::compile_regions(&Kernel::x().add(&ox.kernel()), [512, 1], [[257, 1]]);
+    let ox = Kernel::input(0.0);
+    let program = Manifold::compile_regions(&Kernel::x().add(&ox.clone()), [512, 1], [[257, 1]]);
     let mut ub = program.block();
-    ub.set(ox, 17.0).unwrap();
+    ub.set(&ox, 17.0).unwrap();
     let bound = program.with_uniforms(&ub);
     let mut block = [0.; 257];
     let region = IndexRange::new(0, 0, 257, 1);
@@ -76,18 +76,18 @@ fn binding_and_collapsing_allocate_nothing_per_frame() {
 /// other's compiles.
 fn setting_a_sole_holders_block_allocates_nothing() {
     let buffer = DiscreteParam::new([4, 1]);
-    let cx = Uniform::new(0.5);
+    let cx = Kernel::input(0.5);
     let k = buffer
         .nearest()
-        .at(Kernel::x(), Kernel::constant(0.0))
-        .add(&cx.kernel());
+        .at([Kernel::x(), Kernel::constant(0.0)])
+        .add(&cx.clone());
     let program = Manifold::compile(&k, [4, 1]);
     let mut block = program.block();
     let data = Arc::new(vec![1.0f32; 4]);
     let mut out = vec![0.0f32; 4];
     for frame in 0..3 {
         let allocations = allocations_during(|| {
-            block.set(cx, frame as f32).expect("argument");
+            block.set(&cx, frame as f32).expect("argument");
             let bound = program
                 .with_inputs(&[buffer.snapshot(Arc::clone(&data))])
                 .with_uniforms(&block);
@@ -105,12 +105,12 @@ fn setting_a_sole_holders_block_allocates_nothing() {
 /// cell per frame is the shape a text frame takes.
 fn rebinding_a_sole_holders_block_by_position_allocates_nothing() {
     let buffer = DiscreteParam::new([4, 1]);
-    let (scale, offset) = (Uniform::new(1.0), Uniform::new(0.0));
+    let (scale, offset) = (Kernel::input(1.0), Kernel::input(0.0));
     let k = buffer
         .nearest()
-        .at(Kernel::x(), Kernel::constant(0.0))
-        .mul(&scale.kernel())
-        .add(&offset.kernel());
+        .at([Kernel::x(), Kernel::constant(0.0)])
+        .mul(&scale.clone())
+        .add(&offset.clone());
     let program = Manifold::compile(&k, [4, 1]);
     let mut block = program.block();
     let data = Arc::new(vec![1.0f32; 4]);
@@ -132,7 +132,7 @@ fn rebinding_a_sole_holders_block_by_position_allocates_nothing() {
 }
 
 fn closed_tables_allocate_nothing() {
-    let gain = Uniform::new(1.);
+    let gain = Kernel::input(1.);
     let field = (1..=16)
         .map(|n| {
             DiscreteManifold::new(vec![n as f32; 17 * 3], 17, 3)
@@ -141,7 +141,7 @@ fn closed_tables_allocate_nothing() {
         })
         .reduce(|a, b| a.add(&b))
         .unwrap()
-        .mul(&gain.kernel());
+        .mul(&gain.clone());
     let program = Manifold::compile(&field, [17, 3]);
     drop(field);
     let mut block = program.block();
@@ -150,7 +150,7 @@ fn closed_tables_allocate_nothing() {
     for n in 1..=3 {
         assert_eq!(
             allocations_during(|| {
-                block.set(gain, n as f32).unwrap();
+                block.set(&gain, n as f32).unwrap();
                 let bound = program.with_uniforms(&block);
                 Lattice::from_buffer(IndexRange::new(0, 0, 17, 3), &mut out).collapse(&bound);
             }),

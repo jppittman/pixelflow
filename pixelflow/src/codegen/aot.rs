@@ -110,6 +110,7 @@ impl LinkedTiers {
 /// A kernel's row entry at one shape, compiled at build time for every tier.
 #[derive(Debug)]
 pub struct Artifact {
+    arguments: crate::ir::kernel::ArgumentLayout,
     contract: linker::Contract,
     spans: Vec<(u32, HostImage)>,
     captures: Vec<(usize, std::sync::Arc<[f32]>)>,
@@ -175,6 +176,12 @@ impl Artifact {
             );
             quote!((#slot,#bytes))
         });
+        let crate::ir::kernel::ArgumentLayout {
+            arity,
+            table_count,
+            scalars,
+            tables,
+        } = &self.arguments;
         let descriptor = self.static_unit(quote!(::pixelflow::__private));
         quote! {{
             static ENTRY: ::std::sync::OnceLock<#ty> = ::std::sync::OnceLock::new();
@@ -185,7 +192,7 @@ impl Artifact {
                 unsafe { ::pixelflow::__private::linker::register_static_units(
                     ::core::slice::from_ref(&DESCRIPTOR)
                 ) }.expect("install linked kernel").pop().expect("missing kernel entry")
-                 .#import().expect("linked kernel signature").with_static_planes(&[#(#planes),*])
+                 .#import().expect("linked kernel signature").with_static_inputs(&[#(#planes),*],#arity,#table_count,&[#(#scalars),*],&[#(#tables),*])
             }).clone()
         }}
     }
@@ -507,7 +514,43 @@ impl Targets {
                     .map(|(_, data)| (i, data.clone()))
             })
             .collect();
+        let arguments = kernel
+            .argument_layout()
+            .map(|a| (*a).clone())
+            .unwrap_or_else(|| {
+                let scalars: Vec<_> = slots.uniforms.iter().map(|u| u.id).collect();
+                let tables = kernel.discrete_inputs();
+                let declared_tables: Vec<_> = kernel
+                    .buffers()
+                    .iter()
+                    .filter(|b| kernel.buffer_data().all(|(id, _)| id != b.id))
+                    .collect();
+                crate::ir::kernel::ArgumentLayout {
+                    arity: kernel.uniforms().len(),
+                    table_count: declared_tables.len(),
+                    scalars: scalars
+                        .iter()
+                        .map(|id| {
+                            kernel
+                                .uniforms()
+                                .iter()
+                                .position(|u| u.id == *id)
+                                .expect("linked scalar absent from domain")
+                        })
+                        .collect(),
+                    tables: tables
+                        .iter()
+                        .map(|p| {
+                            declared_tables
+                                .iter()
+                                .position(|b| p.matches(b))
+                                .expect("linked table absent from domain")
+                        })
+                        .collect(),
+                }
+            });
         Ok(Artifact {
+            arguments,
             captures,
             spans,
             contract: linker::Contract::for_image(kernel),

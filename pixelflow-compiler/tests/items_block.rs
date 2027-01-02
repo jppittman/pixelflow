@@ -71,7 +71,7 @@ fn an_entrys_parameters_are_uniforms_rebound_through_args() {
     assert_eq!(bake(&k), 13.0, "default cx = 1");
 
     let program = Manifold::compile(
-        &k.at(Kernel::constant(AT.0), Kernel::constant(AT.1)),
+        &k.at([Kernel::constant(AT.0), Kernel::constant(AT.1)]),
         [1, 1],
     );
     let mut block = program.block();
@@ -216,7 +216,7 @@ fn an_entry_named_by_a_digit_has_an_args_record() {
     assert_eq!(bake(&__3(2.0)), 2.0);
 
     let program = Manifold::compile(
-        &_1(2.0).at(Kernel::constant(AT.0), Kernel::constant(AT.1)),
+        &_1(2.0).at([Kernel::constant(AT.0), Kernel::constant(AT.1)]),
         [1, 1],
     );
     let mut block = program.block();
@@ -268,7 +268,7 @@ mod typed_by_a_fragment {
 
         // Rebound from its `Args`, the program is the one built at those values.
         let program = Manifold::compile(
-            &k.at(Kernel::constant(AT.0), Kernel::constant(AT.1)),
+            &k.at([Kernel::constant(AT.0), Kernel::constant(AT.1)]),
             [1, 1],
         );
         let mut block = program.block();

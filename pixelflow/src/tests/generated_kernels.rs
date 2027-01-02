@@ -328,7 +328,7 @@ fn run(g: &Generated, root: usize) -> Vec<f32> {
     let ux = crate::ir::Uniform::new(ORIGIN[0]);
     let uy = crate::ir::Uniform::new(ORIGIN[1]);
     let kernel = Kernel::from_parts(g.arena.clone(), g.ids[root])
-        .at(Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel()));
+        .at([Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel())]);
     let shape = LatticeShape::new([WIDTH as u32, HEIGHT as u32]);
     let linked = jit_cache::compile(&kernel, shape).expect("a generated kernel compiles");
     assert!(

@@ -400,7 +400,13 @@ fn linked_caller_kernel_preserves_all_callee_saved_registers() {
     let x = Kernel::x();
     let y = Kernel::y();
     let body = Kernel::sum_over(64, |i| i.mul(&x).add(&k.kernel()));
-    let caller = body.by_ref().at(y.add(&Kernel::constant(1.0)), &x).add(&x);
+    let caller = body
+        .by_ref()
+        .at([
+            Kernel::from(y.add(&Kernel::constant(1.0))),
+            Kernel::from(&x),
+        ])
+        .add(&x);
     let shape = LatticeShape::new([16, 2]);
     let link = jit_cache::compile(&caller, shape).expect("linked caller compile");
 

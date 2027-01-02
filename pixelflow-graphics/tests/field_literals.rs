@@ -53,8 +53,13 @@ fn literals_match_explicit_fields() {
 
 #[test]
 fn scalar_fields_accept_literals() {
-    let word = ColorCube
-        .at(Kernel::x(), Kernel::y(), 0.5, 1.)
+    let word = ColorCube()
+        .at([
+            Kernel::x(),
+            Kernel::y(),
+            Kernel::constant(0.5),
+            Kernel::constant(1.),
+        ])
         .into_kernel();
     assert_eq!(
         Lattice::frame(1, 1).bake(&word).buffer()[0].to_bits(),

@@ -223,7 +223,7 @@ mod tests {
             ("buffer", reads_a_buffer()),
             (
                 "at over a buffer",
-                reads_a_buffer().at(Kernel::y(), Kernel::x().add(&Kernel::constant(1.0))),
+                reads_a_buffer().at([Kernel::y(), Kernel::x().add(&Kernel::constant(1.0))]),
             ),
             ("sum_over", Kernel::sum_over(4, affine)),
         ];
@@ -232,7 +232,7 @@ mod tests {
             kernels.push((
                 "at over by_ref",
                 body.by_ref()
-                    .at(Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y()),
+                    .at([Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y()]),
             ));
             kernels.push(("by_ref", body.by_ref().add(&Kernel::x())));
         }

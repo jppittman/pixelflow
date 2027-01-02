@@ -767,7 +767,7 @@ mod tests {
     use super::*;
     use crate::vector::loop_blinn::{PIECE_ROW_COLS, Piece, piece_row, row_at};
     use crate::vector::monotone::MonotoneQuad;
-    use pixelflow_core::{DiscreteManifold, Lattice, Manifold, Monoid};
+    use pixelflow_core::{DiscreteManifold, Lattice, Manifold};
 
     #[test]
     fn wrappers_preserve_table_backed_open_binder_without_minting_uniforms() {
@@ -777,7 +777,7 @@ mod tests {
         let row = piece_row(piece);
         let piece_table = DiscreteManifold::new(row.to_vec(), PIECE_ROW_COLS, 1).kernel();
 
-        let area = Kernel::over(Monoid::SUM, 0..1, |i| {
+        let area = Kernel::<pixelflow_core::Real>::sum_over(1, |i| {
             piece_term(core::array::from_fn(row_at(&piece_table, i)))
         });
         assert!(
@@ -811,7 +811,7 @@ mod tests {
         let frame = Pullback::from_uv(&x, &y);
 
         for (label, reach, use_smooth) in [("box", 0.5f32, false), ("smooth", 1.0f32, true)] {
-            let stokes = Kernel::over(Monoid::SUM, 0..4, |i| {
+            let stokes = Kernel::<pixelflow_core::Real>::sum_over(4, |i| {
                 let seg = core::array::from_fn(row_at(&seg_table, i));
                 if use_smooth {
                     frame.stokes_piece_smooth(seg)

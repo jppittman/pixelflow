@@ -204,7 +204,7 @@ impl TileTable {
         // threads that compute one slot must treat subnormals alike.
         let _guard = unsafe { FastMathGuard::new() };
         let center = Kernel::constant(PIXEL_CENTER);
-        let centered = build().at(Kernel::x().add(&center), Kernel::y().add(&center));
+        let centered = build().at([Kernel::x().add(&center), Kernel::y().add(&center)]);
         let program = Manifold::compile(&centered, [self.side as u32; 2]);
         let mut samples = alloc::vec![0.; self.side * self.side];
         let region = PlaneRegion::from(IndexRange::new(0, 0, self.side, self.side));

@@ -1,5 +1,5 @@
 //! Shared demo field for the renderer and compiler benchmarks.
-use pixelflow_core::{Kernel, Uniform};
+use pixelflow_core::Kernel;
 
 fn k(v: f32) -> Kernel {
     Kernel::constant(v)
@@ -8,11 +8,10 @@ fn k(v: f32) -> Kernel {
 /// One colour channel over a `[width, height]` viewport. The `y` weight is
 /// the only thing that separates the three; everything else is shared, so the
 /// e-graph sees it once.
-fn channel_expr([width, height]: [&Kernel; 2], y_weight: f32, time: Uniform) -> Kernel {
+fn channel_expr([width, height]: [&Kernel; 2], y_weight: f32, time: &Kernel) -> Kernel {
     let scale = k(2.0).div(height);
     let x = Kernel::x().sub(&width.mul(&k(0.5))).mul(&scale);
     let y = height.mul(&k(0.5)).sub(&Kernel::y()).mul(&scale);
-    let time = time.kernel();
 
     let r_sq = x.mul(&x).add(&y.mul(&y));
     let radial = r_sq.sub(&k(0.7)).abs();
@@ -47,12 +46,12 @@ fn channel_expr([width, height]: [&Kernel; 2], y_weight: f32, time: Uniform) -> 
 
 /// RGBA channels at pixel coordinates with a shared clock.
 #[must_use]
-pub fn channels(width: u32, height: u32, time: Uniform) -> [Kernel; 4] {
+pub fn channels(width: u32, height: u32, time: Kernel) -> [Kernel; 4] {
     let (w, h) = (k(width as f32), k(height as f32));
     [
-        channel_expr([&w, &h], 1.0, time),
-        channel_expr([&w, &h], -1.0, time),
-        channel_expr([&w, &h], -2.0, time),
+        channel_expr([&w, &h], 1.0, &time),
+        channel_expr([&w, &h], -1.0, &time),
+        channel_expr([&w, &h], -2.0, &time),
         k(1.0),
     ]
 }
@@ -60,12 +59,12 @@ pub fn channels(width: u32, height: u32, time: Uniform) -> [Kernel; 4] {
 /// RGBA channels parameterized by runtime `[width, height]` viewport uniforms
 /// so window resizes reschedule without recompiling.
 #[must_use]
-pub fn channels_for_viewport(extent: [Uniform; 2], time: Uniform) -> [Kernel; 4] {
-    let [w, h] = extent.map(Uniform::kernel);
+pub fn channels_for_viewport(extent: [Kernel; 2], time: Kernel) -> [Kernel; 4] {
+    let [w, h] = extent.clone();
     [
-        channel_expr([&w, &h], 1.0, time),
-        channel_expr([&w, &h], -1.0, time),
-        channel_expr([&w, &h], -2.0, time),
+        channel_expr([&w, &h], 1.0, &time),
+        channel_expr([&w, &h], -1.0, &time),
+        channel_expr([&w, &h], -2.0, &time),
         k(1.0),
     ]
 }

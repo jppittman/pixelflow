@@ -72,10 +72,10 @@ extern crate std;
 // Modules
 // ============================================================================
 
+#[cfg(test)]
+mod composition;
 pub mod harmonics;
-mod kernel_fn;
 pub mod quadrature;
-pub use kernel_fn::KernelFn;
 
 // ============================================================================
 // Re-exports (The "Prelude")
@@ -84,8 +84,8 @@ pub use kernel_fn::KernelFn;
 pub use pixelflow::contraction::{self, Algebra, inner_product};
 pub use pixelflow::lattice;
 pub use pixelflow::{
-    BindingStage, BitMatrix, Cost, Int, Kernel, Monoid, Real, Refinement, ScheduleBound,
-    ScheduleParam, ScheduleRange, Uniform, Word,
+    BindingStage, BitMatrix, Cost, Int, Kernel, Real, Refinement, ScheduleBound, ScheduleParam,
+    ScheduleRange, Word,
 };
 
 // Lattice types: the compiled object, what binding it produces, the domain,
@@ -112,7 +112,24 @@ pub use pixelflow::{
 // not public API — do not use it directly.
 #[doc(hidden)]
 pub mod __macro {
-    pub use pixelflow::__private::ir;
+    pub mod ir {
+        pub use pixelflow::__private::ir::{Bound, Fold, Lit, Monoid, OpKind};
+        pub mod arena {
+            pub use pixelflow::__private::ir::arena::{
+                Admits, Axis, BindingStage, ExprArena, FoldTerms, Parameter, UniformDecl,
+                UniformIdentity,
+            };
+        }
+        pub mod fold {
+            pub use pixelflow::__private::ir::fold::FoldHeader;
+        }
+        pub mod library {
+            pub use pixelflow::__private::ir::library::{clamp, derivative, fract, hypot};
+        }
+        pub mod requirement {
+            pub use pixelflow::__private::ir::requirement::{Interval, Precision};
+        }
+    }
 
     /// The `f32` an argument holds, whichever type of number it is.
     #[inline]

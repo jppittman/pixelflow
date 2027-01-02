@@ -71,8 +71,20 @@ impl BinderScope {
 /// Two handles from two `new` calls are two arguments, even with equal
 /// defaults; one handle read from twenty places is one argument.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Uniform {
+pub(crate) struct Uniform {
     decl: UniformDecl,
+}
+
+impl From<Uniform> for UniformIdentity {
+    fn from(input: Uniform) -> Self {
+        input.identity()
+    }
+}
+
+impl From<&Kernel> for UniformIdentity {
+    fn from(input: &Kernel) -> Self {
+        input.input_id()
+    }
 }
 
 impl Uniform {
@@ -313,7 +325,7 @@ impl From<ScheduleParam> for ScheduleRange {
 }
 
 /// A composed expression fragment: the front-end value.
-pub struct Kernel<T = Real> {
+pub struct Kernel<T = Real, const N: usize = 2> {
     inner: Arc<KernelData>,
     result: core::marker::PhantomData<fn() -> T>,
 }
@@ -352,7 +364,50 @@ impl<T: Refinement> Kernel<T> {
     }
 }
 
-impl<T> Clone for Kernel<T> {
+impl<T, const N: usize> Kernel<T, N> {
+    /// Precompose this kernel with one field per input. A spatial map
+    /// substitutes the axes, a formal map binds the authored ports.
+    #[must_use]
+    pub fn at(&self, inputs: [impl Into<Kernel>; N]) -> Kernel<T> {
+        let args = inputs.map(Into::into);
+        let field = Kernel::<Real> {
+            inner: self.inner.clone(),
+            result: core::marker::PhantomData,
+        };
+        let Some(ports) = &self.inner.ports else {
+            let [x, y] = args.as_slice() else {
+                unreachable!("coordinate domain")
+            };
+            return field.pullback(x, y).typed();
+        };
+        let mut dst = ExprArena::new();
+        let mut tables = field.inner.buffers.clone();
+        let actual = args.each_ref().map(|arg| {
+            merge_buffer_data(&mut tables, &arg.inner.buffers);
+            for decl in arg.uniforms() {
+                dst.declare_uniform(*decl);
+            }
+            for decl in arg.buffers() {
+                dst.declare_buffer(*decl);
+            }
+            if arg.root().free_index().is_some()
+                || arg.root().children().len() == 0
+                || arg
+                    .dag()
+                    .iter()
+                    .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt)))
+            {
+                dst.splice_term(arg.term())
+            } else {
+                dst.push_ref(arg.intern_code())
+            }
+        });
+        let root = ports.apply(&mut dst, &actual);
+        Kernel::from_parts_carrying(dst, root, tables).typed()
+    }
+}
+
+impl<T, const N: usize> Clone for Kernel<T, N> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
@@ -362,12 +417,71 @@ impl<T> Clone for Kernel<T> {
 }
 
 impl<T> Kernel<T> {
+    /// Declare the product supplied by each snapshot in source order.
+    /// Spatial extents are supplied by the scheduler. Unused inputs retain
+    /// their source positions even when the linker eliminates their reads.
+    #[must_use]
+    pub fn arguments<const D: usize>(
+        self,
+        fields: &[Kernel],
+        axes: [ScheduleParam; D],
+        tables: &[crate::DiscreteParam],
+    ) -> Self {
+        assert!(D <= 2, "a frame has at most two axes");
+        let mut field = self.expression();
+        drop(self);
+        assert!(
+            field.inner.ports.is_none(),
+            "apply formal arguments before declaring a snapshot"
+        );
+        let declared: std::collections::HashMap<_, _> = fields
+            .iter()
+            .map(Kernel::input_id)
+            .chain(axes.map(|p| p.identity()))
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        assert_eq!(declared.len(), fields.len() + D, "duplicate snapshot input");
+        let layout = ArgumentLayout {
+            arity: fields.len(),
+            table_count: tables.len(),
+            scalars: field
+                .link_signature()
+                .expanded
+                .uniforms
+                .iter()
+                .map(|d| *declared.get(&d.id).expect("undeclared scalar input"))
+                .collect(),
+            tables: field
+                .discrete_inputs()
+                .iter()
+                .map(|p| {
+                    tables
+                        .iter()
+                        .position(|d| d == p)
+                        .expect("undeclared discrete input")
+                })
+                .collect(),
+        };
+        if Arc::get_mut(&mut field.inner).is_none() {
+            field = field.with_bindings(&BTreeMap::new());
+        }
+        Arc::get_mut(&mut field.inner)
+            .expect("unique kernel")
+            .arguments = Some(Arc::new(layout));
+        field.typed()
+    }
+
     /// Restore constant planes emitted with a static kernel, in ABI order.
     #[doc(hidden)]
-    pub fn with_static_planes(self, planes: &[(usize, &[u8])]) -> Self {
-        if planes.is_empty() {
-            return self;
-        }
+    pub fn with_static_inputs(
+        self,
+        planes: &[(usize, &[u8])],
+        arity: usize,
+        table_count: usize,
+        scalars: &[usize],
+        tables: &[usize],
+    ) -> Self {
         let field = self.expression();
         let mut bindings = BTreeMap::new();
         for &(slot, bytes) in planes {
@@ -386,7 +500,26 @@ impl<T> Kernel<T> {
                 "duplicate linked plane"
             );
         }
-        field.with_bindings(&bindings).typed()
+        let mut imported = field.with_bindings(&bindings);
+        assert_eq!(
+            imported.uniforms().len(),
+            scalars.len(),
+            "invalid scalar projection"
+        );
+        assert_eq!(
+            imported.discrete_inputs().len(),
+            tables.len(),
+            "invalid table projection"
+        );
+        Arc::get_mut(&mut imported.inner)
+            .expect("fresh import")
+            .arguments = Some(Arc::new(ArgumentLayout {
+            arity,
+            table_count,
+            scalars: scalars.to_vec(),
+            tables: tables.to_vec(),
+        }));
+        imported.typed()
     }
 
     fn typed<U>(self) -> Kernel<U> {
@@ -398,12 +531,6 @@ impl<T> Kernel<T> {
 
     pub(crate) fn expression(&self) -> Kernel {
         self.clone().typed()
-    }
-
-    /// Pull back the domain without changing the result type.
-    #[must_use]
-    pub fn at(&self, x: impl Into<Kernel>, y: impl Into<Kernel>) -> Self {
-        self.expression().pullback(x, y).typed()
     }
 
     /// Name a definition while retaining its result contract.
@@ -441,7 +568,19 @@ pub struct LinkSignature {
     pub composition: Option<Vec<u8>>,
 }
 
+/// A projection of the source arguments into the linked instance. Positions
+/// are relative to the source product, never byte offsets or process IDs.
+#[derive(Debug, Clone)]
+pub(crate) struct ArgumentLayout {
+    pub(crate) arity: usize,
+    pub(crate) table_count: usize,
+    pub(crate) scalars: Vec<usize>,
+    pub(crate) tables: Vec<usize>,
+}
+
 struct KernelData {
+    arguments: Option<Arc<ArgumentLayout>>,
+    ports: Option<alloc::boxed::Box<crate::ir::variance::Residual<ExprArena>>>,
     signature: std::sync::OnceLock<alloc::boxed::Box<LinkSignature>>,
     operations: std::sync::OnceLock<alloc::boxed::Box<crate::ir::operations::OperationSummary>>,
     built: Built,
@@ -717,6 +856,8 @@ impl Kernel {
         Self {
             result: core::marker::PhantomData,
             inner: Arc::new(KernelData {
+                arguments: None,
+                ports: None,
                 signature: std::sync::OnceLock::new(),
                 operations: std::sync::OnceLock::new(),
                 built: Built::Piece,
@@ -820,12 +961,24 @@ impl<T> Kernel<T> {
 
     /// Arguments of the linked expression in its expanded binding order.
     /// Includes parameters captured by calls and preserves their original domains.
-    pub fn linked_uniforms(&self) -> impl ExactSizeIterator<Item = Uniform> + '_ {
+    pub(crate) fn linked_uniforms(&self) -> impl ExactSizeIterator<Item = Uniform> + '_ {
         self.link_signature()
             .expanded
             .uniforms
             .iter()
             .map(|&decl| Uniform { decl })
+    }
+
+    /// Whether this kernel reads the supplied scalar input, including
+    /// reads inside named definitions.
+    #[must_use]
+    pub fn reads(&self, input: &Kernel) -> bool {
+        let id = input.input_id();
+        self.link_signature()
+            .expanded
+            .uniforms
+            .iter()
+            .any(|d| d.id == id)
     }
 
     /// The link depends only on the immutable term and its named bodies.
@@ -878,6 +1031,34 @@ impl Kernel {
         let mut b = Builder::new();
         let r = b.push_var(axis.var());
         Self::wrap(b.finish(&[r]), Environment::new(), BTreeMap::new())
+    }
+
+    /// A scalar input, initialized by the instance. Its value is absent from the code key.
+    #[must_use]
+    pub fn input(value: f32) -> Self {
+        Uniform::new(value).kernel()
+    }
+
+    pub(crate) fn argument_layout(&self) -> Option<Arc<ArgumentLayout>> {
+        self.inner.arguments.clone()
+    }
+
+    /// A required input whose domain is declared by the kernel entry.
+    #[must_use]
+    pub fn open(parameter: &'static Parameter) -> Self {
+        Uniform::open(parameter).kernel()
+    }
+
+    pub(crate) fn input_id(&self) -> UniformIdentity {
+        self.input_handle().identity()
+    }
+    pub(crate) fn input_handle(&self) -> Uniform {
+        let ExprData::Uniform(slot) = *self.root() else {
+            panic!("expected a scalar input")
+        };
+        Uniform {
+            decl: *self.term().uniform_decl(slot),
+        }
     }
 
     /// A constant.
@@ -1007,6 +1188,8 @@ impl Kernel {
         Self {
             result: core::marker::PhantomData,
             inner: Arc::new(KernelData {
+                arguments: None,
+                ports: None,
                 signature: std::sync::OnceLock::new(),
                 operations: std::sync::OnceLock::new(),
                 built: term,
@@ -1311,7 +1494,7 @@ impl Kernel {
     /// Its shape is `Chain`'s, the one a fold of distinct terms has:
     /// `((k₀ ⊕ k₁) ⊕ k₂) ⊕ …`.
     #[must_use]
-    pub fn fold(monoid: Monoid, kernels: &[Kernel]) -> Self {
+    pub(crate) fn fold(monoid: Monoid, kernels: &[Kernel]) -> Self {
         let mut chain = Chain::new(monoid);
         for term in kernels {
             chain.push(term.clone(), |op, folded, term| folded.combine(&term, op));
@@ -1369,7 +1552,7 @@ impl Kernel {
     /// assert_eq!(sum.uniforms().len(), 0);
     /// ```
     #[must_use]
-    pub fn over(
+    pub(crate) fn over(
         monoid: Monoid,
         range: core::ops::Range<u32>,
         body: impl FnOnce(&Kernel) -> Kernel,
@@ -1505,7 +1688,7 @@ impl Kernel {
     /// assert_eq!(sum.uniforms().len(), 1);
     /// ```
     #[must_use]
-    pub fn over_values(
+    pub(crate) fn over_values(
         monoid: Monoid,
         lo: &Kernel,
         hi: &Kernel,
@@ -1584,7 +1767,7 @@ impl Kernel {
     /// counts (`u32`) and [`ScheduleParam`]s — a per-frame [`Uniform`] cannot
     /// be passed as a loop bound.
     #[must_use]
-    pub fn over_schedule(
+    pub(crate) fn over_schedule(
         monoid: Monoid,
         range: impl Into<ScheduleRange>,
         body: impl FnOnce(&Kernel) -> Kernel,
@@ -1597,6 +1780,21 @@ impl Kernel {
         let lo_kernel = to_kernel(range.lo);
         let hi_kernel = to_kernel(range.hi);
         Self::over_values(monoid, &lo_kernel, &hi_kernel, body)
+    }
+
+    /// Sum over the scheduled range.
+    #[must_use]
+    pub fn sum_schedule(
+        range: impl Into<ScheduleRange>,
+        body: impl FnOnce(&Kernel) -> Kernel,
+    ) -> Self {
+        Self::over_schedule(Monoid::SUM, range, body)
+    }
+
+    /// Sum over a half-open range of scalar bounds.
+    #[must_use]
+    pub fn sum_over_values(lo: &Kernel, hi: &Kernel, body: impl FnOnce(&Kernel) -> Kernel) -> Self {
+        Self::over_values(Monoid::SUM, lo, hi, body)
     }
 
     /// `Σ_{i ∈ 0..extent} body(i)` — contraction, projection, and every other
@@ -1654,7 +1852,7 @@ impl Kernel {
         );
         let x = Self::x();
         let cycle = x.mul(&Self::constant(rate)).floor();
-        self.at(x.sub(&cycle.mul(&Self::constant(period))), Self::y())
+        self.at([x.sub(&cycle.mul(&Self::constant(period))), Self::y()])
     }
 }
 
@@ -1813,16 +2011,7 @@ impl Kernel {
                     return composed;
                 }
             }
-            // The application owns its table data. The process-wide
-            // store needs only the code and binding identities.
-            let code = if self.inner.buffers.is_empty() {
-                self.clone()
-            } else {
-                let mut open = ExprArena::new();
-                let r = open.splice_term(self.term());
-                Self::adopt(open, r, BTreeMap::new())
-            };
-            let referent = crate::ir::store::KernelStore::intern(&code);
+            let referent = self.intern_code();
             self.reference(referent).substitute_at(cx, cy)
         }
     }
@@ -1967,6 +2156,19 @@ impl Kernel {
     /// chooses its binder without seeing through it — so what expansion
     /// would put back is an index nothing binds, or the wrong fold's.
     #[must_use]
+    fn intern_code(&self) -> crate::ir::KernelRef {
+        // The application owns its table data. The process-wide
+        // store needs only the code and binding identities.
+        let code = if self.inner.buffers.is_empty() {
+            self.clone()
+        } else {
+            let mut open = ExprArena::new();
+            let r = open.splice_term(self.term());
+            Self::adopt(open, r, BTreeMap::new())
+        };
+        crate::ir::store::KernelStore::intern(&code)
+    }
+
     fn reference_field(&self) -> Self {
         let open = self.root().free_index();
         assert!(
@@ -1977,7 +2179,7 @@ impl Kernel {
              to name it by",
             open.unwrap_or_default(),
         );
-        let referent = crate::ir::store::KernelStore::intern(self);
+        let referent = self.intern_code();
         self.reference(referent)
     }
 
@@ -2054,6 +2256,8 @@ impl Kernel {
         Self {
             result: core::marker::PhantomData,
             inner: Arc::new(KernelData {
+                arguments: None,
+                ports: None,
                 signature: std::sync::OnceLock::new(),
                 operations: std::sync::OnceLock::new(),
                 built: term,
@@ -2201,14 +2405,9 @@ impl ExprArena {
         Argument(kernel)
     }
 
-    /// `argument` applied at `(u, v)`, nodes of this arena: its term
-    /// spliced in and [`warp`](Self::warp)ed to `(u, v)` — see this block's
-    /// doc for what that denotes. Application is contramap, and this is the
-    /// same contramap `kernel!`'s `.at` lowers to, not a second copy of it.
-    ///
-    /// At `(X, Y)` the warp is the identity: the term is spliced as it
-    /// stands, a [`Ref`] in it left a name. Under a real warp a name is
-    /// expanded first, because a substitution cannot reach through it.
+    /// Apply an admitted argument through the same contramap as Rust
+    /// composition. Only the coordinate terms cross into the kernel. The
+    /// linker retains the same named definitions in either spelling.
     ///
     /// # Panics
     ///
@@ -2220,7 +2419,6 @@ impl ExprArena {
     /// reads off its parameters (D-a and O3 of
     /// docs/language/2026-09-25-the-language-is-kernel.md).
     ///
-    /// [`Ref`]: crate::ir::expr::ExprData::Ref
     pub fn apply(&mut self, argument: &Argument<'_>, [u, v]: [ExprId; 2]) -> ExprId {
         let Argument(kernel) = *argument;
         let declared = |decl: &UniformDecl| self.uniforms().iter().any(|d| d.id == decl.id);
@@ -2230,16 +2428,43 @@ impl ExprArena {
              uniforms would be declared in the order this application reads them, not \
              its own (D-a of docs/language/2026-09-25-the-language-is-kernel.md)",
         );
-        let spliced = self.splice_term(kernel.term());
-        self.warp(spliced, [u, v])
+        let map = [u, v].map(|id| {
+            let mut arena = ExprArena::new();
+            let root = arena.splice_term(self.term(id));
+            Kernel::from_parts(arena, root)
+        });
+        self.splice_term(kernel.at(map).term())
     }
 }
 
-impl Kernel<Word> {
-    /// Construction hook for type-checked word entries emitted by kernel!.
-    /// Splice each field once, preserving shared uniforms and backing tables.
+impl<T> Kernel<T> {
+    /// Construct a typed kernel from the formal arguments of a kernel entry.
     #[doc(hidden)]
-    pub fn build_word<const N: usize>(
+    pub fn definition<const N: usize>(
+        body: impl FnOnce(ExprArena, [ExprId; N]) -> (ExprArena, ExprId),
+    ) -> Kernel<T, N> {
+        let mut arena = ExprArena::new();
+        let key = core::array::from_fn(|i| {
+            arena.push_param(u8::try_from(i).expect("kernel parameter index"))
+        });
+        let (source, root) = body(arena, key);
+        let (layout, env) = layout_of(&source, &[root]);
+        let mut field = Kernel::wrap(layout, env, BTreeMap::new());
+        Arc::get_mut(&mut field.inner).expect("fresh kernel").ports =
+            Some(alloc::boxed::Box::new(crate::ir::variance::Residual {
+                source,
+                root,
+                key: key.to_vec(),
+            }));
+        Kernel {
+            inner: field.inner,
+            result: core::marker::PhantomData,
+        }
+    }
+}
+impl Kernel<Word> {
+    /// Splice each field once, preserving shared inputs and backing tables.
+    fn build_word<const N: usize>(
         fields: [&Kernel; N],
         body: impl FnOnce(ExprArena, [ExprId; N]) -> (ExprArena, ExprId),
     ) -> Self {
@@ -3040,7 +3265,7 @@ mod tests {
             "sum"
         );
         assert!(
-            carries(&plain.at(&seeded, Kernel::y())),
+            carries(&plain.at([Kernel::from(&seeded), Kernel::from(Kernel::y())])),
             "at, seeded in the X contramap"
         );
         assert!(carries(&seeded.map(OpKind::Neg)), "map touches only self");
@@ -3116,11 +3341,12 @@ mod tests {
                 a.push_binary(OpKind::Mul, y, y),
             ]
         });
-        let at = k.at(
+        let at = k.at([
             Kernel::x().add(&Kernel::constant(1.0)),
             Kernel::y().mul(&Kernel::y()),
-        );
-        assert_eq!(key(&warped), linked_canonical(&at));
+        ]);
+        assert_eq!(key(&warped), key(&at));
+        assert_eq!(linked_canonical(&warped), linked_canonical(&at));
     }
 
     /// A derivative in the argument survives the application, to be taken
@@ -3134,8 +3360,9 @@ mod tests {
             let two = a.push_const(2.0);
             [a.push_binary(OpKind::Mul, x, two), y]
         });
-        let at = k.at(Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y());
-        assert_eq!(key(&warped), linked_canonical(&at));
+        let at = k.at([Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y()]);
+        assert_eq!(key(&warped), key(&at));
+        assert_eq!(linked_canonical(&warped), linked_canonical(&at));
         assert!(
             warped
                 .dag()
@@ -3217,7 +3444,7 @@ mod tests {
     fn at_names_the_composite_and_expansion_agrees_with_inlining() {
         let body = Kernel::x().mul(&Kernel::constant(3.0)).add(&Kernel::y());
         let (cx, cy) = (Kernel::y().add(&Kernel::constant(1.0)), Kernel::x());
-        let named = body.at(&cx, &cy);
+        let named = body.at([&cx, &cy]);
         assert!(
             matches!(named.root().get(), ExprData::Apply(r) if r.key() == body.term().key()),
             "{:?}",
@@ -3235,7 +3462,7 @@ mod tests {
     fn clones_share_link_work_but_distinct_bindings_keep_their_slots() {
         let field = || {
             let body = Uniform::new(1.0).kernel().mul(&Kernel::x());
-            body.at(Kernel::y(), Kernel::x())
+            body.at([Kernel::y(), Kernel::x()])
         };
         let first = field();
         let second = field();
@@ -3258,8 +3485,8 @@ mod tests {
         let second = (Kernel::y(), Kernel::x().mul(&Kernel::constant(0.5)));
         let named = body
             .by_ref()
-            .at(&first.0, &first.1)
-            .at(&second.0, &second.1);
+            .at([&first.0, &first.1])
+            .at([&second.0, &second.1]);
         assert!(
             matches!(named.root().get(), ExprData::Apply(r) if r.key() == body.term().key()),
             "static nested apply should preserve the original referent key: {:?}",
@@ -3275,7 +3502,10 @@ mod tests {
         let shift = (Kernel::x().add(&Kernel::constant(1.0)), Kernel::y());
         let quantized = (Kernel::x().floor(), Kernel::y());
         for (inner, outer) in [(&shift, &quantized), (&quantized, &shift)] {
-            let composed = body.by_ref().at(&inner.0, &inner.1).at(&outer.0, &outer.1);
+            let composed = body
+                .by_ref()
+                .at([&inner.0, &inner.1])
+                .at([&outer.0, &outer.1]);
             assert!(
                 matches!(composed.root().get(), ExprData::Apply(r) if r.key() == body.term().key()),
                 "static nested apply with floor should preserve original referent key: {:?}",
@@ -3296,8 +3526,8 @@ mod tests {
         let body = Kernel::x().mul(&Kernel::y());
         let moving = body
             .by_ref()
-            .at(Kernel::x().sub(&shift.kernel()), Kernel::y());
-        let outer = moving.at(Kernel::x().mul(&Kernel::constant(0.5)), Kernel::y());
+            .at([Kernel::x().sub(&shift.kernel()), Kernel::y()]);
+        let outer = moving.at([Kernel::x().mul(&Kernel::constant(0.5)), Kernel::y()]);
         assert!(
             matches!(outer.root().get(), ExprData::Apply(r) if r.key() == moving.term().key()),
             "moving inner warp must preserve its intermediate boundary: {:?}",
@@ -3307,8 +3537,8 @@ mod tests {
         // uniform still composes onto the body's referent.
         let body_with_uniform = shift.kernel().mul(&Kernel::x()).add(&Kernel::y());
         let shifted = body_with_uniform
-            .at(Kernel::x().sub(&Kernel::constant(4.0)), Kernel::y())
-            .at(Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y());
+            .at([Kernel::x().sub(&Kernel::constant(4.0)), Kernel::y()])
+            .at([Kernel::x().mul(&Kernel::constant(2.0)), Kernel::y()]);
         assert!(
             matches!(
                 shifted.root().get(),
@@ -3346,8 +3576,8 @@ mod tests {
                 .or(&Kernel::y().gt(&Kernel::constant(123_458.0))),
         ];
         for mask in &masks {
-            let once = mask.at(&warp_x, &warp_y);
-            let twice = once.at(&warp_x, &warp_y);
+            let once = mask.at([&warp_x, &warp_y]);
+            let twice = once.at([&warp_x, &warp_y]);
             for warped in [&once, &twice] {
                 assert!(
                     !warped
@@ -3383,7 +3613,7 @@ mod tests {
             ),
         ];
         for (label, mask) in &non_affine_masks {
-            let warped = mask.at(&warp_x, &warp_y);
+            let warped = mask.at([&warp_x, &warp_y]);
             assert!(
                 matches!(
                     warped.root().get(),
@@ -3399,7 +3629,7 @@ mod tests {
     #[test]
     fn the_identity_warp_is_the_reference() {
         let named = Kernel::x().add(&Kernel::y()).by_ref();
-        let same = named.at(Kernel::x(), Kernel::y());
+        let same = named.at([Kernel::x(), Kernel::y()]);
         assert!(matches!(*same.root(), ExprData::Ref(_)));
     }
 
@@ -3408,7 +3638,7 @@ mod tests {
     #[test]
     fn warps_composing_to_the_identity_are_the_reference() {
         let named = Kernel::x().sub(&Kernel::y()).by_ref();
-        let swap = |k: &Kernel| k.at(Kernel::y(), Kernel::x());
+        let swap = |k: &Kernel| k.at([Kernel::y(), Kernel::x()]);
         let once = swap(&named);
         assert!(matches!(*once.root(), ExprData::Apply(_)));
         let twice = swap(&once);
@@ -3426,7 +3656,7 @@ mod tests {
         let body = Kernel::x().mul(&Kernel::constant(4.0));
         let term = body.by_ref().add(&Kernel::x());
         let (cx, cy) = (Kernel::y(), Kernel::x());
-        let warped = term.at(&cx, &cy);
+        let warped = term.at([&cx, &cy]);
         let inlined = body.add(&Kernel::x()).substitute_at(&cx, &cy);
         assert!(warped.linked().root().subtree_eq(inlined.root()));
     }

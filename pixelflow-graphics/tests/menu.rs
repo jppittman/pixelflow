@@ -1,6 +1,6 @@
 //! Exercise the public menu algebra through packed frames and pointer batches.
 use pixelflow_compiler::kernel;
-use pixelflow_core::{DiscreteParam, Kernel, Uniform};
+use pixelflow_core::{DiscreteParam, Kernel};
 use pixelflow_graphics::{
     Bgra8, Frame, Pixel, Rgba8,
     colors::Rgba,
@@ -128,14 +128,14 @@ fn entry_placement_carries_the_slider_and_capture_outside_the_clip() {
 
 #[test]
 fn a_reused_pointer_program_follows_bound_geometry_and_ignores_unused_axes() {
-    let center = Uniform::new(20.);
+    let center = Kernel::input(20.);
     let slider = Style::default().slider(A, Size::new(16., 4.), 0.5);
-    let moved = slider.at(Kernel::x().sub(&center.kernel()), Kernel::y());
+    let moved = slider.at(Kernel::x().sub(&center.clone()), Kernel::y());
     let mut pick = moved.pointers(2);
     let points = [[20., 0.], [2., 0.]];
     assert_eq!(pick.sample(&points), [Hit::Slider(A, 0.5), Hit::Pass]);
     let mut block = pick.block();
-    block.set(center, 2.).expect("bound placement");
+    block.set(&center, 2.).expect("bound placement");
     pick.bind(&block);
     assert_eq!(pick.sample(&points), [Hit::Pass, Hit::Slider(A, 0.5)]);
     assert_eq!(Surface::clear().pointers(2).sample(&points), [Hit::Pass; 2]);
@@ -279,12 +279,12 @@ fn bind_press_feedback_without_rebuilding_a_label_or_changing_its_hit() {
     let caption = label(&font, "A", 16., 1.);
     let button = Button::new(A);
     let menu = Style::default()
-        .button(button, Size::new(32., 24.), &caption)
+        .button(button.clone(), Size::new(32., 24.), &caption)
         .center(16., 12.);
     let program = compile_packed_for::<Rgba8>(menu.color(), [32, 24]);
     let paint = |state: &State| {
         let mut block = program.block();
-        block.set(button.uniform(), button.value(state)).unwrap();
+        block.set(&button.feedback(), button.value(state)).unwrap();
         let mut frame = Frame::<Rgba8>::new(32, 24);
         Scene::from(program.frame_with(&block)).render(&mut frame);
         frame.as_slice().to_vec()

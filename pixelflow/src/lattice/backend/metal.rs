@@ -189,7 +189,10 @@ mod tests {
         let p = DiscreteParam::new([n as u32, 1]);
         let zero = K::constant(0.);
         let k = K::sum_over(n as u32, |i| {
-            i.le(&K::x()).select(p.nearest().at(i, &zero), &zero)
+            i.le(&K::x()).select(
+                p.nearest().at([Kernel::from(i), Kernel::from(&zero)]),
+                &zero,
+            )
         });
         let mut q = grid.prepare_product(&k).unwrap().unwrap();
         assert!(q.collapse(&[]).is_err());
@@ -299,9 +302,9 @@ mod tests {
         let k = K::sum_over(67, |i| {
             let value = p
                 .nearest()
-                .at(i, &z)
-                .mul(&fixed.at(i, &z))
-                .sub(&q.nearest().at(i, &z));
+                .at([Kernel::from(i), Kernel::from(&z)])
+                .mul(&fixed.at([Kernel::from(i), Kernel::from(&z)]))
+                .sub(&q.nearest().at([Kernel::from(i), Kernel::from(&z)]));
             i.le(&K::x()).select(value, &z)
         });
         let mut plan = grid.prepare_product(&k).unwrap().unwrap();
@@ -324,7 +327,10 @@ mod tests {
             let seed: Vec<_> = (0..n).map(|i| (i % 19) as f32 - 9.).collect();
             let samples = crate::DiscreteManifold::new(seed.clone(), n, 1).kernel();
             let z = K::constant(0.);
-            let k = K::sum_over(n as u32, |i| i.lt(&K::x()).select(samples.at(i, &z), &z));
+            let k = K::sum_over(n as u32, |i| {
+                i.lt(&K::x())
+                    .select(samples.at([Kernel::from(i), Kernel::from(&z)]), &z)
+            });
             let mut sum = 0.;
             let expected: Vec<_> = seed
                 .into_iter()

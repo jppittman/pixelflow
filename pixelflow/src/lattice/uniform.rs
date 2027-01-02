@@ -1,14 +1,14 @@
 //! Canonical argument layout shared by native and browser kernels.
 extern crate std;
 use crate::ir::{
-    Bindings, Inadmissible, Kernel, ScheduleParam, Uniform,
+    Bindings, Inadmissible, Kernel, ScheduleParam,
     arena::{BindingStage, Parameter, UniformDecl, UniformIdentity},
 };
 use alloc::{sync::Arc, vec::Vec};
 use std::collections::HashMap;
 
 /// The values of a compiled kernel's arguments, laid out as its code reads
-/// them: one `f32` per [`Uniform`] the kernel declares, at the offset the
+/// them: one `f32` per scalar input the kernel declares, at the offset the
 /// link step assigned.
 ///
 /// A block is an *argument of the collapse*, not state on the program: it is
@@ -43,6 +43,10 @@ pub struct UniformBlock {
 /// manifolds, so "the same link" is pointer equality.
 #[derive(Debug)]
 pub(super) struct Link {
+    inputs: Option<(
+        Arc<crate::ir::kernel::ArgumentLayout>,
+        Vec<crate::DiscreteParam>,
+    )>,
     pub(super) decls: Vec<UniformDecl>,
     offsets: HashMap<UniformIdentity, usize>,
     /// Each argument the kernel *declared*, in declaration order
@@ -76,6 +80,7 @@ impl Link {
             .map(|decl| (decl.id, offsets.get(&decl.id).copied()))
             .collect();
         Self {
+            inputs: None,
             decls,
             offsets,
             declared,
@@ -218,18 +223,61 @@ impl UniformBlock {
     /// Bind defaults in canonical slot order for a separately linked program.
     #[must_use]
     pub fn for_kernel(kernel: &Kernel) -> Self {
-        let link = Link::new(
+        let mut link = Link::new(
             kernel.link_signature().expanded.uniforms.clone(),
             kernel.uniforms(),
         );
+        link.inputs = kernel
+            .argument_layout()
+            .map(|layout| (layout, kernel.discrete_inputs()));
         Self {
             values: Bindings::new(&link.decls),
             link: Arc::new(link),
         }
     }
 
-    fn offset(&self, u: Uniform) -> Result<usize, UnknownUniform> {
-        self.link.offset(u.identity())
+    /// Project one complete instance into this linked program. Schedule
+    /// arguments are supplied solely by the lattice extent.
+    #[doc(hidden)]
+    pub fn snapshot(
+        &mut self,
+        extent: [u32; 2],
+        values: &[f32],
+        tables: &[Arc<Vec<f32>>],
+    ) -> Vec<crate::DiscreteArgument> {
+        let (layout, params) = self
+            .link
+            .inputs
+            .as_ref()
+            .expect("missing linked argument layout");
+        assert_eq!(values.len(), layout.arity, "scalar argument count");
+        assert_eq!(tables.len(), layout.table_count, "discrete argument count");
+        assert_eq!(
+            self.link.decls.len(),
+            layout.scalars.len(),
+            "linked scalar layout"
+        );
+        for (slot, (&i, decl)) in layout.scalars.iter().zip(&self.link.decls).enumerate() {
+            let id = decl.id;
+            let value = if i < layout.arity {
+                values[i]
+            } else {
+                assert_eq!(
+                    id.stage(),
+                    BindingStage::Schedule,
+                    "extent must be a schedule argument"
+                );
+                extent[i - layout.arity] as f32
+            };
+            id.admit(value).expect("invalid snapshot value");
+            self.values.set(slot, value).expect("invalid argument");
+        }
+        assert_eq!(params.len(), layout.tables.len(), "linked discrete layout");
+        params
+            .iter()
+            .zip(&layout.tables)
+            .map(|(p, &i)| p.snapshot(tables[i].clone()))
+            .collect()
     }
 
     /// Bind `v` to the frame-stage argument `u` names.
@@ -240,11 +288,12 @@ impl UniformBlock {
     /// a composition mistake, never ignored — when it is a schedule-stage
     /// parameter (frame writers have no access to schedule slots), or when it
     /// does not take `v`: NaN, infinite, or not one its parameter's type has.
-    pub fn set(&mut self, u: Uniform, v: f32) -> Result<(), WrongArguments> {
-        if u.identity().stage() == BindingStage::Schedule {
-            return Err(WrongArguments::Stage(u.identity()));
+    pub fn set(&mut self, input: impl Into<UniformIdentity>, v: f32) -> Result<(), WrongArguments> {
+        let u = input.into();
+        if u.stage() == BindingStage::Schedule {
+            return Err(WrongArguments::Stage(u));
         }
-        let i = self.offset(u)?;
+        let i = self.link.offset(u)?;
         self.values.set(i, v)?;
         Ok(())
     }
@@ -372,8 +421,8 @@ impl UniformBlock {
     /// # Errors
     ///
     /// [`UnknownUniform`] when `u` is not one of this program's arguments.
-    pub fn get(&self, u: Uniform) -> Result<Option<f32>, UnknownUniform> {
-        self.offset(u).map(|i| self.values.get(i))
+    pub fn get(&self, u: impl Into<UniformIdentity>) -> Result<Option<f32>, UnknownUniform> {
+        self.link.offset(u.into()).map(|i| self.values.get(i))
     }
 
     /// The values in link order — what the kernel reads.

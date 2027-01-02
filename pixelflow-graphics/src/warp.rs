@@ -262,7 +262,7 @@ pub fn vignette(
     );
     let u = x.sub(&k(cx)).mul(&k(1.0 / rx));
     let v = y.sub(&k(cy)).mul(&k(1.0 / ry));
-    vignette_factor(strength.clone()).at(u, v)
+    vignette_factor(strength.clone()).at([u, v])
 }
 
 fn channel(color: &Rgba, index: usize) -> Kernel {
@@ -480,7 +480,11 @@ mod tests {
         .disperse([&x, &y], &world);
         // At x = 10: ox = (10 - 5) / 5 * 2 = 2 -> R samples x=12 (0.6), G x=10 (0.5), B x=8 (0.4).
         let packed = Lattice::frame(1, 1)
-            .bake(&disp.packed_for::<Rgba8>().at(10.0, 0.0))
+            .bake(
+                &disp
+                    .packed_for::<Rgba8>()
+                    .at([Kernel::from(10.0), Kernel::from(0.0)]),
+            )
             .unwrap()[0];
         let [r, g, b, a] = packed.to_le_bytes();
         assert!((i16::from(r) - 153).abs() <= 1, "r={r}");

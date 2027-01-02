@@ -493,10 +493,10 @@ impl Manifold {
     }
 
     pub(crate) fn span_field(kernel: &Kernel, origin: [crate::ScheduleParam; 2]) -> Kernel {
-        kernel.at(
+        kernel.at([
             Kernel::x().add(&origin[0].kernel()),
             Kernel::y().add(&origin[1].kernel()),
-        )
+        ])
     }
 
     pub(crate) fn spans(kernel: &Kernel, extent: [u32; 2]) -> Self {
@@ -871,7 +871,7 @@ impl<B: crate::LatticeBackend, T> Manifold<B, T> {
     /// Update one linked argument by identity.
     pub fn set(
         &mut self,
-        uniform: crate::ir::Uniform,
+        uniform: impl Into<crate::ir::arena::UniformIdentity>,
         value: f32,
     ) -> Result<(), crate::WrongArguments> {
         self.uniforms.set(uniform, value)?;
@@ -1412,7 +1412,7 @@ impl crate::Lattice {
     /// host to link with [`compile_row`](Self::compile_row).
     pub fn export_row(field: &Kernel, width: u32, out: &mut Vec<u8>) {
         let row_x = crate::ir::Uniform::new(0.0);
-        let shifted = field.at(Kernel::x().add(&row_x.kernel()), Kernel::y());
+        let shifted = field.at([Kernel::x().add(&row_x.kernel()), Kernel::y()]);
         let slots = &shifted.link_signature().expanded;
         term::word(out, slots.key.len());
         out.extend_from_slice(&slots.key);
@@ -1433,7 +1433,7 @@ impl crate::Lattice {
         let extent = [width, 1];
         let regions = row_regions(width);
         let row_x = crate::ir::Uniform::new(0.0);
-        let shifted = field.at(Kernel::x().add(&row_x.kernel()), Kernel::y());
+        let shifted = field.at([Kernel::x().add(&row_x.kernel()), Kernel::y()]);
         let mut program = if let Some(mut bytes) = image {
             let linked = term::bind(&shifted, &mut bytes);
             assert!(bytes.is_empty(), "trailing bytes in a row image");
@@ -1507,7 +1507,7 @@ mod tests {
     #[test]
     fn a_band_collapses_its_rows_with_an_explicit_y_uniform() {
         let band_y = Uniform::new(0.0);
-        let shifted = coordinate_kernel().at(Kernel::x(), Kernel::y().add(&band_y.kernel()));
+        let shifted = coordinate_kernel().at([Kernel::x(), Kernel::y().add(&band_y.kernel())]);
         let program = Manifold::compile(&shifted, [8, 8]);
         let (width, y0, rows) = (5, 4, 3);
         let mut block = program.block();
@@ -1562,7 +1562,7 @@ mod tests {
     #[test]
     fn a_band_of_a_new_shape_compiles_once_and_is_reused() {
         let band_y = Uniform::new(0.0);
-        let shifted = coordinate_kernel().at(Kernel::x(), Kernel::y().add(&band_y.kernel()));
+        let shifted = coordinate_kernel().at([Kernel::x(), Kernel::y().add(&band_y.kernel())]);
         let program = Manifold::compile(&shifted, [16, 24]);
         let mut out = vec![0.0f32; 16 * 24];
         let mut block = program.block();
@@ -1620,7 +1620,7 @@ mod tests {
         let buffer = DiscreteParam::new([4, 3]);
         let (bw, bh) = (4u32, 3u32);
         let data: Vec<f32> = (0..bw * bh).map(|i| i as f32 * 0.25).collect();
-        let kernel = buffer.nearest().at(Kernel::x(), Kernel::y());
+        let kernel = buffer.nearest().at([Kernel::x(), Kernel::y()]);
         let program = Manifold::compile(&kernel, [bw, bh]);
         assert_eq!(
             program.state.codes.slots.len(),
@@ -1638,7 +1638,7 @@ mod tests {
     #[should_panic(expected = "missing discrete arguments")]
     fn a_declared_slot_with_no_buffer_is_refused() {
         let buffer = DiscreteParam::new([4, 4]);
-        let kernel = buffer.nearest().at(Kernel::x(), Kernel::y());
+        let kernel = buffer.nearest().at([Kernel::x(), Kernel::y()]);
         let program = Manifold::compile(&kernel, [4, 4]);
         let _refused = program.eval();
     }
@@ -1647,7 +1647,7 @@ mod tests {
     #[should_panic(expected = "wrong discrete snapshot length")]
     fn a_buffer_of_the_wrong_length_is_refused() {
         let buffer = DiscreteParam::new([4, 4]);
-        let kernel = buffer.nearest().at(Kernel::x(), Kernel::y());
+        let kernel = buffer.nearest().at([Kernel::x(), Kernel::y()]);
         let program = Manifold::compile(&kernel, [4, 4]);
         let _refused = program.with_inputs(&[buffer.snapshot(Arc::new(vec![0.0f32; 15]))]);
     }

@@ -14,15 +14,15 @@ const FONT_BYTES: &[u8] = include_bytes!("../assets/DejaVuSansMono-Fallback.ttf"
 
 struct PointSample {
     program: Manifold,
-    ux: pixelflow_core::Uniform,
-    uy: pixelflow_core::Uniform,
+    ux: pixelflow_core::Kernel,
+    uy: pixelflow_core::Kernel,
 }
 
 impl PointSample {
     fn eval_at(&self, x: f32, y: f32) -> f32 {
         let mut block = self.program.block();
-        block.set(self.ux, x).ok();
-        block.set(self.uy, y).ok();
+        block.set(&self.ux, x).unwrap();
+        block.set(&self.uy, y).unwrap();
         self.program.with_uniforms(&block).eval()
     }
 }
@@ -30,9 +30,9 @@ impl PointSample {
 /// `glyph`'s coverage, compiled once to be read point by point via explicit
 /// `(x, y)` uniforms.
 fn pointwise(glyph: &Glyph) -> PointSample {
-    let ux = pixelflow_core::Uniform::new(0.0);
-    let uy = pixelflow_core::Uniform::new(0.0);
-    let shifted = glyph.kernel().at(ux.kernel(), uy.kernel());
+    let ux = pixelflow_core::Kernel::input(0.0);
+    let uy = pixelflow_core::Kernel::input(0.0);
+    let shifted = glyph.kernel().at([ux.clone(), uy.clone()]);
     PointSample {
         program: Manifold::compile(&shifted, [1, 1]),
         ux,
@@ -202,10 +202,10 @@ fn coverage_saturates_far_from_edges() {
     let glyph = font.glyph_kernel_scaled('H', size).unwrap();
 
     let n = size as usize;
-    let centered = glyph.kernel().at(
+    let centered = glyph.kernel().at([
         Kernel::x().add(&Kernel::constant(0.5)),
         Kernel::y().add(&Kernel::constant(0.5)),
-    );
+    ]);
     let buf = bake(Lattice::frame(n, n), &centered, &glyph);
     let cov = |i: usize, j: usize| buf[j * n + i];
 
@@ -275,10 +275,10 @@ fn quad_heavy_glyph_is_finite_everywhere() {
     // Sample at half-pixel steps: warp coordinates by 1/2 and bake on the
     // integer grid — texel (i, j) holds coverage at (i/2, j/2).
     let n = size as usize * 2 + 1;
-    let half = glyph.kernel().at(
+    let half = glyph.kernel().at([
         Kernel::x().mul(&Kernel::constant(0.5)),
         Kernel::y().mul(&Kernel::constant(0.5)),
-    );
+    ]);
     let buf = bake(Lattice::frame(n, n), &half, &glyph);
 
     let mut covered = 0;

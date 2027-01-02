@@ -177,7 +177,7 @@ pub struct FramePrices<'a> {
 pub struct FrameInput<'a> {
     pub field: &'a Kernel,
     /// Varying uniforms eligible for binding guards.
-    pub params: &'a [crate::ir::Uniform],
+    pub(crate) params: &'a [crate::ir::Uniform],
     /// Authorize filtered alternatives for callers with a sampling contract.
     pub collect: Option<&'a mut Collect<'a>>,
     pub exact_enabled: bool,
@@ -829,7 +829,7 @@ impl Frontier<'_> {
     ///
     /// # Errors
     /// Propagates an admission failure from the runtime e-graph.
-    pub fn temporal_field(
+    pub(crate) fn temporal_field(
         &self,
         extent: [u32; 2],
         params: &[crate::ir::Uniform],
@@ -1050,7 +1050,7 @@ impl Frontier<'_> {
             let plane = read(self.fragment(id, domains), grid);
             let [x, y] =
                 spatial.project_coordinates([Kernel::x(), Kernel::y()], Kernel::constant(0.));
-            let read = plane.at(x, y).linked();
+            let read = plane.at([x, y]).linked();
             replacements.push((id, out.splice_term(read.term())));
         }
         // A cell lookup is an actual node in the selected graph, so any

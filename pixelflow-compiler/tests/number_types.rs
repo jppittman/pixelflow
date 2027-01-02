@@ -241,7 +241,7 @@ mod result_contract {
     #[test]
     fn named_results_survive_pullback_selection_and_linking() {
         let channel: Kernel<Channel> = unit(Channel::of(0.5));
-        let pulled: Kernel<Channel> = channel.by_ref().at(Kernel::y(), Kernel::x());
+        let pulled: Kernel<Channel> = channel.by_ref().at([Kernel::y(), Kernel::x()]);
         let other = unit(Channel::of(0.25));
         let selected: Kernel<Channel> = Kernel::x().lt(&Kernel::constant(1.)).select(pulled, other);
         let linked: Kernel<Channel> = selected.linked();

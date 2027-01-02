@@ -117,10 +117,11 @@ canonicalize each optimization unit
   can cross the boundary. [The unit tests](../pixelflow-core/tests/units_past_the_class_limit.rs)
   exercise a program large enough for this distinction to matter.
 
-**Local.** [KernelFn](../pixelflow-core/src/kernel_fn.rs) separates function
-arity from traversal dimensions. A host function of N fields receives actual
-expressions before analysis. Its tests use the exponential above and a fold
-index. The final screen lattice still has two axes. A reusable named body
+[Kernel](../pixelflow/src/ir/kernel.rs) carries a result refinement and a
+domain arity. `Kernel::at` accepts an array of actuals. A word entry can
+take four fields while the final screen lattice has two axes. The
+[composition test](../pixelflow-core/src/composition.rs) passes a fold index
+and two coordinates to a three-input definition. A reusable named body
 extracted before linking presents a different question. Would two callers
 benefit from different extractions of that body at the *same* extent?
 
@@ -292,8 +293,7 @@ In a standard build, [Kernel::at](../pixelflow-ir/src/kernel.rs) keeps
 nontrivial pointwise composition as an application by default. Identity
 warps and leaves simplify immediately. Open binders, folds, derivatives
 and builds without the store still use substitution. This applies to the
-Rust kernel combinator. Static macro lowering and Rust closures such as
-`KernelFn` can still produce a flat expression directly.
+Rust kernel combinator. The macro applies admitted kernel arguments through the same `Kernel::at`.
 
 [Runtime extraction](../pixelflow-search/src/runtime/tiles/applications.rs)
 prices a terminal call before offering its expansion for saturation. The

@@ -2,7 +2,7 @@
 #[path = "common/exact_area.rs"]
 #[expect(dead_code, reason = "this test uses a subset of the shared reference")]
 mod exact_area;
-use pixelflow_core::{IndexRange, Kernel, Lattice, Manifold, Uniform};
+use pixelflow_core::{IndexRange, Kernel, Lattice, Manifold};
 use pixelflow_graphics::fonts::{Affine, Contour, Font, Outline, Segment, loop_blinn};
 use pixelflow_graphics::space::Space;
 use std::time::Instant;
@@ -51,7 +51,7 @@ fn render(m: &Manifold, out: &mut [f32]) {
 fn compile(k: &Kernel) -> Manifold {
     let half = Kernel::constant(0.5);
     Manifold::compile(
-        &k.at(Kernel::x().add(&half), Kernel::y().add(&half)),
+        &k.at([Kernel::x().add(&half), Kernel::y().add(&half)]),
         [N as u32; 2],
     )
 }
@@ -77,8 +77,8 @@ fn max_error(path: &Outline, output: &[f32]) -> f64 {
 #[test]
 fn rebind_affine_without_recompiling() {
     for path in [pendant(), letter()] {
-        let params = ROTATE.map(Uniform::new);
-        let uv = coords(params.map(|p| p.kernel()));
+        let params = ROTATE.map(Kernel::input);
+        let uv = coords(params.clone());
         let program = compile(&loop_blinn::coverage_at(&path, uv.each_ref()));
         let mut block = program.block();
         let mut out = vec![0.; N * N];
@@ -90,7 +90,7 @@ fn rebind_affine_without_recompiling() {
             [2., 0., 0., 2.],
             [0.5, 0., 0., 0.5],
         ] {
-            for (param, v) in params.into_iter().zip(pose) {
+            for (param, v) in params.iter().zip(pose) {
                 block.set(param, v).unwrap();
             }
             render(&program.with_uniforms(&block), &mut out);
@@ -103,25 +103,25 @@ fn rebind_affine_without_recompiling() {
 #[test]
 fn through_joint_and_zoom() {
     let path = pendant();
-    let angle = Uniform::new(0.);
+    let angle = Kernel::input(0.);
     // The reciprocal zoom, computed once in scalar f32. Dividing by the zoom
     // per sample costs a `Recip` estimate, about 12 bits on AVX2 (~14 on
     // AVX-512), and at zoom 0.4 that alone is a 0.0047 coverage error on
     // AVX2. That is the tier's precision, not this program's.
-    let inverse_zoom = Uniform::new(1.);
+    let inverse_zoom = Kernel::input(1.);
     let origin = [Kernel::constant(32.), Kernel::constant(32.)];
     let [x, y] = [Kernel::x(), Kernel::y()];
     let joint = Space::root([&x, &y], origin, [0., 0.], Kernel::constant(0.))
-        .joint([0., 0.], angle.kernel());
-    let [u, v] = joint.local().map(|coord| coord.mul(&inverse_zoom.kernel()));
+        .joint([0., 0.], angle.clone());
+    let [u, v] = joint.local().map(|coord| coord.mul(&inverse_zoom.clone()));
     let program = compile(&loop_blinn::coverage_at(&path, [&u, &v]));
     let mut block = program.block();
     let mut pixels = vec![0.; N * N];
     for i in 0..32 {
         let radians = i as f32 * 0.21;
         let z = 0.4 + i as f32 * 0.05;
-        block.set(angle, radians).unwrap();
-        block.set(inverse_zoom, z.recip()).unwrap();
+        block.set(&angle, radians).unwrap();
+        block.set(&inverse_zoom, z.recip()).unwrap();
         render(&program.with_uniforms(&block), &mut pixels);
         let (s, c) = radians.sin_cos();
         let err = max_error(&placed(&path, [c / z, s / z, -s / z, c / z]), &pixels);
@@ -145,10 +145,10 @@ fn median_us(mut draw: impl FnMut()) -> f64 {
 #[ignore = "release timing, one CPU thread"]
 fn compare() {
     for path in [pendant(), letter()] {
-        let uv = coords(ROTATE.map(|v| Uniform::new(v).kernel()));
+        let uv = coords(ROTATE.map(|v| Kernel::input(v)));
         let screen = placed(&path, ROTATE);
         let centers = [Kernel::x(), Kernel::y()].map(|p| p.add(&Kernel::constant(0.5)));
-        let centered = |o: &Outline| loop_blinn::glyph(o).kernel().at(&centers[0], &centers[1]);
+        let centered = |o: &Outline| loop_blinn::glyph(o).kernel().at([&centers[0], &centers[1]]);
         let tile = Lattice::frame(N, N)
             .bake(&centered(&path.translated([32., 32.])))
             .bilinear()
@@ -163,15 +163,15 @@ fn compare() {
         let index = |p: &Kernel| p.mul(&Kernel::constant(4.)).add(&Kernel::constant(127.5));
         for (name, k) in [
             ("fixed", loop_blinn::glyph(&screen).kernel()),
-            ("plain warp", loop_blinn::glyph(&path).kernel().at(u, v)),
+            ("plain warp", loop_blinn::glyph(&path).kernel().at([u, v])),
             (
                 "bilinear",
-                tile.at(
+                tile.at([
                     u.add(&Kernel::constant(31.5)),
                     v.add(&Kernel::constant(31.5)),
-                ),
+                ]),
             ),
-            ("4x tile", hires.at(index(u), index(v))),
+            ("4x tile", hires.at([index(u), index(v)])),
             ("footprint", loop_blinn::coverage_at(&path, uv.each_ref())),
         ] {
             let mut out = vec![0.; N * N];

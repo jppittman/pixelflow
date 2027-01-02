@@ -440,16 +440,16 @@ mod tests {
     #[test]
     fn one_window_loan_switches_lattice_and_preserves_snapshots() {
         use actor_scheduler::{Message, RunQueue};
-        use pixelflow_core::{Lattice, PlatformGpu, Uniform};
+        use pixelflow_core::{Lattice, PlatformGpu};
         use pixelflow_graphics::render::renderer::{RenderRequest, start};
         use std::{sync::mpsc, time::Duration};
 
         let (reply, done) = mpsc::channel();
         let (renderer, _seat) = start(RunQueue::shared(), 2, reply);
-        let offset = Uniform::new(0.);
+        let offset = Kernel::input(0.);
         let field = Kernel::x()
             .add(&Kernel::y())
-            .add(&offset.kernel())
+            .add(&offset.clone())
             .trunc_to_int();
         let size = [37, 11];
         let host = Scene::from(Lattice::new(size).compile(&field).unwrap());
@@ -460,9 +460,9 @@ mod tests {
             let loan = frame.data.as_io_surface();
             for (scene, value) in [(&device, 12.), (&host, 24.), (&device, 36.)] {
                 let mut block = scene.block();
-                block.set(offset, value).unwrap();
+                block.set(&offset, value).unwrap();
                 let scene = scene.with_uniforms(&block);
-                block.set(offset, 100.).unwrap();
+                block.set(&offset, 100.).unwrap();
                 renderer
                     .send(Message::Data(RenderRequest {
                         scene,

@@ -10,7 +10,7 @@ use crate::search::{
 
 fn choice(model: &SearchModel, setup: u128) -> usize {
     let x = Kernel::x();
-    let call = x.sin().at(Kernel::y(), 0.);
+    let call = x.sin().at([Kernel::from(Kernel::y()), Kernel::from(0.)]);
     let plan = repeated_with_search(call.term(), [32, 8], model, |_, _, _| {
         Some(Bake {
             read: x.clone(),

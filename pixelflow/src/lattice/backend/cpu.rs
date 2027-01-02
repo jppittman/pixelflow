@@ -82,7 +82,7 @@ impl Lattice {
         // Translate `(X + ux, Y + uy)` rather than replacing `(X, Y)` with
         // uniforms so symbolic derivatives `dwrt(_, X)` / `dwrt(_, Y)` still
         // see `∂/∂X (X + ux) = 1`.
-        let shifted = kernel.at(Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel()));
+        let shifted = kernel.at([Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel())]);
         let m = manifold::Manifold::compile(&shifted, [1, 1]);
         let mut block = m.block();
         block.set(ux, x).ok();
@@ -207,7 +207,7 @@ impl IndexRange {
             } else {
                 Kernel::y()
             };
-            shifted = kernel.at(sx, sy);
+            shifted = kernel.at([sx, sy]);
             &shifted
         } else {
             kernel

@@ -211,7 +211,7 @@ pub(crate) fn host_profile() -> SimdProfile {
 
 /// Link the inputs of a packed-word field sampled at pixel centers for portable Wasm
 /// SIMD128. Arguments are linked by identity.
-pub fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Graph, Error> {
+pub(crate) fn pixels(kernel: &Kernel, extent: [u32; 2], args: &[Uniform]) -> Result<Graph, Error> {
     SimdProfile::Baseline.pixels(kernel, extent, args)
 }
 

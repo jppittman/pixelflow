@@ -5,7 +5,7 @@ use super::start;
 use actor_scheduler::HandlerError;
 use actor_scheduler::spsc::{SpscReceiver, SpscSender, TrySendError, spsc_channel};
 use pixelflow_core::{
-    Admits, BindingStage, DiscreteArgument, DiscreteParam, Kernel, Parameter, Uniform, UniformBlock,
+    Admits, BindingStage, DiscreteArgument, DiscreteParam, Kernel, Parameter, UniformBlock,
 };
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -102,8 +102,8 @@ impl SampledWindow {
 #[derive(Clone)]
 pub(super) struct Input {
     rate: NonZeroU32,
-    samples: Uniform,
-    ratio: Uniform,
+    samples: Kernel,
+    ratio: Kernel,
     silence: DiscreteArgument,
     inboxes: Inboxes,
 }
@@ -113,13 +113,13 @@ impl Input {
     pub(super) fn new(rate: NonZeroU32) -> (Self, Kernel, SampledWindow) {
         assert!(rate.get() < 1 << 24, "inexact sampled audio rate");
         let row = DiscreteParam::new([rate.get() + 1, 1]);
-        let [samples, ratio] = [&SAMPLES, &RATIO].map(Uniform::open);
+        let [samples, ratio] = [&SAMPLES, &RATIO].map(Kernel::open);
         // Whole samples add exactly, so where a pull begins cannot move one.
-        let x = start::count(&samples.kernel())
+        let x = start::count(&samples.clone())
             .add(&start::count(&Kernel::x()))
             .to_real()
-            .mul(&ratio.kernel());
-        let field = row.bilinear().at(x, 0.);
+            .mul(&ratio.clone());
+        let field = row.bilinear().at([Kernel::from(x), Kernel::from(0.)]);
         let inboxes = Inboxes::default();
         let input = Self {
             rate,
@@ -145,7 +145,7 @@ impl Input {
             .push(tx);
         start::bind(
             arguments,
-            self.ratio,
+            &self.ratio,
             self.rate.get() as f32 / hz.get() as f32,
         );
         Receiver {
@@ -202,12 +202,12 @@ impl Receiver {
         });
         let Some((clip, t, end)) = playing else {
             self.current = None;
-            start::bind(arguments, self.input.samples, 0.);
+            start::bind(arguments, &self.input.samples, 0.);
             inputs.push(self.input.silence.clone());
             return limit;
         };
         let x = t % hz;
-        start::bind(arguments, self.input.samples, x as f32);
+        start::bind(arguments, &self.input.samples, x as f32);
         inputs.push(clip.rows[(t / hz) as usize].clone());
         let ahead = (hz - x).min(end - t);
         usize::try_from(ahead).map_or(limit, |ahead| ahead.min(limit))

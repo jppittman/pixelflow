@@ -300,7 +300,7 @@ impl<A: Algebra> Contraction<A> {
     /// Apply this expression as a typed matrix operand, without a buffer.
     #[must_use]
     pub fn at(&self, row: &Kernel, column: &Kernel) -> A::Output {
-        A::Output::decode(self.kernel.at(column, row))
+        A::Output::decode(self.kernel.at([column, row]))
     }
 }
 

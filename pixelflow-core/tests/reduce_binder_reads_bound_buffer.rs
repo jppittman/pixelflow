@@ -123,7 +123,7 @@ fn sum_over_reads_every_column_exactly() {
     for col in 0..TABLE_COLS {
         let (binding, table) = bind_table();
         let kernel = Kernel::sum_over(TABLE_ROWS as u32, |i| {
-            table.at(Kernel::constant(col as f32), i)
+            table.at([&Kernel::constant(col as f32), i])
         });
         let got = collapse_scalar(&kernel, binding);
         let want = host_column_sum(col);
@@ -145,7 +145,7 @@ fn min_over_reads_every_column_exactly() {
     for col in 0..TABLE_COLS {
         let (binding, table) = bind_table();
         let kernel = Kernel::min_over(TABLE_ROWS as u32, |i| {
-            table.at(Kernel::constant(col as f32), i)
+            table.at([&Kernel::constant(col as f32), i])
         });
         let got = collapse_scalar(&kernel, binding);
         let want = host_column_min(col);
@@ -168,7 +168,7 @@ fn binder_weighted_sum_over_reads_every_column_exactly() {
     for col in 0..TABLE_COLS {
         let (binding, table) = bind_table();
         let kernel = Kernel::sum_over(TABLE_ROWS as u32, |i| {
-            table.at(Kernel::constant(col as f32), i).mul(i)
+            table.at([&Kernel::constant(col as f32), i]).mul(i)
         });
         let got = collapse_scalar(&kernel, binding);
         let want = host_column_weighted_sum(col);
@@ -205,7 +205,7 @@ fn a_nested_sum_over_reads_every_column_exactly() {
     for col in 0..TABLE_COLS {
         let (binding, table) = bind_table();
         let kernel = Kernel::sum_over(TABLE_ROWS as u32, |row| {
-            let read = table.at(Kernel::constant(col as f32), row);
+            let read = table.at([&Kernel::constant(col as f32), row]);
             let row_plus_one = row.add(&Kernel::constant(1.0));
             let inner = Kernel::sum_over(3, |w| row_plus_one.mul(w));
             read.mul(&inner)
@@ -230,7 +230,7 @@ fn a_second_composition_at_a_second_shape_reads_its_own_table() {
     for col in 0..TABLE_COLS {
         let (binding, table) = bind_table();
         let kernel = Kernel::sum_over(TABLE_ROWS as u32, |i| {
-            table.at(Kernel::constant(col as f32), i).mul(i)
+            table.at([&Kernel::constant(col as f32), i]).mul(i)
         });
         let program = Manifold::compile(&kernel, [3, 2]);
         let bound = program.with_inputs(&[binding]);

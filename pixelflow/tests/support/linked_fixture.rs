@@ -1,5 +1,5 @@
 extern crate proc_macro;
-use pixelflow::{__private::aot::Targets, Kernel, Lattice, Uniform};
+use pixelflow::{__private::aot::Targets, Kernel, Lattice};
 
 #[proc_macro]
 pub fn field(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
@@ -10,7 +10,7 @@ pub fn field(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let field = x
         .add(&y)
         .add(&offset.nearest())
-        .add(&Uniform::new(2.).kernel())
+        .add(&Kernel::input(2.))
         .trunc_to_int();
     Lattice::new([32, 16])
         .on(Targets)
@@ -45,4 +45,28 @@ pub fn coordinates(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         .expect("compile record");
     assert_eq!(fields.len(), 2);
     pixelflow::__private::aot::Artifact::static_units(&fields).into()
+}
+
+#[proc_macro]
+pub fn moving(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    assert!(input.is_empty());
+    let [dx, unused, dy] = [1., 8., 2.].map(Kernel::input);
+    let [width, height] = [32, 16].map(pixelflow::ScheduleParam::new);
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let value = x
+        .add(&y.mul(&Kernel::constant(10.)))
+        .by_ref()
+        .at([x.add(&dx), y.clone()])
+        .at([x, y.add(&dy)])
+        .add(&width.kernel())
+        .add(&height.kernel().mul(&Kernel::constant(100.)))
+        .trunc_to_int();
+    let value = value.arguments(&[dy, unused, dx], [width, height], &[]);
+    Lattice::new([32, 16])
+        .on(Targets)
+        .compile(&value)
+        .expect("compile moving coordinates")
+        .static_kernel()
+        .into()
 }

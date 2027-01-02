@@ -145,7 +145,7 @@ fn atan2_measures_steep_angles_from_the_signed_vertical_axis() {
     let row = Lattice::index(5);
     let x = Kernel::x().sub(&2.0.into());
     for y in [-4.0_f32, 4.0] {
-        let measured = row.bake(&angle.at(&x, y));
+        let measured = row.bake(&angle.at([Kernel::from(&x), Kernel::from(y)]));
         for (i, &v) in measured.buffer().iter().enumerate() {
             let expected = y.atan2(i as f32 - 2.0);
             assert_within("steep atan2", v, expected, 0.001);
@@ -215,7 +215,10 @@ fn a_uniform_argument_is_bound_per_call() {
         "default cx = 1"
     );
 
-    let program = Manifold::compile(&k.at(Kernel::constant(5.0), Kernel::constant(0.0)), [1, 1]);
+    let program = Manifold::compile(
+        &k.at([Kernel::constant(5.0), Kernel::constant(0.0)]),
+        [1, 1],
+    );
     let mut block = program.block();
     block.set_declared([3.0, 2.0]).expect("cx and r");
     let moved = program.with_uniforms(&block).eval();

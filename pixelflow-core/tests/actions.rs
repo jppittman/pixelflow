@@ -1,7 +1,7 @@
 //! The compiler sees only a periodic action and an indexed reduction.
 //! Scalar arithmetic below is an independent oracle for the resulting planes.
 use pixelflow_core::{
-    DiscreteParam, Kernel as K, Lattice, Monoid,
+    DiscreteParam, Kernel as K, Lattice,
     lattice::quotient::{
         ProductCost, ProductField,
         action::{Action, Weighted},
@@ -47,8 +47,8 @@ impl Action for Shift {
     fn period(&self) -> u32 {
         self.0
     }
-    fn monoid(&self) -> Monoid {
-        Monoid::MAX
+    fn reduce(&self, extent: u32, body: impl FnOnce(&K) -> K) -> K {
+        K::max_over(extent, body)
     }
     fn apply(&self, t: &K, c: &K, v: &dyn Fn(&K) -> K) -> K {
         let next = c.add(t);
@@ -232,8 +232,8 @@ impl Action for Swap {
     fn period(&self) -> u32 {
         self.0
     }
-    fn monoid(&self) -> Monoid {
-        Monoid::MAX
+    fn reduce(&self, extent: u32, body: impl FnOnce(&K) -> K) -> K {
+        K::max_over(extent, body)
     }
     fn apply(&self, t: &K, c: &K, v: &dyn Fn(&K) -> K) -> K {
         let even = t.mul(&K::constant(0.5)).floor().mul(&K::constant(2.));

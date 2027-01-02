@@ -1,8 +1,6 @@
 //! When a sound began, as an application sets it and as a kernel reads it.
 use super::slot::{self, State};
-use pixelflow_core::{
-    Admits, BindingStage, Int, Kernel, Parameter, Uniform, UniformBlock, WrongArguments,
-};
+use pixelflow_core::{Admits, BindingStage, Int, Kernel, Parameter, UniformBlock, WrongArguments};
 use std::num::NonZeroU32;
 use std::ops::Rem;
 use std::sync::LazyLock;
@@ -23,19 +21,19 @@ static SAMPLES: Parameter = parameter("samples into the second");
 
 /// Each sink supplies the correctly rounded step once. A kernel division
 /// may use an estimated reciprocal, which loses phase near sample boundaries.
-pub(super) static STEP: LazyLock<Uniform> = LazyLock::new(|| Uniform::open(&STEP_SECONDS));
+pub(super) static STEP: LazyLock<Kernel> = LazyLock::new(|| Kernel::open(&STEP_SECONDS));
 
 /// The sink sets this once. Keep its exact integer rate so converting to
 /// another sample clock never has to recover it from a rounded reciprocal.
-pub(super) static RATE: LazyLock<Uniform> = LazyLock::new(|| Uniform::open(&DEVICE_RATE));
+pub(super) static RATE: LazyLock<Kernel> = LazyLock::new(|| Kernel::open(&DEVICE_RATE));
 
 /// The whole seconds a stopped start reads, at sample zero. The samples after
 /// it are less than a second, so its time stays negative.
 const STOPPED: i64 = -1;
 
 pub(super) fn set_rate(arguments: &mut UniformBlock, rate: NonZeroU32) {
-    bind(arguments, *STEP, (rate.get() as f32).recip());
-    bind(arguments, *RATE, rate.get() as f32);
+    bind(arguments, &*STEP, (rate.get() as f32).recip());
+    bind(arguments, &*RATE, rate.get() as f32);
 }
 
 /// A whole number of samples. Integers add exactly in any order, so where a
@@ -45,7 +43,7 @@ pub(super) fn count(samples: &Kernel) -> Int {
 }
 
 /// Set `argument`, unless the compiled signal has no use for it.
-pub(super) fn bind(arguments: &mut UniformBlock, argument: Uniform, value: f32) {
+pub(super) fn bind(arguments: &mut UniformBlock, argument: &Kernel, value: f32) {
     match arguments.set(argument, value) {
         Ok(()) | Err(WrongArguments::Unknown(_)) => {}
         Err(refused) => panic!("{refused}"),
@@ -61,10 +59,10 @@ enum Late {
 
 /// The arguments a kernel reads one start through. Whole seconds and samples
 /// are both exact in `f32` for months, where their sum is not for minutes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone)]
 struct Elapsed {
-    whole: Uniform,
-    samples: Uniform,
+    whole: Kernel,
+    samples: Kernel,
 }
 
 /// A moment the application sets and a kernel counts from: when a note was
@@ -89,8 +87,8 @@ impl Start {
     fn new(late: Late) -> Self {
         let (slot, reader) = slot::slot();
         let elapsed = Elapsed {
-            whole: Uniform::open(&WHOLE),
-            samples: Uniform::open(&SAMPLES),
+            whole: Kernel::open(&WHOLE),
+            samples: Kernel::open(&SAMPLES),
         };
         Self {
             slot,
@@ -119,10 +117,10 @@ impl Start {
     /// The time since this start, for a kernel to read.
     #[must_use]
     pub fn time(&self) -> Time {
-        let Elapsed { whole, samples } = self.input.elapsed;
+        let Elapsed { whole, samples } = &self.input.elapsed;
         Time {
-            whole: whole.kernel(),
-            samples: count(&samples.kernel()).add(&count(&Kernel::x())),
+            whole: whole.clone(),
+            samples: count(&samples.clone()).add(&count(&Kernel::x())),
         }
     }
 
@@ -162,7 +160,7 @@ pub struct Time {
 
 impl Time {
     fn rest(&self) -> Kernel {
-        self.samples.to_real().mul(&STEP.kernel())
+        self.samples.to_real().mul(&STEP.clone())
     }
 
     /// The preceding sample and fractional distance to the next one in
@@ -180,7 +178,7 @@ impl Time {
             u64::from(hz) * u64::from(seconds.get()) <= 1 << 24,
             "inexact sample index"
         );
-        let clock = RATE.kernel();
+        let clock = RATE.clone();
         let source = Int::constant(hz as i32);
         let second = Self {
             whole: self.whole.clone(),
@@ -191,7 +189,7 @@ impl Time {
         // low words recovers the phase without adding it to a large float.
         let tap = count(&self.rest().mul(&source.to_real()).round());
         let residual = self.samples.mul(&source).sub(&tap.mul(&count(&clock)));
-        let delta = residual.to_real().mul(&STEP.kernel());
+        let delta = residual.to_real().mul(&STEP.clone());
         let carry = delta.floor();
         let index = count(&second).mul(&source).add(&tap).add(&count(&carry));
         (index.to_real(), delta.sub(&carry))
@@ -248,9 +246,9 @@ impl Input {
         self.reader.latest()
     }
 
-    pub(super) fn arguments(&self) -> [Uniform; 2] {
-        let Elapsed { whole, samples } = self.elapsed;
-        [whole, samples]
+    pub(super) fn arguments(&self) -> [Kernel; 2] {
+        let Elapsed { whole, samples } = &self.elapsed;
+        [whole.clone(), samples.clone()]
     }
 
     /// The sample of local time zero, for a start due at sample `due` that the
@@ -274,8 +272,8 @@ impl Input {
         let rate = i64::from(rate.get());
         let (whole, rest) =
             samples.map_or((STOPPED, 0), |n| (n.div_euclid(rate), n.rem_euclid(rate)));
-        bind(arguments, self.elapsed.whole, whole as f32);
-        bind(arguments, self.elapsed.samples, rest as f32);
+        bind(arguments, &self.elapsed.whole, whole as f32);
+        bind(arguments, &self.elapsed.samples, rest as f32);
         usize::try_from(rate - rest).unwrap_or(usize::MAX)
     }
 }

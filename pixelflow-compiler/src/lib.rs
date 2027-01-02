@@ -23,9 +23,8 @@ use proc_macro::TokenStream;
 ///   it has uniform parameters and no kernel-typed one, its `Args` record
 ///   (see *Binding times* below).
 /// - A `pub fn Pack(r: f32, g: f32) -> u32` declares a word-valued field
-///   function. In Rust, `Pack.at(r, g)` accepts scalar literals and owned or borrowed
-///   kernels and returns `Kernel<Word>`. `Pack.kernel()` gives the same function as a `KernelFn`
-///   for further composition. Any number of scalar field arguments is allowed.
+///   function. In Rust, `Pack()` is a `Kernel<Word, 2>` and `Pack().at([r, g])`
+///   produces a spatial `Kernel<Word>`. The array length is the declared arity.
 ///   Arguments are grafted at construction so they retain their own uniforms.
 /// - An item returning a library field such as `Pair` composes host values.
 ///   Import its PascalCase type name at the invocation. Define `From<u32>`

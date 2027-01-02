@@ -18,7 +18,7 @@
 //! and reschedules those resident spans with **zero** recompilations.
 
 use actor_scheduler::{HandlerError, mealy::Transducer};
-use pixelflow_core::{Uniform, UniformBlock};
+use pixelflow_core::UniformBlock;
 use pixelflow_graphics::render::packed::PackedManifold;
 use pixelflow_graphics::render::scene::{Scene, compile_platform_packed_resizable};
 use pixelflow_graphics::scene3d::Rgba;
@@ -44,11 +44,11 @@ struct CompiledScene {
     height: u32,
     program: PackedManifold,
     /// Viewport width uniform.
-    width_uniform: Uniform,
+    width_uniform: Kernel,
     /// Viewport height uniform.
-    height_uniform: Uniform,
+    height_uniform: Kernel,
     /// The shader's clock, kept because a handle is the only way to write it.
-    time: Uniform,
+    time: Kernel,
     /// This program's block, reused across frames and resizes.
     block: UniformBlock,
     /// Number of times this scene compiled native code (always 1).
@@ -59,9 +59,9 @@ struct CompiledScene {
 
 impl CompiledScene {
     fn new(width: u32, height: u32) -> Self {
-        let width_uniform = Uniform::new(width as f32);
-        let height_uniform = Uniform::new(height as f32);
-        let time = Uniform::new(0.0);
+        let width_uniform = Kernel::input(width as f32);
+        let height_uniform = Kernel::input(height as f32);
+        let time = Kernel::input(0.0);
         let color = Rgba::from(field::channels_for_viewport(
             [width_uniform, height_uniform],
             time,

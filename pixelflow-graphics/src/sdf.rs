@@ -306,8 +306,8 @@ impl<F: Field> Shape<F> {
         let slot = index.round().clamp(&k(0.), &k((n - 1) as f32));
         shape(move |x, y, t| {
             let mut s = (self.0)(
-                &x.sub(&offsets.at(&slot, k(0.))),
-                &y.sub(&offsets.at(&slot, k(1.))),
+                &x.sub(&offsets.at([Kernel::from(&slot), Kernel::from(k(0.))])),
+                &y.sub(&offsets.at([Kernel::from(&slot), Kernel::from(k(1.))])),
                 t,
             );
             for i in 0..2 {
@@ -357,7 +357,7 @@ impl<F: Field> Shape<F> {
     pub fn flutter(self, phase: &Kernel, frequency: f32, amplitude: f32) -> Shape<impl Field> {
         assert!(frequency.is_finite() && amplitude.is_finite());
         shape(move |x, y, t| {
-            let dy = fields::wave_offset(k(frequency), k(amplitude)).at(x, phase);
+            let dy = fields::wave_offset(k(frequency), k(amplitude)).at([x, phase]);
             let mut s = (self.0)(x, &y.add(&dy), t);
             s.bounds.lo[1] -= amplitude.abs();
             s.bounds.hi[1] += amplitude.abs();
@@ -379,7 +379,7 @@ pub fn circle(radius: f32) -> Shape<impl Field> {
 pub fn ellipse(radius: f32, y_scale: f32) -> Shape<impl Field> {
     assert!(y_scale.is_finite() && y_scale > 0. && radius.is_finite() && radius >= 0.);
     shape(move |x, y, t| Sample {
-        distance: fields::oval_distance(k(radius), k(y_scale)).at(x, y),
+        distance: fields::oval_distance(k(radius), k(y_scale)).at([x, y]),
         bounds: Bounds::centered(radius + t, (radius + t) / y_scale),
     })
 }
@@ -388,7 +388,7 @@ pub fn ellipse(radius: f32, y_scale: f32) -> Shape<impl Field> {
 pub fn diamond(radius: f32, y_scale: f32) -> Shape<impl Field> {
     assert!(y_scale.is_finite() && y_scale > 0. && radius.is_finite() && radius >= 0.);
     shape(move |x, y, t| Sample {
-        distance: fields::diamond_distance(k(radius), k(y_scale)).at(x, y),
+        distance: fields::diamond_distance(k(radius), k(y_scale)).at([x, y]),
         bounds: Bounds::centered(radius + t, (radius + t) / y_scale),
     })
 }
@@ -397,7 +397,7 @@ pub fn diamond(radius: f32, y_scale: f32) -> Shape<impl Field> {
 pub fn capsule(half_length: f32, radius: f32) -> Shape<impl Field> {
     assert!(half_length.is_finite() && half_length >= 0. && radius.is_finite() && radius >= 0.);
     shape(move |x, y, t| Sample {
-        distance: fields::capsule_distance(k(half_length), k(radius)).at(x, y),
+        distance: fields::capsule_distance(k(half_length), k(radius)).at([x, y]),
         bounds: Bounds::centered(half_length + radius + t, radius + t),
     })
 }
@@ -406,7 +406,7 @@ pub fn capsule(half_length: f32, radius: f32) -> Shape<impl Field> {
 pub fn rectangle(rx: f32, ry: f32) -> Shape<impl Field> {
     assert!(rx.is_finite() && rx >= 0. && ry.is_finite() && ry >= 0.);
     shape(move |x, y, t| Sample {
-        distance: fields::box_distance(k(rx), k(ry)).at(x, y),
+        distance: fields::box_distance(k(rx), k(ry)).at([x, y]),
         bounds: Bounds::centered(rx + t, ry + t),
     })
 }
@@ -415,7 +415,7 @@ pub fn rectangle(rx: f32, ry: f32) -> Shape<impl Field> {
 pub fn petal(radius: f32, slope: f32, base: f32) -> Shape<impl Field> {
     assert!(radius.is_finite() && radius >= 0. && slope.is_finite() && base.is_finite());
     shape(move |x, y, t| Sample {
-        distance: fields::petal_distance(k(radius), k(slope), k(base)).at(x, y),
+        distance: fields::petal_distance(k(radius), k(slope), k(base)).at([x, y]),
         bounds: Bounds {
             lo: [-radius - t, -radius - t],
             hi: [radius + t, base + t],
@@ -476,7 +476,8 @@ impl Samples<'_> {
     /// Antialias a signed distance across one pixel centered on its contour.
     pub fn hit(&mut self, shape: &Shape<impl Field>) -> Hit {
         let distance = self.distance(shape, 0.5 / self.point.scale);
-        let coverage = fields::coverage(k(self.point.scale)).at(&distance, self.point.y);
+        let coverage = fields::coverage(k(self.point.scale))
+            .at([Kernel::from(&distance), Kernel::from(self.point.y)]);
         Hit { distance, coverage }
     }
 
@@ -487,7 +488,8 @@ impl Samples<'_> {
             "invalid glow radius {radius}"
         );
         let distance = self.distance(shape, radius);
-        let coverage = fields::falloff(k(radius)).at(&distance, self.point.y);
+        let coverage =
+            fields::falloff(k(radius)).at([Kernel::from(&distance), Kernel::from(self.point.y)]);
         Hit { distance, coverage }
     }
 }

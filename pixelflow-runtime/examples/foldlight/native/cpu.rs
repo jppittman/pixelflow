@@ -4,7 +4,7 @@ use pixelflow_graphics::render::scene::{Scene, compile_platform_packed};
 
 struct CpuBinder {
     program: PackedManifold,
-    params: [Uniform; PARAMETERS],
+    params: [Kernel; PARAMETERS],
 }
 
 impl Binder for CpuBinder {

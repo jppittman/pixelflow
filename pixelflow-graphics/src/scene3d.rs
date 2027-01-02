@@ -392,7 +392,7 @@ impl Sphere {
             let t = (0.5 + 0.5 * X).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         })
-        .at(&d, &along);
+        .at([&d, &along]);
         along.gt(&k(0.)).select(&coverage, k(0.))
     }
 
@@ -585,8 +585,8 @@ pub fn checker(x: &Kernel, z: &Kernel, footprint: &Kernel) -> Rgba {
 
     // Both facts, sampled at the hit point. Everything below is in the
     // caller's space already, so nothing else is substituted.
-    let light = light.at(x, z);
-    let to_edge = to_edge.at(x, z);
+    let light = light.at([x, z]);
+    let to_edge = to_edge.at([x, z]);
     let coverage = k(0.5).add(&to_edge.div(&footprint.add(&k(MIN_FOOTPRINT))).min(&k(0.5)));
 
     let blend = |c: usize| {

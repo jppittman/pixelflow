@@ -625,9 +625,13 @@ impl SelfHostedMoveScreener {
 
         let col = Kernel::x().floor();
         let dot_expr = Kernel::sum_over(d_u32, |d| {
-            let g = g_param.nearest().at(&col, d);
-            let ha = h_alt_param.nearest().at(&col, d);
-            let hc = h_cur_param.nearest().at(&col, d);
+            let g = g_param.nearest().at([Kernel::from(&col), Kernel::from(d)]);
+            let ha = h_alt_param
+                .nearest()
+                .at([Kernel::from(&col), Kernel::from(d)]);
+            let hc = h_cur_param
+                .nearest()
+                .at([Kernel::from(&col), Kernel::from(d)]);
             g.mul(&ha.sub(&hc))
         });
 

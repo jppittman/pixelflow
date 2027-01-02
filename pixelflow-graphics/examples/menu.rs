@@ -4,7 +4,7 @@
 mod png;
 
 use pixelflow_compiler::kernel;
-use pixelflow_core::{Kernel, Uniform};
+use pixelflow_core::Kernel;
 use pixelflow_graphics::{
     Frame, Rgba8,
     colors::Rgba,
@@ -79,9 +79,9 @@ fn menu(font: &Font<'_>, [kindle, ward, mend]: [Button; 3], volume: Kernel) -> S
 fn main() {
     let path = std::env::args().nth(1).expect("pass an output PNG path");
     let font = Font::parse(include_bytes!("../assets/DejaVuSansMono-Fallback.ttf")).expect("font");
-    let volume = Uniform::new(0.25);
+    let volume = Kernel::input(0.25);
     let buttons = [KINDLE, WARD, MEND].map(Button::new);
-    let screen = menu(&font, buttons, volume.kernel());
+    let screen = menu(&font, buttons, volume.clone());
     let program = compile_packed_for::<Rgba8>(screen.color(), [960, 480]);
     let hits = screen.pointers(2).sample(&[[480., 240.], [657.5, 410.]]);
     assert_eq!(hits[0], Hit::Button(WARD));
@@ -99,7 +99,7 @@ fn main() {
             .set(button.uniform(), button.value(&state))
             .expect("button feedback");
     }
-    block.set(volume, requested).expect("volume binding");
+    block.set(&volume, requested).expect("volume binding");
     let mut frame = Frame::<Rgba8>::new(960, 480);
     Scene::from(program.frame_with(&block)).render(&mut frame);
     png::write_png(&path, 960, 480, frame.as_bytes());

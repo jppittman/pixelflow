@@ -16,7 +16,7 @@ impl From<f32> for Pair {
 }
 impl Pair {
     fn at(&self, x: &Kernel, y: &Kernel) -> Self {
-        Self(self.0.at(x, y), self.1.at(x, y))
+        Self(self.0.at([x, y]), self.1.at([x, y]))
     }
 
     fn select(&self, mask: &Kernel, other: &Self) -> Self {

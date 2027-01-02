@@ -61,10 +61,10 @@ fn bilinear_sampler_parity_across_widths_edges_and_scales() {
         (17, 5, -2.0, -1.0),
         (25, 4, 3.5, 2.25),
     ] {
-        let shifted = sampler.kernel().at(
+        let shifted = sampler.kernel().at([
             Kernel::x().add(&Kernel::constant(x0)),
             Kernel::y().add(&Kernel::constant(y0)),
-        );
+        ]);
         let lattice = Lattice::frame(w as usize, h as usize);
         let out = lattice.bake(&shifted);
         for row in 0..h as usize {
@@ -80,10 +80,10 @@ fn bilinear_sampler_parity_across_widths_edges_and_scales() {
     }
 
     // Scaled sampling (non-unit stride): must match scalar bilinear reference.
-    let scaled = sampler.kernel().at(
+    let scaled = sampler.kernel().at([
         Kernel::x().mul(&Kernel::constant(1.5)),
         Kernel::y().mul(&Kernel::constant(0.75)),
-    );
+    ]);
     let out = Lattice::frame(17, 9).bake(&scaled);
     for row in 0..9usize {
         for col in 0..17usize {
@@ -300,8 +300,8 @@ fn sibling_clamped_gathers_far_off_coordinates_match_edge_clamping() {
         } else {
             cx.add(&Kernel::constant(off1))
         };
-        let left = tex.kernel().at(col0, Kernel::y());
-        let right = tex.kernel().at(col1, Kernel::y());
+        let left = tex.kernel().at([col0, Kernel::y()]);
+        let right = tex.kernel().at([col1, Kernel::y()]);
         let combined = left.mul(&Kernel::constant(100.0)).add(&right);
         lattice.bake(&combined).buffer().to_vec()
     };

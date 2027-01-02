@@ -103,10 +103,10 @@ impl<P: Pixel> PackedManifold<P> {
     pub fn compile_field(field: &Kernel<Word>, extent: [u32; 2]) -> Self {
         let _ = packed_shifts_of::<P>("PackedManifold::compile_field");
         let half = Kernel::constant(0.5);
-        let shifted = field.at(Kernel::x().add(&half), Kernel::y().add(&half));
+        let centered = field.at([Kernel::x().add(&half), Kernel::y().add(&half)]);
         Self {
             program: pixelflow_core::Lattice::new(extent)
-                .compile(&shifted)
+                .compile(&centered)
                 .expect("compile packed field"),
             _pixel: PhantomData,
         }
@@ -236,7 +236,6 @@ use super::psychedelic;
 #[cfg(test)]
 mod cpu_comparison {
     use super::*;
-    use pixelflow_core::Uniform;
 
     #[test]
     #[ignore = "release benchmark, run alone on an idle CPU"]
@@ -248,8 +247,8 @@ mod cpu_comparison {
         const WARM: usize = 20;
         const SAMPLES: usize = 120;
         let extent = [W as u32, H as u32];
-        let time = Uniform::new(0.);
-        let color = Rgba::from(psychedelic::channels(extent[0], extent[1], time));
+        let time = Kernel::input(0.);
+        let color = Rgba::from(psychedelic::channels(extent[0], extent[1], time.clone()));
         let shifts = [16, 8, 0, 24];
         let kernel = packed_kernel(&color, shifts);
         let start = Instant::now();
@@ -263,7 +262,7 @@ mod cpu_comparison {
         for count in [1, workers] {
             let mut samples = Vec::with_capacity(SAMPLES);
             for i in 0..WARM + SAMPLES {
-                args.set(time, i as f32 / 60.)?;
+                args.set(&time, i as f32 / 60.)?;
                 let bound = cpu.frame_with(&args);
                 let start = Instant::now();
                 if count == 1 {
@@ -295,7 +294,7 @@ mod cpu_comparison {
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 mod comparison {
     use super::*;
-    use pixelflow_core::{Lattice, PlatformGpu, Uniform};
+    use pixelflow_core::{Lattice, PlatformGpu};
 
     #[test]
     fn psychedelic_matches_metal() -> Result<(), Box<dyn std::error::Error>> {
@@ -323,8 +322,8 @@ mod comparison {
         let workers = std::thread::available_parallelism()?.get().min(12);
         let studio = Studio::new(workers);
         let start = Instant::now();
-        let time = Uniform::new(0.);
-        let color = Rgba::from(psychedelic::channels(extent[0], extent[1], time));
+        let time = Kernel::input(0.);
+        let color = Rgba::from(psychedelic::channels(extent[0], extent[1], time.clone()));
         let shifts = [16, 8, 0, 24];
         let kernel = packed_kernel(&color, shifts);
         let build = start.elapsed();
@@ -345,8 +344,8 @@ mod comparison {
         let mut samples = [const { Vec::<Duration>::new() }; 6];
         for i in 0..WARM + SAMPLES {
             let t = i as f32 / 60.;
-            args.set(time, t)?;
-            gpu.set(time, t)?;
+            args.set(&time, t)?;
+            gpu.set(&time, t)?;
             let bound = cpu.frame_with(&args);
             let start = Instant::now();
             Lattice::from_buffer(IndexRange::new(0, 0, W, H), &mut plane)
@@ -387,7 +386,7 @@ mod comparison {
         }
         // Isolate steady submission from the gaps introduced by both CPU passes.
         for i in 0..WARM + SAMPLES {
-            gpu.set(time, i as f32 / 60.)?;
+            gpu.set(&time, i as f32 / 60.)?;
             let start = Instant::now();
             let (pixels, timing) = gpu.profile()?;
             let wall = start.elapsed();
@@ -423,8 +422,8 @@ mod comparison {
         times: impl IntoIterator<Item = f32>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let [w, h] = extent;
-        let time = Uniform::new(0.);
-        let color = Rgba::from(psychedelic::channels(w, h, time));
+        let time = Kernel::input(0.);
+        let color = Rgba::from(psychedelic::channels(w, h, time.clone()));
         let kernel = packed_kernel(&color, [16, 8, 0, 24]);
         let half = Kernel::constant(0.5);
         let kernel = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
@@ -433,8 +432,8 @@ mod comparison {
         let mut gpu = Lattice::new(extent).on(PlatformGpu).compile(&kernel)?;
         let mut plane = vec![0; (w * h) as usize];
         for (frame, t) in times.into_iter().enumerate() {
-            args.set(time, t)?;
-            gpu.set(time, t)?;
+            args.set(&time, t)?;
+            gpu.set(&time, t)?;
             Lattice::from_buffer(IndexRange::new(0, 0, w as usize, h as usize), &mut plane)
                 .collapse(&cpu.with_uniforms(&args));
             let metal = gpu.collapse()?;

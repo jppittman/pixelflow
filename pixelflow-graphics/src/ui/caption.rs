@@ -114,7 +114,7 @@ fn bake<'a>(run: impl Iterator<Item = (&'a Font<'a>, char)>, height: f32, densit
     table
         .bilinear()
         .kernel()
-        .at(center(Kernel::x(), advance), center(Kernel::y(), size))
+        .at([center(Kernel::x(), advance), center(Kernel::y(), size)])
 }
 
 #[cfg(test)]

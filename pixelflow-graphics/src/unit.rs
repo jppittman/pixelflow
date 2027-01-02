@@ -109,7 +109,7 @@ impl Unit {
         let lo = lo.into();
         let hi = hi.into();
         let x = x.into();
-        Self(fields::ramp_unit().at(x.sub(&lo), hi.sub(&lo)))
+        Self(fields::ramp_unit().at([x.sub(&lo), hi.sub(&lo)]))
     }
 
     /// $C^1$ cubic smoothstep `t²(3 - 2t)` over `ramp(lo, hi, x)`.
@@ -118,7 +118,7 @@ impl Unit {
     #[must_use]
     pub fn smooth(lo: impl Into<Kernel>, hi: impl Into<Kernel>, x: impl Into<Kernel>) -> Self {
         let t = Self::ramp(lo, hi, x);
-        Self(fields::smoothstep_unit().at(&t.0, 0.0))
+        Self(fields::smoothstep_unit().at([Kernel::from(&t.0), Kernel::from(0.0)]))
     }
 
     /// Smooth a normalized coverage field for an eight-bit display.
@@ -128,20 +128,20 @@ impl Unit {
     /// A later operation may amplify the error.
     #[must_use]
     pub fn smooth_coverage(t: impl Into<Kernel>) -> Self {
-        Self(fields::smooth_coverage().at(t.into(), 0.0))
+        Self(fields::smooth_coverage().at([t.into(), Kernel::from(0.0)]))
     }
 
     /// Beer–Lambert optical transfer `1 - exp(-max(tau, 0))`, mapping unbounded
     /// optical depth `tau >= 0` smoothly into `[0, 1)`.
     #[must_use]
     pub fn optical(tau: impl Into<Kernel>) -> Self {
-        Self(fields::beer_lambert().at(tau.into(), 0.0))
+        Self(fields::beer_lambert().at([tau.into(), Kernel::from(0.0)]))
     }
 
     /// Map a signed field in `[-1, 1]` into `[0, 1]` via `(0.5 + 0.5 * s).clamp(0, 1)`.
     #[must_use]
     pub fn from_signed(s: impl Into<Kernel>) -> Self {
-        Self(fields::from_signed_unit().at(s.into(), 0.0))
+        Self(fields::from_signed_unit().at([s.into(), Kernel::from(0.0)]))
     }
 
     // ─────────────────── closed Unit algebra (zero clamps) ───────────────────
@@ -161,7 +161,7 @@ impl Unit {
     /// Probabilistic union (screen blend): `self + other - self * other`.
     #[must_use]
     pub fn screen(&self, other: &Unit) -> Unit {
-        Self(fields::screen_unit().at(&self.0, &other.0))
+        Self(fields::screen_unit().at([&self.0, &other.0]))
     }
 
     /// Linearly interpolate between arbitrary real endpoints: `lo + (hi - lo) * self`.
@@ -243,7 +243,7 @@ impl Unit {
     /// Pull this unit field back through explicit coordinates `(u, v)`.
     #[must_use]
     pub fn at_xy(&self, u: impl Into<Kernel>, v: impl Into<Kernel>) -> Unit {
-        Self(self.0.at(u, v))
+        Self(self.0.at([u.into(), v.into()]))
     }
 
     /// Borrow the underlying [`Kernel`].
@@ -416,7 +416,11 @@ mod tests {
             assert!((v_p2[i] - ai * ai).abs() < 1e-5);
             assert!((v_p3[i] - ai.powf(2.5)).abs() < 1e-3);
             assert!((v_lo[i] - ai.min(bi)).abs() < 1e-6);
-            assert!((v_hi[i] - ai.max(bi)).abs() < 1e-6, "max({ai},{bi}) at {i} was {}", v_hi[i]);
+            assert!(
+                (v_hi[i] - ai.max(bi)).abs() < 1e-6,
+                "max({ai},{bi}) at {i} was {}",
+                v_hi[i]
+            );
         }
 
         // Exact zero base under small fractional exponent stays 0.0.

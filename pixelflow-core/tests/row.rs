@@ -1,5 +1,5 @@
 //! A row pulled in blocks, and the coordinate a repeating field reads.
-use pixelflow_core::{IndexRange, Kernel, Lattice, Manifold, Uniform};
+use pixelflow_core::{IndexRange, Kernel, Lattice, Manifold};
 
 /// Pull `len` samples of `row` in blocks of `block`.
 fn pulled(row: &Manifold, len: usize, block: usize) -> Vec<f32> {
@@ -23,7 +23,7 @@ fn a_sample_does_not_depend_on_the_block_it_is_pulled_in() {
 
     for seconds in [0.09, 0.16, 0.3] {
         let t = Kernel::x().mul(&Kernel::constant(RATE.recip()));
-        let u = t.div(&Uniform::new(seconds).kernel());
+        let u = t.div(&Kernel::input(seconds));
         let tone = u.mul(&Kernel::constant(PHASE)).sin().mul(&u);
         let mut image = Vec::new();
         Lattice::export_row(&tone, WIDTH, &mut image);

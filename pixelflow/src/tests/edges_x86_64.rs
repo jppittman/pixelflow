@@ -24,7 +24,7 @@ fn compiled(k: &Kernel) -> (CompiledKernel, [crate::ir::Uniform; 2]) {
     let ux = crate::ir::Uniform::new(0.0);
     let uy = crate::ir::Uniform::new(0.0);
     let shifted = k
-        .at(Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel()))
+        .at([Kernel::x().add(&ux.kernel()), Kernel::y().add(&uy.kernel())])
         .linked();
     let code = FrameImages::new(None)
         .profile_extracted(shifted.term(), LatticeShape::POINT)

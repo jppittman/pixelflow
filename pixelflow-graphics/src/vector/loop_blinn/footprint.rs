@@ -10,7 +10,7 @@
 
 use super::{FillRule, SignedArea, constant as k, formula, row_at};
 use crate::vector::outline::{Outline, Segment};
-use pixelflow_core::{DiscreteManifold, Kernel, Monoid};
+use pixelflow_core::{DiscreteManifold, Kernel};
 
 /// Separable pixel filter used by [`coverage_with`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -88,9 +88,8 @@ pub fn coverage_with(
     let table = DiscreteManifold::new(rows, 6, count).kernel();
     let frame = formula::Pullback::from_uv(u, v);
 
-    let area = Kernel::over(
-        Monoid::SUM,
-        0..u32::try_from(count).expect("too many segments"),
+    let area = Kernel::<pixelflow_core::Real>::sum_over(
+        u32::try_from(count).expect("too many segments"),
         |i| {
             let segment = core::array::from_fn(row_at(&table, i));
             match filter {

@@ -135,7 +135,7 @@ fn linked_arguments_keep_the_original_bound_identity() {
     let scale = Uniform::new(1.0);
     let count = Uniform::new(1.0);
     let named = sum(count, |i| Kernel::x().mul(&scale.kernel()).add(i).sin()).by_ref();
-    let swapped = named.at(Kernel::y(), Kernel::x());
+    let swapped = named.at([Kernel::y(), Kernel::x()]);
     for (kernel, axes) in [(&named, Variance::X), (&swapped, Variance::Y)] {
         let symbolic = kernel
             .operations()

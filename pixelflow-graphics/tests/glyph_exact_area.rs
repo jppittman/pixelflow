@@ -87,7 +87,7 @@
 mod exact_area;
 
 use exact_area::{Grid, Piece, Point, coverage, screen_pieces, signed_area};
-use pixelflow_core::{Kernel, Lattice, Manifold, Uniform};
+use pixelflow_core::{Kernel, Lattice, Manifold};
 use pixelflow_graphics::fonts::{Contour, Font, GlyphAtlas, Outline, Segment, loop_blinn};
 use std::sync::OnceLock;
 
@@ -501,10 +501,10 @@ fn the_renderer_and_the_reference_share_a_pixel() {
     };
     let (width, height) = (9, 10);
     let glyph = loop_blinn::glyph(&outline);
-    let centred = glyph.kernel().at(
+    let centred = glyph.kernel().at([
         Kernel::x().add(&Kernel::constant(0.5)),
         Kernel::y().add(&Kernel::constant(0.5)),
-    );
+    ]);
     let ours = glyph
         .bake(&centred, Lattice::frame(width, height))
         .into_buffer();
@@ -611,21 +611,21 @@ fn a_program_of_glyph_units_draws_each_glyph() {
             font.glyph_kernel_scaled(ch, SIZE as f32)
                 .expect("an ASCII glyph")
                 .kernel()
-                .at(
+                .at([
                     Kernel::x().add(&Kernel::constant(0.5)),
                     Kernel::y().add(&Kernel::constant(0.5)),
-                )
+                ])
         })
         .collect();
     let named: Vec<Kernel> = glyphs.iter().map(Kernel::by_ref).collect();
-    let id = Uniform::new(0.0);
-    let units = Manifold::compile(&id_tree(&id.kernel(), &named, 0), extent);
-    let inlined = Manifold::compile(&id_tree(&id.kernel(), &glyphs, 0), extent);
+    let id = Kernel::input(0.0);
+    let units = Manifold::compile(&id_tree(&id.clone(), &named, 0), extent);
+    let inlined = Manifold::compile(&id_tree(&id.clone(), &glyphs, 0), extent);
 
     let draw = |program: &Manifold, which: usize| -> Vec<f32> {
         let mut block = program.block();
         block
-            .set(id, which as f32)
+            .set(&id, which as f32)
             .expect("id is the program's argument");
         Lattice::frame(SIZE, SIZE)
             .collapse(&program.with_uniforms(&block))

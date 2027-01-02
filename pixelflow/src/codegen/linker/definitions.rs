@@ -205,11 +205,11 @@ pub(crate) mod tests {
         let leaf = Kernel::sum_over(64, |i| x.mul(i).add(&gain.kernel()));
         let parent = leaf
             .by_ref()
-            .at(&y, &x)
+            .at([&y, &x])
             .add(&Kernel::sum_over(32, |i| x.mul(i).add(&gain.kernel())));
         parent
             .by_ref()
-            .at(y.add(&Kernel::constant(1.)), x.add(&Kernel::constant(1.)))
+            .at([y.add(&Kernel::constant(1.)), x.add(&Kernel::constant(1.))])
             .add(&leaf.by_ref())
     }
 

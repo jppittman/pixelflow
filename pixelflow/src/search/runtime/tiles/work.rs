@@ -735,14 +735,14 @@ mod tests {
         let m = operation_matrix(&f, &model);
         let predicted = m.pullback([Variance::X, Variance::X]);
         assert_eq!(predicted.row(Variance::X)[OpKind::Sin], 2);
-        let aliased = operation_matrix(&f.at(&x, &x), &model);
+        let aliased = operation_matrix(&f.at([&x, &x]), &model);
         assert_eq!(aliased.row(Variance::X)[OpKind::Sin], 1);
-        let disjoint = operation_matrix(&f.at(&x, x.cos()), &model);
+        let disjoint = operation_matrix(&f.at([Kernel::from(&x), Kernel::from(x.cos())]), &model);
         assert_eq!(disjoint.row(Variance::X)[OpKind::Sin], 2);
         assert_eq!(disjoint.row(Variance::X)[OpKind::Cos], 1);
         let asymmetric = x.sin().mul(&y.cos()).by_ref();
         let predicted = operation_matrix(&asymmetric, &model).pullback([Variance::Y, Variance::X]);
-        let measured = operation_matrix(&asymmetric.at(&y, &x), &model);
+        let measured = operation_matrix(&asymmetric.at([&y, &x]), &model);
         assert_eq!(predicted, measured);
         let mixed =
             operation_matrix(&asymmetric, &model).pullback([Variance::COORDS, Variance::CONST]);
@@ -755,8 +755,8 @@ mod tests {
         let x = Kernel::x();
         let y = Kernel::y();
         let f = x.sin().mul(&y.cos()).by_ref();
-        let a = f.at(&x, &y);
-        let b = f.at(&x, y.add(&Kernel::constant(1.)));
+        let a = f.at([&x, &y]);
+        let b = f.at([Kernel::from(&x), Kernel::from(y.add(&Kernel::constant(1.)))]);
         let combined = a.add(&b).add(&a);
         let model = CostModel::latency_prior();
         let m = operation_matrix(&combined, &model);
@@ -876,7 +876,7 @@ mod tests {
         let first = x.sin().by_ref();
         let argument = x.add(&y);
         let unused = y.cos().exp();
-        let field = first.at(&argument, &unused).mul(&argument);
+        let field = first.at([&argument, &unused]).mul(&argument);
         let matrix = operation_matrix(&field, &model);
         assert_eq!(matrix.row(Variance::COORDS)[OpKind::Add], 1);
         assert_eq!(matrix.row(Variance::COORDS)[OpKind::Sin], 1);
@@ -886,10 +886,10 @@ mod tests {
         }
         let f = x.sin().mul(&y.cos()).by_ref();
         let variants = [
-            f.at(&x, &y),
-            f.at(&y, &x),
-            f.at(&argument, &y),
-            f.at(&x, &x),
+            f.at([&x, &y]),
+            f.at([&y, &x]),
+            f.at([&argument, &y]),
+            f.at([&x, &x]),
             field,
         ];
         for k in &variants {

@@ -713,11 +713,14 @@ impl OperationSummary {
     ///
     /// # Errors
     /// Refuses multiple folds or a different bound, stride or lower end.
-    pub fn uniform_loop(&self, bound: crate::ir::Uniform) -> Result<UniformLoop, UniformLoopError> {
+    pub fn uniform_loop(
+        &self,
+        bound: impl Into<crate::ir::arena::UniformIdentity>,
+    ) -> Result<UniformLoop, UniformLoopError> {
         let [r] = &*self.reductions else {
             return Err(UniformLoopError::FoldCount);
         };
-        if r.bounds != Ok((Bound::Lit(0), Bound::Value(bound.identity()))) {
+        if r.bounds != Ok((Bound::Lit(0), Bound::Value(bound.into()))) {
             return Err(UniformLoopError::Range);
         }
         Ok(UniformLoop {

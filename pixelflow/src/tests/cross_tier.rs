@@ -399,10 +399,10 @@ const ROW_TABLE: [Row; 14] = [
 
 /// The row's lanes on this process's tier, row-major, `COLUMNS` per lattice row.
 fn evaluate(kernel: &Kernel) -> Vec<f32> {
-    let shifted = kernel.at(
+    let shifted = kernel.at([
         Kernel::x().add(&Kernel::constant(ORIGIN[0])),
         Kernel::y().add(&Kernel::constant(ORIGIN[1])),
-    );
+    ]);
     let shape = LatticeShape::new([COLUMNS as u32, ROWS as u32]);
     let compiled = jit_cache::compile(&shifted, shape)
         .expect("a kernel in the table compiles")
