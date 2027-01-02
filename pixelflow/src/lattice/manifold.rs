@@ -291,6 +291,24 @@ struct Strip {
     code: Arc<CompiledKernel>,
     uniform_slots: Vec<UniformSlot>,
     table_slots: Vec<usize>,
+    ox_slot: Option<usize>,
+    oy_slot: Option<usize>,
+}
+
+#[derive(Default)]
+struct StripScratch {
+    uniforms: Vec<f32>,
+    tables: Vec<*const f32>,
+}
+
+struct StripBuffers<'a> {
+    uniforms: &'a mut [f32],
+    tables: &'a mut [*const f32],
+}
+
+std::thread_local! {
+    static STRIP_SCRATCH: core::cell::RefCell<StripScratch> =
+        core::cell::RefCell::new(StripScratch::default());
 }
 
 struct StripCall<'a> {
@@ -339,7 +357,7 @@ impl Strip {
             .enumerate()
             .map(|(i, u)| (u.id, i))
             .collect();
-        let uniform_slots = linked
+        let uniform_slots: Vec<_> = linked
             .uniforms
             .iter()
             .map(|decl| {
@@ -370,10 +388,18 @@ impl Strip {
                     .expect("strip buffer missing from caller link")
             })
             .collect();
+        let ox_slot = uniform_slots
+            .iter()
+            .position(|&s| matches!(s, UniformSlot::OriginX));
+        let oy_slot = uniform_slots
+            .iter()
+            .position(|&s| matches!(s, UniformSlot::OriginY));
         Self {
             code: linked.kernel,
             uniform_slots,
             table_slots,
+            ox_slot,
+            oy_slot,
         }
     }
 
@@ -383,39 +409,46 @@ impl Strip {
     unsafe fn execute(&self, call: StripCall<'_>, out: *mut f32) {
         const STACK_UNIFORMS: usize = 64;
         const STACK_TABLES: usize = 32;
-        let mut stack_u = [0.0f32; STACK_UNIFORMS];
-        let mut heap_u;
-        let u_buf: &mut [f32] = if self.uniform_slots.len() <= STACK_UNIFORMS {
-            &mut stack_u[..self.uniform_slots.len()]
-        } else {
-            heap_u = alloc::vec![0.0f32; self.uniform_slots.len()];
-            &mut heap_u
-        };
+        if self.uniform_slots.len() <= STACK_UNIFORMS && self.table_slots.len() <= STACK_TABLES {
+            let mut u_buf = [0.0f32; STACK_UNIFORMS];
+            let mut t_buf = [core::ptr::null::<f32>(); STACK_TABLES];
+            let buffers = StripBuffers {
+                uniforms: &mut u_buf[..self.uniform_slots.len()],
+                tables: &mut t_buf[..self.table_slots.len()],
+            };
+            // SAFETY: caller upholds `out` capacity and `call.tables` liveness.
+            unsafe { self.execute_with(call, buffers, out) };
+            return;
+        }
+        STRIP_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.uniforms.resize(self.uniform_slots.len(), 0.0);
+            scratch
+                .tables
+                .resize(self.table_slots.len(), core::ptr::null());
+            let StripScratch { uniforms, tables } = &mut *scratch;
+            let buffers = StripBuffers { uniforms, tables };
+            // SAFETY: caller upholds `out` capacity and `call.tables` liveness.
+            unsafe { self.execute_with(call, buffers, out) };
+        });
+    }
+
+    /// # Safety
+    /// Same as [`Self::execute`]; `buffers` match `uniform_slots` and `table_slots`.
+    unsafe fn execute_with(&self, call: StripCall<'_>, buffers: StripBuffers<'_>, out: *mut f32) {
+        let StripBuffers {
+            uniforms: u_buf,
+            tables: t_buf,
+        } = buffers;
         for (dst, &slot) in u_buf.iter_mut().zip(&self.uniform_slots) {
             if let UniformSlot::Caller(i) = slot {
                 *dst = call.uniforms[i];
             }
         }
-        let mut stack_t = [core::ptr::null::<f32>(); STACK_TABLES];
-        let mut heap_t;
-        let t_buf: &mut [*const f32] = if self.table_slots.len() <= STACK_TABLES {
-            &mut stack_t[..self.table_slots.len()]
-        } else {
-            heap_t = alloc::vec![core::ptr::null(); self.table_slots.len()];
-            &mut heap_t
-        };
         for (dst, &slot) in t_buf.iter_mut().zip(&self.table_slots) {
             // SAFETY: caller supplies one live base pointer per expanded buffer slot.
             *dst = unsafe { *call.tables.add(slot) };
         }
-        let ox_slot = self
-            .uniform_slots
-            .iter()
-            .position(|&s| matches!(s, UniformSlot::OriginX));
-        let oy_slot = self
-            .uniform_slots
-            .iter()
-            .position(|&s| matches!(s, UniformSlot::OriginY));
 
         let width = call.range.width();
         let rows = call.range.rows();
@@ -425,12 +458,12 @@ impl Strip {
         let mut tail_scratch = [0.0f32; STRIP_W as usize];
 
         for row in 0..rows {
-            if let Some(slot) = oy_slot {
+            if let Some(slot) = self.oy_slot {
                 u_buf[slot] = (y0 + row) as f32;
             }
             let mut col = 0usize;
             while col < width {
-                if let Some(slot) = ox_slot {
+                if let Some(slot) = self.ox_slot {
                     u_buf[slot] = (x0 + col) as f32;
                 }
                 let rem = width - col;
@@ -497,8 +530,8 @@ impl Manifold {
             "Manifold::compile: degenerate extent {extent:?}"
         );
         let shape = LatticeShape::new(extent);
-        match crate::codegen::linker::factored::CutStages::try_compile(kernel, shape) {
-            Ok(Some(cuts)) => {
+        match jit_cache::compile_or_factor(kernel, shape) {
+            Ok(jit_cache::Compiled::Factored(cuts)) => {
                 let expanded = &kernel.link_signature().expanded;
                 let linked = jit_cache::Linked {
                     kernel: (),
@@ -509,18 +542,16 @@ impl Manifold {
                 let codes = Arc::get_mut(&mut program.codes).expect("fresh factored manifold");
                 codes.cuts = Some(CutCache::new(cuts));
                 codes.strip = Some(Arc::new(std::sync::OnceLock::new()));
-                return program;
+                program
             }
-            Ok(None) => {}
+            Ok(jit_cache::Compiled::Direct(linked)) => {
+                let mut program = Self::from_link(kernel, shape, linked);
+                let codes = Arc::get_mut(&mut program.codes).expect("fresh manifold");
+                codes.strip = Some(Arc::new(std::sync::OnceLock::new()));
+                program
+            }
             Err(error) => panic!("Manifold: CPU output `{output}` failed to compile: {error:?}"),
         }
-        let linked = jit_cache::compile(kernel, shape).unwrap_or_else(|error| {
-            panic!("Manifold: CPU output `{output}` failed to compile: {error:?}")
-        });
-        let mut program = Self::from_link(kernel, shape, linked);
-        let codes = Arc::get_mut(&mut program.codes).expect("fresh manifold");
-        codes.strip = Some(Arc::new(std::sync::OnceLock::new()));
-        program
     }
 
     /// Compile `kernel` as one unfactored fixed-strip `[STRIP_W, 1]` manifold
