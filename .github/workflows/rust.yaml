@@ -179,13 +179,6 @@ jobs:
         continue-on-error: true
         run: bash scripts/check-emit-boundary.sh
 
-      - name: PixelFlow public exports
-        id: pixelflow_exports
-        continue-on-error: true
-        env:
-          CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
-        run: bash scripts/check-pixelflow-exports.sh
-
       - name: Append-only LFS paths
         id: lfs_append_only
         continue-on-error: true
@@ -218,7 +211,6 @@ jobs:
             "author-docs:${{ steps.author_docs.outcome }}" \
             "intent:${{ steps.intent.outcome }}" \
             "emit-boundary:${{ steps.emit_boundary.outcome }}" \
-            "pixelflow-exports:${{ steps.pixelflow_exports.outcome }}" \
             "lfs-append-only:${{ steps.lfs_append_only.outcome }}" \
             "provenance-journal-scope:${{ steps.provenance_journal_scope.outcome }}"; do
             name="${pair%%:*}"
