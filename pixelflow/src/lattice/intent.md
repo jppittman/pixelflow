@@ -4,10 +4,8 @@
 
 ## Owns
 - The [CPU schedule](manifold/schedule.rs) belongs to a compiled manifold.
-  A nonempty bake compiles and collapses it. The [projected schedule](../codegen/linker/factored.rs)
-  carries the shape used to prove its [coordinate image](../../../docs/compiler/2027-01-01-demanded-images.md).
-  Owned and borrowed destinations use the same projection. Only a direct
-  traversal can choose a padded sweep.
+  A nonempty bake compiles and collapses it. Index and pixel-center requests
+  share one plan and keep separate samples per uniform binding.
 - [`Lattice<B>`](mod.rs) carries counts `[X, Y]` and a [backend](backend/intent.md). A unit extent fixes an axis. X runs fastest. [`IndexRange`](union.rs) restricts the absolute indices. Changing a coordinate frame belongs in `Kernel::at`.
 - [`PlaneRegion::compile`](manifold.rs) binds the extent and first sample to
   [a native grid entry](../../../pixelflow/src/codegen/jit_cache.rs). Only a caller
@@ -18,7 +16,7 @@
   A selected lookup may live beneath a named call. Inspect the expanded ABI. The quotation and repeated-call interfaces carry the same [model](../../../pixelflow/src/search/egraph/decision.rs) into estimates and the resident index.
   [PlaneCache](manifold/cache.rs) supplies producers as discrete inputs. [Index tables](materialize/indices.rs) attach the selected ordinal and mixed-axis
   projections to that same directory. The [cofactor pullback](../../../pixelflow/src/search/runtime/tiles/cofactor.rs) restricts demand only where every reader permits it. Keep an immutable
-  snapshot per queued frame and keep frame arguments out of the static cache. Pass the same frame policy to
+  snapshot per queued frame and keep frame arguments out of the static cache. Under an explicit frame policy, keep named applications visible through `Manifold::compile_pixel_bands_with_search`. Pass the same policy to
   tile selection, full and tail row entries and later shape requests. `Decisions::prepare_shared_with_search` and `Tables::compile_with_search` compile spatial and index producers with the model captured by the frame.
   Indexed producers already have an extracted expression. Preserve it through emission. Both policies use [priced image reuse](../../../pixelflow/src/codegen/jit_cache/images.rs). Loaded code can be rebound to new inputs. Reusing computed plane data additionally requires matching captures. Explicit policies share resident planes only inside the same plan, including a guarded variant.
   [Product schedules](quotient.rs) run ordered mixed-radix stages over one immutable input snapshot. [Indexed actions](quotient/action.rs) use the
@@ -31,7 +29,7 @@
   needs the same source, grid, compiled shape, argument bits and captured data. Each binding keeps its own slot.
 
 ## Never
-- `PlaneRegion` starts at zero. Compose sampling offsets with `Kernel::at` before compilation. The output must fit the entire region.
+- No implicit pixel shift on an ordinary bake. `PlaneRegion` keeps its origin private. Index regions check representability, `rows` samples pixel centres, and `eval_at` supplies a point. A pitched output must fit the entire region.
 - Materialization never resamples a body that crosses between words and reals, nor a call whose result is read as a word. Interpolation would produce a word neither sample held.
 - No choice of SIMD width or instruction form. [Codegen](../../../pixelflow/src/codegen/intent.md) compiles the traversal inside a region.
 
