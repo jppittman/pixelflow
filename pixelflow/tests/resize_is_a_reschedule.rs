@@ -13,12 +13,10 @@ use pixelflow::CompilerActivity;
 use pixelflow::ir::{OpKind, bounds, operations::FoldSchedule};
 use pixelflow::search::{
     egraph::CostModel,
-    runtime::{
-        tiles::{
-            Frequencies,
-            cache_cost::{DecisionMatrix, Inputs},
-            uniform_strip::{Comparison, Route},
-        },
+    runtime::tiles::{
+        Frequencies,
+        cache_cost::{DecisionMatrix, Inputs},
+        uniform_strip::{Comparison, Route},
     },
 };
 use pixelflow::{DiscreteParam, IndexRange, Kernel, Lattice};
@@ -313,6 +311,27 @@ fn scheduling_and_drawing_a_linked_plan_never_asks_the_compiler() {
             CompilerActivity::snapshot(),
             linked,
             "scalar resize {w}x{h} compiled"
+        );
+    }
+
+    // A finite At projection and its full-domain span are both linked up
+    // front. Leave the proof domain, cross a span boundary and come back.
+    let sum = Kernel::x().add(&Kernel::y());
+    let ramp = sum.mul(&Kernel::constant(-1. / 256.)).exp();
+    let mut image = Lattice::new([480, 270]).compile(&ramp);
+    let linked = CompilerActivity::snapshot();
+    for [w, h] in [[480, 270], [17, 11], [1041, 3], [1, 1], [480, 270]] {
+        image.set_extent([w, h]).unwrap();
+        let result = Lattice::new([w, h]).collapse(&image);
+        for (i, &value) in result.buffer().iter().enumerate() {
+            let i = i as u32;
+            let expected = (-((i % w + i / w) as f32) / 256.).exp();
+            assert!((value - expected).abs() <= 2e-4 * expected);
+        }
+        assert_eq!(
+            CompilerActivity::snapshot(),
+            linked,
+            "At resize {w}x{h} compiled"
         );
     }
 }

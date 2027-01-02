@@ -276,11 +276,11 @@ mod tests {
     #[ignore = "requires Node.js with Wasm SIMD"]
     fn nested_definitions_preserve_pixel_centers_and_captures() {
         let gain = Uniform::new(2.);
-        let k = crate::codegen::linker::nested(gain);
+        let k = crate::link_fixture::nested(gain);
         use crate::codegen::backend::Backend;
         let shape = bounds::fixed([16, 2]);
         let profile = SimdProfile::Baseline;
-        let model = crate::codegen::linker::held(profile.search_model());
+        let model = crate::link_fixture::held(profile.search_model());
         let graph = Browser(profile)
             .compile_with_search(&k, shape, &model)
             .unwrap();

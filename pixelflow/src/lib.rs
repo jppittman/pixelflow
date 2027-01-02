@@ -15,6 +15,9 @@
 
 extern crate alloc;
 
+#[cfg(test)]
+mod link_fixture;
+
 #[cfg(not(feature = "pipeline"))]
 pub(crate) mod codegen;
 #[cfg(feature = "pipeline")]

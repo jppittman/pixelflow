@@ -112,6 +112,24 @@ rust_test(
 )
 
 rust_test(
+    name = "one_font_program",
+    srcs = ["tests/one_font_program.rs"],
+    compile_data = [
+        "Cargo.toml",
+        "assets/DejaVuSansMono-Fallback.ttf",
+    ],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    # Compiler activity counters are process-wide.
+    env = {"RUST_TEST_THREADS": "1"},
+    deps = [
+        "//pixelflow:pixelflow",
+        ":pixelflow_graphics",
+        "//pixelflow-core:pixelflow_core",
+    ],
+)
+
+rust_test(
     name = "font_orientation_test",
     srcs = ["tests/font_orientation_test.rs"],
     compile_data = [

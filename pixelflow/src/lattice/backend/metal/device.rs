@@ -791,8 +791,8 @@ pub fn compare_pixels(name: &str, kernel: &Kernel, shape: bounds::Axes) -> Resul
 #[test]
 fn nested_definitions_rebind_and_warp() {
     let gain = crate::ir::Uniform::new(2.);
-    let k = crate::codegen::linker::nested(gain);
-    let frame = crate::codegen::linker::held(metal_search_model());
+    let k = crate::link_fixture::nested(gain);
+    let frame = crate::link_fixture::held(metal_search_model());
     let mut gpu = Program::<f32>::link(
         &k,
         bounds::fixed([16, 2]),

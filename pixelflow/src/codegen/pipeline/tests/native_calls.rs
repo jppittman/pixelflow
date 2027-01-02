@@ -302,9 +302,9 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
 #[test]
 fn nested_definitions_bind_arguments_and_captures() {
     let gain = Uniform::new(2.);
-    let k = crate::codegen::linker::nested(gain);
+    let k = crate::link_fixture::nested(gain);
     let shape = bounds::fixed([16, 2]);
-    let model = crate::codegen::linker::held(crate::codegen::platform_search_model());
+    let model = crate::link_fixture::held(crate::codegen::platform_search_model());
     let mut search = RowSearch::for_kernel(&k, shape).with_search(&model);
     for tier in Isa::ALL {
         let emitter = super::super::RowEmitter {

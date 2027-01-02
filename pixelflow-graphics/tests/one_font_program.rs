@@ -3,10 +3,10 @@
 //! Proves that glyphs with vastly different piece counts (`'-'`, `'I'`, `'A'`,
 //! `'B'`, `'g'`, `'@'`, `'⌨'`, and all printable ASCII) execute through the
 //! **exact same compiled glyph program** (identical canonical key and identical
-//! JIT-compiled `CompiledKernel` code object — zero recompiles per glyph), and
+//! binding schema — zero recompiles per glyph), and
 //! produce coverage identical to the exact winding/area reference.
 
-use pixelflow_core::{BindingStage, Kernel, Lattice, Manifold, ScheduleParam};
+use pixelflow_core::{BindingStage, Kernel, Lattice, ScheduleParam};
 use pixelflow_graphics::fonts::{
     Contour, Font, GlyphAtlas, GlyphProgram, Outline, Segment, loop_blinn,
 };
@@ -27,7 +27,7 @@ fn scaled_outline(font: &Font<'_>, ch: char, size: f32) -> Outline {
 
 /// Glyphs with very different segment/piece counts (`'-'`, `'I'`, `'A'`, `'B'`,
 /// `'g'`, `'@'`, `'⌨'`) produce the exact same canonical kernel key AND resolve
-/// to the exact same JIT-compiled `CompiledKernel` pointer — zero recompiles
+/// to the same schema without any further machine emission — zero recompiles
 /// across the whole font.
 #[test]
 fn glyphs_with_different_piece_counts_share_one_compiled_program() {
@@ -36,7 +36,8 @@ fn glyphs_with_different_piece_counts_share_one_compiled_program() {
     let sample = ['-', 'I', 'A', 'B', 'g', '@', '⌨'];
     let mut counts = Vec::new();
     let mut keys = Vec::new();
-    let mut code_ptrs = Vec::new();
+    let mut schemas = Vec::new();
+    let mut emitted = None;
 
     let half = Kernel::constant(0.5);
     for ch in sample {
@@ -49,13 +50,25 @@ fn glyphs_with_different_piece_counts_share_one_compiled_program() {
         let sig = kernel.link_signature();
         keys.push((ch, sig.expanded.key.clone(), sig.composition.clone()));
 
-        let centered = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
+        let centered = kernel.at([Kernel::x().add(&half), Kernel::y().add(&half)]);
         let manifold = pixelflow_core::Lattice::new([TILE, TILE]).compile(&centered);
-        let code = manifold
-            .resident_entries()
-            .next()
-            .expect("compiled glyph manifold must have a resident code entry");
-        code_ptrs.push((ch, std::ptr::from_ref(code)));
+        let schedule_count = manifold.schedule_params().count();
+        assert_eq!(
+            schedule_count, 1,
+            "compiled glyph manifold must declare 1 schedule param"
+        );
+        schemas.push((
+            ch,
+            manifold.extent(),
+            manifold.uniforms().len(),
+            schedule_count,
+        ));
+        let emissions = pixelflow::CompilerActivity::snapshot().emissions;
+        assert_eq!(
+            *emitted.get_or_insert(emissions),
+            emissions,
+            "glyph '{ch}' emitted new code"
+        );
     }
 
     let min_pieces = counts.iter().map(|&(_, n)| n).min().unwrap();
@@ -74,11 +87,12 @@ fn glyphs_with_different_piece_counts_share_one_compiled_program() {
         );
     }
 
-    let (first_ch, first_ptr) = code_ptrs[0];
-    for &(ch, ptr) in &code_ptrs[1..] {
+    let (first_ch, first_ext, first_uniforms, first_sched) = schemas[0];
+    for &(ch, ext, uniforms, sched) in &schemas[1..] {
         assert_eq!(
-            ptr, first_ptr,
-            "glyph '{ch}' compiled a separate CompiledKernel instead of reusing '{first_ch}'"
+            (ext, uniforms, sched),
+            (first_ext, first_uniforms, first_sched),
+            "glyph '{ch}' produced a different Manifold schema than '{first_ch}'"
         );
     }
 }
@@ -141,7 +155,7 @@ fn one_glyph_program_bakes_every_glyph_matching_reference() {
         let from_program = program.bake(&outline);
         let centered = loop_blinn::glyph(&outline)
             .kernel()
-            .at(Kernel::x().add(&half), Kernel::y().add(&half));
+            .at([Kernel::x().add(&half), Kernel::y().add(&half)]);
         let compiled = pixelflow_core::Lattice::new([TILE, TILE]).compile(&centered);
         let from_glyph = Lattice::frame(TILE as usize, TILE as usize)
             .collapse(&compiled)
@@ -221,7 +235,7 @@ fn loop_bound_is_a_schedule_param_distinct_from_frame_uniforms() {
     let sched = ScheduleParam::new(8);
     let frame = Kernel::input(8.0);
     assert_eq!(sched.stage(), BindingStage::Schedule);
-    assert_eq!(frame.stage(), BindingStage::Frame);
+    assert_eq!(frame.uniforms()[0].id.stage(), BindingStage::Frame);
 
     // Distinct canonical keys: Schedule-stage bound vs Frame-stage bound.
     let by_schedule = Kernel::sum_schedule(sched, |i| Kernel::x().add(i));

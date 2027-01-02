@@ -123,7 +123,9 @@ impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
                 return;
             }
         }
-        if self.collapse_projection(range,words) {return;}
+        if self.collapse_projection(range, words) {
+            return;
+        }
         if !self.has_spans() {
             self.write_region(range, words);
             return;

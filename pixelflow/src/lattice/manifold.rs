@@ -374,7 +374,12 @@ impl Manifold {
 }
 
 impl SourceProgram {
-    fn bind(self, extent: [u32; 2], linked: jit_cache::Linked<()>, compiled: Vec<(bounds::Axes, Arc<CompiledKernel>)>) -> Manifold {
+    fn bind(
+        self,
+        extent: [u32; 2],
+        linked: jit_cache::Linked<()>,
+        compiled: Vec<(bounds::Axes, Arc<CompiledKernel>)>,
+    ) -> Manifold {
         let source = self;
 
         let defaults = Bindings::new(&linked.uniforms);
@@ -876,27 +881,45 @@ impl Manifold {
         unsafe { self.collapse_at(region, [range.x0(), range.y0()], out.as_mut_ptr().cast()) }
     }
 
+    fn draw_bindings(&self, range: crate::IndexRange) -> (&[f32], *const *const f32) {
+        let uniforms = self
+            .uniforms
+            .values()
+            .unwrap_or_else(|open| panic!("Manifold: {open}"));
+        if let Some(cache) = &self.state.cache {
+            cache.prepare(uniforms, range);
+        }
+        (uniforms, self.state.directory.bases())
+    }
+
     /// A factorization proves addresses over its finite demand. Other
     /// regions use the resident span schedule over absolute coordinates.
     pub(crate) fn collapse_projection<T: crate::lattice::backend::Sample>(
-        &self, range: crate::IndexRange, out: &mut [T],
+        &self,
+        range: crate::IndexRange,
+        out: &mut [T],
     ) -> bool {
-        let Some(cuts) = &self.state.codes.cuts else {return false};
-        if [range.x0(),range.y0()] != [0,0] || cuts.extent() != [range.width(),range.rows()] {return false}
-        assert_eq!(out.len(),range.width()*range.rows());
-        let uniforms=self.uniforms.values().unwrap_or_else(|open|panic!("Manifold: {open}"));
-        let tables=self.state.directory.bases();
+        let Some(cuts) = &self.state.codes.cuts else {
+            return false;
+        };
+        if [range.x0(), range.y0()] != [0, 0] || cuts.extent() != [range.width(), range.rows()] {
+            return false;
+        }
+        assert_eq!(out.len(), range.width() * range.rows());
+        let (uniforms, tables) = self.draw_bindings(range);
         // SAFETY: Sample is a word, the finite projection covers the checked
         // dense output, and its bindings live until all stages return.
         unsafe {
             cuts.collapse(
                 crate::codegen::internal::factored::CallerBindings {
-                    uniform_decls: &self.state.codes.link.decls,
+                    uniform_decls: &self.uniforms.link.decls,
                     uniform_values: uniforms,
                     buffer_decls: &self.state.codes.slots,
                     table_bases: tables,
                 },
-                crate::codegen::internal::factored::OutputPlane {ptr:out.as_mut_ptr().cast()},
+                crate::codegen::internal::factored::OutputPlane {
+                    ptr: out.as_mut_ptr().cast(),
+                },
             );
         }
         true
@@ -921,18 +944,12 @@ impl Manifold {
             .collapse(self);
             return;
         }
-        let uniforms = self
-            .uniforms
-            .values()
-            .unwrap_or_else(|open| panic!("Manifold: {open}"));
-        let tables = self.state.directory.bases();
-        if let Some(cache) = &self.state.cache {
-            cache.prepare(
-                uniforms,
-                crate::IndexRange::new(origin[0], origin[1], region.width, region.rows),
-            );
-        }
-        let shape = bounds::fixed([region.width as u32, region.rows as u32]);
+        let (uniforms, tables) = self.draw_bindings(crate::IndexRange::new(
+            origin[0],
+            origin[1],
+            region.width,
+            region.rows,
+        ));
         let context = CallContext {
             tables,
             uniforms: uniforms.as_ptr(),
@@ -947,6 +964,7 @@ impl Manifold {
             unsafe { code.call_tables(context, out) };
             return;
         }
+        let shape = bounds::fixed([region.width as u32, region.rows as u32]);
         // Dense 2D collapse with no resident pre-compiled entry can be
         // contravariantly linearized onto a 1D `[W * H, 1]` sweep with at most
         // 1 tail store instead of `H` per-row tail stores.
