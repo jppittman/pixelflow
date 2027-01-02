@@ -10,11 +10,11 @@
 
 use std::sync::Arc;
 
-use pixelflow_core::{
-    CellGridMetrics, CellGridProgram, CellGridShape, DiscreteManifold, IndexRange, Kernel, Lattice,
-};
+use pixelflow_core::{DiscreteManifold, IndexRange, Kernel, Lattice};
 use pixelflow_graphics::render::Pixel;
-use pixelflow_graphics::render::cell_grid::{CellGridTables, CellGridView};
+use pixelflow_graphics::render::cell_grid::{
+    CellGridMetrics, CellGridProgram, CellGridShape, CellGridSnapshot, CellGridView,
+};
 use pixelflow_graphics::render::color::{Bgra8, Rgba8};
 use pixelflow_graphics::render::scene::compile_cell_grid_for;
 
@@ -254,10 +254,10 @@ fn cell_grid_packed_manifold_and_view_parity_rgba8_bgra8_native_and_scaled() {
         let view_frame = view.frame(
             shape,
             metrics,
-            border,
-            CellGridTables {
+            CellGridSnapshot {
                 cells: cells.clone(),
                 atlas: atlas.clone().into(),
+                border,
             },
         );
         let mut view_out = vec![0u32; w * h];

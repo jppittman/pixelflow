@@ -26,7 +26,7 @@ two kernels has two representations with the same denotation:
 | Mechanism | Linking model | Boundary | What crosses the boundary |
 |---|---|---|---|
 | **Splicing / `expand_refs`** | **Static linking** | Collapsed into one DAG | Wire IR (`Canonical`) — full term for rewrites, `Dwrt`, fusion |
-| **`ExprData::Ref` / `Apply`** | **Dynamic linking** | Preserved as a named unit | `KernelRef` contract (identity, signature, variance/cofactors, cost matrix) + realizations (`Option<Canonical>`, native `impls`) |
+| **`ExprData::Ref` / `Apply`** | **Dynamic linking** | Preserved as a named unit | `KernelRef` contract (identity, signature, axis key with derived wire masks, cost matrix) + realizations (`Option<Canonical>`, native `impls`) |
 
 Today, `KernelStore` (`pixelflow-ir/src/store.rs`) holds live in-memory
 `Kernel` ASTs keyed by process-local `KernelKey`s, and `passes::link` always
@@ -369,7 +369,7 @@ KernelUnit
 │   │   ├── range    : RangeSort         // Real | Int | Mask | Record([FieldSort])
 │   │   ├── uniforms : [UniformSchema]   // (sort: Real | Count, default: Option<f32>) in slot order
 │   │   └── buffers  : [BufferSchema]    // (width: u32, height: u32) in slot order
-│   ├── dependencies : DependencySummary // output/factor variance + formal→actual pullback map
+│   ├── dependencies : Variance // output support, legacy wire masks derived from it
 │   ├── cost_matrix  : Option<CostMatrix>// sparse M[S, op] counts (2026-12-22 proposal)
 │   └── assumptions  : AssumptionFlags   // total, pure, no_dwrt_required, domain_guards
 ├── export : ExportBinding               // per-artifact naming (NOT part of Contract / collision checks)
@@ -582,7 +582,7 @@ CPU ISA lives exclusively in `pixelflow-codegen/src/mod.rs`.
 | 4 KiB-aligned PIC emission (`Machine.code` → `.o`) | **Implemented** (`emit/asm.rs`, `linker/object.rs`) | Emitted directly into ELF64 / Mach-O64 `.o` sections with `align(4096)` and `pfc` AOT CLI. |
 | `Canonical` wire IR codec (`WireIr`, tags `0..=16`) | **Implemented** (`linker/wire.rs`) | Versioned `v1alpha4` envelope (`Lit::Int` tag 15, `Precision` tag 16), `PortableKey`, validated decoder, and slot-preserving bound-term transport (`write_bound_term`/`read_bound_term`), retiring `jit_cache/archive.rs::read_arena` and `pixelflow-core`'s duplicate `term.rs` wire codec. |
 | Single global registry (`LinkRegistry::global()`) | **Implemented** (`linker/dynamic_link.rs`, `linker/mod.rs`) | Owns `Contract`s, optional IR bodies (bridged to `KernelStore`), `NativeImpl`s, and the compiled-kernel index (`install_compiled`, `linked_tile`), retiring `jit_cache/linked.rs`, `Cache.linked`, and `aot::link`. Atomic validation rejects bad digests, forged keys, and foreign-tier-only payloads before mutating registry state. |
-| Typed I/O signature & `CostMatrix` on `Contract` | **Implemented** (`linker/v1alpha1.rs`, `linker/object.rs`) | `KernelSignature`, `DependencySummary`, and `CostMatrix` losslessly unified onto `pixelflow_ir::operations::OperationMatrix` (`u128` counts preserving fold trips; bumped ABI to `v1alpha4` so `v1alpha1` blobs fail with `VersionMismatch`). |
+| Typed I/O signature & `CostMatrix` on `Contract` | **Implemented** (`linker/v1alpha1.rs`, `linker/object.rs`) | `KernelSignature`, `Variance`, and `CostMatrix` losslessly unified onto `pixelflow_ir::operations::OperationMatrix` (`u128` counts preserving fold trips; bumped ABI to `v1alpha4` so `v1alpha1` blobs fail with `VersionMismatch`). |
 | E-graph LTO (`LinkOracle` seam) | **Implemented** (`pixelflow-search/src/runtime/tiles/invocation.rs`, `egraph/cost.rs`, `linker/dynamic_link.rs`) | `CostModel::with_oracle`, `Prices`, `TileWork` inventory, `ApplicationSearch`, and `impl LinkOracle for LinkRegistry` price `ENode::Ref` in O(1) from ABI `CostMatrix` + `call_overhead`, refuse opaque inlining, and return `OptimizationError::OpaqueRef` under `Dwrt` with zero `pixelflow-search → pixelflow-codegen` dependency. |
 | `.o`/`.a`/`.so`/`.dylib` emission, `dlopen` & build-time linking | **Implemented** (`linker/object.rs`, `linker/loader.rs`, `linker/dynamic_link.rs`, `pfc`) | `load_shared_object`, `register_manifest`, and target-portable `register_static_units` all register into `LinkRegistry`. `pixelflow-svg` (`include_svg!`) is migrated off `FrozenLayer`/`aot::link`; same-host `SceneLibrary` keeps its exact CPU-feature check via `aot::host_slot`/`aot::resident`. |
 | `kernel!` external `Ref` emission | **Planned** (`pixelflow-frontend/src/emit/arena.rs`) | Emit portable `ExternalKernelDesc` / `Ref` references for cross-unit macro calls (**Next slice**). |

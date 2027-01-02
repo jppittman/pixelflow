@@ -121,7 +121,7 @@ fn solve(
             if let Some((parent_fold, range, parent_init, parent_acc, parent_monoid)) = outer {
                 let (f, lo, hi) = parent_fold.over(range);
                 let new_step = plan.op(
-                    parent_monoid.op(),
+                    crate::ir::internal::monoid_op(parent_monoid),
                     alloc::vec![HeadRef::Class(parent_acc), result],
                 );
                 result = plan.fold(f, [lo, hi], [HeadRef::Class(parent_init), new_step]);

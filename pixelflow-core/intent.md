@@ -8,8 +8,6 @@ can itself be read as a field.
   immutable tables and the meaning of a sample at an index.
 - [Target placement](../pixelflow/src/lattice/backend/intent.md) at the point of demand.
   The same kernel can be prepared for different targets and extents.
-- The [raster team](../pixelflow/src/raster/intent.md) that partitions CPU output and joins
-  all writers before a caller can read it.
 - Library combinators for [explicit finite quadrature](src/quadrature.rs) and
   [spherical harmonics](src/harmonics.rs). A caller supplies the integration rule.
 
@@ -42,12 +40,8 @@ connect four steps.
   measure the hot binding and collapse paths separately from compilation.
 
 ## Behind
-- As of 2026-12-22 [cell grids](../pixelflow/src/lattice/cell_grid.rs) still carry geometry
-  and background colour in core. [Language decision D13](../docs/language/2026-09-25-the-language-is-kernel.md)
-  assigns that vocabulary to a consumer.
 - The crate declares `no_std`, while [manifold storage](../pixelflow/src/lattice/manifold.rs)
-  and [raster synchronization](../pixelflow/src/raster/mod.rs) explicitly use `std`.
-  The public extent remains two `u32` values.
+  explicitly uses `std`. The public extent remains two `u32` values.
 
 ## Decided in
 [Evaluation](../docs/DENOTATION.md#5-the-lattice-and-evaluation) ·

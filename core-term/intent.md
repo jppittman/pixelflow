@@ -26,8 +26,8 @@ input into a grid of cells and answers PixelFlow frame requests.
   frame or supplies the initial background when a drawable exists.
 
 ## Never
-- Keep terminal semantics here. [Grid layout and field construction](../pixelflow/src/lattice/cell_grid.rs)
-  and [scene specialization](../pixelflow-graphics/src/render/cell_grid.rs)
+- Keep terminal semantics here. [Grid layout and field construction](../pixelflow-graphics/src/render/cell_grid/grid.rs)
+  and [scene specialization](../pixelflow-graphics/src/render/cell_grid/mod.rs)
   sit across the rendering boundary. No native emitter, IR construction
   or pixel writes in the app. Compiler crates are [dev dependencies](Cargo.toml).
 - No waiting in a handler and no sending from one. Return an effect.
@@ -56,8 +56,6 @@ to show. Returning a scene records its generation.
 December 2026. `build_scene` comments describe a metric-only rebind.
 `CellGridView::frame` currently specializes on both shape and metrics.
 The older `CellGridPackedManifold` has a different binding contract.
-The [language proposal](../docs/language/2026-09-25-the-language-is-kernel.md)
-D13 still raises the placement of grid-specific types.
 
 ## Decided in
 [Discrete kernels](../docs/DENOTATION.md#6-discrete-kernels) ·

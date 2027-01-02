@@ -355,7 +355,8 @@ fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprDat
                     .iter()
                     .map(|k| placed[&Arc::as_ptr(&k.inner)])
                     .collect();
-                b.push_nary(*op, &children)
+                super::variance::At::compose(&mut b, *op, &children)
+                    .unwrap_or_else(|| b.push_nary(*op, &children))
             }
             Built::Apply(_, operands) => {
                 stack.push((kernel, true));
@@ -377,7 +378,8 @@ fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprDat
         .iter()
         .map(|k| placed[&Arc::as_ptr(&k.inner)])
         .collect();
-    let root = b.push_nary(op, &children);
+    let root = super::variance::At::compose(&mut b, op, &children)
+        .unwrap_or_else(|| b.push_nary(op, &children));
     b.finish(&[root])
 }
 
@@ -1488,9 +1490,30 @@ impl Kernel {
         // (docs/language/2026-09-09-composition-is-linking.md §8).
         let mut b = Builder::new();
         let mut env = self.inner.env.clone();
-        let x = splice(&mut b, &mut env, cx.root(), &cx.inner.env);
-        let y = splice(&mut b, &mut env, cy.root(), &cy.inner.env);
-        let root = substitute_vars(&mut b, self.root(), &[(0, x), (1, y)]);
+        // Preserve the positional binding schema even when a named body
+        // ignores an argument. Never copy its graph or capture its index.
+        let support = match self.root().get() {
+            ExprData::Ref(k) => k.variance(),
+            _ => crate::ir::Variance::COORDS,
+        };
+        let mut actual = |axis: Axis, arg: &Kernel| {
+            if support.depends_on(axis.var()) {
+                return splice(&mut b, &mut env, arg.root(), &arg.inner.env);
+            }
+            for &decl in arg.inner.env.buffers.iter() {
+                env.slot_for_buffer(decl);
+            }
+            for &decl in arg.inner.env.uniforms.iter() {
+                env.slot_for_uniform(decl);
+            }
+            b.push_lit(Lit::Real(0.0))
+        };
+        let x = actual(Axis::X, cx);
+        let y = actual(Axis::Y, cy);
+        let root = match self.root().get() {
+            ExprData::Ref(k) => b.push_apply(k.clone(), x, y),
+            _ => substitute_vars(&mut b, self.root(), &[(0, x), (1, y)]),
+        };
         let mut buffers = self.inner.buffers.clone();
         merge_buffer_data(&mut buffers, &cx.inner.buffers);
         merge_buffer_data(&mut buffers, &cy.inner.buffers);
@@ -2630,6 +2653,21 @@ mod tests {
         let z = a.push_const(0.);
         let read = a.push_gather(buf, z, z);
         Kernel::from_parts(a, read)
+    }
+
+    #[test]
+    fn a_bound_set_can_select_one_named_buffer_and_an_axis() {
+        let id = BufferIdentity::mint();
+        let field = read_buffer(id)
+            .by_ref()
+            .add(&read_buffer(BufferIdentity::mint()))
+            .add(&Kernel::x());
+        let (key, _) = field.factor_over(|input| {
+            matches!(input, crate::ir::variance::KernelInput::X)
+                || matches!(input, crate::ir::variance::KernelInput::Buffer(b) if b.id == id)
+        });
+        assert_eq!(key.value.len(), 2);
+        assert!(key.schedule.is_empty());
     }
 
     #[test]

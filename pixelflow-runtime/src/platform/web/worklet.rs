@@ -30,8 +30,7 @@ pub(crate) struct Device {
 impl Device {
     /// Publish the resident modules on the principal, then hand the device over.
     pub(crate) fn publish(sink: WindowId, target: AudioTarget) {
-        for entry in target.signal.resident_entries() {
-            let (id, bytes) = entry.module();
+        for (id, bytes) in target.signal.wasm_modules() {
             // SAFETY: the browser copies the module before returning.
             unsafe { prepare(id, bytes.as_ptr(), bytes.len()) };
         }

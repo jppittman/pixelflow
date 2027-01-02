@@ -394,9 +394,59 @@ the Boolean shadow of the forward derivative. A kernel `f : D → T` is
 when it factors through the projection onto one axis, and *varying*
 otherwise; `Const ⊑ Uniform ⊑ Varying` is the order on the projections. An
 e-class's variance is the intersection over its nodes, `var(C) = ⋂_{n∈C}
-var(n)`, a greatest fixpoint. The analysis the compiler runs is this
-factorization, not a separate concept.
+var(n)`, a greatest fixpoint. The compiler conservatively approximates these dependencies.
 Spatial invariance alone never grants an earlier binding stage (§2).
+
+For bound inputs `B` and remaining inputs `F`, a sufficient key `h`
+witnesses `f(B,F) = g(h(B),F)`. Equal keys imply equal results for
+every fixed `F`. Joining child keys refines their partitions. The raw
+axis specialization stores the join as bitwise union. Bounded labels
+retain producer identity, so `x+y` and `x*y` can have the same variance
+and still need two labels. A third distinct label rules out the two-port
+cut. Neither representation promises a minimum partition.
+
+The exact Ashenhurst–Curtis classes group assignments `b` by the residual
+function `F ↦ f(b,F)`. An axis is invariant if its singleton cut has one
+class. Boolean guards and word circuits group assignments by equal residual
+truth tables on up to five independent atoms. Every free assignment of every reader splits the same partition
+of the bound tuple. The free slots are local to each reader. Two bound
+assignments share a class exactly when all those observations agree.
+For example, AND and OR together distinguish `00`, `01 or 10`, and `11`.
+A bit varies if flipping it can cross a class boundary. Class ordinals
+use the ceiling of log₂ of the number of classes in shared bit planes.
+Each decoder evaluates its own residual at a class representative.
+Additional XOR-translated observations preserve parity alternatives
+using the same encoder. The e-graph records equality with the resulting
+programs. Scheduling still follows the operands of the chosen program.
+Affine strips use a separate exact arithmetic proof of equal values at
+equal row offsets. Downstream operations can merge those classes further.
+
+The IR represents a symbolic residual by its source DAG and the nodes
+where substitution stops. `At` composes the live operands of each layer.
+The variance query interprets those ports as axis bits, without copying
+the graph. An explicit cut opens named calls and takes the outermost
+bound-only expression on each live path. Hash-consed occurrences share
+a port. For example, cutting over X gives `exp(a*Y)` with producer `X`
+for `exp(X*Y)` and producer `X*X` for `exp((X*X)*Y)`. These are structural
+keys. Neither discovery nor substitution requires equality saturation.
+
+The compiler selects a bound set by input identity. Any subset
+of X, Y, uniform declarations and buffer declarations can vary together.
+Holding the remaining inputs fixed, agreement on `value` suffices for
+equal outputs. Its subset `schedule` records inputs to live fold endpoints.
+A gain can change the output without changing a trip count. A count can
+change both while remaining spatially uniform. The cost matrix requires
+direct uniform endpoints to price independent trip counts.
+
+A fold joins its initializer and outer bounds with the step after
+discharging both the index and accumulator. An empty fold reads only
+the initializer. An affine strip must agree across all those live inputs.
+
+For a named `f.at(u,v)`, substitute only the arguments read by `f`.
+Identity on those ports gives the original name. Otherwise the fixed
+two-slot IR uses zero for an unread port. The discarded expression has
+no edge to the application, even when it reads an open fold index.
+Declared uniform slots retain their positional order independently.
 
 **Every optimization is factoring.** CSE, loop-invariant code motion,
 broadcast, tiling and register allocation are one operation, "identify a

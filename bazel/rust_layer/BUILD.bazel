@@ -1,0 +1,19 @@
+load("@rules_rust//rust:defs.bzl", "rust_binary")
+
+exports_files([
+    "aspect.bzl",
+    "defs.bzl",
+    "transition.bzl",
+])
+
+rust_binary(
+    name = "rust_layer_tool",
+    srcs = ["tool.rs"],
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@crates//:proc-macro2",
+        "@crates//:quote",
+        "@crates//:syn",
+    ],
+)

@@ -74,7 +74,6 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [pixelflow-core](../pixelflow-core/intent.md) | Public kernel operations and how a finite demand becomes a result |
 | [Lattice](../pixelflow/src/lattice/intent.md) | Extent, regions, manifold binding, materialized planes and cache lifetime |
 | [Backend adapters](../pixelflow/src/lattice/backend/intent.md) | CPU and GPU placement, result shape and stages required for a pull |
-| [Raster](../pixelflow/src/raster/intent.md) | Disjoint CPU work partitions, worker ownership and synchronous completion |
 
 ## Graphics and assets
 
@@ -88,6 +87,7 @@ Start with [Denotation](DENOTATION.md) for the meaning of an expression and the 
 | [Fonts](../pixelflow-graphics/src/fonts/intent.md) | Face and glyph identity, layout, text kernels and reusable glyph artifacts |
 | [UI](../pixelflow-graphics/src/ui/intent.md) | Colour, interaction and labels in a common coordinate system |
 | [Render](../pixelflow-graphics/src/render/intent.md) | Packed scenes, cell grids, byte packing and frame targets |
+| [Cell grid](../pixelflow-graphics/src/render/cell_grid/intent.md) | Tile-grid geometry, metrics, channel/packed programs and cached views |
 | [Renderer actor](../pixelflow-graphics/src/render/renderer/intent.md) | Accepting owned frames, rendering a bound scene and handing off completion |
 | [Image comparisons](../pixelflow-graphics/tests/common/intent.md) | Shared RGB verification for integration fixtures |
 | [pixelflow-svg](../pixelflow-svg/intent.md) | Compile-time SVG inclusion, frozen layers and linked producers |

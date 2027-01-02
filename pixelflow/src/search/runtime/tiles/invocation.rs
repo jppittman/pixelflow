@@ -195,9 +195,6 @@ fn weighted_ops(ops: &OpMap<u128>, costs: &CostModel) -> u128 {
 pub struct RefContract {
     /// Free coordinate dependencies of the callee's output.
     pub variance: Variance,
-    /// Per-axis cofactor masks (`[X_cofactor, Y_cofactor]`): which coordinates
-    /// the callee actually reads when warped.
-    pub cofactors: [Variance; 2],
     /// Unweighted operation counts in constant, X, Y, and XY rows.
     pub operations: OperationMatrix,
     /// Fixed per-call overhead (in abstract cost units) carried by the ABI contract.
@@ -209,26 +206,13 @@ pub struct RefContract {
 }
 
 impl RefContract {
-    /// Pull back this contract's output dependencies through a coordinate warp `[cx, cy]`.
-    #[must_use]
-    pub const fn pullback_variance(&self, warp: [Variance; 2]) -> Variance {
-        let mut pulled = self.variance.without(Variance::COORDS);
-        if !self.cofactors[0].is_const() {
-            pulled = pulled.union(warp[0]);
-        }
-        if !self.cofactors[1].is_const() {
-            pulled = pulled.union(warp[1]);
-        }
-        pulled
-    }
-
     /// Build a pulled-back [`Profile`] directly from `self.operations` without
     /// walking any IR body.
     #[must_use]
     pub fn profile(&self, actual: [Variance; 2]) -> Profile {
         Profile {
             operations: self.operations.pullback(actual),
-            scope: self.pullback_variance(actual),
+            scope: self.variance.pullback(actual),
         }
     }
 
@@ -246,7 +230,7 @@ impl RefContract {
         shape: LatticeShape,
         costs: &CostModel,
     ) -> u128 {
-        let scope = self.pullback_variance(actual);
+        let scope = self.variance.pullback(actual);
         let pulled = self.factorization.pullback(actual, scope);
 
         let mut residual_ops = OpMap::<u128>::default();
@@ -544,14 +528,13 @@ mod tests {
             .unwrap();
         let contract = RefContract {
             variance: Variance::X,
-            cofactors: [Variance::X, Variance::CONST],
             operations: ops,
             call_overhead: 17,
             inlineable: false,
             factorization: RefFactorization::default(),
         };
         assert_eq!(
-            contract.pullback_variance([Variance::Y, Variance::COORDS]),
+            contract.variance.pullback([Variance::Y, Variance::COORDS]),
             Variance::Y
         );
         let profile = contract.profile([Variance::Y, Variance::CONST]);
@@ -666,7 +649,6 @@ mod tests {
         };
         let factored = RefContract {
             variance: Variance::COORDS,
-            cofactors: [Variance::X, Variance::Y],
             operations: ops.clone(),
             call_overhead: 0,
             inlineable: false,

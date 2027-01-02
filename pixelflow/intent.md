@@ -7,7 +7,7 @@
 ## Owns
 
 - Private compiler internals: [ir](src/ir/intent.md), [search](src/search/intent.md), [codegen](src/codegen/intent.md), [frontend](src/frontend/intent.md), and opt-in [pipeline](src/pipeline/intent.md).
-- Public language and evaluation surface: `Kernel`, `Uniform`, `Bits`, `Int`, `Cost`, `Monoid`, `BitMatrix`, [lattice](src/lattice/intent.md), `fastmath`, [raster](src/raster/intent.md), `linker`, and platform GPU surfaces.
+- Public language and evaluation surface: `Kernel`, `Uniform`, `Bits`, `Int`, `Cost`, `Monoid`, `BitMatrix`, [lattice](src/lattice/intent.md), and platform GPU surfaces.
 - The standalone `pfc` AOT compiler binary (`src/bin/pfc.rs`) and the `pipeline`
   tool runner (`src/bin/pipeline.rs`, feature `pipeline`).
 

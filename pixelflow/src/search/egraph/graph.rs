@@ -534,10 +534,12 @@ impl EGraph {
         // `node` is canonical, so each child is already its class's root; the
         // walk is the identity here and only hands the fact column the `Root`
         // it is indexed by. Read before the graph changes.
-        let variance = node.variance(
-            |key| self.ref_variance(key),
-            |child| self.saturation.var_fact[self.graph.columns.root(child)],
-        );
+        let variance = super::quotient::keys::variance(self, node).unwrap_or_else(|| {
+            node.variance(
+                |key| self.ref_variance(key),
+                |child| self.saturation.var_fact[self.graph.columns.root(child)],
+            )
+        });
         let enclosure = super::enclosure::eval_node(&node, |child| {
             self.saturation.enclosure_fact[self.graph.columns.root(child)]
         });

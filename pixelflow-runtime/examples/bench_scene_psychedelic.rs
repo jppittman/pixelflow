@@ -62,7 +62,7 @@ fn psych_channel(y_weight: f32, clock: Uniform) -> Kernel {
     raw.div(&raw.abs().add(&k(1.0))).add(&k(1.0)).mul(&k(0.5))
 }
 
-fn packed_scene() -> Scene {
+fn packed_scene() -> Scene<Rgba8> {
     // One clock, read by all three channels: one argument in the fused
     // program, and the bench holds it at its default.
     let clock = Uniform::new(0.0);
@@ -80,11 +80,11 @@ fn packed_scene() -> Scene {
     // §5.3) that an extraction change must report on both production shapes.
     println!("  packed kernel: compiled in {compile_time:?}");
     let block = program.block();
-    Scene::Packed(program.frame_with(&block))
+    Scene::from(program.frame_with(&block))
 }
 
 /// Median ns/pixel over `runs` frames, after `warm` warm-up frames.
-fn time_ns_per_px(scene: &Scene, threads: usize, warm: usize, runs: usize) -> f64 {
+fn time_ns_per_px(scene: &Scene<Rgba8>, threads: usize, warm: usize, runs: usize) -> f64 {
     let mut frame = Frame::<Rgba8>::new(WIDTH as u32, HEIGHT as u32);
     let (reply, frames) = std::sync::mpsc::channel();
     let (renderer, _seat) = renderer::start(RunQueue::shared(), threads, reply);

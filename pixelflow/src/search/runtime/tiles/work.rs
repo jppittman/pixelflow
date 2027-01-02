@@ -250,12 +250,10 @@ impl<'a, F: Fn(crate::ir::KernelKey) -> Option<OperationMatrix>> Inventory<'a, F
                 }
                 ExprData::Apply(k) => {
                     if let Some(m) = (self.ref_ops)(k.key()) {
-                        let mut kids = n.children();
-                        let actual = [
-                            kids.next().map_or(Variance::CONST, |c| scopes[c]),
-                            kids.next().map_or(Variance::CONST, |c| scopes[c]),
-                        ];
-                        let pulled = m.pullback(actual);
+                        let [x, y] = *n.kids() else {
+                            panic!("an application needs both coordinates");
+                        };
+                        let pulled = m.pullback([scopes[x], scopes[y]]);
                         add_matrix(&mut counts, &pulled, RowTarget::Preserve);
                     }
                 }
@@ -290,12 +288,7 @@ impl<'a, F: Fn(crate::ir::KernelKey) -> Option<OperationMatrix>> Inventory<'a, F
                                     add_matrix(&mut local, child_m, target);
                                 }
                             }
-                            ExprData::Ref(k) => {
-                                if let Some(m) = (self.ref_ops)(k.key()) {
-                                    add_matrix(&mut local, &m, target);
-                                }
-                            }
-                            ExprData::Apply(k) => {
+                            ExprData::Ref(k) | ExprData::Apply(k) => {
                                 if let Some(m) = (self.ref_ops)(k.key()) {
                                     add_matrix(&mut local, &m, target);
                                 }

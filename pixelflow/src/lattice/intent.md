@@ -31,11 +31,11 @@
 ## Never
 - No implicit pixel shift on an ordinary bake. `PlaneRegion` keeps its origin private. Index regions check representability, `rows` samples pixel centres, and `eval_at` supplies a point. A pitched output must fit the entire region.
 - Materialization never resamples a body that crosses between words and reals, nor a call whose result is read as a word. Interpolation would produce a word neither sample held.
-- No choice of SIMD width or instruction form. [Raster](../raster/intent.md) partitions the output. [Codegen](../../../pixelflow/src/codegen/intent.md) compiles the traversal inside a region.
+- No choice of SIMD width or instruction form. [Codegen](../../../pixelflow/src/codegen/intent.md) compiles the traversal inside a region.
 
 ## Contract
-- [Domain and table](mod.rs) expose `frame`, `index`, `index2`, `on`, `coord`, `DiscreteManifold::kernel` and `bilinear`. The table shares immutable samples.
-- [CPU demands](backend/cpu.rs) include `scanline`, `from_buffer`, `collapse` and `collapse_row`. `collapse_rows` writes floats and `collapse_int_rows` preserves packed bits at the supplied stride.
+- [Domain and table](mod.rs) expose `frame`, `index`, `index2`, `on`, `DiscreteManifold::kernel` and `bilinear`. The table shares immutable samples.
+- [CPU demands](backend/cpu.rs) include `scanline`, `from_buffer` and `collapse`. `collapse_rows` writes floats and `collapse_int_rows` preserves packed bits densely.
 - [Rows](manifold.rs) are pulled in blocks of any length on the calling thread.
   `export_row` extracts a field once and `compile_row` links it, or extracts it
   itself. Every region shares that extraction, so a sample does not depend on
@@ -45,11 +45,10 @@
 [Law and binding tests](tests.rs) cover nonzero origins, tails and uniform identity.
 Record tests retain the shared mask’s owner.
 Word tests compare table lookups, bit counts, costs, bit matrices and word folds with scalar Rust. Rebinding a word table leaves the optimizer and code cache counters unchanged.
-[Raster tests](../raster/tests.rs) carry open arguments through an image.
 Product tests compare a scalar oracle, partial groups, different monoids and changing snapshots. Floating reductions can regroup.
 
 ## Behind
-As of 2026-12-22 nearest and bilinear reads still lift coordinates in core, and [cell geometry](cell_grid.rs) includes a background colour. See
+As of 2026-12-22 nearest and bilinear reads still lift coordinates in core. See
 [language decisions D10 and D13](../../../docs/language/2026-09-25-the-language-is-kernel.md).
 
 ## Decided in

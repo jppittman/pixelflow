@@ -10,8 +10,8 @@
 //! Compare the first frame with a process that warms the atlas instead.
 
 use actor_scheduler::{Message, RunQueue};
-use pixelflow_core::{CELL_STRIDE, CellGridMetrics, CellGridShape};
 use pixelflow_graphics::fonts::{Font, GlyphAtlas};
+use pixelflow_graphics::render::cell_grid::{CELL_STRIDE, CellGridMetrics, CellGridShape};
 use pixelflow_graphics::render::color::PlatformPixel;
 use pixelflow_graphics::render::frame::Frame;
 use pixelflow_graphics::render::renderer::{self, RenderRequest};

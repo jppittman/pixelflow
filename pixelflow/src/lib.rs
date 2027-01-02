@@ -14,7 +14,7 @@ extern crate alloc;
 
 pub(crate) mod codegen;
 
-pub mod fastmath;
+pub(crate) mod fastmath;
 
 pub(crate) mod frontend;
 
@@ -25,20 +25,19 @@ pub mod lattice;
 #[cfg(feature = "pipeline")]
 pub(crate) mod pipeline;
 
-pub mod raster;
-
 pub(crate) mod search;
 
 #[cfg(test)]
 mod tests;
 
-pub use fastmath::FastMathGuard;
+pub(crate) use fastmath::FastMathGuard;
 pub use ir::arena::UniformDecl;
 pub use ir::contraction::{self, Algebra, inner_product};
 pub use ir::{BitMatrix, Bits, Cost, Int, Kernel, Monoid, Uniform};
 
 pub use lattice::BilinearSampler;
 pub use lattice::exports::*;
+pub(crate) use lattice::manifold::PlaneRegion;
 pub use lattice::{
     Collapse, Cpu, DiscreteManifold, Lattice, LatticeBackend, LatticeKernel, Record, RecordField,
     RecordKernel, RecordTable,

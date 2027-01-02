@@ -158,10 +158,11 @@ impl OperationSummary {
         );
         let scopes = variance::table(arena.dag());
         let mut counts = [OpMap::<u32>::splat(0); ROWS.len()];
-        let mut live_folds = None;
-        for n in arena.at(root).descendants() {
+        let live = variance::live_uses(arena.at(root));
+        let mut has_folds = false;
+        for n in arena.dag().iter().filter(|&n| live[n] != 0) {
             if let ExprData::Fold(_) = n.get() {
-                live_folds.get_or_insert_with(|| arena.dag().side_table(false))[n] = true;
+                has_folds = true;
                 continue;
             }
             if !scopes[n].depends_on_binder() {
@@ -171,8 +172,8 @@ impl OperationSummary {
                     .expect("more operations than arena indices");
             }
         }
-        let reductions = if let Some(live) = live_folds {
-            reductions(arena, &scopes, |n| live[n], |_| {})
+        let reductions = if has_folds {
+            reductions(arena, &scopes, |n| live[n] != 0, |_| {})
         } else {
             Vec::new()
         };
@@ -227,8 +228,8 @@ impl OperationSummary {
             reductions: &self.reductions,
             trips,
         }
-        .aggregate(schedule, self.fixed(), |i, steps, combines| {
-            Ok(self.reductions[i].local(FoldSchedule::Projected, steps, combines))
+        .aggregate(schedule, self.fixed(), |i, steps| {
+            Ok(self.reductions[i].local(FoldSchedule::Projected, steps))
         })
     }
 
@@ -317,7 +318,7 @@ pub enum MatrixError {
 
 /// A piecewise polynomial matrix over the uniform endpoints of rectangular
 /// ranges. For a reduction with trip count `n`, its contribution is
-/// `n * (body + sum(children)) + max(n - 1, 0) * combine`. The retained
+/// `n * (step + sum(children))`. The retained
 /// reduction DAG keeps products factored, including shared nested folds.
 pub struct SymbolicMatrix<'a> {
     summary: &'a OperationSummary,
@@ -355,10 +356,7 @@ impl SymbolicMatrix<'_> {
     pub fn contract(&self, weights: &OpMap<usize>) -> Result<SymbolicRows<'_>, MatrixError> {
         let mut terms = Vec::with_capacity(self.summary.reductions.len());
         for r in &self.summary.reductions {
-            terms.push((
-                r.local(FoldSchedule::Projected, 1, 0).contract(weights)?,
-                r.local(FoldSchedule::Projected, 0, 1).contract(weights)?,
-            ));
+            terms.push(r.local(FoldSchedule::Projected, 1).contract(weights)?);
         }
         Ok(SymbolicRows {
             matrix: self,
@@ -398,152 +396,10 @@ impl SymbolicMatrix<'_> {
 pub struct SymbolicRows<'a> {
     matrix: &'a SymbolicMatrix<'a>,
     fixed: RowTotals,
-    terms: Box<[(RowTotals, RowTotals)]>,
-}
-
-/// Target-priced dependency rows carried by a linked scene. Only fold edges,
-/// argument slots and scalar coefficients cross the build boundary.
-pub struct LinkedRows {
-    summary: OperationSummary,
-    schedule: FoldSchedule,
-    fixed: RowTotals,
-    terms: Box<[(RowTotals, RowTotals)]>,
-}
-
-impl LinkedRows {
-    /// Restore an original build-local coefficient stream. The caller
-    /// supplies slots in the same order used by [SymbolicRows::write].
-    ///
-    /// # Panics
-    /// Rejects invalid fold headers, forward edges and unknown slots.
-    pub fn read(mut word: impl FnMut() -> u128, inputs: &[crate::ir::Uniform]) -> Self {
-        let fixed = ROWS.map(|_| word());
-        let schedule = match word() {
-            0 => FoldSchedule::Inline,
-            1 => FoldSchedule::Projected,
-            _ => panic!("invalid fold scope"),
-        };
-        let count = usize::try_from(word()).expect("fold count");
-        let mut reductions = Vec::with_capacity(count);
-        let mut terms = Vec::with_capacity(count);
-        for i in 0..count {
-            let header = FoldHeader::from_bits(word()).expect("invalid linked fold");
-            let axes = match usize::try_from(word()).expect("row index") {
-                n if n == ROWS.len() => Variance::BINDERS,
-                n => ROWS[n],
-            };
-            let [lo, hi] = [(); 2].map(|_| {
-                let b = word();
-                if b & 1 == 0 {
-                    Bound::Lit(u64::try_from(b >> 1).expect("bound overflow"))
-                } else {
-                    Bound::Value(inputs[usize::try_from(b >> 1).expect("slot overflow")].identity())
-                }
-            });
-            let children = (0..word())
-                .map(|_| {
-                    let child = usize::try_from(word()).expect("child index");
-                    assert!(child < i, "invalid fold edge");
-                    child
-                })
-                .collect();
-            terms.push((ROWS.map(|_| word()), ROWS.map(|_| word())));
-            reductions.push(Reduction {
-                bounds: Ok((lo, hi)),
-                header,
-                axes,
-                children,
-                body: Default::default(),
-            });
-        }
-        Self {
-            summary: OperationSummary {
-                result: Variance::CONST,
-                base: Default::default(),
-                reductions: reductions.into_boxed_slice(),
-            },
-            schedule,
-            fixed,
-            terms: terms.into_boxed_slice(),
-        }
-    }
-
-    /// Bind schedule arguments with the same range and overflow semantics
-    /// used during compilation. A closed program needs no fold traversal.
-    ///
-    /// # Errors
-    /// Reports invalid counts, missing inputs and arithmetic overflow.
-    pub fn bind(
-        &self,
-        value: impl FnMut(UniformIdentity) -> Option<f32>,
-    ) -> Result<RowTotals, MatrixError> {
-        if self.terms.is_empty() {
-            return Ok(self.fixed);
-        }
-        let matrix = self.summary.symbolic(self.schedule)?;
-        matrix.weighted(self.fixed, &self.terms, value)
-    }
+    terms: Box<[RowTotals]>,
 }
 
 impl SymbolicRows<'_> {
-    /// Export prices, folding closed trip counts at build time.
-    ///
-    /// # Errors
-    /// Rejects unbound schedule values or overflow.
-    pub fn write(
-        &self,
-        inputs: &[crate::ir::Uniform],
-        mut word: impl FnMut(u128),
-    ) -> Result<(), MatrixError> {
-        let closed = self.matrix.parameters.is_empty();
-        let fixed = if closed {
-            self.bind(|_| None)?
-        } else {
-            self.fixed
-        };
-        for v in fixed {
-            word(v);
-        }
-        word(match self.matrix.schedule {
-            FoldSchedule::Inline => 0,
-            FoldSchedule::Projected => 1,
-        });
-        if closed {
-            word(0);
-            return Ok(());
-        }
-        word(self.terms.len() as u128);
-        for (r, (step, combine)) in self.matrix.summary.reductions.iter().zip(&self.terms) {
-            word(r.header.to_bits());
-            word(if r.axes.depends_on_binder() {
-                ROWS.len()
-            } else {
-                row(r.axes)
-            } as u128);
-            let (lo, hi) = r.bounds.expect("validated symbolic bounds");
-            for b in [lo, hi] {
-                word(match b {
-                    Bound::Lit(n) => u128::from(n) << 1,
-                    Bound::Value(id) => {
-                        let i = inputs
-                            .iter()
-                            .position(|u| u.identity() == id)
-                            .ok_or(MatrixError::Unbound(id))?;
-                        ((i as u128) << 1) | 1
-                    }
-                });
-            }
-            word(r.children.len() as u128);
-            for &c in &r.children {
-                word(c as u128);
-            }
-            for &v in step.iter().chain(combine) {
-                word(v);
-            }
-        }
-        Ok(())
-    }
-
     /// Read each distinct uniform endpoint once and evaluate the weighted
     /// rows. A caller can apply any number of frequency vectors afterwards.
     ///
@@ -553,26 +409,13 @@ impl SymbolicRows<'_> {
         &self,
         value: impl FnMut(UniformIdentity) -> Option<f32>,
     ) -> Result<RowTotals, MatrixError> {
-        self.matrix.weighted(self.fixed, &self.terms, value)
-    }
-}
-
-impl SymbolicMatrix<'_> {
-    fn weighted(
-        &self,
-        fixed: RowTotals,
-        terms: &[(RowTotals, RowTotals)],
-        value: impl FnMut(UniformIdentity) -> Option<f32>,
-    ) -> Result<RowTotals, MatrixError> {
         FoldWork {
-            reductions: &self.summary.reductions,
-            trips: self.trips(value)?,
+            reductions: &self.matrix.summary.reductions,
+            trips: self.matrix.trips(value)?,
         }
-        .aggregate(self.schedule, fixed, |i, steps, combines| {
-            let (step, combine) = &terms[i];
+        .aggregate(self.matrix.schedule, self.fixed, |i, steps| {
             let mut result = RowTotals::default();
-            result.accumulate(step, u128::from(steps), core::convert::identity)?;
-            result.accumulate(combine, u128::from(combines), core::convert::identity)?;
+            result.accumulate(&self.terms[i], u128::from(steps), core::convert::identity)?;
             Ok(result)
         })
     }
@@ -687,10 +530,8 @@ fn reductions<'a>(
 }
 
 impl Reduction {
-    // Project the two local coefficients separately, even when the combine
-    // operation also occurs in the body. A cell sums at most four u32 counts
-    // times a u64 and one u64 combine count. Only nesting can exceed u128.
-    fn local(&self, schedule: FoldSchedule, steps: u64, _combines: u64) -> OperationMatrix {
+    // The accumulator update is already an operation in the step.
+    fn local(&self, schedule: FoldSchedule, steps: u64) -> OperationMatrix {
         let axes = self.axes.without(Variance::BINDERS);
         let mut result = OperationMatrix::default();
         for (i, entries) in self.body.iter().enumerate() {
@@ -706,12 +547,12 @@ impl Reduction {
         &self,
         n: u64,
         nested: &[Option<Result<T::Stored, MatrixError>>],
-        local: impl FnOnce(u64, u64) -> Result<T, MatrixError>,
+        local: impl FnOnce(u64) -> Result<T, MatrixError>,
     ) -> Result<T, MatrixError> {
         if n == 0 {
             return Ok(T::default());
         }
-        let mut m = local(n, n - 1)?;
+        let mut m = local(n)?;
         for &child in &self.children {
             let counts = nested[child]
                 .as_ref()
@@ -737,7 +578,7 @@ impl<F: FnMut(usize, FoldHeader) -> Result<u64, MatrixError>> FoldWork<'_, F> {
         self,
         schedule: FoldSchedule,
         mut result: T,
-        local: impl FnMut(usize, u64, u64) -> Result<T, MatrixError>,
+        local: impl FnMut(usize, u64) -> Result<T, MatrixError>,
     ) -> Result<T, MatrixError> {
         self.resolve(local, |_, axes, counts| {
             if !axes.depends_on_binder() {
@@ -750,7 +591,7 @@ impl<F: FnMut(usize, FoldHeader) -> Result<u64, MatrixError>> FoldWork<'_, F> {
 
     fn resolve<T: Totals>(
         self,
-        mut local: impl FnMut(usize, u64, u64) -> Result<T, MatrixError>,
+        mut local: impl FnMut(usize, u64) -> Result<T, MatrixError>,
         mut visit: impl FnMut(usize, Variance, Result<&T, MatrixError>) -> Result<(), MatrixError>,
     ) -> Result<(), MatrixError> {
         let Self {
@@ -761,9 +602,7 @@ impl<F: FnMut(usize, FoldHeader) -> Result<u64, MatrixError>> FoldWork<'_, F> {
         for (i, r) in reductions.iter().enumerate() {
             // Propagate overflow only when a reader demands this fold. An empty
             // enclosing fold contributes zero even if its body would overflow.
-            let m = r.evaluate(trips(i, r.header)?, &nested, |steps, combines| {
-                local(i, steps, combines)
-            });
+            let m = r.evaluate(trips(i, r.header)?, &nested, |steps| local(i, steps));
             visit(i, r.axes, m.as_ref().map_err(|&error| error))?;
             nested.push(r.axes.depends_on_binder().then(|| m.map(T::Stored::from)));
         }
@@ -789,7 +628,7 @@ pub fn visit_fold_work<'a>(
         trips: |_, h| Ok(trips(h)),
     }
     .resolve(
-        |i, steps, combines| Ok(reductions[i].local(FoldSchedule::Projected, steps, combines)),
+        |i, steps| Ok(reductions[i].local(FoldSchedule::Projected, steps)),
         |i, _, matrix| {
             visit(nodes[i], matrix?);
             Ok(())
@@ -818,10 +657,9 @@ pub fn visit_fold_bodies<'a>(
         let fold = header.fold();
         let index = fold.binder().var();
         let acc = fold.acc().var();
-        let mut children = node.children();
+        let mut children = variance::live_children(node);
         let init = children.next().expect("a fold has init");
-        let step = children.next().expect("a fold has step");
-        stack.push(step);
+        stack.extend(children.next());
         let mut outside: Vec<_> = core::iter::once(init).chain(children).collect();
         body.clear();
         while let Some(n) = stack.pop() {
@@ -848,8 +686,7 @@ pub fn visit_fold_bodies<'a>(
     }
 }
 
-/// A single fold over a uniform count. The three terms have multiplicities
-/// one, N and max(N - 1, 0). No target price or trip estimate is stored.
+/// A single fold over a uniform count costs fixed + N * step.
 pub struct UniformLoop {
     /// Dependency of the whole producer.
     pub result: Variance,
@@ -857,8 +694,6 @@ pub struct UniformLoop {
     pub fixed: OperationMatrix,
     /// Arithmetic performed on every trip.
     pub step: OperationMatrix,
-    /// One monoid operation between successive terms.
-    pub combine: OperationMatrix,
     /// Remaining coordinate dependency after closing the binder.
     pub axes: Variance,
 }
@@ -888,8 +723,7 @@ impl OperationSummary {
         Ok(UniformLoop {
             result: self.result,
             fixed: self.fixed(),
-            step: r.local(FoldSchedule::Inline, 1, 0),
-            combine: r.local(FoldSchedule::Inline, 0, 1),
+            step: r.local(FoldSchedule::Inline, 1),
             axes: r.axes,
         })
     }

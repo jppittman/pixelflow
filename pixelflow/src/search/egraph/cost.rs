@@ -696,7 +696,6 @@ mod oracle_cost_tests {
             key,
             contract: RefContract {
                 variance: Variance::X,
-                cofactors: [Variance::X, Variance::CONST],
                 operations: ops,
                 call_overhead: 25,
                 inlineable: false,

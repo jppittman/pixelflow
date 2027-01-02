@@ -192,12 +192,6 @@ impl Manifold {
         .then(|| plan.collapse(&[]))
     }
 
-    /// Fill the tables a band reads, which the first one drawn would
-    /// otherwise do while the rest waited for it.
-    pub(crate) fn tabulate_pixels(&self) {
-        self.projected_on(PlaneRegion::new(1, 1));
-    }
-
     pub(super) fn projected_on(&self, region: PlaneRegion) -> Option<&Manifold> {
         let Schedule::Indexed { plan, indices, .. } = self.schedule()? else {
             return None;

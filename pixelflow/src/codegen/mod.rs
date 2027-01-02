@@ -43,6 +43,31 @@ mod guards;
 mod isa;
 pub mod jit_cache;
 pub mod linker;
+
+pub(crate) mod internal {
+    pub use super::linker::factored;
+    pub use super::program::{DensePlan, Linearize, TailPadding, dense_plan};
+
+    pub trait FrameImagesInternal {
+        fn compile_linearized(
+            &self,
+            kernel: &crate::ir::Kernel,
+            shape: crate::ir::LatticeShape,
+            lin: Linearize,
+        ) -> Result<super::jit_cache::Linked, super::CompileError>;
+    }
+
+    impl FrameImagesInternal for super::jit_cache::FrameImages<'_> {
+        fn compile_linearized(
+            &self,
+            kernel: &crate::ir::Kernel,
+            shape: crate::ir::LatticeShape,
+            lin: Linearize,
+        ) -> Result<super::jit_cache::Linked, super::CompileError> {
+            self.linearized(kernel, shape, lin)
+        }
+    }
+}
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub use isa::platform_cost_model;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

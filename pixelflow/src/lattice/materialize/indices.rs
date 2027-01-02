@@ -119,6 +119,7 @@ struct Producer {
 #[derive(Default, Clone)]
 pub struct Tables(Vec<Producer>);
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 impl Tables {
     /// Compile one entry per distinct index factor of a closed field.
     ///
@@ -293,6 +294,7 @@ impl Decisions {
     }
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 impl Tables {
     /// All prepared producer entries in table order.
     pub fn resident_entries(&self) -> impl Iterator<Item = &crate::codegen::emit::CompiledKernel> {
@@ -320,6 +322,7 @@ impl Tables {
 
     /// Whether a frame argument is consumed by any index producer.
     #[must_use]
+    #[expect(dead_code, reason = "unused since CellGrid extraction")]
     pub fn reads(&self, arg: Uniform) -> bool {
         self.0.iter().any(|p| p.args.iter().any(|(_, u)| *u == arg))
     }
@@ -337,6 +340,7 @@ impl Tables {
     /// Fails if a producer rejects its arguments. The residual checks for
     /// missing or duplicate snapshots when applying the returned bindings.
     #[must_use]
+    #[expect(dead_code, reason = "unused since CellGrid extraction")]
     pub fn bind_with_inputs(
         &mut self,
         values: &[f32],
