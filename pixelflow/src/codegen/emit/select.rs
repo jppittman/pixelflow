@@ -219,8 +219,9 @@ impl<B: IsaBackend, M: Prices + super::ColumnPrices> Selection for Native<'_, B,
         &mut self,
         p: Self::Pointer,
         values: &[Self::Lane],
+        lanes: u32,
     ) -> Result<Self::Pointer, CompileError> {
-        B::store(&mut self.b, p, values)
+        B::store(&mut self.b, p, values, lanes)
     }
     fn repeat(
         &mut self,

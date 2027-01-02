@@ -11,8 +11,8 @@
   optimizes and relinks the graph against its expanded signature.
 - The [SIMD128 emitter](wasm.rs) implements [shared selection](../selection.rs) with typed locals
   and single-pass operand-stack elision (`LocalSet(x); LocalGet(x)` folds to `LocalTee(x)` and
-  unread locals drop during compaction). It uses lane loads (`v128.load32_lane`), full-vector
-  stores (`v128.store`), and `i32x4.all_true` + `i32.eqz` false-arm guards on baseline SIMD128, and
+  unread locals drop during compaction). It uses lane loads/stores (`v128.load32_lane`,
+  `v128.store32_lane`) and `i32x4.all_true` + `i32.eqz` false-arm guards on baseline SIMD128, and
   adds crate-internal `SimdProfile::Relaxed` (`f32x4.relaxed_madd`, `f32x4.relaxed_nmadd`,
   `f32x4.relaxed_min`/`max`, `i32x4.relaxed_trunc_f32x4_s`, and `i32x4.relaxed_laneselect` for
   proven canonical lane masks). `MulAdd`/`NegMulAdd` round twice on Wasm Baseline (`f32x4.mul` +
@@ -25,7 +25,7 @@
   arrive as word arithmetic.
   Both module ABIs use the [row scheduler](../schedule/rows.rs). An exact counted reduction
   uses an i32 loop local and converts it to a lane only when the body reads the coordinate.
-  A value live across a back edge must survive the loop. Every compiled width is a multiple of 4 lanes.
+  A value live across a back edge must survive the loop. A partial last batch stores only live lanes.
 - [WGSL generation](../wgsl.rs) consumes the same argument and table order and specializes
   the [sample body](../shader.rs) to a fragment position using `LoweringTarget::GPU` for domain-guarded
   native SFU transcendentals and direct 2D clamped gathers. It keeps a bit count (`countOneBits`) and

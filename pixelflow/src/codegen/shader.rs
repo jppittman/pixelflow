@@ -748,11 +748,16 @@ impl<D: Dialect> Selection for Shader<D> {
         }
         Ok(())
     }
-    fn store(&mut self, out: Address, values: &[Lane]) -> Result<Address, CompileError> {
+    fn store(
+        &mut self,
+        out: Address,
+        values: &[Lane],
+        lanes: u32,
+    ) -> Result<Address, CompileError> {
         let Address::Output { row, col } = out else {
             panic!("expected output address")
         };
-        let lanes = self.lanes;
+        assert_eq!(lanes, self.lanes);
         let row_expr = match row {
             Index::Literal(r) => format!("{r}u"),
             Index::Counter(c) => {

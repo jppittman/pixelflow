@@ -80,8 +80,10 @@ impl Plan<()> {
         {
             return None;
         }
-        let (r, c) = col.schedule.iter().find_map(|d| match d.op {
-            Write { row, col, .. } => Some((row, col)),
+        let (r, c, lanes) = col.schedule.iter().find_map(|d| match d.op {
+            Write {
+                row, col, lanes, ..
+            } => Some((row, col, lanes)),
             _ => None,
         })?;
         let all = || {
@@ -111,10 +113,9 @@ impl Plan<()> {
         let rows = domain(row.reduce, r)?;
         let cols = domain(col.reduce, c)?;
         let [x, y] = shape.indices();
-        if rows != y || cols.stride() == 0 || cols.range() != x.range() {
+        if rows != y || cols.stride() != u64::from(lanes) || cols.range() != x.range() {
             return None;
         }
-        let lanes = cols.stride();
         // Every possible stream reads the same affine forms and consumer counts.
         let definitions: BTreeMap<_, _> = all().map(|d| (d.value, d)).collect();
         let mut readers = BTreeMap::<ValueId, usize>::new();
@@ -128,7 +129,7 @@ impl Plan<()> {
                 Const(Lit::Real(k)) => Form::literal(k),
                 Var(b) if b == r => Form::index(0, rows),
                 Var(b) if b == c => Form::index(1, cols),
-                Lanes => Form::index(2, KnownRange::new(0..lanes, 1)),
+                Lanes => Form::index(2, KnownRange::new(0..lanes.into(), 1)),
                 Binary(b @ (B::Add | B::Sub | B::Mul), x, y) => {
                     get(x).zip(get(y)).and_then(|(a, z)| a.binary(b.into(), z))
                 }
@@ -307,6 +308,7 @@ mod tests {
                     row,
                     col,
                     lane,
+                    lanes: 4,
                     value: V(17),
                 },
             ),

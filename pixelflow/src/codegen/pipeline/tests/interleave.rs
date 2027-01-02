@@ -19,7 +19,8 @@ fn interleave_reprices_real_machine_code_only_at_supported_widths() {
     let x = Kernel::x();
     let y = Kernel::y();
     let field = x.lt(&y).select(x.add(&y), x.mul(&y));
-    let shape = LatticeShape::new([64, 5]);
+    // 16 full NEON vectors plus a single partial store, forcing a row sweep.
+    let shape = LatticeShape::new([67, 5]);
     for tier in [Isa::Neon, Isa::Avx2, Isa::Avx512] {
         let target = tier.guaranteed();
         let model = target.search_model();
@@ -64,10 +65,10 @@ fn interleave_reprices_real_machine_code_only_at_supported_widths() {
         let kernel = compile_term_with_schedule(field.term(), shape, &trial).unwrap();
         let origin = [0.0_f32, 0.0];
         let ctx = [core::ptr::null()];
-        let mut output = [-999_f32; 64 * 5];
-        // SAFETY: this field writes 64 * 5 dense samples.
+        let mut output = [-999_f32; 67 * 5];
+        // SAFETY: this field writes 67 * 5 dense samples.
         unsafe { kernel.code.call(ctx.as_ptr(), output.as_mut_ptr()) };
-        for (j, row) in output.as_chunks::<64>().0.iter().enumerate() {
+        for (j, row) in output.as_chunks::<67>().0.iter().enumerate() {
             for (i, &actual) in row.iter().enumerate() {
                 let x = origin[0] + i as f32;
                 let y = origin[1] + j as f32;
@@ -88,10 +89,10 @@ fn interleave_excludes_reductions_and_incomplete_groups() {
     let x = Kernel::x();
     let reduced = Kernel::over(Monoid::SUM, 0..12, |i| x.add(i));
     for (field, width, expected) in [
-        (&x, 4, vec![]),
-        (&x, 12, vec![1]),
-        (&x, 24, vec![1, 2]),
-        (&reduced, 32, vec![]),
+        (&x, 3, vec![]),
+        (&x, 13, vec![1]),
+        (&x, 25, vec![1, 2]),
+        (&reduced, 33, vec![]),
     ] {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();

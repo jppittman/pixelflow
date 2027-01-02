@@ -775,11 +775,12 @@ trait IsaBackend: Sized + 'static {
     );
     /// Starting output address of a column sweep within a dense row.
     fn address(b: &mut build::Builder<Self>, out: Value<Pointer>, cell: Cell) -> Value<Pointer>;
-    /// Write full SIMD batches and return the address after them.
+    /// Write the live lanes and return the address after them.
     fn store(
         b: &mut build::Builder<Self>,
         base: Value<Pointer>,
         values: &[Self::Lane],
+        lanes: u32,
     ) -> Result<Value<Pointer>, CompileError>;
     /// End the block: go to `edges.taken` when no lane of `test.cond` selects
     /// `test.dead`'s arm; otherwise fall through to `edges.next`.
@@ -848,6 +849,13 @@ trait IsaBackend: Sized + 'static {
 }
 
 type LaneOp<L> = crate::codegen::selection::LaneOp<L, Value<Pointer>>;
+
+/// Write the first `lanes` samples at the current column cursor.
+struct Store<B: IsaBackend> {
+    base: Value<Pointer>,
+    value: B::Lane,
+    lanes: u32,
+}
 
 /// A branch condition: the lane to test, and the arm that is dead when no
 /// lane of it is set.
@@ -1269,9 +1277,7 @@ mod tests {
     /// One sample, so the lattice's origin *is* the point the kernel is
     /// evaluated at: what a test about arithmetic rather than about the loop
     /// nest compiles for.
-    /// A single lane-aligned row (`[16, 1]`, a multiple of NEON 4, AVX2 8,
-    /// and AVX-512 16) for single-point tests that read sample `[0]`.
-    const POINT: LatticeShape = LatticeShape::new([16, 1]);
+    const POINT: LatticeShape = LatticeShape::new([1, 1]);
 
     /// One full batch of one row: `x` runs `x0 .. x0 + lanes()`, which is
     /// what a test about per-lane behaviour needs.
@@ -2116,10 +2122,8 @@ mod tests {
         };
         let x = Kernel::x().bits();
         let lookup = Bits::lookup(table, &Kernel::constant(1.0), &x).into_kernel();
-        let avx2 =
-            compile_for::<avx2::Avx2>(lookup.term(), LatticeShape::new([8, 1])).expect("AVX2 emit");
-        let avx512 = compile_for::<avx512::Avx512>(lookup.term(), LatticeShape::new([16, 1]))
-            .expect("AVX-512 emit");
+        let avx2 = compile_for::<avx2::Avx2>(lookup.term(), POINT).expect("AVX2 emit");
+        let avx512 = compile_for::<avx512::Avx512>(lookup.term(), POINT).expect("AVX-512 emit");
         for (tier, code, count) in [
             ("AVX2", avx2.code.as_bytes(), vex as fn(&[u8], u8) -> usize),
             ("AVX-512", avx512.code.as_bytes(), evex),
@@ -2189,8 +2193,8 @@ mod tests {
 
         for (kernel, shape) in [
             (from_the_outer_index, POINT),
-            (a_wall, LatticeShape::new([16, 2])),
-            (ragged, LatticeShape::new([32, 3])),
+            (a_wall, LatticeShape::new([8, 2])),
+            (ragged, LatticeShape::new([37, 3])),
         ] {
             compile_for::<aarch64::Neon>(kernel.term(), shape).expect("NEON emit");
             compile_for::<avx2::Avx2>(kernel.term(), shape).expect("AVX2 emit");
@@ -3547,7 +3551,8 @@ mod tests {
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_a, v_b, v_c)).expect("fma");
             let keep_bc = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_b, v_c)).expect("b+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, keep_bc)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out]).expect("store");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3578,7 +3583,8 @@ mod tests {
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_a, v_b, v_c)).expect("fma");
             let keep_ac = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_a, v_c)).expect("a+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, keep_ac)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out]).expect("store");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3609,7 +3615,8 @@ mod tests {
             let (v_x, _unused, v_c) = make_inputs(&mut b, entry);
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_x, v_x, v_c)).expect("x*x+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, v_c)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out]).expect("store");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3656,7 +3663,8 @@ mod tests {
             let (v_x, v_y, _unused) = make_inputs(&mut b, entry);
             let fma = B::lane(&mut b, LaneOp::MulAdd(v_x, v_y, v_x)).expect("x*y+x");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, v_x)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out]).expect("store");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3697,7 +3705,8 @@ mod tests {
             let ab = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, v_a, v_b)).expect("a+b");
             let abc = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, ab, v_c)).expect("a+b+c");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma, abc)).expect("sum");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out]).expect("store");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -3739,7 +3748,8 @@ mod tests {
             let sum = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, x, y)).expect("sum");
             let (left, right) = if swap { (y, sum) } else { (sum, y) };
             let out = B::lane(&mut b, LaneOp::MulAdd(left, right, x)).expect("fma");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out]).expect("store");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
             let mut result = None;
             allocate_with_prices(b.finish(), prices, |allocated, _| {
@@ -3812,7 +3822,8 @@ mod tests {
             avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fma1, fma2)).expect("sum1");
         let out =
             avx512::Avx512::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum1, v_c)).expect("out");
-        let _ = avx512::Avx512::store(&mut b, entry.out, &[out]).expect("store");
+        let _ = avx512::Avx512::store(&mut b, entry.out, &[out], lanes_of::<avx512::Avx512>())
+            .expect("store");
         avx512::Avx512::ret(&mut b);
 
         allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4072,7 +4083,8 @@ mod tests {
         .expect("s3");
         let out =
             aarch64::Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, s3, keep)).expect("out");
-        let _ = aarch64::Neon::store(&mut b, entry.out, &[out]).expect("store");
+        let _ = aarch64::Neon::store(&mut b, entry.out, &[out], lanes_of::<aarch64::Neon>())
+            .expect("store");
         aarch64::Neon::ret(&mut b);
 
         allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4202,7 +4214,8 @@ mod tests {
             let fnma2 = B::lane(&mut b, LaneOp::NegMulAdd(fnma1, v_y, v_c)).expect("c-fnma1*y");
             let sum1 = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, fnma1, fnma2)).expect("sum1");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, sum1, v_c)).expect("out");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out]).expect("store");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4300,7 +4313,8 @@ mod tests {
                 },
             )
             .expect("load_contiguous");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[loaded]).expect("store");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[loaded], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4332,7 +4346,8 @@ mod tests {
                 },
             )
             .expect("load_contiguous");
-            let _ = aarch64::Neon::store(&mut b, entry.out, &[loaded]).expect("store");
+            let _ = aarch64::Neon::store(&mut b, entry.out, &[loaded], lanes_of::<aarch64::Neon>())
+                .expect("store");
             aarch64::Neon::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4482,7 +4497,8 @@ mod tests {
             )
             .expect("s3");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, s3, keep)).expect("out");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out]).expect("store");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4539,7 +4555,8 @@ mod tests {
             let mt = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, mask, t)).expect("m+t");
             let mtf = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, mt, f)).expect("m+t+f");
             let out = B::lane(&mut b, LaneOp::Binary(BinaryOp::Add, s, mtf)).expect("out");
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out]).expect("store");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[out], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
 
             allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4598,7 +4615,8 @@ mod tests {
                     flags: f3,
                 }));
                 let coord = B::coordinate(&mut b, final_idx);
-                let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord]).expect("store");
+                let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord], lanes_of::<B>())
+                    .expect("store");
                 B::ret(&mut b);
 
                 allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4652,7 +4670,8 @@ mod tests {
                     flags: f3,
                 }));
                 let coord = B::coordinate(&mut b, s2);
-                let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord]).expect("store");
+                let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord], lanes_of::<B>())
+                    .expect("store");
                 B::ret(&mut b);
 
                 allocate_and_inspect(b.finish(), |alloc, _machine| {
@@ -4702,7 +4721,7 @@ mod tests {
             for &v in &vals[1..] {
                 acc = Neon::lane(&mut b, LaneOp::Binary(BinaryOp::Add, acc, v)).expect("add");
             }
-            let _ = Neon::store(&mut b, entry.out, &[acc]).expect("store");
+            let _ = Neon::store(&mut b, entry.out, &[acc], lanes_of::<Neon>()).expect("store");
             Neon::ret(&mut b);
             b.finish()
         };
@@ -4903,7 +4922,8 @@ mod tests {
             B::enter(&mut b);
             let idx = B::index(&mut b, 7);
             let coord = B::coordinate(&mut b, idx);
-            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord]).expect("store");
+            let _ = <B as IsaBackend>::store(&mut b, entry.out, &[coord], lanes_of::<B>())
+                .expect("store");
             B::ret(&mut b);
             let function = b.finish();
 

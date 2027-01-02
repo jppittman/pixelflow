@@ -12,12 +12,8 @@
 use crate::codegen::jit_cache;
 use crate::ir::{ExprArena, Kernel, Lit};
 
-/// Lane-aligned single-row shape (`[16, 1]`, multiple of every SIMD width)
-/// for single-point tests that read sample `[0]`.
-const POINT: crate::ir::LatticeShape = crate::ir::LatticeShape::new([16, 1]);
-
-/// One point of a kernel compiled at [`POINT`] with `(X, Y)` bound to two
-/// explicit uniforms.
+/// One point of a kernel compiled at [`crate::ir::LatticeShape::POINT`] with
+/// `(X, Y)` bound to two explicit uniforms.
 struct PointJit {
     code: std::sync::Arc<crate::codegen::emit::CompiledKernel>,
     x_slot: Option<usize>,
@@ -29,7 +25,7 @@ impl PointJit {
         let ux = crate::Uniform::new(0.0);
         let uy = crate::Uniform::new(0.0);
         let shifted = k.at(ux.kernel(), uy.kernel());
-        let linked = jit_cache::compile(&shifted, POINT)?;
+        let linked = jit_cache::compile(&shifted, crate::ir::LatticeShape::POINT)?;
         let x_slot = linked.uniforms.iter().position(|d| d.id == ux.identity());
         let y_slot = linked.uniforms.iter().position(|d| d.id == uy.identity());
         Ok(Self {
@@ -56,7 +52,9 @@ impl PointJit {
         let ex = shifted.push_uniform(ux);
         let ey = shifted.push_uniform(uy);
         let sroot = shifted.substitute_vars_with(root, &[(0, ex), (1, ey)]);
-        let code = crate::codegen::pipeline::compile(&shifted, sroot, POINT)?.code;
+        let code =
+            crate::codegen::pipeline::compile(&shifted, sroot, crate::ir::LatticeShape::POINT)?
+                .code;
         Ok(Self {
             code: std::sync::Arc::new(code),
             x_slot: Some(x_slot),
@@ -66,7 +64,7 @@ impl PointJit {
 }
 
 fn eval_point(jit: &PointJit, x: f32, y: f32) -> f32 {
-    let mut out = [0.0f32; 16];
+    let mut out = [0.0f32; 1];
     let mut block = [0.0f32; 2];
     if let Some(s) = jit.x_slot {
         block[s] = x;
@@ -483,7 +481,7 @@ fn shift_of_x(op: crate::ir::OpKind, count: f32) -> (crate::ir::ExprArena, crate
 
 fn compile_shift(op: crate::ir::OpKind, count: f32) -> bool {
     let (a, root) = shift_of_x(op, count);
-    crate::codegen::pipeline::compile(&a, root, POINT).is_ok()
+    crate::codegen::pipeline::compile(&a, root, crate::ir::LatticeShape::POINT).is_ok()
 }
 
 /// A shift count is refused where the `Const` narrows to the encoder's `u8`,
@@ -562,7 +560,7 @@ fn jit_compile_shift(
     let c = count(&mut a);
     let root = a.push_binary(crate::ir::OpKind::Shl, x, c);
     let kernel = Kernel::from_parts(a, root);
-    jit_cache::compile(&kernel, POINT)
+    jit_cache::compile(&kernel, crate::ir::LatticeShape::POINT)
         .err()
         .expect("a count that is no ShiftCount does not compile")
 }

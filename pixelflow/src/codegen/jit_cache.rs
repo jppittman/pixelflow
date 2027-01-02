@@ -410,7 +410,7 @@ pub mod grid {
     impl Strip {
         fn fill(key: JointKey, producer: &CompiledKernel) -> Self {
             assert_eq!(producer.tables, 0, "a joint producer cannot read a table");
-            let count = (key.keys() as usize).next_multiple_of(16);
+            let count = key.keys() as usize;
             let mut words = vec![0_u32; count].into_boxed_slice();
             let ctx = emit::CallContext {
                 tables: core::ptr::null(),
@@ -418,7 +418,7 @@ pub mod grid {
             };
             // SAFETY: the selected field has no captures. The same bound
             // origin is live here and the emitted producer writes count
-            // words in a single lane-aligned row.
+            // words in a single row, including any partial final vector.
             unsafe { producer.call_tables(ctx, words.as_mut_ptr().cast()) }
             Self { key, words }
         }
@@ -788,7 +788,7 @@ mod tests {
             let x = Kernel::x();
             let y = Kernel::y();
             let field = x.lt(&y).select(x.add(&y), x.mul(&y));
-            let shape = LatticeShape::new([64, 5]);
+            let shape = LatticeShape::new([67, 5]);
             let prior = crate::codegen::platform_search_model();
             let original = compile(&field, shape).unwrap();
             let selected = compile_extracted(&field, shape).unwrap();
@@ -1181,7 +1181,7 @@ mod tests {
         let k = circle_arena();
         let frame = kernel_of(&k);
         let again = kernel_of(&k);
-        let wider = compile(&k, LatticeShape::new([80, 64]))
+        let wider = compile(&k, LatticeShape::new([65, 64]))
             .expect("compile")
             .kernel;
         assert!(

@@ -808,10 +808,9 @@ mod tests {
         let grid = [21, 18];
         let identity = producer(&body, grid, [21., 18.]);
         let scaled = producer(&body, grid, [42., 9.]);
-        let a =
-            crate::codegen::jit_cache::compile(&identity, crate::ir::LatticeShape::new([64, 1]))
-                .expect("unit spacing");
-        let b = crate::codegen::jit_cache::compile(&scaled, crate::ir::LatticeShape::new([64, 1]))
+        let a = crate::codegen::jit_cache::compile(&identity, crate::ir::LatticeShape::new(grid))
+            .expect("unit spacing");
+        let b = crate::codegen::jit_cache::compile(&scaled, crate::ir::LatticeShape::new(grid))
             .expect("two spacings");
         assert!(alloc::sync::Arc::ptr_eq(&a.kernel, &b.kernel));
         let first = crate::Manifold::compile(&identity, grid);

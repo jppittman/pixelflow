@@ -37,8 +37,9 @@ use crate::search::egraph::DEFAULT_UNKNOWN_TRIPS;
 /// several rows so the row fold is a loop around the columns.
 const SHAPE: LatticeShape = LatticeShape::new([64, 4]);
 
-/// Single-row lane-aligned shape for single-point / exact-bound checks.
-const ONE_ROW: LatticeShape = LatticeShape::new([16, 1]);
+/// A width that leaves a remainder at every lane count, so the column fold is
+/// strip-mined and the same `Write` is stored by a main fold and a remainder.
+const RAGGED: LatticeShape = LatticeShape::new([37, 3]);
 
 /// Where the lattice's sample `(0, 0)` lies: integers, so every sample is.
 const ORIGIN: [f32; 2] = [0.0, 0.0];
@@ -248,14 +249,32 @@ fn a_count_in_the_domain_runs_its_fold() {
     }
 }
 
+/// The column fold's remainder stores the same value as its main fold, and
+/// both read the one guard.
+#[test]
+fn a_ragged_row_runs_the_guard_in_both_column_folds() {
+    for n in [0.0f32, 7.0, f32::NAN] {
+        let planes = both(RAGGED, move || sum_of_x_plus_k(n));
+        assert_plane(
+            RAGGED,
+            planes,
+            &format!("ragged, n = {n}"),
+            |x, _| match names_a_count(n) {
+                true => fold_of(Monoid::SUM, 0, n as u64, |k| x + k),
+                false => f32::NAN,
+            },
+        );
+    }
+}
+
 /// `2^24` is the last count: the counter reaches it exactly, and the latch's
 /// compare fires there. The body is constant, so the loop runs once per call.
 #[test]
 fn a_count_at_the_exact_bound_runs_every_trip() {
     let build =
         || Kernel::over_values(Monoid::SUM, &zero(), &count(TOP), |_| Kernel::constant(1.0));
-    let planes = both(ONE_ROW, build);
-    assert_plane(ONE_ROW, planes, "Σ_{k<2^24} 1", |_, _| TOP);
+    let planes = both(LatticeShape::POINT, build);
+    assert_plane(LatticeShape::POINT, planes, "Σ_{k<2^24} 1", |_, _| TOP);
 }
 
 /// Outside the domain the fold is NaN, and the loop is not entered. Unguarded,
@@ -825,9 +844,9 @@ const FRAME: LatticeShape = LatticeShape::new([1920, 1080]);
 #[test]
 fn a_nest_priced_past_u64_still_compiles() {
     let shapes_and_depths = [
-        (ONE_ROW, PAST_U64 - 1),
-        (ONE_ROW, PAST_U64),
-        (ONE_ROW, PAST_U64 + 1),
+        (LatticeShape::POINT, PAST_U64 - 1),
+        (LatticeShape::POINT, PAST_U64),
+        (LatticeShape::POINT, PAST_U64 + 1),
         (FRAME, PAST_U64 - 2),
     ];
     for (shape, depth) in shapes_and_depths {

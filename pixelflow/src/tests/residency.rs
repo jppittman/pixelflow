@@ -22,12 +22,12 @@ fn compiled(build: impl FnOnce(&mut ExprArena, ExprId, ExprId) -> ExprId) -> Com
     });
     let [x, y] = [a.push_uniform(ux), a.push_uniform(uy)];
     let root = build(&mut a, x, y);
-    compile(&a, root, LatticeShape::new([16, 1])).expect("the kernel compiles")
+    compile(&a, root, LatticeShape::POINT).expect("the kernel compiles")
 }
 
-/// The one sample of a kernel compiled at one lane-aligned row, with `(x, y)` bound as uniforms.
+/// The one sample of a kernel compiled at one point, with `(x, y)` bound as uniforms.
 fn eval_point(kernel: &CompiledKernel, x: f32, y: f32) -> f32 {
-    let mut out = [0.0f32; 16];
+    let mut out = [0.0f32; 1];
     let block = [x, y];
     let ctx: [*const f32; 1] = [block.as_ptr()];
     unsafe {

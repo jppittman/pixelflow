@@ -13,8 +13,8 @@ use crate::ir::arena::{
 use crate::ir::fold::{Binder, Bound, Monoid};
 use crate::ir::{LatticeShape, OpKind};
 
-/// Width divisible by 4-, 8-, and 16-lane vector widths alike.
-const WIDTH: usize = 32;
+/// Width with a non-zero remainder on 4-, 8-, and 16-lane vectors alike.
+const WIDTH: usize = 35;
 const ROWS: usize = 3;
 const ORIGIN: [f32; 2] = [0.0, 0.0];
 
@@ -289,4 +289,27 @@ fn a_guarded_if_value_is_read_after_the_next_guarded_if() {
         let arm = if x < 14.0 { wave * y } else { y.exp() + x };
         arm + wave
     });
+}
+
+/// A plane narrower than one batch: the main fold is empty and the whole
+/// column is the remainder.
+#[test]
+fn a_shape_narrower_than_a_batch_is_all_remainder() {
+    let mut a = ExprArena::new();
+    let x = a.push_var(0);
+    let y = a.push_var(1);
+    let root = a.push_binary(OpKind::Sub, x, y);
+    let shape = LatticeShape::new([3, 2]);
+    let code = compile(&a, root, shape).expect("compile");
+    let mut out = vec![f32::NAN; 2 * 3];
+    let ctx: [*const f32; 1] = [core::ptr::null()];
+    unsafe {
+        code.code.call(ctx.as_ptr(), out.as_mut_ptr());
+    }
+    for row in 0..2 {
+        for col in 0..3 {
+            let want = col as f32 - row as f32;
+            assert_eq!(out[row * 3 + col], want, "row {row} col {col}");
+        }
+    }
 }

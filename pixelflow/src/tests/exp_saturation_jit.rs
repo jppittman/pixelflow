@@ -27,16 +27,14 @@ const EXP_SWEEP: [f32; 12] = [
     -1e6, -200.0, -127.0, -90.0, -88.0, 0.0, 87.0, 88.0, 90.0, 127.0, 200.0, 1e6,
 ];
 
-const POINT: LatticeShape = LatticeShape::new([16, 1]);
-
-/// One point of a kernel compiled at [`POINT`], read back through
+/// One point of a kernel compiled at [`LatticeShape::POINT`], read back through
 /// the origin block.
 fn eval_point(jit: &crate::codegen::emit::CompiledKernel, x: f32) -> f32 {
-    let mut out = [0.0f32; 16];
+    let mut out = [0.0f32; 1];
     let origin = [x, 0.0];
     // SAFETY: the kernels here declare no buffer and no uniform, so `ctx[0]`,
     // the uniform-block slot, is unread; `ctx[1]` is the origin block, and
-    // `out` holds one lane-aligned row.
+    // `out` holds the one sample a single-point lattice writes.
     let ctx: [*const f32; 2] = [core::ptr::null(), origin.as_ptr()];
     unsafe {
         jit.call(ctx.as_ptr(), out.as_mut_ptr());
@@ -45,7 +43,7 @@ fn eval_point(jit: &crate::codegen::emit::CompiledKernel, x: f32) -> f32 {
 }
 
 fn check_finite_and_monotone(name: &str, k: &Kernel, sweep: &[f32]) {
-    let jit = jit_cache::compile(k, POINT)
+    let jit = jit_cache::compile(k, LatticeShape::POINT)
         .unwrap_or_else(|e| panic!("{name}: kernel failed to compile on this backend: {e}"))
         .kernel;
     let mut previous = f32::NEG_INFINITY;

@@ -21,7 +21,7 @@ use crate::ir::{LatticeShape, OpKind};
 
 /// Non-multiple of 4, 8, and 16 so every vector width exercises both full
 /// batches and a partial tail.
-const WIDTH: usize = 64;
+const WIDTH: usize = 63;
 const ROWS: usize = 2;
 const BIAS: f32 = 1.75;
 const ORIGIN: [f32; 2] = [0.0, 0.0];

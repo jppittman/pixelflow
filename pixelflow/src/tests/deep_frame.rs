@@ -19,7 +19,7 @@ mod rows {
 /// An eighth more terms than the row has: enough that every pipeline's
 /// frame is past the reach of a 12-bit displacement scaled by a 16-byte vector.
 const TERMS: usize = rows::DEEP_FRAME_TERMS + rows::DEEP_FRAME_TERMS / 8;
-const WIDTH: usize = 16;
+const WIDTH: usize = 11;
 const ROWS: usize = 3;
 const ORIGIN: [f32; 2] = [0.0, 0.0];
 /// A balanced `f32` sum of `TERMS` positive terms, squared, errs

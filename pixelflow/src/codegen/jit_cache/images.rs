@@ -214,7 +214,7 @@ mod tests {
         let expression = |u: &Uniform| Kernel::x().mul(&u.kernel()).add(&Kernel::constant(49.125));
         let first = expression(&a);
         let second = expression(&b);
-        let shape = LatticeShape::new([96, 13]);
+        let shape = LatticeShape::new([91, 13]);
         let seen = Arc::new(Mutex::new(BTreeSet::new()));
         let log = seen.clone();
         let model = SearchModel::default().observe(move |o| {
@@ -236,7 +236,7 @@ mod tests {
         assert!(visits.contains("calls.materialize") && visits.contains("calls.reuse"));
         assert!(!visits.contains("costs.extraction.ready"));
         assert!(!visits.contains("allocation.vector_reserve"));
-        let different_shape = images.rows(&second, LatticeShape::new([96, 12])).unwrap();
+        let different_shape = images.rows(&second, LatticeShape::new([91, 12])).unwrap();
         assert!(!Arc::ptr_eq(&rows.kernel, &different_shape.kernel));
         let another_trial = FrameImages::new(Some(&model)).rows(&first, shape).unwrap();
         assert!(!Arc::ptr_eq(&rows.kernel, &another_trial.kernel));
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn toggling_one_cost_changes_the_warm_jit_decision_and_does_not_poison_the_slot() {
         let k = Kernel::x().add(&Kernel::constant(75.25)).sin();
-        let shape = LatticeShape::new([80, 9]);
+        let shape = LatticeShape::new([83, 9]);
         let cached = compile(&k, shape).unwrap();
         let selected = compile_extracted(&k, shape).unwrap();
         let mut policy = SearchModel::default();

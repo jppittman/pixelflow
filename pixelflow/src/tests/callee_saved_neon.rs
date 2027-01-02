@@ -343,7 +343,7 @@ fn medium_pressure_standalone_kernels_lazily_save_and_preserve_d8_through_d15() 
 #[test]
 fn deep_frame_standalone_kernel_preserves_callee_saved_registers_across_spills() {
     const TERMS: usize = rows::DEEP_FRAME_TERMS + rows::DEEP_FRAME_TERMS / 8;
-    const WIDTH: usize = 16;
+    const WIDTH: usize = 11;
     const ROWS: usize = 3;
     const ORIGIN: [f32; 2] = [0.0, 0.0];
 

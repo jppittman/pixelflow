@@ -89,7 +89,8 @@ impl SearchModel {
     ) -> SweepOrder {
         assert_ne!(lanes, 0, "a sweep needs at least one lane");
         let extent @ [w, h] = shape.extent();
-        // Raw loads may rely on path guards. High-level reads are bounded
+        // Keep the existing two-piece traversal for partial batches. Raw
+        // loads may rely on path guards. High-level reads are bounded
         // during legalization, before any scheduled code can use them.
         if h <= 1
             || w == 0

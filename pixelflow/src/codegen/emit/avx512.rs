@@ -28,12 +28,12 @@ use super::build::{Builder, Spiller};
 use super::regalloc::resource::FrameSlot;
 use super::x86_64;
 use super::x86_64::{
-    Alu, Direction, Evex, EvexPrefix, Lanewise, Pred, ReadField, RegField, Sign, Vex, WriteField,
-    X86, emit,
+    Alu, Direction, Evex, EvexPrefix, Lanewise, Mem, NoDisp, Pred, ReadField, RegField, Sign, Vex,
+    WriteField, X86, emit,
 };
 use super::{
     Bound, ClassId, Edges, EncodedInst, Flags, Integer, LaneOp, Operand, Opmask, Pointer, Rebind,
-    Selected, Stage, Test, Value, ValueName, Vector,
+    Selected, Stage, Store, Test, Value, ValueName, Vector,
 };
 use crate::codegen::error::CompileError;
 use crate::codegen::program::IfArm;
@@ -113,6 +113,11 @@ pub(super) enum Extra<S: Stage> {
         flags: S::Write<Flags>,
         k: S::Read<Opmask>,
     },
+    /// `kmovw dst, src`: the low sixteen bits of a general register.
+    KFromGpr {
+        dst: S::Write<Opmask>,
+        src: S::Read<Integer>,
+    },
     /// `vgatherdps dst{mask}, [base + index*4]`: one `f32` per lane whose
     /// `mask` bit is set. The instruction clears the bits as it completes
     /// lanes, and `#UD`s if `dst` and `index` are one register.
@@ -121,6 +126,13 @@ pub(super) enum Extra<S: Stage> {
         base: S::Read<Pointer>,
         index: S::Read<Vector>,
         mask: S::Tie<Opmask>,
+    },
+    /// `vmovups [dst]{mask}, src`: the lanes whose bit is set, the rest of
+    /// memory left untouched.
+    StoreMasked {
+        dst: Mem<S, NoDisp>,
+        src: S::Read<Vector>,
+        mask: S::Read<Opmask>,
     },
     /// `vblendmps dst{k}, if_false, if_true`: `if_true` where the bit is set,
     /// `if_false` where it is not.
@@ -264,7 +276,9 @@ impl X86 for Avx512 {
             Extra::Popcount { .. } => 0x505_0000_0000,
             Extra::Ptestm { .. } => 0x506_0000_0000,
             Extra::KorTest { .. } => 0x507_0000_0000,
+            Extra::KFromGpr { .. } => 0x508_0000_0000,
             Extra::Gather { .. } => 0x509_0000_0000,
+            Extra::StoreMasked { .. } => 0x50a_0000_0000,
             Extra::BlendK { .. } => 0x50b_0000_0000,
             Extra::KLogic { op, .. } => 0x50c_0000_0000 | *op as u64,
             Extra::KOnes { .. } => 0x50d_0000_0000,
@@ -393,6 +407,10 @@ impl X86 for Avx512 {
                 flags: f.write(flags),
                 k: f.read(*k),
             },
+            Extra::KFromGpr { dst, src } => Extra::KFromGpr {
+                dst: f.write(dst),
+                src: f.read(*src),
+            },
             Extra::Gather {
                 dst,
                 base,
@@ -403,6 +421,11 @@ impl X86 for Avx512 {
                 base: f.read(*base),
                 index: f.read(*index),
                 mask: f.tie(mask),
+            },
+            Extra::StoreMasked { dst, src, mask } => Extra::StoreMasked {
+                dst: dst.walk(f),
+                src: f.read(*src),
+                mask: f.read(*mask),
             },
             Extra::BlendK {
                 dst,
@@ -463,6 +486,7 @@ impl X86 for Avx512 {
             Extra::Ptestm { dst, a, b } => Evex::m0f38_66(0x27).rrr(dst, a, b),
             // Both operands the one mask register.
             Extra::KorTest { k, .. } => Vex::m0f(0x98).xmm().rr(k, k),
+            Extra::KFromGpr { dst, src } => Vex::m0f(0x92).xmm().rr(dst, src),
             Extra::Gather {
                 dst,
                 base,
@@ -478,6 +502,9 @@ impl X86 for Avx512 {
                 Evex::m0f38_66(0x92)
                     .masked(mask)
                     .vsib_scaled4(dst, base, index)
+            }
+            Extra::StoreMasked { dst, src, mask: k } => {
+                Evex::m0f(0x11).masked(k).rm(src, &dst.base, dst.disp)
             }
             // `vvvv` is the lanes the mask leaves, and `rm` the ones it takes.
             Extra::BlendK {
@@ -710,6 +737,28 @@ impl X86 for Avx512 {
 
     fn param_lane(param: ValueName) -> Lane {
         Lane::Vector(param.typed())
+    }
+
+    /// A full batch is one `vmovups`; a remainder is the same store under a
+    /// writemask of its lanes.
+    fn store(b: &mut Builder<Self>, store: Store<Self>) {
+        let Store { base, value, lanes } = store;
+        let value = value.vector(b);
+        let dst = Mem { base, disp: NoDisp };
+        if u64::from(lanes) == Self::VECTOR_BYTES / 4 {
+            b.push(Op::Vector(Inst::StoreBatch { dst, src: value }));
+            return;
+        }
+        let bits = x86_64::define(b, |dst| x86_64::Gp::MovImm32 {
+            dst,
+            imm: (1u32 << lanes) - 1,
+        });
+        let mask = emit(b, |dst| Inst::Extra(Extra::KFromGpr { dst, src: bits }));
+        b.push(Op::Vector(Inst::Extra(Extra::StoreMasked {
+            dst,
+            src: value,
+            mask,
+        })));
     }
 
     /// `kortestw` of the mask (`vptestmd` first when it is a vector), then

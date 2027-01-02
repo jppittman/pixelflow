@@ -302,6 +302,7 @@ mod tests {
                 row: Binder::from_slot(0).unwrap(),
                 col: Binder::from_slot(1).unwrap(),
                 lane: Binder::from_slot(2).unwrap(),
+                lanes: 4,
                 value: V(1),
             },
             Unary(UnaryOp::Abs, V(10)), // 3: read twice by 4 -> Shared

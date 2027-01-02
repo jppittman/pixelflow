@@ -9,10 +9,10 @@ use crate::ir::{
 
 #[test]
 fn rectangular_gf2_and_boolean_products() {
-    // A 24x40 times B 40x64 (16 output words = lane-aligned across 4/8/16).
+    // A 24x40 times B 40x68. Seventeen output words exercise the SIMD tail.
     const M: usize = 24;
     const K: usize = 40;
-    const N: usize = 64;
+    const N: usize = 68;
     let decl = |m: usize, n: usize| BufferDecl {
         id: BufferIdentity::mint(),
         width: (n / 4) as u32,
@@ -94,12 +94,12 @@ use crate::ir::{
 
 fn check_point<A: Algebra>(product: &Contraction<A>, expected: u32) {
     assert_eq!(product.shape(), LatticeShape::POINT);
-    let linked = jit_cache::compile(product.canonical(), LatticeShape::new([16, 1])).unwrap();
+    let linked = jit_cache::compile(product.canonical(), product.shape()).unwrap();
     assert!(linked.buffers.is_empty() && linked.uniforms.is_empty());
     let origin = [0f32; 2];
     let ctx = [origin.as_ptr(), origin.as_ptr()];
-    let mut out = [0f32; 16];
-    // SAFETY: no parameters, two origin values, one lane-aligned row.
+    let mut out = [0f32];
+    // SAFETY: no parameters, two origin values, exactly one output.
     unsafe {
         linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
     }
@@ -193,8 +193,15 @@ fn procedural_matmul_composes_without_a_buffer() {
         |row, k| a.at(row, k),
         |k, col| k.add(col).trunc_to_int().int(),
     );
-    let out = crate::Lattice::frame(3, 2).bake(b.canonical());
-    let out = out.buffer();
+    let linked = jit_cache::compile(b.canonical(), b.shape()).unwrap();
+    assert!(linked.buffers.is_empty() && linked.uniforms.is_empty());
+    let origin = [0f32; 2];
+    let ctx = [origin.as_ptr(), origin.as_ptr()];
+    let mut out = [0f32; 6];
+    // SAFETY: no parameters, two origin values, two rows of three words.
+    unsafe {
+        linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
+    }
     for i in 0..2 {
         for j in 0..3 {
             let expected: usize = (0..5)
@@ -225,11 +232,11 @@ fn byte_dot_product_contractions_match_exact_arithmetic() {
     let rhs = |_: &Kernel| Bits::constant(b_word);
 
     fn run<A: crate::ir::contraction::Algebra>(c: &Contraction<A>) -> i32 {
-        let linked = jit_cache::compile(c.canonical(), LatticeShape::new([16, 1])).unwrap();
+        let linked = jit_cache::compile(c.canonical(), c.shape()).unwrap();
         let origin = [0f32; 2];
         let ctx = [origin.as_ptr(), origin.as_ptr()];
-        let mut out = [0f32; 16];
-        // SAFETY: no parameters, two origin values, one lane-aligned row.
+        let mut out = [0f32; 1];
+        // SAFETY: no parameters, two origin values, 1x1 point output.
         unsafe {
             linked.kernel.call(ctx.as_ptr(), out.as_mut_ptr());
         }
@@ -275,11 +282,11 @@ fn byte_dot_product_contractions_match_exact_arithmetic() {
 fn packed_bytes_matmul_handles_arbitrary_odd_shapes_for_all_three_algebras() {
     use crate::ir::contraction::{DotSigned, DotUnsigned, DotUnsignedSigned};
 
-    // Odd/prime row and inner dimensions (13 × 17 packed words = 68 bytes
-    // inner dim × 16 lane-aligned cols) exercise contraction group epilogues.
+    // Odd/prime dimensions (13 × 17 packed words = 68 bytes inner dim × 19 cols)
+    // exercise both SIMD width tails and contraction group epilogues.
     const M: usize = 13;
     const K: usize = 17;
-    const N: usize = 16;
+    const N: usize = 19;
 
     let a = BufferDecl {
         id: BufferIdentity::mint(),

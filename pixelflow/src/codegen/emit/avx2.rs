@@ -27,10 +27,12 @@
 
 use super::build::Builder;
 use super::x86_64;
-use super::x86_64::{Alu, Lanewise, Pred, Sign, Vex, VexPrefix, WriteField, X86, emit};
+use super::x86_64::{
+    Alu, Imm8, Lanewise, Mem, NoDisp, Pred, Sign, Vex, VexPrefix, WriteField, X86, emit,
+};
 use super::{
-    Bound, Edges, EncodedInst, Integer, LaneOp, Pointer, Rebind, Selected, Stage, Test, Value,
-    ValueName, Vector,
+    Bound, Edges, EncodedInst, Integer, LaneOp, Pointer, Rebind, Selected, Stage, Store, Test,
+    Value, ValueName, Vector,
 };
 use crate::codegen::error::CompileError;
 use crate::codegen::program::IfArm;
@@ -74,6 +76,17 @@ pub(super) enum Extra<S: Stage> {
     MoveMask {
         dst: S::Write<Integer>,
         src: S::Read<Vector>,
+    },
+    /// `vextractf128 dst, src, 1`: the high 128 bits.
+    ExtractHigh {
+        dst: S::Write<Vector>,
+        src: S::Read<Vector>,
+    },
+    /// `vextractps [dst], src, lane`: one lane of the low half, stored.
+    ExtractLane {
+        dst: Mem<S, Imm8>,
+        src: S::Read<Vector>,
+        lane: u8,
     },
 }
 
@@ -130,6 +143,8 @@ impl X86 for Avx2 {
             Extra::BlendMask { .. } => 0x402_0000_0000,
             Extra::Gather { .. } => 0x403_0000_0000,
             Extra::MoveMask { .. } => 0x404_0000_0000,
+            Extra::ExtractHigh { .. } => 0x405_0000_0000,
+            Extra::ExtractLane { .. } => 0x406_0000_0000,
         }
     }
     type Held = Lane;
@@ -188,6 +203,15 @@ impl X86 for Avx2 {
                 dst: f.write(dst),
                 src: f.read(*src),
             },
+            Extra::ExtractHigh { dst, src } => Extra::ExtractHigh {
+                dst: f.write(dst),
+                src: f.read(*src),
+            },
+            Extra::ExtractLane { dst, src, lane } => Extra::ExtractLane {
+                dst: dst.walk(f),
+                src: f.read(*src),
+                lane: *lane,
+            },
         }
     }
 
@@ -219,6 +243,16 @@ impl X86 for Avx2 {
                 Vex::m0f38_66(0x92).vsib_scaled4_masked(dst, mask, base, index)
             }
             Extra::MoveMask { dst, src } => Vex::m0f(0x50).rr(dst, src),
+            // The destination is the `rm` operand here, the reverse of the
+            // usual direction.
+            Extra::ExtractHigh { dst, src } => Vex::m0f3a_66(0x19).imm(1).rr(src, dst),
+            Extra::ExtractLane { dst, src, lane } => {
+                debug_assert!(*lane < 4, "vextractps reads the low 128 bits");
+                Vex::m0f3a_66(0x17)
+                    .xmm()
+                    .imm(*lane)
+                    .rm(src, &dst.base, dst.disp)
+            }
         }
     }
 
@@ -413,6 +447,35 @@ impl X86 for Avx2 {
 
     fn param_lane(param: ValueName) -> Lane {
         Lane::Vector(param.typed())
+    }
+
+    /// A full batch is one `vmovups`; a remainder is `vextractps` per lane,
+    /// the low four straight out of the value and the rest out of its high
+    /// half.
+    fn store(b: &mut Builder<Self>, store: Store<Self>) {
+        let Store { base, value, lanes } = store;
+        let value = value.value();
+        if u64::from(lanes) == Self::VECTOR_BYTES / 4 {
+            b.push(Op::Vector(Inst::StoreBatch {
+                dst: Mem { base, disp: NoDisp },
+                src: value,
+            }));
+            return;
+        }
+        let mut half = value;
+        for lane in 0..lanes {
+            if lane == 4 {
+                half = emit(b, |dst| Inst::Extra(Extra::ExtractHigh { dst, src: value }));
+            }
+            b.push(Op::Vector(Inst::Extra(Extra::ExtractLane {
+                dst: Mem {
+                    base,
+                    disp: Imm8((lane * 4) as i8),
+                },
+                src: half,
+                lane: (lane % 4) as u8,
+            })));
+        }
     }
 
     /// `vmovmskps`, then `test` (ZF iff no lane is set) or `cmp al, 0xFF` (ZF

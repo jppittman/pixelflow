@@ -18,7 +18,7 @@ fn sharing_the_test_preserves_all_true_mixed_and_all_false_samples() {
     let times = a.push_binary(OpKind::Mul, x, y);
     let right = a.push_ternary(OpKind::If, mask, times, x);
     let root = a.push_binary(OpKind::Add, left, right);
-    let shape = LatticeShape::new([64, 5]);
+    let shape = LatticeShape::new([67, 5]);
     let mut programs = Vec::new();
     for price in [0, 1] {
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -46,8 +46,8 @@ fn sharing_the_test_preserves_all_true_mixed_and_all_false_samples() {
         assert!(events.contains(&(Site::SeparateGuards, u128::from(price))));
         let samples = collapse_into(&result.code, &[], &[], [0.0, 0.0], shape);
         for (i, sample) in samples.into_iter().enumerate() {
-            let x = (i % 64) as f32;
-            let y = (i / 64) as f32;
+            let x = (i % 67) as f32;
+            let y = (i / 67) as f32;
             let expected = if x < y { (x + y) + (x * y) } else { y + x };
             assert_eq!(sample.to_bits(), expected.to_bits());
         }

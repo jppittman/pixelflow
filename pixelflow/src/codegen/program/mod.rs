@@ -225,17 +225,25 @@ pub(crate) enum ScheduledOp {
     /// carries that bit; lowering reads lane-uniformity off the arena's table,
     /// and scoping keeps lane-varying values in the storing scope by it.
     Lanes,
-    /// The store the lattice's folds wrap a kernel in: one full SIMD batch at
-    /// `out + 4·(row·width + col)`, `row` and `col` being the enclosing folds'
-    /// binders. This def *is* the lane fold, executed by lanes: `lane` is that
-    /// fold's binder, which it closes over the way any `Reduce` closes over
-    /// its own.
+    /// The store the lattice's folds wrap a kernel in: `value`'s first
+    /// `lanes` lanes at `out + 4·(row·pitch + col)`, `row` and `col` being
+    /// the enclosing folds' binders. This def *is* the lane fold, executed
+    /// by lanes: `lane` is that fold's binder, which it closes over the way
+    /// any `Reduce` closes over its own, and `lanes` its trip count — the
+    /// full batch, or a row's remainder — so two lane folds sharing one
+    /// arena `Write` are two defs of different widths reading one value.
     Write {
         row: Binder,
         col: Binder,
         lane: Binder,
+        lanes: u32,
         value: ValueId,
     },
+    /// Two effects, the first then the second: the unit monoid's own
+    /// combine, which is what a `SEQ` fold over a row's main batches and its
+    /// remainder is. Reads no register — the schedule's order *is* the
+    /// sequencing — and defines no value.
+    Seq(ValueId, ValueId),
     /// A surviving bounded fold: `⊕` over the indices from `lo` to `hi`, under
     /// `fold`'s algebra and binder, whose body is the value named by `body` —
     /// in *this schedule's* numbering (`lower::arena_to_schedule` maps it like
@@ -812,7 +820,8 @@ pub(crate) fn operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use
         | ScheduledOp::Table(_)
         | ScheduledOp::Context(_)
         | ScheduledOp::Uniform(..)
-        | ScheduledOp::LoadContiguous(LoadStart::Sweep(_), _) => (None, None, None),
+        | ScheduledOp::LoadContiguous(LoadStart::Sweep(_), _)
+        | ScheduledOp::Seq(..) => (None, None, None),
         ScheduledOp::Reduce {
             looping: Looping::Fold(_, init),
             lo,
@@ -876,15 +885,17 @@ pub(crate) fn all_operands(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> +
 }
 
 /// Every value an operation is *built from*: its operands of both classes,
-/// plus the body a `Reduce` folds (its value bounds are operands already) —
-/// the children a walk of the DAG's structure follows, as opposed to the
-/// registers an instruction reads ([`operands`]).
+/// plus the body a `Reduce` folds (its value bounds are operands already) and
+/// the two effects a `Seq` orders — the children a walk of the DAG's
+/// structure follows, as opposed to the registers an instruction reads
+/// ([`operands`]).
 fn structural_children(sop: &ScheduledOp) -> impl Iterator<Item = ValueId> + use<'_> {
     let extra = match sop {
-        ScheduledOp::Reduce { body, .. } => Some(*body),
-        _ => None,
+        ScheduledOp::Reduce { body, .. } => [Some(*body), None],
+        ScheduledOp::Seq(a, b) => [Some(*a), Some(*b)],
+        _ => [None, None],
     };
-    all_operands(sop).chain(extra)
+    all_operands(sop).chain(extra.into_iter().flatten())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

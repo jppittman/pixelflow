@@ -256,7 +256,7 @@ fn dynamic_link_and_static_inlining_roundtrip_bit_exact() {
 
 #[test]
 fn version_mismatch_and_opaque_unit_behavior() {
-    let extent = [16u32, 4u32];
+    let extent = [8u32, 4u32];
     let _shape = LatticeShape::new(extent);
     let width = extent[0] as usize;
     let _height = extent[1] as usize;
@@ -348,7 +348,7 @@ fn version_mismatch_and_opaque_unit_behavior() {
 #[test]
 fn cross_format_emit_produces_valid_elf_and_macho_magic_headers() {
     let kernel = make_uniform_kernel();
-    let extent = [16u32, 8u32];
+    let extent = [8u32, 8u32];
     let aot_artifact = aot::compile(&kernel, extent).expect("aot::compile");
     let static_artifact = aot_artifact.to_static_artifact(&kernel);
 
@@ -413,7 +413,7 @@ fn cross_format_emit_produces_valid_elf_and_macho_magic_headers() {
 
 #[test]
 fn failed_loads_reject_foreign_tier_bad_digest_and_tampered_key_atomically() {
-    let extent = [16u32, 4u32];
+    let extent = [8u32, 4u32];
     let target = host_target();
     let foreign_isa = [IsaTag::Avx2, IsaTag::Avx512, IsaTag::Neon]
         .into_iter()

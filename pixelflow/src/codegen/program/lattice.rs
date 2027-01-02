@@ -6,18 +6,22 @@
 //! is a [`Traversal`] — three binders, an extent, and the tier's lane width —
 //! and this module holds no arena node for it: [`Collapse`] only spells the
 //! kernel's coordinates through the traversal's binders, and `Lower` writes
-//! the loops themselves into the schedule ([`Traversal::columns`]).
+//! the loops themselves into the schedule ([`Traversal::pieces`]).
 //!
 //! ```text
 //! collapse(f) = f(x0 + i + l, y0 + j)             i, j, l the traversal's binders
-//! rows        = fold_{j∈[0,h)} fold_{i∈[0,w) step L} store L lanes
-//! columns     = fold_{i∈[0,w) step L} fold_{j∈[0,h)} store L lanes
+//! rows        = fold_{j∈[0,h)} (   fold_{i∈[0,w−r) step L} store L lanes
+//!                                ; fold_{i∈[w−r,w−r+1)}    store r lanes )
+//!                 (the first arm only when w − r > 0, the second only when r > 0,
+//!                  the `;` only when both exist)
+//! columns     = fold_{i∈[0,w) step L} fold_{j∈[0,h)} store L lanes     (r = 0)
 //! ```
 //!
-//! `w × h` is the extent and `L` the lanes, with `w` a nonzero multiple of `L`:
-//! every compiled CPU lattice is lane-aligned (narrow and uneven caller regions
-//! render into stack scratch and copy the live prefix), so there is no partial
-//! tail piece.
+//! `w × h` is the extent, `L` the lanes, `r = w % L`. This is the monadic
+//! reading of the chunking law
+//! `for_ [0,w) f = for_ [0,w−r) step L (\i -> for_ [0,L) (\l -> f(i+l))) >>
+//! for_ [w−r] (\i -> for_ [0,r) (\l -> f(i+l)))`
+//! (docs/archive/plans/2026-09-16-collapse-is-a-fold.md §2.1–§2.4).
 
 use crate::codegen::error::CompileError;
 use crate::codegen::pass::Pass;
@@ -60,6 +64,18 @@ pub(crate) struct Traversal {
     pub(crate) lanes: u32,
 }
 
+/// One store loop of a [`Traversal`]'s row: the column fold's binder, stride
+/// and range, and the lanes it stores per trip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Piece {
+    /// The column loop: strided by the lane width for full batches.
+    pub(crate) col: Looping,
+    /// The column fold's range, `[lo, hi)`.
+    pub(crate) range: [u64; 2],
+    /// Lanes stored per trip: the batch, or the row's remainder.
+    pub(crate) lanes: u32,
+}
+
 impl Traversal {
     /// The variance of the traversal's three binders together: what a value
     /// reads when it is read inside all three loops.
@@ -71,28 +87,38 @@ impl Traversal {
             })
     }
 
-    /// The column loop a row is: full lane-width batches over `[0, w)`.
+    /// The column loops a row is, in order: the full batches, then the
+    /// remainder. A loop exists only when it has trips: the batches when
+    /// `w − r > 0`, the remainder when `r > 0`. When `w < L` there is no full
+    /// batch, so the whole column is the remainder.
     ///
     /// # Panics
     ///
-    /// If the lattice has no column, no lane, or a width that is not a
-    /// multiple of the lane count.
-    pub(crate) fn columns(&self) -> (Looping, [u64; 2]) {
+    /// If the lattice has no column, or no lane.
+    pub(crate) fn pieces(&self) -> Vec<Piece> {
         assert!(self.lanes != 0, "a traversal needs a nonzero lane count");
         let width = u64::from(self.extent[0]);
         let lanes = u64::from(self.lanes);
-        assert!(width != 0, "the lattice has no column");
-        assert!(
-            width.is_multiple_of(lanes),
-            "lattice width {width} must be a multiple of lane count {lanes}"
-        );
-        (
-            Looping::Sweep {
+        let remainder = width % lanes;
+        let batches = (width > remainder).then(|| Piece {
+            col: Looping::Sweep {
                 binder: self.col,
                 stride: lanes,
             },
-            [0, width],
-        )
+            range: [0, width - remainder],
+            lanes: self.lanes,
+        });
+        let tail = (remainder > 0).then(|| Piece {
+            col: Looping::Sweep {
+                binder: self.col,
+                stride: 1,
+            },
+            range: [width - remainder, width - remainder + 1],
+            lanes: remainder as u32,
+        });
+        let pieces: Vec<Piece> = batches.into_iter().chain(tail).collect();
+        assert!(!pieces.is_empty(), "the lattice has no column");
+        pieces
     }
 }
 
@@ -473,14 +499,16 @@ mod tests {
         assert_eq!(v[full_read], t.variance());
     }
 
-    /// An exact multiple of the lanes is one full-batch column loop.
+    /// An exact multiple of the lanes is all full batches: no remainder.
     #[test]
-    fn an_exact_multiple_is_one_column_loop() {
+    fn an_exact_multiple_has_no_remainder() {
         let t = traversal([8, 2], 4);
-        let (col, range) = t.columns();
-        assert_eq!(range, [0, 8]);
+        let pieces = t.pieces();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].range, [0, 8]);
+        assert_eq!(pieces[0].lanes, 4);
         assert_eq!(
-            col,
+            pieces[0].col,
             Looping::Sweep {
                 binder: t.col,
                 stride: 4
@@ -488,10 +516,21 @@ mod tests {
         );
     }
 
+    /// The remainder comes after the batches, one trip of `r` lanes at `w − r`.
     #[test]
-    #[should_panic(expected = "must be a multiple of lane count")]
-    fn an_unaligned_width_is_refused() {
-        let _ = traversal([10, 1], 4).columns();
+    fn the_remainder_follows_the_batches() {
+        let pieces = traversal([10, 1], 4).pieces();
+        assert_eq!(pieces.len(), 2);
+        assert_eq!((pieces[0].range, pieces[0].lanes), ([0, 8], 4));
+        assert_eq!((pieces[1].range, pieces[1].lanes), ([8, 9], 2));
+    }
+
+    /// A row narrower than a batch is all remainder.
+    #[test]
+    fn a_row_narrower_than_a_batch_is_all_remainder() {
+        let pieces = traversal([3, 1], 4).pieces();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!((pieces[0].range, pieces[0].lanes), ([0, 1], 3));
     }
 
     #[test]
