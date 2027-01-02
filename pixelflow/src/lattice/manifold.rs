@@ -366,16 +366,7 @@ impl Manifold {
                 );
             }
             Ok(None) => {}
-            Err(
-                error @ crate::codegen::CompileError::Optimization(
-                    crate::search::runtime::OptimizationError::Admission { .. },
-                ),
-            ) => {
-                panic!("Manifold: CPU output `{output}` failed to compile: {error:?}");
-            }
-            Err(_) => {
-                // Non-admission cut compile decline: fall back to single-stage compilation.
-            }
+            Err(error) => panic!("Manifold: CPU output {output} failed to compile: {error:?}"),
         }
         // The cache keys on structure — buffers and uniforms by dense slot,
         // not identity — so two compositions of one shape share code, and
@@ -587,11 +578,6 @@ impl Manifold {
     #[must_use]
     pub fn extent(&self) -> [u32; crate::lattice::AXES] {
         self.extent
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cut_counts(&self) -> Option<(usize, usize, usize)> {
-        self.codes.cuts.as_ref().map(|c| c.cut_counts())
     }
 
     /// The kernel's arguments, in the order the block holds them.

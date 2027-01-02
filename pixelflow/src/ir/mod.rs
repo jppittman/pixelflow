@@ -133,7 +133,7 @@ pub use shift::ShiftCount;
 pub mod internal_test_support;
 
 pub(crate) mod internal {
-    use super::{ExprArena, ExprId, Monoid, OpKind, arena, dag};
+    use super::{Monoid, OpKind, arena};
 
     pub const AXIS_ALL: [arena::Axis; arena::COORD_AXES] = arena::Axis::ALL;
 
@@ -143,13 +143,5 @@ pub(crate) mod internal {
 
     pub fn monoid_of(op: OpKind) -> Option<Monoid> {
         Monoid::of(op)
-    }
-
-    pub fn node_index<T>(node: dag::Node<'_, T>) -> u32 {
-        node.index()
-    }
-
-    pub fn push_placeholder(arena: &mut ExprArena, identity: u64) -> ExprId {
-        arena.push_placeholder(identity)
     }
 }

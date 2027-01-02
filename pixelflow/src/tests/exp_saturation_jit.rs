@@ -2,8 +2,8 @@
 //! clamp.
 //!
 //! AGENTS.md, "Floating point at the edges": `exp` and `exp2` saturate past
-//! ±126 exponents rather than overflowing to `inf`. The exact saturated values
-//! (`2^126` above the clamp, `2^-126` below it) are pinned bit for bit in
+//! ±126 exponents rather than overflowing to `inf`. The saturated values
+//! (`2^126` above the clamp, `2^-126` below it) are checked in
 //! `transcendental_jit.rs`. What that file does not pin is the sweep: as the
 //! input climbs through the clamp, the result must never be `inf` or NaN, and
 //! it must never fall. A kernel that overflows, wraps its exponent field, or

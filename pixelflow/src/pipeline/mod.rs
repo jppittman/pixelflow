@@ -32,6 +32,7 @@ pub mod poly;
 pub mod schema;
 pub mod self_hosted_engine;
 pub mod shader_bench;
+pub mod tools;
 pub mod tropical_refinement;
 pub mod unified_optimizer;
 

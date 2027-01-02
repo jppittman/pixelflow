@@ -8,10 +8,10 @@ of rewrite ordering policies for a bounded [search](../../../../pixelflow/src/se
   [SplitManifest](split.rs) reads [family assignments](../../corpus_split.toml).
   [FenceKey](structural.rs) compares expression structure with literal
   values erased, so changing a constant alone cannot evade a fence.
-- [Strict labels](../../bin/gen_strict_labels.rs) record rewrite applications
+- [Strict labels](../tools/gen_strict_labels.rs) record rewrite applications
   and whether their output lies on an extracted derivation. [Return-to-go](r2g.rs)
   defines trajectory targets, pair sampling and checkpoints for the
-  [trajectory generator](../../bin/gen_r2g_trajectories.rs).
+  [trajectory generator](../tools/gen_r2g_trajectories.rs).
 - [Linear features](guide_linear.rs) map `Record` to `Sample` and a
   `Model` logit. [Bilinear features](guide_bilinear.rs) convert records
   into candidate summaries and checked weights. [Timing labels](mint.rs)
@@ -32,8 +32,8 @@ of rewrite ordering policies for a bounded [search](../../../../pixelflow/src/se
 
 ## Contract
 [Module declarations](mod.rs) require the `training` feature. The
-[linear](../../bin/train_guide.rs), [bilinear](../../bin/train_guide_bilinear.rs)
-and [return](../../bin/train_guide_r2g.rs) trainers consume these formats.
+[linear](../tools/train_guide.rs), [bilinear](../tools/train_guide_bilinear.rs)
+and [return](../tools/train_guide_r2g.rs) trainers consume these formats.
 `Fence<T: HoldoutSide>` builds from a corpus directory. Its sealed side
 markers select only DEV or FINAL.
 
@@ -41,12 +41,12 @@ markers select only DEV or FINAL.
 - [Split tests and compile-fail example](split.rs) reject overlap and
   invalid sides. [Structural tests](structural.rs) check literal erasure.
   [Mint tests](mint.rs) require a sentinel for time correction.
-- Check training and scoring agreement with the [linear](../../bin/skew_test_linear_guide.rs)
-  and [bilinear](../../bin/skew_test_bilinear_guide.rs) comparisons.
+- Check training and scoring agreement with the [linear](../tools/skew_test_linear_guide.rs)
+  and [bilinear](../tools/skew_test_bilinear_guide.rs) comparisons.
 
 ## Behind
-December 2026. The sealed holdout fence has tests. The [budget evaluator](../../bin/phase3_at_budget_eval.rs),
-[bilinear evaluator](../../bin/phase3_bilinear_eval.rs) and trajectory generator
+December 2026. The sealed holdout fence has tests. The [budget evaluator](../tools/phase3_at_budget_eval.rs),
+[bilinear evaluator](../tools/phase3_bilinear_eval.rs) and trajectory generator
 each build a separate index of TRAIN keys to reject evaluation overlap.
 The direction of that check matters. Comments still name a removed
 generator and quarantine oracle. Check the

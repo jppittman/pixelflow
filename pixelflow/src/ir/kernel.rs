@@ -26,8 +26,7 @@ use crate::ir::arena::{
 };
 use crate::ir::dag::{Builder, Dag, Id, Node, Rooted};
 use crate::ir::expr::{
-    Environment, ExprBuilderExt, ExprData, arena_of, copy_subgraph, layout_of, splice,
-    substitute_vars,
+    Environment, ExprData, arena_of, copy_subgraph, layout_of, splice, substitute_vars,
 };
 use crate::ir::fold::{Binder, Bound, BoundEnd, BoundRefusal, Chain, Fold, Monoid, Placeholder};
 use crate::ir::kind::OpKind;
@@ -528,8 +527,7 @@ fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprDat
                     .iter()
                     .map(|k| placed[&Arc::as_ptr(&k.inner)])
                     .collect();
-                super::variance::At::compose(&mut b, *op, &children)
-                    .unwrap_or_else(|| b.push_nary(*op, &children))
+                b.push_nary(*op, &children)
             }
             Built::Apply(_, operands) => {
                 stack.push((kernel, true));
@@ -551,8 +549,7 @@ fn lay_out(op: OpKind, operands: &[Kernel], env: &Environment) -> Rooted<ExprDat
         .iter()
         .map(|k| placed[&Arc::as_ptr(&k.inner)])
         .collect();
-    let root = super::variance::At::compose(&mut b, op, &children)
-        .unwrap_or_else(|| b.push_nary(op, &children));
+    let root = b.push_nary(op, &children);
     b.finish(&[root])
 }
 
@@ -653,7 +650,7 @@ impl Kernel {
     }
 
     /// The root expression node handle. Lays the term out as one graph on
-    /// the first call ([`Kernel::rooted`]).
+    /// the first call (`Kernel::rooted`).
     #[must_use]
     pub fn root(&self) -> Node<'_, ExprData> {
         self.layout().entry()
@@ -661,13 +658,13 @@ impl Kernel {
 
     /// The DAG structure.
     #[must_use]
-    pub fn dag(&self) -> &Dag<ExprData> {
+    pub(crate) fn dag(&self) -> &Dag<ExprData> {
         self.layout()
     }
 
     /// The rooted DAG.
     #[must_use]
-    pub fn rooted(&self) -> &Rooted<ExprData> {
+    pub(crate) fn rooted(&self) -> &Rooted<ExprData> {
         self.layout()
     }
 
@@ -1632,6 +1629,10 @@ impl Kernel {
                     *root,
                     ExprData::Ref(_) | ExprData::Const(_) | ExprData::Var(_) | ExprData::Uniform(_)
                 )
+                // A diagonal can collapse distinct formals inside a reader.
+                // Compose before hiding the operation behind a name.
+                || (Arc::ptr_eq(&cx.inner, &cy.inner)
+                    && matches!(root.get(), ExprData::Op(OpKind::If | OpKind::BitAnd | OpKind::BitOr | OpKind::BitXor)))
                 || is_pure_coord_mask(root)
             {
                 return self.substitute_at(cx, cy);
@@ -2857,7 +2858,7 @@ mod tests {
             .by_ref()
             .add(&read_buffer(BufferIdentity::mint()))
             .add(&Kernel::x());
-        let (key, _) = field.factor_over(|input| {
+        let (key, _) = field.linked().term().factor_over(|input| {
             matches!(input, crate::ir::variance::KernelInput::X)
                 || matches!(input, crate::ir::variance::KernelInput::Buffer(b) if b.id == id)
         });

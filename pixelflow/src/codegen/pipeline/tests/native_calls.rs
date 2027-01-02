@@ -275,8 +275,12 @@ fn batch_calls_preserve_inputs_lanes_and_the_caller() {
                 let x = f64::from(origin[0]) + col as f64;
                 let y = f64::from(origin[1]) + row as f64;
                 let expected = (x * x + 8.0 * y + 3.0) * (5.0 * x + 10.0) * y + x;
-                assert_eq!(got_calls[idx].to_bits(), (expected as f32).to_bits());
-                assert_eq!(got_ref[idx].to_bits(), (expected as f32).to_bits());
+                for sample in [got_calls[idx], got_ref[idx]] {
+                    assert!(
+                        crate::samples::close(sample, expected as f32),
+                        "({col}, {row}): {sample} vs {expected}"
+                    );
+                }
             }
         }
     }

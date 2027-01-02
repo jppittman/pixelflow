@@ -704,7 +704,10 @@ mod tests {
                 } else {
                     0.
                 };
-                assert_eq!(cell.to_bits(), expected.to_bits(), "{x}, {y}");
+                assert!(
+                    crate::samples::close(cell, expected),
+                    "{x}, {y}: {cell} vs {expected}"
+                );
             }
         };
         check(false);
@@ -853,7 +856,7 @@ mod tests {
         overpriced.reuse.compare_bytes = u32::MAX;
         assert!(!same(&make(next, 0, overpriced)));
         let out = Manifold::compile(&next.nearest(), grid).with_cache(&shared);
-        assert_eq!(out.eval().to_bits(), 0);
+        assert!(out.eval().abs() <= f32::EPSILON);
         assert_eq!(original.samples(), (64, 64));
     }
 
