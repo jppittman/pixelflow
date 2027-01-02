@@ -204,3 +204,26 @@ fn composed_imports_preserve_independent_snapshots_and_shared_placements() {
         .collapse(&cpu.with_uniforms(&block));
     assert_eq!(out, [695., 707., 719., 716., 728., 740.]);
 }
+
+#[test]
+fn imported_derivative_observes_the_final_lattice_map_after_resize() {
+    use pixelflow::Kernel;
+    let field = pixelflow::platform_kernel!(linked_fixture::derivative);
+    let x = Kernel::x();
+    let y = Kernel::y();
+    let mapped = field.at([x.add(&x).add(&y), y]);
+    let mut program = Lattice::new([7, 3]).compile(&mapped);
+    for [w, h] in [[7, 3], [11, 4]] {
+        program.set_extent([w, h]).unwrap();
+        let mut out = vec![0.; (w * h) as usize];
+        let range = IndexRange::new(0, 0, w as usize, h as usize);
+        Lattice::from_buffer(range, &mut out).collapse(&program);
+        for (i, value) in out.into_iter().enumerate() {
+            let x = (i as u32 % w) as f32;
+            let y = (i as u32 / w) as f32;
+            // d/dx (2x + y)² + y
+            let expected = 8. * x + 5. * y;
+            assert!((value - expected).abs() < 1e-5, "{x},{y}: {value} vs {expected}");
+        }
+    }
+}

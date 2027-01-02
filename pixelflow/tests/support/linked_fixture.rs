@@ -74,3 +74,18 @@ pub fn moving(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
         .static_kernel()
         .into()
 }
+
+#[proc_macro]
+pub fn derivative(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let (platform, input) = Platform::request(input.into());
+    assert!(input.is_empty());
+    let x = Kernel::x();
+    let square = x.mul(&x).by_ref();
+    let field = square.dx().by_ref().add(&Kernel::y());
+    Lattice::new([32, 16])
+        .on(platform)
+        .compile(&field)
+        .expect("compile nested derivative")
+        .static_kernel()
+        .into()
+}

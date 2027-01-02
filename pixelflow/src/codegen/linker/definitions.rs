@@ -313,14 +313,33 @@ pub(crate) mod tests {
     fn nested_definitions_share_a_leaf() {
         let gain = Uniform::new(2.);
         let k = nested(gain);
+        let [metal, wgsl] = shader_sources(&k);
+        for (text, signature) in [(&metal, "static uint kernel_"), (&wgsl, "fn kernel_")] {
+            assert_eq!(text.matches(signature).count(), 2, "{text}");
+            assert_eq!(text.matches("kernel_").count(), 5, "{text}");
+        }
+    }
+
+    #[test]
+    fn shader_linkers_can_retain_a_named_partial() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let leaf = Kernel::sum_over(64, |i| x.add(i).sin()).by_ref();
+        let field = leaf.at([x.add(&y), y]).dx().add(&x);
+        let [metal, wgsl] = shader_sources(&field);
+        assert!(metal.contains("static uint kernel_"), "{metal}");
+        assert!(wgsl.contains("fn kernel_"), "{wgsl}");
+    }
+
+    fn shader_sources(k: &Kernel) -> [String; 2] {
         let shape = bounds::fixed([16, 2]);
         let model = held(msl::metal_search_model());
-        let (metal, _) = msl::Linked::new(&k, &msl::Metal::indices(), None)
+        let (metal, _) = msl::Linked::new(k, &msl::Metal::indices(), None)
             .unwrap()
-            .compile_with_search(&k, shape, &model)
+            .compile_with_search(k, shape, &model)
             .unwrap();
         let term = crate::codegen::schedule::Rows::independent(core::num::NonZeroU32::MIN, &model)
-            .extract(&k, shape)
+            .extract(k, shape)
             .unwrap();
         let term = crate::codegen::backend::linked(&term, &k.link_signature().expanded);
         let wgsl = crate::codegen::wgsl_compute::compute(
@@ -334,9 +353,6 @@ pub(crate) mod tests {
             crate::codegen::wgsl_compute::ComputeKind::RealIndices,
         )
         .unwrap();
-        for (text, signature) in [(&metal, "static uint kernel_"), (&wgsl, "fn kernel_")] {
-            assert_eq!(text.matches(signature).count(), 2, "{text}");
-            assert_eq!(text.matches("kernel_").count(), 5, "{text}");
-        }
+        [metal, wgsl]
     }
 }
