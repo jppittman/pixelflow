@@ -14,15 +14,20 @@ def _rel_to_pkg(ctx, file):
         return rel[len(pkg) + 1:]
     return rel
 
+_RUSTFMT = Label("@rules_rust//rust/rustfmt:toolchain_type")
+
 def _promote_mod_rs_impl(ctx):
+    formatter = ctx.toolchains[_RUSTFMT]
     mod_rel = _rel_to_pkg(ctx, ctx.file.mod_root)
     out = ctx.actions.declare_file(mod_rel)
     args = ctx.actions.args()
     args.add("promote-mod")
     args.add(ctx.file.mod_root)
     args.add(out)
+    args.add(formatter.rustfmt)
     ctx.actions.run(
         inputs = [ctx.file.mod_root],
+        tools = [formatter.all_files],
         outputs = [out],
         executable = ctx.executable._tool,
         arguments = [args],
@@ -32,6 +37,7 @@ def _promote_mod_rs_impl(ctx):
 
 _promote_mod_rs = rule(
     implementation = _promote_mod_rs_impl,
+    toolchains = [_RUSTFMT],
     attrs = {
         "mod_root": attr.label(allow_single_file = [".rs"], mandatory = True),
         "_tool": attr.label(

@@ -71,14 +71,30 @@ fn promote_item(item: &mut Item) {
     }
 }
 
-fn run_promote_mod(input: &str, output: &str) -> Result<(), String> {
+fn run_promote_mod(input: &str, output: &str, rustfmt: &std::path::Path) -> Result<(), String> {
     let src = fs::read_to_string(input).map_err(|e| format!("read {input}: {e}"))?;
     let mut file = syn::parse_file(&src).map_err(|e| format!("parse {input}: {e}"))?;
     for item in &mut file.items {
         promote_item(item);
     }
     let rendered = quote!(#file).to_string();
-    fs::write(output, rendered).map_err(|e| format!("write {output}: {e}"))
+    fs::write(output, rendered).map_err(|e| format!("write {output}: {e}"))?;
+    // Quoting puts the entire module on one line. Restore statement
+    // boundaries for line-sensitive lints and compiler diagnostics.
+    let status = process::Command::new(rustfmt)
+        .args([
+            "--edition",
+            "2024",
+            "--config",
+            "skip_children=true",
+            output,
+        ])
+        .status()
+        .map_err(|e| format!("run {} on {output}: {e}", rustfmt.display()))?;
+    if !status.success() {
+        return Err(format!("format {output}: {status}"));
+    }
+    Ok(())
 }
 
 struct FacadeSpec {
@@ -205,7 +221,7 @@ fn main() {
     let mode = args[0].as_str();
 
     let result = match mode {
-        "promote-mod" if args.len() >= 3 => run_promote_mod(&args[1], &args[2]),
+        "promote-mod" if args.len() == 4 => run_promote_mod(&args[1], &args[2], args[3].as_ref()),
         "check-visibility" if args.len() >= 2 => run_check_visibility(&args[1], &args[2..]),
         "facade" if args.len() >= 3 => {
             let input = args[1].as_str();
