@@ -1,99 +1,225 @@
-//! Finite residuals shared by IR construction, guard analysis and word search.
+//! Boolean interpretation of IR terms. A wire is live exactly when two
+//! cofactors differ. Interning makes that comparison an identity test.
 use crate::ir::dag::{Builder, Id};
-use crate::ir::{ExprData, Lit, Node, OpKind as O, variance::Residual};
+use crate::ir::{
+    BitMatrix, ExprData, Lit, Node, OpKind as O,
+    library::{self, Terms},
+    variance::Residual,
+};
 use alloc::collections::{BTreeMap, BTreeSet};
 
-/// One bit of a u32 per assignment. Shared with the demand cofactor tests.
-pub(crate) const COLUMNS: [u32; 5] = [
-    0xaaaa_aaaa,
-    0xcccc_cccc,
-    0xf0f0_f0f0,
-    0xff00_ff00,
-    0xffff_0000,
-];
-
-/// A block is a bitset of bound assignments, in original wire positions.
-/// Start indiscrete and split by every observation of every reader.
-/// No ordering or linearity assumption about the resulting classes.
-pub(crate) struct Partition {
-    pub(crate) bound: u8,
-    pub(crate) blocks: Vec<u32>,
+/// Three innermost variables fit in one byte. The subset transform maps
+/// truth values to coefficients of the multilinear Boolean polynomial.
+/// Column j contributes to every superset of j. A derivative is nonzero
+/// exactly when a monomial containing that variable survives.
+const PLANES: [u8; 3] = [0xaa, 0xcc, 0xf0];
+fn subset_columns() -> [u8; 8] {
+    core::array::from_fn(|j| (0..8).filter(|i| i & j == j).fold(0u8, |m, i| m | (1 << i)))
 }
 
-impl Partition {
-    fn new(bound: u8) -> Self {
-        assert!(bound < 32);
-        Self {
-            bound,
-            blocks: vec![cofactor(u32::MAX, 31 ^ bound, 0)],
+fn byte_support(bits: u8) -> u8 {
+    static TABLE: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let [a, b] = BitMatrix::pack(subset_columns()).map(|w| Lit::Int(w as i32));
+        let mut table = [0; 256];
+        for (i, chunk) in table.chunks_exact_mut(4).enumerate() {
+            let inputs = Lit::Int(i32::from_le_bytes(core::array::from_fn(|j| {
+                (i * 4 + j) as u8
+            })));
+            let Some(Lit::Int(coefficients)) = O::BitMatXor.eval_ternary(a, b, inputs) else {
+                panic!("BitMatXor rejected integer truth tables")
+            };
+            for (out, c) in chunk.iter_mut().zip(coefficients.to_le_bytes()) {
+                *out = PLANES
+                    .iter()
+                    .enumerate()
+                    .fold(0, |mask, (k, p)| mask | (u8::from(c & p != 0) << k));
+            }
         }
+        table
+    })[bits as usize]
+}
+
+pub(crate) type Function = usize;
+pub(crate) const TRUE: Function = 255;
+#[derive(Default)]
+pub(crate) struct Diagram {
+    nodes: Vec<(usize, [Function; 2])>,
+    unique: BTreeMap<(usize, [Function; 2]), Function>,
+    memo: BTreeMap<(O, [Function; 2]), Function>,
+}
+
+impl Diagram {
+    pub(crate) fn variable(&mut self, i: usize) -> Function {
+        self.branch(i, [0, TRUE])
     }
 
-    pub(crate) fn refine(&mut self, bits: u32) {
-        let free = 31 ^ self.bound;
-        let mut f = 0;
-        loop {
-            let yes = bits >> f;
-            for i in 0..self.blocks.len() {
-                let block = self.blocks[i];
-                let part = block & yes;
-                if part != 0 && part != block {
-                    self.blocks[i] = block ^ part;
-                    self.blocks.push(part);
-                }
-            }
-            if f == free || self.blocks.len() == 1 << self.bound.count_ones() {
-                break;
-            }
-            f = f.wrapping_sub(free) & free;
+    pub(crate) fn branch(&mut self, i: usize, arms: [Function; 2]) -> Function {
+        let [lo, hi] = arms;
+        if lo == hi {
+            return lo;
         }
-    }
-
-    // A wire varies precisely when flipping it crosses a class boundary.
-    pub(crate) fn support(&self) -> u8 {
-        COLUMNS.iter().enumerate().fold(0, |mask, (i, &ones)| {
-            let d = 1 << i;
-            if self.bound & d != 0 && self.blocks.iter().any(|&b| ((b & ones) >> d) != b & !ones) {
-                mask | d
-            } else {
-                mask
-            }
+        if i < PLANES.len() {
+            assert!(lo <= TRUE && hi <= TRUE);
+            let p = usize::from(PLANES[i]);
+            return lo & !p | hi & p;
+        }
+        *self.unique.entry((i, arms)).or_insert_with(|| {
+            self.nodes.push((i, arms));
+            TRUE + self.nodes.len()
         })
     }
-
-    pub(crate) fn joint(bound: u8, readers: &[u32]) -> Self {
-        let mut p = Self::new(bound);
-        for &bits in readers {
-            p.refine(bits);
+    pub(crate) fn split(&self, f: Function) -> Option<(usize, [Function; 2])> {
+        if f > TRUE {
+            return Some(self.nodes[f - 256]);
         }
-        p.blocks.sort_unstable_by_key(|m| m.trailing_zeros());
-        p
+        let support = byte_support(f as u8);
+        if support == 0 {
+            return None;
+        }
+        let i = support.ilog2() as usize;
+        let p = usize::from(PLANES[i]);
+        let (a, b) = (f & !p, f & p);
+        Some((i, [a | a << (1 << i), b | b >> (1 << i)]))
+    }
+    pub(crate) fn at(&self, f: Function, i: usize) -> [Function; 2] {
+        match self.split(f) {
+            Some((j, pair)) if i == j => pair,
+            _ => [f, f],
+        }
+    }
+    /// Reachable decisions in child-first order, including terminals.
+    pub(crate) fn order(&self, root: Function) -> Vec<Function> {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![(root, false)];
+        let mut order = Vec::new();
+        while let Some((f, done)) = stack.pop() {
+            if done {
+                order.push(f);
+            } else if seen.insert(f) {
+                stack.push((f, true));
+                if let Some((_, [a, b])) = self.split(f) {
+                    stack.extend([(b, false), (a, false)]);
+                }
+            }
+        }
+        order
+    }
+    /// Each reachable decision witnesses a nonzero Boolean derivative
+    /// under its prefix. Reduction has removed all equal cofactors.
+    pub(crate) fn support(&self, f: Function) -> BTreeSet<usize> {
+        self.order(f)
+            .into_iter()
+            .filter_map(|v| self.split(v).map(|(i, _)| i))
+            .collect()
+    }
+    fn apply(&mut self, op: O, args: [Function; 2]) -> Function {
+        let mut stack = vec![args];
+        while let Some([a, b]) = stack.pop() {
+            let key = (op, [a, b]);
+            if self.memo.contains_key(&key) {
+                continue;
+            }
+            let value = if a == b {
+                if op == O::BitXor { 0 } else { a }
+            } else if a <= TRUE && b <= TRUE {
+                match op {
+                    O::BitAnd => a & b,
+                    O::BitOr => a | b,
+                    O::BitXor => a ^ b,
+                    _ => unreachable!("non-Boolean operator"),
+                }
+            } else {
+                let i = [a, b]
+                    .into_iter()
+                    .filter_map(|f| self.split(f).map(|x| x.0))
+                    .max()
+                    .expect("missing decision");
+                let [l, r] = self.at(a, i);
+                let [x, y] = self.at(b, i);
+                let (Some(&lo), Some(&hi)) =
+                    (self.memo.get(&(op, [l, x])), self.memo.get(&(op, [r, y])))
+                else {
+                    stack.extend([[a, b], [r, y], [l, x]]);
+                    continue;
+                };
+                self.branch(i, [lo, hi])
+            };
+            self.memo.insert(key, value);
+        }
+        self.memo[&(op, args)]
+    }
+
+    /// A symbolic class code for joint readers. Lower slots are bound.
+    /// Equal observations share a wire regardless of how many completions
+    /// of the free inputs lead to it.
+    pub(crate) fn quotient(&mut self, outputs: &[Function], bound: usize) -> BTreeSet<Function> {
+        let mut seen = BTreeSet::new();
+        let mut code = BTreeSet::new();
+        let mut todo = outputs.to_vec();
+        while let Some(f) = todo.pop() {
+            if seen.insert(f)
+                && let Some((i, arms)) = self.split(f)
+            {
+                if i < bound {
+                    let inverse = self.binary(O::BitXor, [f, TRUE]);
+                    code.insert(f.min(inverse));
+                } else {
+                    todo.extend(arms);
+                }
+            }
+        }
+        code
+    }
+
+    pub(crate) fn difference(&mut self, f: Function, wire: usize) -> Function {
+        let mut diff = BTreeMap::new();
+        for v in self.order(f) {
+            let value = match self.split(v) {
+                Some((i, arms)) if i == wire => self.apply(O::BitXor, arms),
+                Some((i, [a, b])) if i > wire => self.branch(i, [diff[&a], diff[&b]]),
+                _ => 0,
+            };
+            diff.insert(v, value);
+        }
+        diff[&f]
     }
 }
 
-pub(crate) fn cofactor(bits: u32, mut bound: u8, b: u8) -> u32 {
-    assert!(bound < 32 && b & !bound == 0);
-    let mut row = bits >> b;
-    while bound != 0 {
-        row &= !COLUMNS[bound.trailing_zeros() as usize];
-        bound &= bound - 1;
+impl library::sealed::Sealed for Diagram {}
+impl Terms for Diagram {
+    type Term = Function;
+    fn constant(&mut self, value: f32) -> Function {
+        match value {
+            0.0 => 0,
+            1.0 => TRUE,
+            _ => panic!("expected Boolean literal, got {value}"),
+        }
     }
-    row
+    fn unary(&mut self, op: O, _: Function) -> Function {
+        panic!("no Boolean interpretation of {op:?}")
+    }
+    fn binary(&mut self, op: O, [a, b]: [Function; 2]) -> Function {
+        match op {
+            O::Dwrt => self.difference(
+                a,
+                match b {
+                    0 => 0,
+                    TRUE => 1,
+                    _ => panic!("invalid derivative axis"),
+                },
+            ),
+            O::BitAnd | O::BitOr | O::BitXor => self.apply(op, [a, b]),
+            _ => panic!("no Boolean interpretation of {op:?}"),
+        }
+    }
+    fn ternary(&mut self, op: O, [p, a, b]: [Function; 3]) -> Function {
+        assert_eq!(op, O::If);
+        let delta = self.apply(O::BitXor, [a, b]);
+        let masked = self.apply(O::BitAnd, [p, delta]);
+        self.apply(O::BitXor, [b, masked])
+    }
 }
-
-pub(crate) fn classes(bits: u32, bound: u8) -> Vec<(u32, u32)> {
-    Partition::joint(bound, &[bits])
-        .blocks
-        .into_iter()
-        .map(|m| (cofactor(bits, bound, m.trailing_zeros() as u8), m))
-        .collect()
-}
-
-pub(crate) fn predicate_support(bits: u32, width: usize) -> u8 {
-    assert!(width <= COLUMNS.len());
-    Partition::joint((1 << width) - 1, &[bits]).support()
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum Step<I> {
     Port,
@@ -123,9 +249,6 @@ impl<I: Copy + Ord> Circuit<I> {
             let op = step(id)?;
             if matches!(op, Step::Port) {
                 key.insert(id);
-                if key.len() > COLUMNS.len() {
-                    return None;
-                }
                 state.insert(id, true);
                 continue;
             }
@@ -146,33 +269,32 @@ impl<I: Copy + Ord> Circuit<I> {
         })
     }
 
-    pub(crate) fn bits(&self) -> u32 {
-        self.bits_at(COLUMNS.into_iter())
-    }
-
-    pub(crate) fn bits_at(&self, columns: impl Iterator<Item = u32>) -> u32 {
-        let mut v: BTreeMap<_, _> = self.key.iter().copied().zip(columns).collect();
-        assert_eq!(v.len(), self.key.len(), "missing residual input");
+    pub(crate) fn evaluate(&self, d: &mut Diagram, slot: impl Fn(I) -> usize) -> Function {
+        let mut v: BTreeMap<_, _> = self.key.iter().map(|&p| (p, d.variable(slot(p)))).collect();
         for &(id, step) in &self.source {
-            let bits = match step {
-                Step::Literal(x) => x as u32,
-                Step::Binary(op, [a, b]) => match op {
-                    O::BitAnd => v[&a] & v[&b],
-                    O::BitOr => v[&a] | v[&b],
-                    O::BitXor => v[&a] ^ v[&b],
-                    _ => unreachable!("non-bitwise residual"),
-                },
-                Step::Select([p, a, b]) => v[&b] ^ (v[&p] & (v[&a] ^ v[&b])),
+            let value = match step {
+                Step::Literal(0) => 0,
+                Step::Literal(-1) => TRUE,
+                Step::Literal(other) => panic!("nonuniform bit pattern {other} must remain a port"),
+                Step::Binary(op, args) => d.binary(op, args.map(|id| v[&id])),
+                Step::Select(args) => d.ternary(O::If, args.map(|id| v[&id])),
                 Step::Port => unreachable!("port in residual body"),
             };
-            v.insert(id, bits);
+            v.insert(id, value);
         }
         v[&self.root]
     }
+    pub(crate) fn diagram(&self) -> (Diagram, Function) {
+        let mut d = Diagram::default();
+        let f = self.evaluate(&mut d, |p| {
+            self.key.binary_search(&p).expect("missing input")
+        });
+        (d, f)
+    }
 }
 
-pub(crate) fn predicates(root: Node<'_, ExprData>) -> Option<(u32, Vec<Node<'_, ExprData>>)> {
-    let cut = Circuit::read(root, |n| {
+pub(crate) fn predicates(root: Node<'_, ExprData>) -> Option<Circuit<Node<'_, ExprData>>> {
+    Circuit::read(root, |n| {
         Some(match (n.get(), &*n.kids()) {
             (ExprData::Const(Lit::Mask(v)), _) => Step::Literal(-i32::from(*v)),
             (ExprData::Op(op @ (O::BitAnd | O::BitOr | O::BitXor)), &[a, b]) => {
@@ -181,39 +303,102 @@ pub(crate) fn predicates(root: Node<'_, ExprData>) -> Option<(u32, Vec<Node<'_, 
             (ExprData::Op(O::If), &[p, a, b]) => Step::Select([p, a, b]),
             _ => Step::Port,
         })
-    })?;
-    Some((cut.bits(), cut.key))
+    })
+}
+
+fn comparison(n: Node<'_, ExprData>) -> bool {
+    matches!(
+        n.get(),
+        ExprData::Op(
+            O::Lt
+                | O::Le
+                | O::Gt
+                | O::Ge
+                | O::Eq
+                | O::Ne
+                | O::AbsLt
+                | O::AbsLe
+                | O::AbsGt
+                | O::AbsGe
+        )
+    )
+}
+
+// Compare symbolic cofactors without expanding the arithmetic DAG or
+// evaluating any floating point operation. The same predicate can occur
+// under an arbitrary chain of operations, with arbitrary fan-out.
+fn agree<'a>(guard: Node<'a, ExprData>, arms: [Node<'a, ExprData>; 2], side: usize) -> bool {
+    let restrict = |mut n: Node<'a, ExprData>| {
+        while matches!(n.get(), ExprData::Op(O::If)) && n.kids()[0] == guard {
+            n = n.kids()[side + 1];
+        }
+        n
+    };
+    let mut pending = vec![arms];
+    let mut seen = BTreeSet::new();
+    while let Some(pair) = pending.pop() {
+        let [a, b] = pair.map(restrict);
+        if a == b || !seen.insert([a, b]) {
+            continue;
+        }
+        let (ExprData::Op(x), ExprData::Op(y)) = (a.get(), b.get()) else {
+            return false;
+        };
+        if *x == O::Dwrt || x != y || a.child_count() != b.child_count() {
+            return false;
+        }
+        pending.extend(a.children().zip(b.children()).map(|(x, y)| [x, y]));
+    }
+    true
 }
 
 impl super::At<'_> {
     /// Compose a bitwise reader on the identities of its producers. Keep
-    /// the structural residual when the cone exceeds the finite budget.
-    pub(in crate::ir) fn compose(
-        arena: &mut Builder<ExprData>,
-        op: O,
-        children: &[Id],
-    ) -> Option<Id> {
-        let (O::BitAnd | O::BitOr | O::BitXor, &[a, b]) = (op, children) else {
-            return None;
+    /// the structural residual when its scalar sort cannot be proved.
+    pub(super) fn reduce(arena: &mut Builder<ExprData>, op: O, children: &[Id]) -> Option<Id> {
+        let pending = match (op, children) {
+            (O::BitAnd | O::BitOr | O::BitXor, &[a, b]) => {
+                Step::Binary(op, [a, b].map(|id| Some(id.index())))
+            }
+            (O::If, &[p, a, b]) => Step::Select([p, a, b].map(|id| Some(id.index()))),
+            _ => return None,
         };
-        let args = [a.index(), b.index()];
-        // Literal-only gates have no input to remove. Keep the operation
-        // visible to sort inference and leave evaluation to the folder.
-        if args
+        // Literal-only expressions belong to the constant folder.
+        if children
             .iter()
-            .all(|&id| matches!(arena.dag().get(id).get(), ExprData::Const(_)))
+            .all(|id| matches!(arena.dag().get(id.index()).get(), ExprData::Const(_)))
         {
             return None;
         }
+        // Whole-arm restriction requires a true mask. Equality of the
+        // arms themselves is valid even for a bitwise blend.
+        if let (O::If, &[p, a, b]) = (op, children) {
+            if a == b {
+                return Some(a);
+            }
+            let [guard, yes, no] = [p, a, b].map(|id| arena.dag().get(id.index()));
+            if comparison(guard) {
+                // If the two branches agree where the first is selected,
+                // the second is an unconditional representative (and vice versa).
+                if agree(guard, [yes, no], 0) {
+                    return Some(b);
+                }
+                if agree(guard, [yes, no], 1) {
+                    return Some(a);
+                }
+            }
+        }
         // None names the pending gate. No unreachable node is interned.
-        let mut budget = 32usize;
         // Replacing a wire must preserve its ABI sort. Mixed cones and
         // opaque sorts keep their structural residual.
-        let mut word = (op == O::BitXor).then_some(true);
+        let mut word = match op {
+            O::BitXor => Some(true),
+            O::If => Some(false),
+            _ => None,
+        };
         let cut = Circuit::read(None, |id: Option<u32>| {
-            budget = budget.checked_sub(1)?;
             let Some(id) = id else {
-                return Some(Step::Binary(op, args.map(Some)));
+                return Some(pending);
             };
             let n = arena.dag().get(id);
             let (is_word, step) = match (n.get(), &*n.kids()) {
@@ -222,21 +407,10 @@ impl super::At<'_> {
                 (ExprData::Const(Lit::Int(_)) | ExprData::Op(O::Bits | O::TruncToInt), _) => {
                     (true, Step::Port)
                 }
-                (
-                    ExprData::Op(
-                        O::Lt
-                        | O::Le
-                        | O::Gt
-                        | O::Ge
-                        | O::Eq
-                        | O::Ne
-                        | O::AbsLt
-                        | O::AbsLe
-                        | O::AbsGt
-                        | O::AbsGe,
-                    ),
-                    _,
-                ) => (false, Step::Port),
+                _ if comparison(n) => (false, Step::Port),
+                (ExprData::Op(O::If), &[p, a, b]) => {
+                    (false, Step::Select([p, a, b].map(|c| Some(c.index()))))
+                }
                 (ExprData::Op(gate @ (O::BitAnd | O::BitOr | O::BitXor)), &[a, b]) => {
                     let step = Step::Binary(*gate, [a, b].map(|c| Some(c.index())));
                     if *gate != O::BitXor {
@@ -248,12 +422,12 @@ impl super::At<'_> {
             };
             (*word.get_or_insert(is_word) == is_word).then_some(step)
         })?;
-        let bits = cut.bits();
-        let live = predicate_support(bits, cut.key.len());
-        if live == 0 {
+        let (d, bits) = cut.diagram();
+        let live = d.support(bits);
+        if live.is_empty() {
             return Some(arena.intern(
                 ExprData::Const(if word.expect("a finite residual needs a typed leaf") {
-                    Lit::Int(bits as i32)
+                    Lit::Int(-i32::from(bits != 0))
                 } else {
                     Lit::Mask(bits != 0)
                 }),
@@ -262,12 +436,12 @@ impl super::At<'_> {
         }
         // Keep instruction-selection opportunities such as XOR with
         // an immediate when every producer is still needed.
-        if live == (1 << cut.key.len()) - 1 {
+        if live.len() == cut.key.len() {
             return None;
         }
-        let first = live.trailing_zeros() as usize;
+        let first = *live.first().expect("nonconstant function has a port");
         let representative = cut.key[first].expect("a port must precede its reader");
-        if bits == COLUMNS[first] {
+        if d.split(bits) == Some((first, [0, TRUE])) {
             return Some(Id::from_index(representative));
         }
         // A dead port may take any value. Reuse a live port of the same
@@ -276,7 +450,7 @@ impl super::At<'_> {
         for (i, &port) in cut.key.iter().enumerate() {
             mapped.insert(
                 port,
-                Id::from_index(if live & (1 << i) == 0 {
+                Id::from_index(if !live.contains(&i) {
                     representative
                 } else {
                     port.expect("missing producer")
@@ -287,10 +461,38 @@ impl super::At<'_> {
             let value = match gate {
                 Step::Literal(_) => Id::from_index(id.expect("pending gate cannot be a literal")),
                 Step::Binary(g, [a, b]) => arena.intern(ExprData::Op(g), &[mapped[&a], mapped[&b]]),
-                _ => unreachable!("non-binary gate in bitwise residual"),
+                Step::Select(args) => arena.intern(ExprData::Op(O::If), &args.map(|a| mapped[&a])),
+                Step::Port => unreachable!("port in residual body"),
             };
             mapped.insert(id, value);
         }
         Some(mapped[&None])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ir::Kernel, lattice::Lattice};
+
+    #[test]
+    fn compiled_bit_matrix_and_compiler_agree_on_every_truth_byte() {
+        let coefficients = BitMatrix::constant(subset_columns())
+            .xor_of_ands(&Kernel::x().trunc_to_int())
+            .int()
+            .to_real();
+        for x in 0..=u8::MAX {
+            let result = Lattice::eval_at(&coefficients, x as f32, 0.);
+            let expected = (0..8).fold(0u8, |sum, row| {
+                let bit = (0..8)
+                    .filter(|col| col & row == *col)
+                    .fold(0, |v, col| v ^ (x >> col & 1));
+                sum | (bit << row)
+            });
+            assert_eq!(result, f32::from(expected));
+            for (i, plane) in PLANES.iter().enumerate() {
+                assert_eq!(byte_support(x) >> i & 1 != 0, expected & plane != 0);
+            }
+        }
     }
 }

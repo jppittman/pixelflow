@@ -407,28 +407,27 @@ cut. Neither representation promises a minimum partition.
 
 The exact Ashenhurst–Curtis classes group assignments `b` by the residual
 function `F ↦ f(b,F)`. An axis is invariant if its singleton cut has one
-class. Boolean guards and word circuits group assignments by equal residual
-truth tables on up to five independent atoms. Every free assignment of every reader splits the same partition
-of the bound tuple. The free slots are local to each reader. Two bound
-assignments share a class exactly when all those observations agree.
-For example, AND and OR together distinguish `00`, `01 or 10`, and `11`.
-A bit varies if flipping it can cross a class boundary. Class ordinals
-use the ceiling of log₂ of the number of classes in shared bit planes.
-Each decoder evaluates its own residual at a class representative.
-Additional XOR-translated observations preserve parity alternatives
-using the same encoder. The e-graph records equality with the resulting
-programs. Scheduling still follows the operands of the chosen program.
+class. Boolean guards and word circuits use [ordered residuals](compiler/2027-01-01-residual-identities.md)
+on independent atoms. A variable survives exactly when some pair of its
+cofactors differs. For a joint cut, each free completion of each reader
+selects a function of the bound inputs. The tuple of these observations
+identifies the class. For example, AND and OR together distinguish `00`,
+`01 or 10`, and `11`. An observation and its complement give the same
+partition. The e-graph can offer programs using the shared observations,
+and scheduling follows the operands of the chosen program.
 Affine strips use a separate exact arithmetic proof of equal values at
 equal row offsets. Downstream operations can merge those classes further.
 
-The IR represents a symbolic residual by its source DAG and the nodes
-where substitution stops. `At` composes the live operands of each layer.
-The variance query interprets those ports as axis bits, without copying
-the graph. An explicit cut opens named calls and takes the outermost
-bound-only expression on each live path. Hash-consed occurrences share
-a port. For example, cutting over X gives `exp(a*Y)` with producer `X`
-for `exp(X*Y)` and producer `X*X` for `exp((X*X)*Y)`. These are structural
-keys. Neither discovery nor substitution requires equality saturation.
+The IR represents a symbolic residual by its source DAG and its producer
+tuple. [At](compiler/2027-01-01-residual-identities.md) interns the reader
+on the actual producer identities. The reader retains operand order and
+multiplicity. Its tuple has one port per distinct dynamic producer, with
+fold slots distinguished by role. Axis variance, captures and schedule
+demand interpret those ports. An explicit cut opens named calls and
+substitutes the keys of mixed producers. A closed bound producer can
+remain a single port. For `exp(X+Y)` the joint key is the computed sum.
+Binding X alone gives `exp(a+Y)` with producer X. Replaying a key requires
+no saturation. Floating-point rounding can merge further classes.
 
 The compiler selects a bound set by input identity. Any subset
 of X, Y, uniform declarations and buffer declarations can vary together.

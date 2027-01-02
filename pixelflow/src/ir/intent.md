@@ -4,7 +4,7 @@
 
 ## Owns
 
-- [Residual identities](../../../docs/compiler/2027-01-01-residual-identities.md) determine which producers survive construction.
+- [Residual identities](../../../docs/compiler/2027-01-01-residual-identities.md) define the producer tuple observed by each reader, its pullback at a call and its projections for placement, captures and fold endpoints.
 
 - [Axis support](../../../docs/compiler/2026-12-28-axis-support.md) defines rectangular cardinality for coordinates and fold indices.
 
