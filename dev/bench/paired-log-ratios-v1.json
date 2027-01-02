@@ -285,6 +285,13 @@
       "n": 1,
       "mean": -0.00028381225042030644,
       "sd": null
+    },
+    {
+      "head": "c35b6e18411e412375886661b5964fae19bed6b3",
+      "base": "08ee2eb6e6d0a9bd832baf822dbc39e94a939458",
+      "n": 3,
+      "mean": 0.024100685393774524,
+      "sd": 0.0008741770757075165
     }
   ],
   "[\"pixelflow-graphics\", \"frame_bake\", \"packed_vs_four_plane_2560x1584/packed_kernel_direct_write\"]": [
@@ -336,6 +343,13 @@
       "n": 1,
       "mean": 0.004765599754411219,
       "sd": null
+    },
+    {
+      "head": "c35b6e18411e412375886661b5964fae19bed6b3",
+      "base": "08ee2eb6e6d0a9bd832baf822dbc39e94a939458",
+      "n": 3,
+      "mean": -0.0021472703203750144,
+      "sd": 0.002998610476686942
     }
   ],
   "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_map_size_10\"]": [
@@ -445,6 +459,13 @@
       "n": 1,
       "mean": 0.00043381233772867266,
       "sd": null
+    },
+    {
+      "head": "c35b6e18411e412375886661b5964fae19bed6b3",
+      "base": "08ee2eb6e6d0a9bd832baf822dbc39e94a939458",
+      "n": 3,
+      "mean": 0.034457927294954796,
+      "sd": 0.0005569925808173921
     }
   ],
   "[\"pixelflow-graphics\", \"frame_bake\", \"packed_kernel_hot_loop\"]": [
@@ -503,6 +524,13 @@
       "n": 1,
       "mean": 0.08570686738742078,
       "sd": null
+    },
+    {
+      "head": "c35b6e18411e412375886661b5964fae19bed6b3",
+      "base": "08ee2eb6e6d0a9bd832baf822dbc39e94a939458",
+      "n": 3,
+      "mean": -0.002759684320231692,
+      "sd": 0.005457712240959955
     }
   ],
   "[\"core-term\", \"keybinding_benchmark\", \"keybindings/lookup_map_size_100\"]": [
@@ -636,6 +664,13 @@
       "n": 2,
       "mean": 0.0038407290281610978,
       "sd": 0.007048570603147338
+    },
+    {
+      "head": "c35b6e18411e412375886661b5964fae19bed6b3",
+      "base": "08ee2eb6e6d0a9bd832baf822dbc39e94a939458",
+      "n": 3,
+      "mean": 0.5464327717695668,
+      "sd": 0.004803714604536669
     }
   ],
   "[\"core-term\", \"ansi_parser\", \"ansi_parser/unicode_heavy/16384\"]": [
@@ -654,6 +689,13 @@
       "n": 2,
       "mean": 0.0034067871714066485,
       "sd": 0.010087685342494674
+    },
+    {
+      "head": "c35b6e18411e412375886661b5964fae19bed6b3",
+      "base": "08ee2eb6e6d0a9bd832baf822dbc39e94a939458",
+      "n": 3,
+      "mean": 0.5020428314591628,
+      "sd": 0.0025204359980941483
     }
   ],
   "[\"core-term\", \"ansi_parser\", \"ansi_parser/cursor_movement/1024\"]": [
@@ -713,6 +755,15 @@
       "n": 1,
       "mean": -0.005119688822446547,
       "sd": null
+    }
+  ],
+  "[\"pixelflow-graphics\", \"font_rendering\", \"pixelflow_text_sizes/sum/10\"]": [
+    {
+      "head": "c35b6e18411e412375886661b5964fae19bed6b3",
+      "base": "08ee2eb6e6d0a9bd832baf822dbc39e94a939458",
+      "n": 3,
+      "mean": 0.45053376353798646,
+      "sd": 0.0024019957427353156
     }
   ]
 }
