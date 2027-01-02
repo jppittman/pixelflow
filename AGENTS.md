@@ -58,6 +58,10 @@ For work spanning PixelFlow crates, start with the [master plan](docs/MASTER_PLA
 
 ### Platform boundary
 
+**The linker must know as much about Metal and WebGPU as the VSync actor knows about X11 windows. Nothing.** [The VSync actor](pixelflow-runtime/src/vsync_actor.rs) receives a `Refresh` and decides when to request a frame. [The Linux driver](pixelflow-runtime/src/platform/linux/refresh.rs) owns X11 windows and XPresent notifications. The actor never asks which driver produced the refresh.
+
+Apply that same separation to linking. The linker resolves definitions and decides what to inline using the common contract. The selected driver owns emission, artifact formats, packaging and installation. No backend names, target checks, shader source types, archive formats or driver-specific branches belong in shared linker logic. Adding a new driver must leave that logic unchanged.
+
 **Follow the window driver in `pixelflow-runtime/src/platform/`.** Applications supply a `WindowDescriptor` and register a transducer. The macOS driver owns Cocoa, `NSWindow` and native callbacks. Replacing Cocoa changes no application or shared runtime logic. Apply this pattern at every layer. For example, the linker requests a device program and the driver owns the platform's artifact formats and installation.
 
 Applications must know as little about GPU, WebGPU and Wasm as they do about Cocoa and X11. The same boundary applies to their scripts, build rules, macros, tests and packaging. If an application needs to probe an adapter, manage Wasm memory or imports, simulate input to control a renderer, or choose a shader artifact, PixelFlow is missing a driver operation. Report that gap and fix it here. Keep driver-specific tests with their driver.
