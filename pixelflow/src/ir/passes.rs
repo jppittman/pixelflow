@@ -18,8 +18,8 @@
 //!
 //! The order in that table is the order they must run: differentiating a `sin`
 //! produces a `cos`, so `lower_dwrt` has to go before the pass that expands
-//! them; you cannot differentiate a name, so `expand_refs` goes before
-//! everything; a derivative is taken with respect to `X` before the
+//! them. Named derivatives can remain private calls during selection.
+//! A derivative is taken with respect to `X` before the
 //! traversal substitutes `X` away, and a read's address arithmetic is built
 //! over the traversal's binders after it
 //! (docs/archive/plans/2026-09-16-collapse-is-a-fold.md §2.3). The guard goes
@@ -100,8 +100,7 @@ pub fn legalize_front(
     arena: &ExprArena,
     root: ExprId,
 ) -> Result<(ExprArena, ExprId), &'static str> {
-    // `expand_refs` before anything else: every pass below reads structure,
-    // and a reference has none to read — you cannot differentiate a name.
+    // This entry requests a flat expression for traversal.
     let (arena, root) = expand_refs_owned(arena, root);
     // `lower_dwrt` next: differentiating a `sin` manufactures a `cos`, so it
     // has to precede the pass that expands them.
@@ -1064,24 +1063,80 @@ fn row_start(arena: &mut ExprArena, decl: crate::ir::arena::BufferDecl, y: ExprI
 /// non-additive reductions, and a bound-memory read whose *index* moves with
 /// the variable) rather than silently miscompiling.
 pub fn lower_dwrt(arena: &mut ExprArena, root: ExprId) -> Result<ExprId, &'static str> {
-    try_rebuild_arena(arena, root, |arena, data, kids| match (data, kids) {
-        (ExprData::Op(OpKind::Dwrt), &[expr, var]) => {
-            let var_idx = match *arena.at(var) {
-                ExprData::Const(Lit::Real(v)) => v as u8,
-                _ => return Err("lower_dwrt: Dwrt's variable operand must be a real Const"),
-            };
-            differentiate(arena, expr, var_idx).map(Some)
+    Derivatives::default().lower(arena, root)
+}
+
+// A partial belongs to a definition, independent of how many callers read
+// it. A Dwrt *inside* that definition, however, observes the final lattice.
+// Pull its reader back before differentiating, keeping nested calls named.
+#[derive(Default)]
+struct Derivatives {
+    partials: BTreeMap<(crate::ir::KernelKey, u8), crate::ir::KernelRef>,
+    identities: BTreeMap<crate::ir::KernelKey, crate::ir::KernelRef>,
+}
+
+impl Derivatives {
+    fn lower(&mut self, arena: &mut ExprArena, root: ExprId) -> Result<ExprId, &'static str> {
+        try_rebuild_arena(arena, root, |arena, data, kids| match (data, kids) {
+            (ExprData::Ref(k) | ExprData::Apply(k), args) if k.has_dwrt() => {
+                if args.is_empty()
+                    && let Some(name) = self.identities.get(&k.key())
+                {
+                    return Ok(Some(arena.push_ref(name.clone())));
+                }
+                let mut body = ExprArena::new();
+                let mut value = body.splice_term(k.kernel().term());
+                if let &[x, y] = args {
+                    let actual = [x, y].map(|id| body.splice(arena, id));
+                    value = body.warp(value, actual);
+                }
+                let value = self.lower(&mut body, value)?;
+                let name =
+                    crate::ir::KernelStore::intern(&crate::ir::Kernel::from_parts(body, value));
+                if args.is_empty() {
+                    self.identities.insert(k.key(), name.clone());
+                }
+                Ok(Some(arena.push_ref(name)))
+            }
+            (ExprData::Op(OpKind::Dwrt), &[expr, var]) => {
+                let var_idx = match *arena.at(var) {
+                    ExprData::Const(Lit::Real(v)) => v as u8,
+                    _ => return Err("lower_dwrt: Dwrt's variable operand must be a real Const"),
+                };
+                differentiate(arena, expr, var_idx, self).map(Some)
+            }
+            // `push_nary` is the one builder that does not check arity, so it is
+            // the one way left to build a `Dwrt` whose child count is not two —
+            // viewed, by that count, as a `Unary`, a `Ternary` or a `Nary`.
+            (ExprData::Op(OpKind::Dwrt), &[_])
+            | (ExprData::Op(OpKind::Dwrt), &[_, _, _])
+            | (ExprData::Op(OpKind::Dwrt), [] | [_, _, _, _, ..]) => {
+                Err("lower_dwrt: malformed Dwrt node (must be Binary(expr, var))")
+            }
+            _ => Ok(None),
+        })
+    }
+
+    fn partial(
+        &mut self,
+        k: &crate::ir::KernelRef,
+        axis: u8,
+    ) -> Result<crate::ir::KernelRef, &'static str> {
+        let key = (k.key(), axis);
+        if let Some(name) = self.partials.get(&key) {
+            return Ok(name.clone());
         }
-        // `push_nary` is the one builder that does not check arity, so it is
-        // the one way left to build a `Dwrt` whose child count is not two —
-        // viewed, by that count, as a `Unary`, a `Ternary` or a `Nary`.
-        (ExprData::Op(OpKind::Dwrt), &[_])
-        | (ExprData::Op(OpKind::Dwrt), &[_, _, _])
-        | (ExprData::Op(OpKind::Dwrt), [] | [_, _, _, _, ..]) => {
-            Err("lower_dwrt: malformed Dwrt node (must be Binary(expr, var))")
-        }
-        _ => Ok(None),
-    })
+        let mut body = ExprArena::new();
+        let root = body.splice_term(
+            k.body()
+                .ok_or("cannot differentiate an opaque definition")?
+                .term(),
+        );
+        let value = differentiate(&mut body, root, axis, self)?;
+        let name = crate::ir::KernelStore::intern(&crate::ir::Kernel::from_parts(body, value));
+        self.partials.insert(key, name.clone());
+        Ok(name)
+    }
 }
 
 /// Owned wrapper mirroring `lower_transcendentals_owned`: identity fast-path
@@ -1090,21 +1145,12 @@ pub fn lower_dwrt_owned(
     arena: &ExprArena,
     root: ExprId,
 ) -> Result<(ExprArena, ExprId), &'static str> {
-    if !holds_dwrt(arena) {
+    if !arena.term(root).has_dwrt() {
         return Ok((arena.clone(), root));
     }
     let mut owned = arena.clone();
     let new_root = lower_dwrt(&mut owned, root)?;
     Ok((owned, new_root))
-}
-
-/// Whether a `Dwrt`, well-formed or not, is anywhere in `arena` — the test
-/// every `Dwrt` fast path here makes.
-fn holds_dwrt(arena: &ExprArena) -> bool {
-    arena
-        .dag()
-        .iter()
-        .any(|n| matches!(*n, ExprData::Op(OpKind::Dwrt)))
 }
 
 /// Build `∂(expr)/∂(Var(var))` as new nodes in `arena`, sharing the primal
@@ -1124,7 +1170,12 @@ fn holds_dwrt(arena: &ExprArena) -> bool {
 /// and an arena-sized table per `Dwrt` — scanned in pass 2, and zeroed on
 /// allocation — made lowering quadratic in the arena while its output stayed
 /// linear (measured on a 613-piece text run: 86 s, of a 1.5 M-node arena).
-fn differentiate(arena: &mut ExprArena, expr: ExprId, var: u8) -> Result<ExprId, &'static str> {
+fn differentiate(
+    arena: &mut ExprArena,
+    expr: ExprId,
+    var: u8,
+    defs: &mut Derivatives,
+) -> Result<ExprId, &'static str> {
     // Pass 1: mark derivative-needed nodes.
     let mut marked: BTreeSet<ExprId> = BTreeSet::new();
     let mut stack: Vec<ExprId> = alloc::vec![expr];
@@ -1163,7 +1214,7 @@ fn differentiate(arena: &mut ExprArena, expr: ExprId, var: u8) -> Result<ExprId,
             memo: &memo,
             variance,
         };
-        let d = diff_node(arena, id, &rules)?;
+        let d = diff_node(arena, id, &rules, defs)?;
         memo.insert(id, d);
     }
     Ok(*memo
@@ -1282,10 +1333,16 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
             | ExprData::Buffer(_)
             | ExprData::Uniform(_)
             | ExprData::Ref(_)
-            | ExprData::Precision(_)
-            | ExprData::Apply(_),
+            | ExprData::Precision(_),
             _,
         ) => {}
+        (ExprData::Apply(k), args) => {
+            for (axis, &arg) in args.iter().enumerate() {
+                if k.variance().depends_on(axis as u8) {
+                    stack.push(arena.id_of(arg));
+                }
+            }
+        }
         (ExprData::Op(op), &[a]) => match op {
             // d = 0 without touching the operand.
             OpKind::Floor | OpKind::Ceil | OpKind::Round => {}
@@ -1362,7 +1419,12 @@ fn push_deriv_children(arena: &ExprArena, id: ExprId, var: u8, stack: &mut Vec<E
     }
 }
 
-fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId, &'static str> {
+fn diff_node(
+    arena: &mut ExprArena,
+    id: ExprId,
+    rules: &Rules,
+    defs: &mut Derivatives,
+) -> Result<ExprId, &'static str> {
     let Rules { var, memo, .. } = *rules;
     // Read whole before any rule pushes: a `Node` borrows the arena.
     let (data, kids): (ExprData, Vec<ExprId>) = {
@@ -1382,16 +1444,36 @@ fn diff_node(arena: &mut ExprArena, id: ExprId, rules: &Rules) -> Result<ExprId,
             Ok(arena.push_const(0.0))
         }
         (ExprData::Buffer(_), _) => Err("lower_dwrt: cannot differentiate a bound-memory read"),
-        // You cannot differentiate a name. Give the reference a resolvable
-        // referent — `expand_refs`, which every pipeline runs before this —
-        // and you differentiate the referent instead.
-        (ExprData::Ref(_), _) => {
-            Err("lower_dwrt: cannot differentiate a Ref; run expand_refs first")
+        (ExprData::Ref(k), _) => {
+            if k.body().is_none() {
+                return Err("cannot differentiate an opaque definition");
+            }
+            if k.variance().is_invariant_in(var) {
+                return Ok(arena.push_const(0.0));
+            }
+            Ok(arena.push_ref(defs.partial(&k, var)?))
         }
-        (ExprData::Apply(_), _) => {
-            Err("lower_dwrt: cannot differentiate an Apply; run expand_refs first")
+        (ExprData::Apply(k), &[x, y]) => {
+            if k.body().is_none() {
+                return Err("cannot differentiate an opaque definition");
+            }
+            // Pull back only live factors. Each partial is shared across
+            // all argument maps and competes for inlining like any call.
+            let mut sum = arena.push_const(0.0);
+            for (axis, arg) in [(0, x), (1, y)] {
+                if k.variance().is_invariant_in(axis) {
+                    continue;
+                }
+                let tangent = dchild(memo, arg);
+                if !is_const_zero(arena, tangent) {
+                    let partial = arena.push_apply(defs.partial(&k, axis)?, x, y);
+                    let term = d_mul(arena, partial, tangent);
+                    sum = d_add(arena, sum, term);
+                }
+            }
+            Ok(sum)
         }
-
+        (ExprData::Apply(_), _) => Err("malformed application in derivative"),
         (ExprData::Op(op), &[a]) => {
             // Step functions and int-domain ops never mark their operand in
             // pass 1, so the memo read must stay behind the match.
@@ -2525,6 +2607,36 @@ mod dwrt_tests {
         }
     }
 
+    #[test]
+    fn named_partials_follow_both_moving_ports_and_nested_warps() {
+        use crate::ir::Kernel;
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let product = x.mul(&y).by_ref();
+        let u = x.mul(&x).by_ref();
+        let v = x.add(&y);
+        // d/dx (x² (x+y)) = 3x² + 2xy. The derivative may be on
+        // either side of the call, including inside another named reader.
+        for k in [
+            product.at([&u, &v]).dx(),
+            product.dx().by_ref().at([&u, &v]),
+            product.dx().by_ref().at([&u, &y]).by_ref().at([&x, &v]),
+        ] {
+            let mut a = ExprArena::new();
+            let root = a.splice_term(k.term());
+            let result = lower_dwrt(&mut a, root).unwrap();
+            assert!(a.at(result).names_a_kernel());
+            assert!(!a.term(result).has_dwrt());
+            let flat = expand_refs(&mut a, result);
+            for (px, py) in [(3., 2.), (-2., 1.), (0.5, -0.25)] {
+                let mut vars = BTreeMap::from([(0, px), (1, py)]);
+                let actual = eval_arena(&a, flat, &mut vars, &[]);
+                let expected = 3. * px * px + 2. * px * py;
+                assert!((actual - expected).abs() < 1e-5, "{actual} vs {expected}");
+            }
+        }
+    }
+
     /// Minimal scalar evaluator for `dwrt_tests`: evaluates arithmetic, trig,
     /// uniforms, and `SUM` folds in an arena after `lower_dwrt` has eliminated
     /// `Dwrt`.
@@ -3387,9 +3499,7 @@ use crate::ir::optimize::{Optimize, Rewritten};
 
 /// Replace every `Ref` with its referent.
 ///
-/// First in every pipeline, because a reference is a name and every step
-/// after this one reads structure: you cannot differentiate a name, unroll
-/// one, or price one.
+/// Used when the consumer requires a flat expression.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ExpandRefs;
 
@@ -3422,7 +3532,7 @@ pub struct LowerDwrt;
 
 impl Optimize for LowerDwrt {
     fn optimize(&mut self, arena: &ExprArena, root: ExprId) -> Rewritten {
-        if !holds_dwrt(arena) {
+        if !arena.term(root).has_dwrt() {
             return Rewritten::Unchanged;
         }
         let mut owned = arena.clone();
@@ -3520,20 +3630,14 @@ mod ref_expansion_tests {
         assert_eq!(*c, ExprData::Const(Lit::Real(7.0)));
     }
 
-    /// `lower_dwrt` on its own refuses a reference rather than inventing a
-    /// derivative for a name.
     #[test]
-    fn differentiating_a_reference_directly_is_refused() {
+    fn differentiating_a_reference_keeps_a_named_partial() {
         let named = Kernel::x().mul(&Kernel::x()).by_ref().dx();
         let mut arena = ExprArena::new();
         let root = arena.splice_term(named.term());
-        match lower_dwrt_owned(&arena, root) {
-            Err(msg) => assert!(
-                msg.contains("cannot differentiate a Ref"),
-                "unexpected message: {msg}"
-            ),
-            Ok(_) => panic!("lower_dwrt must refuse a Ref"),
-        }
+        let (a, value) = lower_dwrt_owned(&arena, root).unwrap();
+        assert!(matches!(a.at(value).get(), ExprData::Ref(_)));
+        assert!(!a.term(value).has_dwrt());
     }
 
     /// An *open* term — a `Kernel::over` body still holding its binder's

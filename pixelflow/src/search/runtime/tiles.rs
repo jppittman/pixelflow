@@ -82,42 +82,6 @@ fn differentiated(dag: &Dag<ExprData>) -> SideTable<bool> {
     under
 }
 
-pub(super) fn linked_all_with_oracle(
-    term: Term<'_>,
-    oracle: Option<&dyn invocation::LinkOracle>,
-    predicate: impl Fn(Node<'_, ExprData>) -> bool,
-) -> bool {
-    let flat = |t: Term<'_>| t.node().descendants().all(&predicate);
-    if !term.node().names_a_kernel() {
-        return flat(term);
-    }
-    if let Some(oracle) = oracle {
-        // Walk caller and inlineable callees without touching opaque units.
-        let mut visited = std::collections::BTreeSet::new();
-        let mut stack = vec![term];
-        while let Some(t) = stack.pop() {
-            for n in t.node().descendants() {
-                if !predicate(n) {
-                    return false;
-                }
-                if let ExprData::Ref(r) | ExprData::Apply(r) = n.get() {
-                    let inlineable =
-                        r.body().is_some() && oracle.contract(r.key()).is_none_or(|c| c.inlineable);
-                    if inlineable && visited.insert(r.key()) {
-                        stack.push(r.kernel().term());
-                    }
-                }
-            }
-        }
-        return true;
-    }
-    // Linking builds, so it builds in an arena of its own.
-    let mut linked = ExprArena::new();
-    let root = linked.splice_term(term);
-    let root = crate::ir::passes::expand_refs(&mut linked, root);
-    flat(linked.term(root))
-}
-
 /// Recognize floor(axis * scale). Verify every coordinate instead of
 /// assuming that a rounded reciprocal implements integer division.
 fn quotient(n: Node<'_, ExprData>, extent: [u32; 2]) -> Option<(usize, u32)> {

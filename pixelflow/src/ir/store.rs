@@ -115,6 +115,7 @@ enum Definition {
 // and the summary retains neither an Arc back to its owner nor a copy of
 // any subgraph.
 struct Factors {
+    differentiated: bool,
     captures: OnceLock<crate::ir::variance::InputFactors>,
     result: Variance,
     roots: Box<[(u32, Variance)]>,
@@ -141,6 +142,7 @@ impl Factors {
         Self {
             captures: OnceLock::new(),
             result: scopes[root],
+            differentiated: kernel.term().has_dwrt(),
             roots,
         }
     }
@@ -197,9 +199,14 @@ impl KernelRef {
             Definition::Import { variance, .. } => Factors {
                 captures: OnceLock::new(),
                 result: *variance,
+                differentiated: false,
                 roots: Box::default(),
             },
         })
+    }
+
+    pub(crate) fn has_dwrt(&self) -> bool {
+        self.summary().differentiated
     }
 
     pub(crate) fn captures(&self) -> &crate::ir::variance::InputFactors {

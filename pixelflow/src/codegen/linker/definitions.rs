@@ -45,9 +45,12 @@ impl Resolver {
     pub(crate) fn archive(self, entry: &Kernel) -> Result<Vec<u8>, CompileError> {
         let slots = &entry.link_signature().expanded;
         let shape = bounds::scheduled(slots.uniforms.len());
-        let mut search = RowSearch::for_kernel(entry, shape).with_oracle(&Resolver);
-        let mut program = search.extract(None)?;
-        self.resolve(&mut program, search.model(), shape)?;
+        let search = RowSearch::for_kernel(entry, shape).with_oracle(&Resolver);
+        let program = Selection {
+            model: search.model(),
+            shape,
+            definitions: BTreeMap::new(),
+        }.select(entry)?;
         let (arena, root) = &*program.term;
         let mut graph = Graph::default();
         graph.walk(arena.term(*root))?;
@@ -74,7 +77,11 @@ impl Resolver {
                 usize::try_from(key.bits()).ok().and_then(|i| definitions.get(i)).cloned()
                     .ok_or(super::LinkerError::InvalidNativeImpl("forward or missing private definition"))
             })?;
-            let body = Kernel::from_extraction(arena, id);
+            let body = if arena.term(id).has_dwrt() {
+                Kernel::from_parts(arena, id)
+            } else {
+                Kernel::from_extraction(arena, id)
+            };
             if bytes.is_empty() {
                 return Ok(body);
             }
@@ -131,6 +138,27 @@ struct Selection<'a> {
 }
 
 impl Selection<'_> {
+    // An archived reader can still receive a coordinate map. Extract its
+    // independent definitions now, preserving the derivative until that map
+    // is known. An executable entry has already supplied its lattice map.
+    fn select(&mut self, k: &Kernel) -> Result<crate::search::runtime::ColumnProgram, CompileError> {
+        let mut body = if k.term().has_dwrt() {
+            let mut arena = crate::ir::ExprArena::new();
+            let root = arena.splice_term(k.term());
+            crate::search::runtime::ColumnProgram {
+                term: alloc::sync::Arc::new((arena, root)),
+                product: None,
+            }
+        } else {
+            RowSearch::for_kernel(k, self.shape)
+                .with_search(self.model)
+                .with_oracle(&Resolver)
+                .extract(None)?
+        };
+        self.bind(&mut body)?;
+        Ok(body)
+    }
+
     fn resolve(&mut self, k: &KernelRef) -> Result<(), CompileError> {
         let key = k.key();
         if let Some(existing) = self.definitions.get(&key) {
@@ -146,11 +174,7 @@ impl Selection<'_> {
             return Ok(());
         }
         self.definitions.insert(key, None);
-        let mut body = RowSearch::for_kernel(k.kernel(), self.shape)
-            .with_search(self.model)
-            .with_oracle(&Resolver)
-            .extract(None)?;
-        self.bind(&mut body)?;
+        let body = self.select(k.kernel())?;
         let (a, r) = alloc::sync::Arc::unwrap_or_clone(body.term);
         self.definitions
             .insert(key, Some(KernelStore::intern(&Kernel::from_parts(a, r))));
@@ -260,6 +284,29 @@ pub(crate) mod tests {
         assert!(graph.walk(root.term()).unwrap() == Stage::Scheduled);
         assert_eq!(graph.fixed.len(), 1);
         assert_eq!(graph.scheduled.len(), 2);
+    }
+
+    #[test]
+    fn archived_derivative_observes_the_final_map() {
+        let x = Kernel::x();
+        let y = Kernel::y();
+        let square = x.mul(&x).by_ref();
+        let field = square.dx().by_ref().add(&y);
+        let bytes = Resolver.archive(&field).unwrap();
+        let loaded = Resolver.instantiate(&bytes, &crate::ir::ExprArena::new()).unwrap();
+        assert!(loaded.term().has_dwrt());
+        let mapped = loaded.by_ref().at([x.add(&x), y]);
+        let mut arena = crate::ir::ExprArena::new();
+        let root = arena.splice_term(mapped.term());
+        let value = crate::ir::passes::lower_dwrt(&mut arena, root).unwrap();
+        assert!(arena.at(value).names_a_kernel());
+        assert!(!arena.term(value).has_dwrt());
+        let value = crate::ir::passes::expand_refs(&mut arena, value);
+        let expected = field.by_ref().at([x.add(&x), Kernel::y()]);
+        let target = arena.splice_term(expected.term());
+        let target = crate::ir::passes::lower_dwrt(&mut arena, target).unwrap();
+        let target = crate::ir::passes::expand_refs(&mut arena, target);
+        assert_eq!(value, target);
     }
 
     #[test]

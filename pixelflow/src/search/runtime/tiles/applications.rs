@@ -405,13 +405,17 @@ pub(in crate::search::runtime) fn frame(
     if let Err(err) = super::super::check_no_differentiated_opaque(term, callees.oracle) {
         return Some(Err(err));
     }
-    if !closed_calls_with_oracle(term, callees.oracle) {
+    if !closed_calls(term) {
         return None;
     }
+    let sites = match Sites::nested_with_oracle(term, callees.oracle) {
+        Ok(sites) => sites,
+        Err(error) => return Some(Err(error)),
+    };
     // Price one caller at a time. The linker visits retained definitions.
     Some(
         exact(
-            Sites::nested_with_oracle(term, callees.oracle),
+            sites,
             shape.extent(),
             |_, _, _| None,
             callees,
@@ -427,20 +431,10 @@ pub(in crate::search::runtime) fn frame(
 }
 
 fn closed_calls(term: Term<'_>) -> bool {
-    closed_calls_with_oracle(term, None)
-}
-
-fn closed_calls_with_oracle(
-    term: Term<'_>,
-    oracle: Option<&dyn super::invocation::LinkOracle>,
-) -> bool {
     !term
         .node()
         .descendants()
         .any(|n| matches!(*n, ExprData::Apply(_)) && n.free_index().is_some())
-        && super::linked_all_with_oracle(term, oracle, |n| {
-            !matches!(*n, ExprData::Op(OpKind::Dwrt))
-        })
 }
 
 #[cfg(test)]
@@ -720,20 +714,32 @@ impl Sites {
             term.has_precision()
         };
         if !has_precision {
-            return Ok(Self::nested_with_oracle(term, oracle));
+            return Self::nested_with_oracle(term, oracle);
         }
         let selected = crate::search::runtime::precision::resolve_term(
             term,
             bounds::fixed(extent),
             callees.model,
         )?;
-        Ok(Self::nested_with_oracle(selected.term(), oracle))
+        Self::nested_with_oracle(selected.term(), oracle)
     }
 
     fn nested_with_oracle(
         term: Term<'_>,
         oracle: Option<&dyn super::invocation::LinkOracle>,
-    ) -> Self {
+    ) -> Result<Self, OptimizationError> {
+        // Give discovery only the live residual. The differentiation arena
+        // also contains the original calls, which must not become candidates.
+        let mut work;
+        let term = if term.has_dwrt() {
+            work = ExprArena::new();
+            let root = work.splice_term(term);
+            let value = crate::ir::passes::lower_dwrt(&mut work, root)
+                .map_err(OptimizationError::Derivative)?;
+            work.term(value)
+        } else {
+            term
+        };
         let mut source = ExprArena::new();
         let root = source.splice_term(term);
         // Calls this search exposed from inside another call's body.
@@ -783,11 +789,11 @@ impl Sites {
                 }
             }
         }
-        Self {
+        Ok(Self {
             source,
             root,
             exposed,
-        }
+        })
     }
 
     pub(super) fn with_search(

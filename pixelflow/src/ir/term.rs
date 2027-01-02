@@ -25,6 +25,16 @@ pub struct Term<'a> {
 }
 
 impl<'a> Term<'a> {
+    /// A derivative must see the eventual coordinate map, including through names.
+    #[must_use]
+    pub fn has_dwrt(self) -> bool {
+        self.node.descendants().any(|n| match n.get() {
+            ExprData::Op(crate::ir::OpKind::Dwrt) => true,
+            ExprData::Ref(k) | ExprData::Apply(k) => k.has_dwrt(),
+            _ => false,
+        })
+    }
+
     /// An obligation reachable directly or via a named application.
     #[must_use]
     pub fn has_precision(self) -> bool {
