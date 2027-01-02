@@ -195,7 +195,7 @@ impl<B: LatticeBackend> LatticeKernel<B> for Kernel {
 
 /// Exclusive CPU storage for a dense rectangular restriction of the index domain.
 pub struct Borrowed<'a, T = f32> {
-    origin_x: usize,
+    origin: [usize; 2],
     words: &'a mut [T],
 }
 

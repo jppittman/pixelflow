@@ -105,8 +105,9 @@ impl Collapse for Manifold {
 }
 
 /// A destination word determines the sample convention and store ABI.
-pub(crate) trait Sample: Send + Sized {
+pub(crate) trait Sample: Copy + Send + Sized {
     fn write(program: &Manifold, region: crate::PlaneRegion, out: &mut [Self]);
+    fn write_strip(program: &Manifold, range: IndexRange, out: &mut [Self]);
 }
 
 impl Sample for f32 {
@@ -117,6 +118,11 @@ impl Sample for f32 {
         let _guard = unsafe { crate::FastMathGuard::new() };
         program.collapse_rows(region, out);
     }
+    fn write_strip(program: &Manifold, range: IndexRange, out: &mut [Self]) {
+        let _guard = unsafe { crate::FastMathGuard::new() };
+        // SAFETY: caller verified `out.len() == range.width() * range.rows()`.
+        unsafe { program.collapse_strip(range, out.as_mut_ptr()) };
+    }
 }
 
 impl Sample for u32 {
@@ -125,6 +131,11 @@ impl Sample for u32 {
         let _guard = unsafe { crate::FastMathGuard::new() };
         program.collapse_int_rows(region, out);
     }
+    fn write_strip(program: &Manifold, range: IndexRange, out: &mut [Self]) {
+        let _guard = unsafe { crate::FastMathGuard::new() };
+        // SAFETY: `u32` and `f32` share size and alignment; caller verified length.
+        unsafe { program.collapse_strip(range, out.as_mut_ptr().cast::<f32>()) };
+    }
 }
 
 impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
@@ -132,7 +143,10 @@ impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
 
     fn collapse_on(&self, grid: Lattice<Borrowed<'_, T>>) {
         let [width, rows] = grid.extent.map(|e| e as usize);
-        let Borrowed { origin_x, words } = grid.backend;
+        let Borrowed {
+            origin: [x, y],
+            words,
+        } = grid.backend;
         assert_eq!(
             width.checked_mul(rows),
             Some(words.len()),
@@ -141,25 +155,10 @@ impl<T: Sample> Collapse<Borrowed<'_, T>> for Manifold {
         if words.is_empty() {
             return;
         }
-        if rows > 1 {
+        if self.has_strip() {
+            T::write_strip(self, IndexRange::new(x, y, width, rows), words);
+        } else {
             T::write(self, crate::PlaneRegion::new(width, rows), words);
-            return;
-        }
-        let mut x = origin_x;
-        let mut rest = words;
-        while !rest.is_empty() {
-            let count = self.row_prefix(rest.len());
-            let (chunk, tail) = rest.split_at_mut(count);
-            let region = crate::PlaneRegion::new(count, 1);
-            if let Some(ox) = self.row_x() {
-                let mut block = self.block();
-                block.set(ox, x as f32).ok();
-                T::write(&self.with_uniforms(&block), region, chunk);
-            } else {
-                T::write(self, region, chunk);
-            }
-            x = x.checked_add(count).expect("row X overflow");
-            rest = tail;
         }
     }
 }
@@ -184,7 +183,7 @@ impl Lattice {
             extent: [range.width(), range.rows()]
                 .map(|n| u32::try_from(n).expect("range exceeds lattice extent")),
             backend: Borrowed {
-                origin_x: range.x0(),
+                origin: [range.x0(), range.y0()],
                 words,
             },
         }
@@ -252,14 +251,6 @@ impl IndexRange {
             .width()
             .checked_mul(self.rows())
             .expect("dense raster length overflow");
-        if self.x0() == 0
-            && self.y0() == 0
-            && len > 0
-            && let Some(buffer) =
-                program.collapse_padded(crate::PlaneRegion::new(self.width(), self.rows()))
-        {
-            return DiscreteManifold::new(buffer, self.width(), self.rows());
-        }
         let mut buffer = vec![0.0f32; len];
         Lattice::from_buffer(self, &mut buffer).collapse(program);
         DiscreteManifold::new(buffer, self.width(), self.rows())

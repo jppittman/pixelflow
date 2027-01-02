@@ -217,7 +217,7 @@ fn expand(request: &Request) -> syn::Result<TokenStream2> {
         }
         None => request.scale,
     };
-    let drawing = read(scale)?.tiled();
+    let drawing = read(scale)?;
     let frame = drawing.frame();
     let encoded_painting = encode_painting(&drawing.channels());
     let painting_meta = Literal::byte_string(&encoded_painting.metadata);

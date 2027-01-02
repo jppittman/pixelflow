@@ -34,141 +34,6 @@ use crate::ir::kind::OpKind;
 use crate::ir::variance::Variance;
 pub(super) use crate::search::runtime::tiles::sweep::SweepOrder;
 
-/// Maximum row width (in SIMD batches) for which dense 2D-to-1D contravariant
-/// linearization beats per-row Y-invariant LICM when `W % L != 0`.
-///
-/// For `W < L`, 2D has zero full batches per row (zero Y-LICM benefit) and
-/// wastes `(L - W) / L` lanes every row. For `L < W <= 16 * L` with `W % L != 0`,
-/// eliminating `H` per-row tail stores outweighs the `(i % W, i / W)` index math.
-/// For wider rows (e.g. `977 × 540`), keeping 2D preserves per-row Y-LICM across
-/// hundreds of full batches per row.
-const LINEARIZE_MAX_BATCHES: u32 = 16;
-
-/// Contravariant linearization of a dense 2D `[width, rows]` domain onto a 1D
-/// `[len, 1]` sweep via `(x, y) = (i % width, i / width)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Linearize {
-    /// Original 2D row width `W` used to recover `(x, y) = (i % W, i / W)`.
-    pub width: u32,
-    /// 1D sweep length `N` (`W * H` exact, or `(W * H).next_multiple_of(L)` padded).
-    pub len: u32,
-}
-
-/// Whether the caller owns the backing buffer and can round its length up to a
-/// multiple of the active SIMD lane width.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TailPadding {
-    /// Caller-supplied slice of exact length `width * rows` (at most 1 tail).
-    Exact,
-    /// Library-owned buffer rounded up to a lane multiple (0 tails).
-    Pad,
-}
-
-/// Strategy for a dense (`stride == width`) evaluation of a `[width, rows]` region.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DensePlan {
-    /// Keep the ordinary 2D `[width, rows]` traversal.
-    Rows2D,
-    /// Contravariantly linearize `[width, rows]` onto a 1D `[len, 1]` sweep.
-    Linearize(Linearize),
-    /// Pad a 1D `[width, 1]` sweep to `[padded_width, 1]` with no contramap.
-    Pad1D(u32),
-}
-
-/// Decide whether a dense `[width, rows]` collapse should be linearized onto 1D
-/// (and/or padded to a multiple of the active SIMD lane width `L` when the
-/// caller owns the backing allocation).
-#[must_use]
-pub fn dense_plan([width, rows]: [u32; 2], padding: TailPadding) -> DensePlan {
-    dense_plan_for_lanes([width, rows], crate::codegen::PLATFORM_LANES.get(), padding)
-}
-
-pub(crate) fn dense_plan_for_lanes(
-    [width, rows]: [u32; 2],
-    lanes: u32,
-    padding: TailPadding,
-) -> DensePlan {
-    if width == 0 || rows == 0 || width.is_multiple_of(lanes) {
-        return DensePlan::Rows2D;
-    }
-    let Some(total) = u64::from(width).checked_mul(u64::from(rows)) else {
-        return DensePlan::Rows2D;
-    };
-    let target_len = match padding {
-        TailPadding::Pad => total.next_multiple_of(u64::from(lanes)),
-        TailPadding::Exact => total,
-    };
-    if target_len > crate::ir::EXACT_F32_INDEX as u64 {
-        return DensePlan::Rows2D;
-    }
-    let Ok(len) = u32::try_from(target_len) else {
-        return DensePlan::Rows2D;
-    };
-    if rows == 1 {
-        return if padding == TailPadding::Pad && len > width {
-            DensePlan::Pad1D(len)
-        } else {
-            DensePlan::Rows2D
-        };
-    }
-    if width <= LINEARIZE_MAX_BATCHES.saturating_mul(lanes) {
-        DensePlan::Linearize(Linearize { width, len })
-    } else {
-        DensePlan::Rows2D
-    }
-}
-
-/// Greatest `f32` value `r` such that `r <= 1.0 / width`.
-///
-/// For any `width <= 2^24`, `f64::from(r) * f64::from(width)` is exact (24 + 24
-/// = 48 <= 53 significand bits), so a single downward ULP step guarantees
-/// `r * width <= 1.0`. Consequently, for every integer `0 <= i < 2^24`,
-/// `q0 = floor(fl(i * r))` satisfies `floor(i / width) - 1 <= q0 <= floor(i / width)`.
-pub(crate) fn floor_recip_f32(width: u32) -> f32 {
-    debug_assert!(width > 0);
-    let mut r = (1.0f64 / f64::from(width)) as f32;
-    if f64::from(r) * f64::from(width) > 1.0 {
-        r = f32::from_bits(r.to_bits() - 1);
-    }
-    r
-}
-
-/// Contramap a legalized 2D `(X, Y)` expression onto a 1D linear index `Var(0)`
-/// via exact `(x(i), y(i)) = (i % width, i / width)` for all `0 <= i < 2^24`.
-///
-/// Precondition: `legalize_front` (`expand_refs` and `lower_dwrt`) has already
-/// run on `arena`, so no `Ref`, `Apply`, or `Dwrt` nodes remain.
-pub(crate) fn contramap_linear_to_2d(arena: &mut ExprArena, root: ExprId, width: u32) -> ExprId {
-    assert!(width > 0, "contramap_linear_to_2d: zero width");
-    let i = arena.push_var(0);
-    let (x, y) = if width == 1 {
-        (arena.push_const(0.0), i)
-    } else if width.is_power_of_two() {
-        let wf = arena.push_const(width as f32);
-        let inv_w = arena.push_const(1.0f32 / (width as f32));
-        let prod = arena.push_binary(OpKind::Mul, i, inv_w);
-        let y = arena.push_unary(OpKind::Floor, prod);
-        let yw = arena.push_binary(OpKind::Mul, y, wf);
-        let x = arena.push_binary(OpKind::Sub, i, yw);
-        (x, y)
-    } else {
-        let wf = arena.push_const(width as f32);
-        let inv_w = arena.push_const(floor_recip_f32(width));
-        let one = arena.push_const(1.0);
-        let prod = arena.push_binary(OpKind::Mul, i, inv_w);
-        let q0 = arena.push_unary(OpKind::Floor, prod);
-        let q0w = arena.push_binary(OpKind::Mul, q0, wf);
-        let r0 = arena.push_binary(OpKind::Sub, i, q0w);
-        let lt = arena.push_binary(OpKind::Lt, r0, wf);
-        let q1 = arena.push_binary(OpKind::Add, q0, one);
-        let r1 = arena.push_binary(OpKind::Sub, r0, wf);
-        let y = arena.push_ternary(OpKind::If, lt, q0, q1);
-        let x = arena.push_ternary(OpKind::If, lt, r0, r1);
-        (x, y)
-    };
-    arena.substitute_vars_with(root, &[(0, x), (1, y)])
-}
-
 /// The domain a collapse tabulates a kernel over: its extent `[w, h]`, and
 /// nothing else. Where a coordinate frame or offset is needed, it is a
 /// contramap on the kernel itself.
@@ -424,25 +289,7 @@ fn bind(
             assert_eq!(domain.shape.extent(), [lanes, 1]);
             // Lower maps the lane and row binders to the two incoming
             // vectors. Preserve the exact caller rounding and lane variance.
-            let body = if arena.at(root).names_a_kernel() {
-                let zero = arena.push_const(0.);
-                let source = arena.clone();
-                let mut calls = Vec::new();
-                for n in source.at(root).descendants() {
-                    if let ExprData::Ref(k) = n.get() {
-                        let [u, v] = k.variance().project_coordinates([l, j], zero);
-                        calls.push((source.id_of(n), arena.push_apply(k.clone(), u, v)));
-                    }
-                }
-                if calls.is_empty() {
-                    root
-                } else {
-                    arena.splice_replacing(&source, root, &calls)
-                }
-            } else {
-                root
-            };
-            arena.substitute_vars_with(body, &[(0, l), (1, j)])
+            arena.substitute_vars_with(root, &[(0, l), (1, j)])
         }
         Coordinates::Caller => {
             // Each definition includes its original warp. Only supply
@@ -494,17 +341,13 @@ fn reachable_taken_binders(
         }
         let kids = n.kids();
         match (n.get(), &*kids) {
-            (ExprData::Ref(key), _)
-                if !matches!(mode, Coordinates::Caller | Coordinates::Callee) =>
-            {
-                panic!(
-                    "collapse: {key:?} is a Ref reachable from root — a name, \
+            (ExprData::Ref(key), _) if mode != Coordinates::Caller => panic!(
+                "collapse: {key:?} is a Ref reachable from root — a name, \
                  and substitute_vars_with copies it through without \
                  reaching the referent's Var(0), so the coordinate warp \
                  would silently never reach it; run expand_refs first \
                  ({PASS_ORDER})"
-                )
-            }
+            ),
             (ExprData::Op(OpKind::Dwrt), &[_, _] | [] | [_, _, _, _, ..]) => panic!(
                 "collapse: a Dwrt is reachable from root — it must be taken \
                  with respect to Var(0) before this pass substitutes that \
@@ -712,129 +555,5 @@ mod tests {
         let wrt = arena.push_const(0.0);
         let root = arena.push_binary(OpKind::Dwrt, x, wrt);
         let _ = collapse(&mut arena, root, domain([2, 2]), 4, SweepOrder::Rows);
-    }
-
-    #[test]
-    fn floor_recip_contramap_is_exact_across_f32_index_domain() {
-        let eval = |i: u32, w: u32| -> (u32, u32) {
-            let fi = i as f32;
-            let fw = w as f32;
-            let inv_w = floor_recip_f32(w);
-            let q0 = (fi * inv_w).floor();
-            let r0 = fi - q0 * fw;
-            let (x, y) = if r0 < fw {
-                (r0, q0)
-            } else {
-                (r0 - fw, q0 + 1.0)
-            };
-            (x as u32, y as u32)
-        };
-        const MAX_I: u32 = crate::ir::EXACT_F32_INDEX as u32;
-        for w in [3u32, 5, 6, 7, 9, 11, 13, 17, 31, 37, 49, 63, 127, 255] {
-            for i in 0..10_000 {
-                assert_eq!(eval(i, w), (i % w, i / w), "w={w}, i={i}");
-            }
-            for i in (MAX_I - 10_000)..MAX_I {
-                assert_eq!(eval(i, w), (i % w, i / w), "w={w}, i={i}");
-            }
-        }
-    }
-
-    #[test]
-    fn dense_plan_selects_linearization_and_padding_without_hurting_wide_rows() {
-        for lanes in [4u32, 8, 16] {
-            // Multiple of lane width: 2D already has 0 tails and keeps Y-LICM.
-            assert_eq!(
-                dense_plan_for_lanes([1920, 1080], lanes, TailPadding::Exact),
-                DensePlan::Rows2D
-            );
-            assert_eq!(
-                dense_plan_for_lanes([1920, 1080], lanes, TailPadding::Pad),
-                DensePlan::Rows2D
-            );
-            // Wide non-multiple: preserve per-row Y-LICM.
-            assert_eq!(
-                dense_plan_for_lanes([977, 540], lanes, TailPadding::Exact),
-                DensePlan::Rows2D
-            );
-            assert_eq!(
-                dense_plan_for_lanes([977, 540], lanes, TailPadding::Pad),
-                DensePlan::Rows2D
-            );
-            // Narrow W < L: always linearize.
-            assert_eq!(
-                dense_plan_for_lanes([3, 100], lanes, TailPadding::Exact),
-                DensePlan::Linearize(Linearize { width: 3, len: 300 })
-            );
-            assert_eq!(
-                dense_plan_for_lanes([3, 100], lanes, TailPadding::Pad),
-                DensePlan::Linearize(Linearize {
-                    width: 3,
-                    len: 300u32.next_multiple_of(lanes),
-                })
-            );
-            // Medium non-multiple 37x11: linearize with <=1 tail (exact) or 0 tails (padded).
-            assert_eq!(
-                dense_plan_for_lanes([37, 11], lanes, TailPadding::Exact),
-                DensePlan::Linearize(Linearize {
-                    width: 37,
-                    len: 407
-                })
-            );
-            assert_eq!(
-                dense_plan_for_lanes([37, 11], lanes, TailPadding::Pad),
-                DensePlan::Linearize(Linearize {
-                    width: 37,
-                    len: 407u32.next_multiple_of(lanes),
-                })
-            );
-            // 1D non-multiple: no contramap needed; pad only when caller owns buffer.
-            assert_eq!(
-                dense_plan_for_lanes([37, 1], lanes, TailPadding::Exact),
-                DensePlan::Rows2D
-            );
-            assert_eq!(
-                dense_plan_for_lanes([37, 1], lanes, TailPadding::Pad),
-                DensePlan::Pad1D(37u32.next_multiple_of(lanes))
-            );
-            // Exceeds EXACT_F32_INDEX: never lose f32 index precision.
-            assert_eq!(
-                dense_plan_for_lanes([3, 10_000_000], lanes, TailPadding::Exact),
-                DensePlan::Rows2D
-            );
-            assert_eq!(
-                dense_plan_for_lanes([3, 10_000_000], lanes, TailPadding::Pad),
-                DensePlan::Rows2D
-            );
-        }
-    }
-
-    #[test]
-    fn linearized_traversal_has_at_most_one_tail_and_zero_when_padded() {
-        for lanes in [4u32, 8, 16] {
-            let DensePlan::Linearize(exact) =
-                dense_plan_for_lanes([37, 11], lanes, TailPadding::Exact)
-            else {
-                panic!("expected exact linearization for 37x11");
-            };
-            let exact_pieces = traversal([exact.len, 1], lanes).pieces();
-            let exact_tails = exact_pieces.iter().filter(|p| p.lanes < lanes).count();
-            assert!(
-                exact_tails <= 1,
-                "expected <= 1 tail piece, got {exact_tails}"
-            );
-
-            let DensePlan::Linearize(padded) =
-                dense_plan_for_lanes([37, 11], lanes, TailPadding::Pad)
-            else {
-                panic!("expected padded linearization for 37x11");
-            };
-            let padded_pieces = traversal([padded.len, 1], lanes).pieces();
-            let padded_tails = padded_pieces.iter().filter(|p| p.lanes < lanes).count();
-            assert_eq!(
-                padded_tails, 0,
-                "padded linearized traversal must have 0 tails"
-            );
-        }
     }
 }

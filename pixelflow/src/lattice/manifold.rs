@@ -32,13 +32,14 @@
 //!
 //! The store is a raw vector store, type-blind bit movement, so a kernel
 //! whose root is int-domain (a packed pixel, a mask) collapses through
-//! `Manifold::collapse_int_rows` into a `u32` plane exactly: no float
+//! [`Manifold::collapse_int_rows`] into a `u32` plane exactly: no float
 //! operation touches the value between the root and memory.
 
 // The compiled code is executable memory, which is `std`'s business already;
 // the table of shapes it is kept in needs a lock, which is `std`'s too.
 extern crate std;
 
+mod ac;
 mod cache;
 pub use cache::producer_shapes;
 mod record;
@@ -47,14 +48,12 @@ mod term;
 use super::EXACT_F32_INDEX;
 use super::uniform::Link;
 pub use super::uniform::UniformBlock;
-use crate::search::egraph::decision::SearchModel;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 pub use cache::{PlaneCache, TileTable};
 pub(super) use cache::{Reuse, Source};
 pub use record::RecordManifold;
 use std::collections::HashMap;
-use std::sync::RwLock;
 
 use crate::codegen::{
     emit::{CallContext, CompiledKernel},
@@ -151,16 +150,13 @@ impl DiscreteParam {
 /// An immutable value of one [`DiscreteParam`].
 #[derive(Clone)]
 pub struct DiscreteArgument {
-    param: DiscreteParam,
-    samples: Arc<Vec<f32>>,
+    pub(crate) param: DiscreteParam,
+    pub(crate) samples: Arc<Vec<f32>>,
 }
 
 impl DiscreteArgument {
     /// Borrow this snapshot together with its full binding identity.
-    #[cfg_attr(
-        not(any(test, target_arch = "wasm32")),
-        expect(dead_code, reason = "used by webgpu backend and unit tests")
-    )] // cfg-encapsulation: wasm32 webgpu backend uses DiscreteArgument::binding
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn binding(&self) -> (BufferDecl, &[f32]) {
         (self.param.declaration(), &self.samples)
@@ -264,37 +260,6 @@ impl From<crate::IndexRange> for PlaneRegion {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-mod grid {
-    use super::{Kernel, LatticeShape, PlaneRegion, jit_cache};
-    use jit_cache::grid::{Grid, GridRows, compile_grid};
-
-    impl PlaneRegion {
-        /// Price the kernel on this region's sampling lattice.
-        ///
-        /// # Errors
-        /// Reports native search and emission errors.
-        ///
-        /// # Panics
-        /// A zero or unrepresentable extent is a malformed grid.
-        #[expect(dead_code, reason = "unused since CellGrid extraction")]
-        pub fn compile(
-            self,
-            kernel: &Kernel,
-        ) -> Result<jit_cache::Linked<GridRows>, crate::codegen::CompileError> {
-            let extent =
-                [self.width, self.rows].map(|n| u32::try_from(n).expect("grid extent exceeds u32"));
-            compile_grid(
-                kernel,
-                Grid {
-                    shape: LatticeShape::new(extent),
-                    origin: [0.0, 0.0],
-                },
-                crate::codegen::platform_search_model(),
-            )
-        }
-    }
-}
 impl PlaneRegion {
     /// A region of `width × rows` samples on `[0..width, 0..rows]`.
     #[must_use]
@@ -308,6 +273,10 @@ impl PlaneRegion {
 }
 
 use super::PIXEL_CENTER;
+
+/// Fixed cacheline-aligned sequential chunk width (64 elements = 256 bytes =
+/// 4 cache lines, a multiple of every SIMD width).
+pub(crate) const ROW_CHUNK: u32 = ac::STRIP_W;
 
 /// **A manifold is a [`Kernel`] compiled at a lattice's shape** — the thing
 /// you can sample over a domain, and the only compiled object a consumer
@@ -331,8 +300,8 @@ impl Manifold {
     ///
     /// `extent` is a [`Lattice`](crate::Lattice)'s own `[x, y]` — the shape,
     /// and nothing else, because the shape is what specializes the code and
-    /// where a collapse starts is a property of the collapse
-    /// (`PlaneRegion`), not of the manifold. A frame is `[w, h]`.
+    /// where a collapse starts is a property of the [`Lattice`](crate::Lattice)
+    /// collapse, not of the manifold. A frame is `[w, h]`.
     ///
     /// # Panics
     ///
@@ -343,135 +312,75 @@ impl Manifold {
         Self::compile_output(kernel, extent, "scalar").scheduled(kernel)
     }
 
-    pub(crate) fn compile_output(kernel: &Kernel, extent: [u32; 2], output: &str) -> Self {
+    pub(crate) fn compile_output(kernel: &Kernel, extent: [u32; 2], _output: &str) -> Self {
         assert!(
             extent.iter().all(|&e| e > 0),
             "Manifold::compile: degenerate extent {extent:?}"
         );
-        // Always attempt AC spatial factorization (cost-gated inside
-        // `CutStages::try_compile` so trivial kernels produce `None` and
-        // degenerate cleanly to the single residual with zero overhead).
-        match crate::codegen::internal::factored::CutStages::try_compile(kernel, extent) {
-            Ok(Some(cuts)) => {
-                let sig = &kernel.link_signature().expanded;
-                let link = jit_cache::Linked {
-                    kernel: (),
-                    buffers: sig.buffers.clone(),
-                    uniforms: sig.uniforms.clone(),
-                };
-                return SourceProgram(kernel.clone()).bind(
-                    extent,
-                    link,
-                    CompiledForm::Factored(Box::new(cuts)),
-                );
-            }
-            Ok(None) => {}
-            Err(error) => panic!("Manifold: CPU output {output} failed to compile: {error:?}"),
-        }
-        // The cache keys on structure — buffers and uniforms by dense slot,
-        // not identity — so two compositions of one shape share code, and
-        // what comes back beside it is *this* composition's link: which
-        // identity each slot binds, in the order the code was compiled
-        // against. That order, not the arena's declaration order, is the
-        // one used to lay out the directory.
-        let shape = LatticeShape::new(extent);
-        let linked = crate::codegen::jit_cache::compile(kernel, shape).unwrap_or_else(|error| {
-            panic!("Manifold: CPU output `{output}` failed to compile: {error:?}")
-        });
-        let program = Self::from_link(kernel, shape, linked);
-        // Pre-compile the dense linearized entry for the compiled shape so the
-        // first dense `collapse_rows` at `extent` allocates nothing per frame.
-        if let crate::codegen::internal::DensePlan::Linearize(lin) =
-            crate::codegen::internal::dense_plan(
-                extent,
-                crate::codegen::internal::TailPadding::Exact,
-            )
-            && let Ok(dense_linked) =
-                crate::codegen::internal::FrameImagesInternal::compile_linearized(
-                    &jit_cache::FrameImages::new(None),
-                    kernel,
-                    shape,
-                    lin,
-                )
-        {
-            program.codes.check_link(&dense_linked);
-            let mut table = program
-                .codes
-                .compiled
-                .write()
-                .expect("Manifold: code table poisoned");
-            table.linearized.push((lin, dense_linked.kernel));
-        }
+        let plan = Arc::new(ac::StripPlan::build(kernel, extent));
+        let expanded = &kernel.link_signature().expanded;
+        let linked = jit_cache::Linked {
+            kernel: (),
+            buffers: expanded.buffers.clone(),
+            uniforms: expanded.uniforms.clone(),
+        };
+        let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh manifold");
+        codes.resident = plan.entries();
+        codes.strip = Some(plan);
         program
     }
 
-    /// Compile a lattice and keep the listed subregion shapes resident.
-    /// Matching collapses bypass the dynamic shape lock, including on first use.
-    /// Other shapes retain the usual on-demand compilation behavior.
-    #[must_use]
-    pub fn compile_regions(
+    /// Compile `kernel` as one unfactored fixed-strip `[STRIP_W, 1]` manifold
+    /// through an explicit `compile` callback (preserving policy isolation and
+    /// pre-extracted rounding for index producers).
+    pub(super) fn compile_unfactored_with(
         kernel: &Kernel,
         extent: [u32; 2],
-        regions: impl IntoIterator<Item = [u32; 2]>,
+        compile: impl FnMut(
+            &Kernel,
+            LatticeShape,
+        ) -> Result<jit_cache::Linked, crate::codegen::CompileError>,
     ) -> Self {
-        Self::regions_with(kernel, extent, regions, jit_cache::compile).scheduled(kernel)
+        assert!(!extent.contains(&0), "empty manifold extent");
+        let expanded = &kernel.link_signature().expanded;
+        let plan = Arc::new(ac::StripPlan::build_unfactored_with(
+            kernel, expanded, compile,
+        ));
+        let linked = jit_cache::Linked {
+            kernel: (),
+            buffers: expanded.buffers.clone(),
+            uniforms: expanded.uniforms.clone(),
+        };
+        let mut program = Self::from_entries(kernel, extent, linked, Vec::new());
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh unfactored manifold");
+        codes.resident = plan.entries();
+        codes.strip = Some(plan);
+        program
     }
 
-    pub(super) fn regions_with(
+    /// Compile one fixed cacheline-aligned tile kernel directly (used by
+    /// [`PlaneCache`] tiles whose shape is fixed at `[16, step_h]`).
+    pub(super) fn compile_tile_with(
         kernel: &Kernel,
-        extent: [u32; 2],
-        regions: impl IntoIterator<Item = [u32; 2]>,
+        tile: [u32; 2],
         mut compile: impl FnMut(
             &Kernel,
             LatticeShape,
         ) -> Result<jit_cache::Linked, crate::codegen::CompileError>,
     ) -> Self {
-        assert!(!extent.contains(&0), "empty resident extent");
-        let shape = LatticeShape::new(extent);
-        let linked = compile(kernel, shape).expect("compile region");
-        let mut program = Self::from_link(kernel, shape, linked);
-        let codes = Arc::get_mut(&mut program.codes).expect("fresh region program");
-        codes.make_resident();
-        for size in regions {
-            assert!(!size.contains(&0), "empty resident region");
-            let shape = LatticeShape::new(size);
-            if codes.resident.iter().any(|(s, _)| *s == shape) {
-                continue;
-            }
-            let entry = compile(kernel, shape).expect("compile edge region");
-            codes.check_link(&entry);
-            codes.resident.push((shape, entry.kernel));
-        }
-        program
-    }
-
-    /// [`Self::compile_regions`] for a line pulled in blocks of any size: one
-    /// term for every region. Searching per region would let the block size
-    /// pick the form, and equal forms round differently. `x / d` is a division
-    /// in a short block and a product with a reciprocal estimate in a long one.
-    fn compile_blocks(
-        field: &Kernel,
-        extent: [u32; 2],
-        regions: impl IntoIterator<Item = [u32; 2]>,
-    ) -> Self {
-        let (arena, root) = term::extract(field, extent);
-        let term = term::capture(field, Kernel::from_parts(arena, root));
-        Self::regions_with(&term, extent, regions, |k, s| {
-            jit_cache::FrameImages::new(None).extracted(k, s)
-        })
+        assert!(!tile.contains(&0), "empty tile extent");
+        let shape = LatticeShape::new(tile);
+        let linked = compile(kernel, shape).expect("compile tile");
+        Self::from_link(kernel, shape, linked)
     }
 
     pub(super) fn compile_pixels(kernel: &Kernel, extent: [u32; 2]) -> Self {
         assert!(!extent.contains(&0), "empty pixel lattice");
-        let shifted = kernel.at(
-            Kernel::x().add(&Kernel::constant(0.5)),
-            Kernel::y().add(&Kernel::constant(0.5)),
-        );
-        Self::compile(&shifted, extent)
+        let half = Kernel::constant(0.5);
+        let shifted = kernel.at(Kernel::x().add(&half), Kernel::y().add(&half));
+        Self::compile_output(&shifted, extent, "pixels")
     }
-
-    /// Default height of a worker claim.
-    pub const DEFAULT_BAND_ROWS: u32 = jit_cache::DEFAULT_BAND_ROWS;
 
     fn from_link(kernel: &Kernel, shape: LatticeShape, linked: jit_cache::Linked) -> Self {
         let link = jit_cache::Linked {
@@ -493,21 +402,17 @@ impl Manifold {
         linked: jit_cache::Linked<()>,
         compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
     ) -> Self {
-        SourceProgram(kernel.clone()).bind(extent, linked, CompiledForm::Entries(compiled))
+        SourceProgram(kernel.clone()).bind(extent, linked, compiled)
     }
 }
 
-enum CompiledForm {
-    Entries(Vec<(LatticeShape, Arc<CompiledKernel>)>),
-    Factored(Box<crate::codegen::internal::factored::CutStages>),
-}
-
 impl SourceProgram {
-    fn bind(self, extent: [u32; 2], linked: jit_cache::Linked<()>, form: CompiledForm) -> Manifold {
-        let (compiled, cuts) = match form {
-            CompiledForm::Entries(entries) => (entries, None),
-            CompiledForm::Factored(cuts) => (Vec::new(), Some(*cuts)),
-        };
+    fn bind(
+        self,
+        extent: [u32; 2],
+        linked: jit_cache::Linked<()>,
+        compiled: Vec<(LatticeShape, Arc<CompiledKernel>)>,
+    ) -> Manifold {
         let source = self;
 
         let defaults = Bindings::new(&linked.uniforms);
@@ -556,14 +461,8 @@ impl SourceProgram {
                 captured,
                 parameters,
                 link,
-                row_x: None,
-                resident: Vec::new(),
-                compiled: RwLock::new(ShapeCache {
-                    schedule: None,
-                    entries: compiled,
-                    linearized: Vec::new(),
-                }),
-                cuts,
+                strip: None,
+                resident: compiled,
             }),
             extent,
             directory,
@@ -714,25 +613,17 @@ fn buffer_len(decl: &BufferDecl) -> usize {
         .expect("Manifold: declared buffer length overflows usize")
 }
 
-/// The code a manifold's kernel compiles to, per shape it has been collapsed
-/// at. The shape is what the code *is* — its loop bounds are the extent —
-/// so a band of a new shape is a compile, through the global shape-keyed
-/// cache, and a band of a shape seen before is a lookup that allocates
-/// nothing. Shared between a [`Manifold`] and every [`Manifold`] made
-/// from it, so a shape one frame compiled is the next frame's hit.
+/// The compiled code a manifold owns: either an AC-factored fixed-strip plan
+/// (`strip: Some(_)`) or one fixed cacheline-aligned tile (`resident`). No
+/// dynamic shape cache or lock exists on the collapse path.
 struct Codes {
     captured: Vec<Option<usize>>,
     parameters: usize,
     source: SourceProgram,
-    /// The link every shape's code binds against — the same for all of
-    /// them, since the link is a function of the kernel's structure alone,
-    /// and checked to be when a new shape is compiled.
     slots: Arc<[BufferDecl]>,
     link: Arc<Link>,
-    row_x: Option<crate::ir::Uniform>,
+    strip: Option<Arc<ac::StripPlan>>,
     resident: Vec<(LatticeShape, Arc<CompiledKernel>)>,
-    compiled: RwLock<ShapeCache>,
-    cuts: Option<crate::codegen::internal::factored::CutStages>,
 }
 
 struct SourceProgram(Kernel);
@@ -744,105 +635,6 @@ impl SourceProgram {
         self.0.buffer_data().collect()
     }
 }
-struct ShapeCache {
-    // A new shape must use the same policy as the prepared bands. This
-    // ownership also distinguishes producer caches across model fits.
-    schedule: Option<Arc<SearchModel>>,
-    entries: Vec<(LatticeShape, Arc<CompiledKernel>)>,
-    linearized: Vec<(crate::codegen::internal::Linearize, Arc<CompiledKernel>)>,
-}
-
-impl Codes {
-    fn check_link(&self, linked: &jit_cache::Linked) {
-        assert!(
-            linked.buffers[..] == self.slots[..] && linked.uniforms[..] == self.link.decls[..],
-            "Manifold: a kernel's link changed with the shape it was compiled at"
-        );
-    }
-
-    fn make_resident(&mut self) {
-        let shapes = self.compiled.get_mut().expect("fresh shape cache poisoned");
-        self.resident = core::mem::take(&mut shapes.entries);
-    }
-
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
-    fn retain_policy(&mut self, policy: Option<Arc<SearchModel>>) {
-        let shapes = self.compiled.get_mut().expect("fresh shape cache poisoned");
-        shapes.schedule = policy;
-    }
-
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
-    fn same_policy(&self, model: Option<&Arc<SearchModel>>) -> bool {
-        let cache = self.compiled.read().expect("shape cache poisoned");
-        match (&cache.schedule, model) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-
-    /// Run `f` on the code for `shape`, compiling it first on the first
-    /// request for that shape.
-    fn with<R>(&self, shape: LatticeShape, f: impl FnOnce(&Arc<CompiledKernel>) -> R) -> R {
-        if let Some((_, code)) = self.resident.iter().find(|(s, _)| *s == shape) {
-            return f(code);
-        }
-        let policy = {
-            let table = self.compiled.read().expect("Manifold: code table poisoned");
-            if let Some((_, code)) = table.entries.iter().find(|(s, _)| *s == shape) {
-                return f(code);
-            }
-            table.schedule.clone()
-        };
-        let linked = jit_cache::FrameImages::new(policy.as_deref())
-            .rows(self.source.kernel(), shape)
-            .expect("Manifold: kernel failed to compile at a band's shape");
-        self.check_link(&linked);
-        let mut table = self
-            .compiled
-            .write()
-            .expect("Manifold: code table poisoned");
-        // A concurrent compiler can have published this shape under the
-        // same policy. Keep a single entry in this manifold.
-        if !table.entries.iter().any(|(s, _)| *s == shape) {
-            table.entries.push((shape, Arc::clone(&linked.kernel)));
-        }
-        f(&linked.kernel)
-    }
-
-    /// Run `f` on the contravariantly linearized 1D code for a dense `shape`,
-    /// compiling and caching it on first use.
-    fn with_linearized<R>(
-        &self,
-        shape: LatticeShape,
-        lin: crate::codegen::internal::Linearize,
-        f: impl FnOnce(&Arc<CompiledKernel>) -> R,
-    ) -> R {
-        let policy = {
-            let table = self.compiled.read().expect("Manifold: code table poisoned");
-            if let Some((_, code)) = table.linearized.iter().find(|(k, _)| *k == lin) {
-                return f(code);
-            }
-            table.schedule.clone()
-        };
-        let linked = crate::codegen::internal::FrameImagesInternal::compile_linearized(
-            &jit_cache::FrameImages::new(policy.as_deref()),
-            self.source.kernel(),
-            shape,
-            lin,
-        )
-        .expect("Manifold: linearized dense kernel failed to compile");
-        self.check_link(&linked);
-        let mut table = self
-            .compiled
-            .write()
-            .expect("Manifold: code table poisoned");
-        if !table.linearized.iter().any(|(k, _)| *k == lin) {
-            table.linearized.push((lin, Arc::clone(&linked.kernel)));
-        }
-        f(&linked.kernel)
-    }
-}
 
 impl Manifold {
     /// Code for the shapes prepared up front. A second agent can link these
@@ -851,27 +643,39 @@ impl Manifold {
         self.codes.resident.iter().map(|(_, code)| code.as_ref())
     }
 
-    /// Use a prepared row prefix when it can cover a short device pull.
-    /// A resident singleton guarantees every remainder can be covered.
-    pub(crate) fn row_prefix(&self, width: usize) -> usize {
-        let mut best = 0;
-        let mut singleton = false;
-        for (shape, _) in &self.codes.resident {
-            let [w, h] = shape.extent();
-            if h == 1 && w as usize <= width {
-                best = best.max(w as usize);
-                singleton |= w == 1;
-            }
-        }
-        if singleton {
-            return best;
-        }
-        width
+    /// Whether this manifold executes through a fixed-strip AC plan.
+    pub(crate) fn has_strip(&self) -> bool {
+        self.codes.strip.is_some()
     }
 
-    /// The row-start uniform injected by `Lattice::compile_row`, if any.
-    pub(crate) fn row_x(&self) -> Option<crate::ir::Uniform> {
-        self.codes.row_x
+    /// Execute an AC-factored strip plan directly into `out` (4-byte words).
+    ///
+    /// # Safety
+    /// `out` must be writable for `range.rows() * range.width()` 4-byte words.
+    pub(crate) unsafe fn collapse_strip(&self, range: crate::IndexRange, out: *mut f32) {
+        if range.x0() == 0
+            && range.y0() == 0
+            && let Some(bound) = self.projected_on(PlaneRegion::new(range.width(), range.rows()))
+        {
+            // SAFETY: caller upheld `out` capacity for this checked region.
+            unsafe { bound.collapse(PlaneRegion::new(range.width(), range.rows()), out) };
+            return;
+        }
+        let Some(plan) = &self.codes.strip else {
+            unreachable!("collapse_strip called on non-strip manifold");
+        };
+        let uniforms = self
+            .uniforms
+            .values()
+            .unwrap_or_else(|open| panic!("Manifold: {open}"));
+        let tables = self.directory.bases();
+        if let Some(cache) = &self.cache {
+            cache.prepare(uniforms, range);
+        }
+        // SAFETY: caller upholds `out` capacity; `self` outlives this call.
+        unsafe {
+            plan.execute(ac::StripArgs { uniforms, tables }, range, out);
+        }
     }
 
     /// Take a snapshot of the scalar arguments for this frame.
@@ -954,175 +758,93 @@ impl Manifold {
             unsafe { bound.collapse(region, out) };
             return;
         }
+        if self.codes.strip.is_some() {
+            // SAFETY: caller verified `out` capacity for `region.rows * region.width`.
+            unsafe {
+                self.collapse_strip(crate::IndexRange::new(0, 0, region.width, region.rows), out);
+            }
+            return;
+        }
         let uniforms = self
             .uniforms
             .values()
             .unwrap_or_else(|open| panic!("Manifold: {open}"));
         let tables = self.directory.bases();
         if let Some(cache) = &self.cache {
-            cache.prepare(uniforms, region);
-        }
-        if let Some(cuts) = &self.codes.cuts {
-            // SAFETY: `tables` has one base pointer per `self.codes.slots`
-            // entry, `uniforms` has one value per `self.codes.link.decls`
-            // entry, and `check()` established `out` capacity for `region`
-            // at `stride`.
-            unsafe {
-                cuts.collapse(
-                    [region.width, region.rows],
-                    crate::codegen::internal::factored::CallerBindings {
-                        uniform_decls: &self.codes.link.decls,
-                        uniform_values: uniforms,
-                        buffer_decls: &self.codes.slots,
-                        table_bases: tables,
-                    },
-                    crate::codegen::internal::factored::OutputPlane { ptr: out },
-                );
-            }
-            return;
+            cache.prepare(
+                uniforms,
+                crate::IndexRange::new(0, 0, region.width, region.rows),
+            );
         }
         let shape = LatticeShape::new([region.width as u32, region.rows as u32]);
         let context = CallContext {
             tables,
             uniforms: uniforms.as_ptr(),
         };
-        // Dense 2D collapse with no resident pre-compiled entry can be
-        // contravariantly linearized onto a 1D `[W * H, 1]` sweep with at most
-        // 1 tail store instead of `H` per-row tail stores.
-        if !self.codes.resident.iter().any(|(s, _)| *s == shape)
-            && let crate::codegen::internal::DensePlan::Linearize(lin) =
-                crate::codegen::internal::dense_plan(
-                    shape.extent(),
-                    crate::codegen::internal::TailPadding::Exact,
-                )
-        {
-            self.codes.with_linearized(shape, lin, |code| {
-                // SAFETY: `out` is contiguous for `W * H == lin.len` elements.
-                // The directory owners outlive the call and the link matches.
-                unsafe { code.call_tables(context, out) }
+        let (_, code) = self
+            .codes
+            .resident
+            .iter()
+            .find(|(s, _)| *s == shape)
+            .unwrap_or_else(|| {
+                panic!("Manifold: tile manifold collapsed at unexpected shape {shape:?}")
             });
-            return;
-        }
-        self.codes.with(shape, |code| {
-            // SAFETY: the directory owners outlive the call. Each extent
-            // matches the link and the caller checked output capacity.
-            unsafe { code.call_tables(context, out) }
-        });
+        // SAFETY: the directory owners outlive the call. The resident tile
+        // matches the link and the caller checked output capacity.
+        unsafe { code.call_tables(context, out) }
     }
-
-    /// Collapse a dense `region` into a freshly allocated buffer whose backing
-    /// length is rounded up to a multiple of the active SIMD lane width so the
-    /// sweep emits zero tail stores, then truncate back to `width * rows`.
-    ///
-    /// Returns `None` when 2D collapse is preferable (e.g. `width % L == 0` or
-    /// wide rows where Y-LICM dominates), or when the manifold uses a scheduled
-    /// projection, page layout, cover, resident shape, or closed linked source.
-    pub(super) fn collapse_padded(&self, region: PlaneRegion) -> Option<Vec<f32>> {
-        let (Ok(w), Ok(h)) = (u32::try_from(region.width), u32::try_from(region.rows)) else {
-            return None;
-        };
-        if w == 0 || h == 0 || self.projected_on(region).is_some() {
-            return None;
-        }
-        let shape = LatticeShape::new([w, h]);
-        if self.codes.resident.iter().any(|(s, _)| *s == shape) {
-            return None;
-        }
-        let plan = crate::codegen::internal::dense_plan(
-            [w, h],
-            crate::codegen::internal::TailPadding::Pad,
-        );
-        if matches!(plan, crate::codegen::internal::DensePlan::Rows2D) {
-            return None;
-        }
-        let uniforms = self
-            .uniforms
-            .values()
-            .unwrap_or_else(|open| panic!("Manifold: {open}"));
-        let tables = self.directory.bases();
-        if let Some(cache) = &self.cache {
-            cache.prepare(uniforms, region);
-        }
-        let context = CallContext {
-            tables,
-            uniforms: uniforms.as_ptr(),
-        };
-        let logical_len = region.width.checked_mul(region.rows)?;
-        // SAFETY: restore caller's FP mode after the collapse.
-        let _guard = unsafe { crate::FastMathGuard::new() };
-        match plan {
-            crate::codegen::internal::DensePlan::Rows2D => None,
-            crate::codegen::internal::DensePlan::Pad1D(padded_len) => {
-                let mut buffer = alloc::vec![0.0f32; padded_len as usize];
-                self.codes.with(LatticeShape::new([padded_len, 1]), |code| {
-                    // SAFETY: `buffer` holds `padded_len` writable `f32`s.
-                    unsafe { code.call_tables(context, buffer.as_mut_ptr()) }
-                });
-                buffer.truncate(logical_len);
-                Some(buffer)
-            }
-            crate::codegen::internal::DensePlan::Linearize(lin) => {
-                let mut buffer = alloc::vec![0.0f32; lin.len as usize];
-                self.codes.with_linearized(shape, lin, |code| {
-                    // SAFETY: `buffer` holds `lin.len` writable `f32`s.
-                    unsafe { code.call_tables(context, buffer.as_mut_ptr()) }
-                });
-                buffer.truncate(logical_len);
-                Some(buffer)
-            }
-        }
-    }
-}
-
-fn row_regions(width: u32) -> impl Iterator<Item = [u32; 2]> {
-    (0..width.ilog2()).map(|shift| [1 << shift, 1])
 }
 
 impl crate::Lattice {
-    /// Extract `field` over a row of `width` samples, for a program on another
-    /// host to link with [`compile_row`](Self::compile_row).
+    /// Extract `field` over a fixed sequential row chunk, for a program on
+    /// another host to link with [`compile_row`](Self::compile_row).
     pub fn export_row(field: &Kernel, width: u32, out: &mut Vec<u8>) {
+        assert!(width > 0, "empty row lattice");
         let row_x = crate::ir::Uniform::new(0.0);
         let shifted = field.at(Kernel::x().add(&row_x.kernel()), Kernel::y());
         let slots = &shifted.link_signature().expanded;
         term::word(out, slots.key.len());
         out.extend_from_slice(&slots.key);
-        let (arena, root) = term::extract(&shifted, [width, 1]);
+        let (arena, root) = term::extract(&shifted, [ROW_CHUNK, 1]);
         term::write(out, &arena, root);
     }
 
-    /// Compile a row of `width` samples for
-    /// [`collapse`](Self::collapse). The powers of two below `width`
-    /// stay resident and cover any shorter block. All of them share one
-    /// extraction, the exported one if there is an `image`, so a sample does
-    /// not depend on the block it is pulled in.
+    /// Compile a row stream of `width` nominal samples as one fixed
+    /// cacheline-aligned `[ROW_CHUNK, 1]` chunk kernel. Full chunks write
+    /// directly into the destination slice; uneven tails render one chunk into
+    /// stack scratch storage and copy the live prefix, so every sample runs
+    /// through the exact same compiled code regardless of pull size.
     ///
     /// # Panics
-    /// Panics if `image` was exported from another field.
+    /// Panics if `width == 0` or `image` was exported from another field.
     #[must_use]
     pub fn compile_row(field: &Kernel, width: u32, image: Option<&[u8]>) -> Manifold {
-        let extent = [width, 1];
-        let regions = row_regions(width);
+        assert!(width > 0, "empty row lattice");
         let row_x = crate::ir::Uniform::new(0.0);
         let shifted = field.at(Kernel::x().add(&row_x.kernel()), Kernel::y());
-        let mut program = if let Some(mut bytes) = image {
-            let linked = term::bind(&shifted, &mut bytes);
+        let chunk_shape = LatticeShape::new([ROW_CHUNK, 1]);
+        let linked_code = if let Some(mut bytes) = image {
+            let bound = term::bind(&shifted, &mut bytes);
             assert!(bytes.is_empty(), "trailing bytes in a row image");
-            linked_row(&linked, width)
+            jit_cache::FrameImages::new(None)
+                .extracted(&bound, chunk_shape)
+                .expect("compile exported row")
         } else {
-            Manifold::compile_blocks(&shifted, extent, regions)
+            jit_cache::compile(&shifted, chunk_shape).expect("compile row")
         };
-        Arc::get_mut(&mut program.codes)
-            .expect("fresh row program")
-            .row_x = Some(row_x);
+        let expanded = &field.link_signature().expanded;
+        let plan = Arc::new(ac::StripPlan::from_row(linked_code, row_x, expanded));
+        let linked = jit_cache::Linked {
+            kernel: (),
+            buffers: expanded.buffers.clone(),
+            uniforms: expanded.uniforms.clone(),
+        };
+        let mut program = Manifold::from_entries(field, [width, 1], linked, Vec::new());
+        let codes = Arc::get_mut(&mut program.codes).expect("fresh row program");
+        codes.resident = plan.entries();
+        codes.strip = Some(plan);
         program
     }
-}
-
-fn linked_row(linked: &Kernel, width: u32) -> Manifold {
-    Manifold::regions_with(linked, [width, 1], row_regions(width), |k, s| {
-        jit_cache::FrameImages::new(None).extracted(k, s)
-    })
 }
 
 #[cfg(test)]
@@ -1145,16 +867,10 @@ mod tests {
         let table = DiscreteManifold::new((0..64).map(|n| n as f32).collect(), 32, 2);
         let offset = Uniform::new(0.);
         let field = table.kernel().add(&offset.kernel());
-        let program = Manifold::compile_regions(&field, [8, 2], [[1, 1], [19, 1], [7, 2]]);
+        let program = Manifold::compile(&field, [8, 2]);
         let mut block = program.block();
         block.set(offset, 0.5).unwrap();
         let bound = program.with_uniforms(&block);
-        // Any fallback lookup must fail loudly rather than deadlock this test.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = program.codes.compiled.write().unwrap();
-            panic!("poison dynamic shape cache");
-        }))
-        .expect_err("test requires a poisoned shape cache");
         for (width, rows) in [(1, 1), (19, 1), (7, 2), (8, 2)] {
             let mut samples = [-1.; 66];
             bound.collapse_rows(
@@ -1252,11 +968,6 @@ mod tests {
                 );
             }
         }
-        let shapes = program.codes.compiled.read().unwrap().entries.len();
-        assert_eq!(
-            shapes, 2,
-            "the frame's shape and the stripe's, and nothing else"
-        );
     }
 
     /// An int-domain root reaches memory as the bit pattern the kernel built,
@@ -1609,6 +1320,87 @@ mod tests {
             assert_eq!(baked.buffer().len(), width);
             for (x, &v) in baked.buffer().iter().enumerate() {
                 assert_eq!(v, x as f32 * 3.0 + 1.0, "width={width} x={x}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_chunk_row_and_pixel_compiles_reuse_one_kernel_without_dynamic_entries() {
+        let field = coordinate_kernel();
+        let row = crate::Lattice::compile_row(&field, 256, None);
+        assert_eq!(row.resident_entries().count(), 1);
+        for len in [1usize, 7, 63, 64, 65, 130] {
+            let mut out = vec![f32::NAN; len];
+            crate::Lattice::from_buffer(crate::IndexRange::new(5, 0, len, 1), &mut out)
+                .collapse(&row);
+            for (i, &got) in out.iter().enumerate() {
+                assert_eq!(got, expected(i + 5, 0), "row len={len} i={i}");
+            }
+        }
+
+        for (w, h) in [(13usize, 3usize), (13, 8), (13, 19)] {
+            let pixels = crate::Lattice::frame(w, h).compile_pixels(&field);
+            assert_eq!(pixels.resident_entries().count(), 1);
+            let mut full = vec![f32::NAN; w * h];
+            crate::Lattice::from_buffer(crate::IndexRange::new(0, 0, w, h), &mut full)
+                .collapse(&pixels);
+            let mut banded = vec![f32::NAN; w * h];
+            let step = 8usize;
+            for (b, chunk) in banded.chunks_mut(w * step).enumerate() {
+                let y0 = b * step;
+                let rows = chunk.len() / w;
+                crate::Lattice::from_buffer(crate::IndexRange::new(0, y0, w, rows), chunk)
+                    .collapse(&pixels);
+            }
+            assert_eq!(full, banded, "{w}x{h} full vs banded");
+            for r in 0..h {
+                for c in 0..w {
+                    let want = (c as f32 + 0.5) * 100.0 + (r as f32 + 0.5);
+                    assert_eq!(full[r * w + c], want, "{w}x{h} ({c},{r})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ac_strip_plan_factors_axes_by_cost_matmul_and_reuses_code_across_resizes() {
+        // Resize reuse: different widths and heights share one [64, 1] combiner kernel.
+        let linear = coordinate_kernel();
+        let small = crate::Lattice::frame(13, 3).compile_pixels(&linear);
+        let wide = crate::Lattice::frame(197, 41).compile_pixels(&linear);
+        assert!(Arc::ptr_eq(
+            &small.codes.resident[0].1,
+            &wide.codes.resident[0].1,
+        ));
+
+        // AC factorization: sin(X)*cos(Y) + cos(X)*sin(Y) factors both X and Y
+        // when the lattice has multiple strips and multiple rows.
+        let sx = Kernel::x().mul(&Kernel::constant(0.05)).sin();
+        let cx = Kernel::x().mul(&Kernel::constant(0.05)).cos();
+        let sy = Kernel::y().mul(&Kernel::constant(0.07)).sin();
+        let cy = Kernel::y().mul(&Kernel::constant(0.07)).cos();
+        let field = sx.mul(&cy).add(&cx.mul(&sy));
+
+        let (w, h) = (137usize, 21usize);
+        let program = crate::Lattice::frame(w, h).compile_pixels(&field);
+        let plan = program.codes.strip.as_ref().expect("expected AC StripPlan");
+        let (nx, ny) = plan.factor_counts();
+        assert!(nx >= 2, "expected X-only sin/cos factored, got {nx}");
+        assert!(ny >= 2, "expected Y-only sin/cos factored, got {ny}");
+
+        let mut out = vec![f32::NAN; w * h];
+        crate::Lattice::from_buffer(crate::IndexRange::new(0, 0, w, h), &mut out)
+            .collapse(&program);
+        for r in 0..h {
+            for c in 0..w {
+                let x = (c as f32 + 0.5) * 0.05;
+                let y = (r as f32 + 0.5) * 0.07;
+                let want = x.sin() * y.cos() + x.cos() * y.sin();
+                let got = out[r * w + c];
+                assert!(
+                    (got - want).abs() < 1e-4,
+                    "({c},{r}): got {got}, want {want}"
+                );
             }
         }
     }
