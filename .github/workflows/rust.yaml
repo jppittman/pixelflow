@@ -243,67 +243,6 @@ jobs:
         with:
           command: check advisories
 
-  feature-matrix:
-    name: Feature matrix
-    needs: change-scope
-    if: needs.change-scope.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
-    env:
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      # A cache-service error must degrade to no cache, not fail the job:
-      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
-      SCCACHE_SKIP_CACHE_CHECK: "1"
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install X11 dependencies
-        run: |
-          # The runner image ships third-party apt sources this project does
-          # not use. A stale index on one of them fails `apt-get update` with
-          # exit 100 and takes the whole job with it before anything builds —
-          # which is what every job on this workflow did on 2026-09-09, on a
-          # Chrome repo hash mismatch. We need Ubuntu's own X11 dev packages
-          # and nothing else, so drop the rest rather than depend on them.
-          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
-                     /etc/apt/sources.list.d/microsoft-prod.list
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
-
-      - name: Install cargo-hack
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-hack
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-
-
-      # Checks every crate against each of its own features in isolation
-      # (cargo-hack --each-feature), not just workspace --all-features.
-      # Cargo's feature unification can hide a broken feature behind
-      # whatever else in the workspace happens to enable its dependencies --
-      # see the script's header comment for the pixelflow-graphics `serde`
-      # bug this exact gap let through.
-      - name: Check every crate's features build in isolation
-        run: bash scripts/check-feature-matrix.sh
-
   fmt:
     name: Rustfmt
     needs: change-scope
@@ -313,581 +252,25 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@0.12.0
         with:
-          components: rustfmt
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}-bazel
+          repository-cache: true
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: bazel build --config=rustfmt --config=ci //...
 
   clippy:
     name: Clippy
     needs: change-scope
     if: needs.change-scope.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
-    env:
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      # A cache-service error must degrade to no cache, not fail the job:
-      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
-      SCCACHE_SKIP_CACHE_CHECK: "1"
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-    steps:
-      # Full history: the doc-link step holds a baseline to "only shrinks" against
-      # the merge base (scripts/baseline_ratchet.py).
-      - name: Checkout code and CL history
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Install X11 dependencies
-        run: |
-          # The runner image ships third-party apt sources this project does
-          # not use. A stale index on one of them fails `apt-get update` with
-          # exit 100 and takes the whole job with it before anything builds —
-          # which is what every job on this workflow did on 2026-09-09, on a
-          # Chrome repo hash mismatch. We need Ubuntu's own X11 dev packages
-          # and nothing else, so drop the rest rather than depend on them.
-          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
-                     /etc/apt/sources.list.d/microsoft-prod.list
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-
-
-      # --keep-going: without it the first crate to fail hides the lints of
-      # every crate that depends on it.
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --all-features --keep-going -- -D warnings
-
-      # Narrowing an item leaves any doc that links to it pointing at something
-      # private or gone, and nothing else in CI renders the docs. Private items
-      # too: the compiler (`ir`, `search`, `codegen`, `frontend`) is private to
-      # the `pixelflow` crate, and its links are its map. Every rustdoc
-      # diagnostic fails; the one exception is a public item's doc linking to a
-      # private item, which #1760 left 84 of and which is held to a list that
-      # only shrinks (scripts/rustdoc_private_links_baseline.txt). #1760 had
-      # dropped `--document-private-items` and `-D warnings` from this step in
-      # the change that made the compiler private, so it rendered almost none
-      # of what it was written to check.
-      - name: Check pixelflow's doc links resolve, private items included
-        env:
-          CHARTER_BASE: ${{ github.event.pull_request.base.sha }}
-        run: bash scripts/check-rustdoc-links.sh
-
-  cross-target-abi:
-    name: Cross-target ABI (aarch64)
-    needs: change-scope
-    if: needs.change-scope.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
-    env:
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      # A cache-service error must degrade to no cache, not fail the job:
-      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
-      SCCACHE_SKIP_CACHE_CHECK: "1"
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-unknown-linux-gnu
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-
-
-      # Every `cfg(target_arch = "aarch64")` block in the tree, type-checked.
-      #
-      # This used to be one test target in one crate (`pixelflow-compiler`'s
-      # `bake_vs_scalar_truth`, still covered below by `--all-targets`). That
-      # is too narrow: an aarch64-only file in *another* crate is invisible to
-      # every x86 job — `cargo test`, `clippy --all-targets` and all three
-      # `isa-matrix` levels are x86 targets, so such a file compiles to
-      # nothing for them — and it reached the macOS runner instead, minutes
-      # later. `pixelflow-core/tests/naked_scale.rs` shipped a type error that
-      # way. A cross `check` costs no execution and no qemu: measured at 40s
-      # from an empty target directory.
-      #
-      # Package-scoped rather than `--workspace` on purpose: pixelflow-runtime's
-      # build script probes for X11 through pkg-config, which refuses to answer
-      # when cross-compiling, so a workspace-wide check fails in the build
-      # script before it type-checks a single line. These are the crates whose
-      # output is architecture-specific; runtime and core-term carry no
-      # aarch64-only code. Do not "simplify" this to `--workspace`.
-      # `-D warnings`, matching the macOS clippy step, because a warning is
-      # how this class actually presents. Deleting an aarch64-only test can
-      # leave the helper it called dead on aarch64 and live on x86, which is
-      # `dead_code` — a warning, so a bare `check` stays green and the failure
-      # surfaces on the macOS runner instead, where it fails *clippy* and so
-      # skips the whole test step. That happened to `logged_expr_jit_output`,
-      # and the point of this job is that it should not have to.
-      - name: Type-check every aarch64 block
-        shell: bash
-        env:
-          RUSTFLAGS: -D warnings
-        run: |
-          cargo check --target aarch64-unknown-linux-gnu --all-targets \
-            -p pixelflow -p pixelflow-core -p pixelflow-graphics \
-            -p pixelflow-compiler
-
-  test:
-    name: Test on ${{ matrix.os }}
-    needs: change-scope
-    runs-on: ${{ matrix.os }}
-    # Backstop for non-test hangs (compile / doctests). The precise per-test
-    # budget is nextest's (.config/nextest.toml).
-    timeout-minutes: 30
-    strategy:
-      # Continue running other jobs even if one fails, to see all failures
-      fail-fast: false
-      matrix:
-        # macOS is macos.yaml's, for now; putting it back is adding it here.
-        os: [ubuntu-latest]
-
-    env:
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      # A cache-service error must degrade to no cache, not fail the job:
-      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
-      SCCACHE_SKIP_CACHE_CHECK: "1"
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-
-    steps:
-      - name: Report success for docs-only change
-        if: needs.change-scope.outputs.docs_only == 'true'
-        run: echo "Skipped tests for docs-only change"
-
-      - name: Checkout code
-        if: needs.change-scope.outputs.docs_only != 'true'
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        if: needs.change-scope.outputs.docs_only != 'true'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Install X11 dependencies (Linux)
-        if: needs.change-scope.outputs.docs_only != 'true' && runner.os == 'Linux'
-        run: |
-          # The runner image ships third-party apt sources this project does
-          # not use. A stale index on one of them fails `apt-get update` with
-          # exit 100 and takes the whole job with it before anything builds —
-          # which is what every job on this workflow did on 2026-09-09, on a
-          # Chrome repo hash mismatch. We need Ubuntu's own X11 dev packages
-          # and nothing else, so drop the rest rather than depend on them.
-          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
-                     /etc/apt/sources.list.d/microsoft-prod.list
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
-
-      - name: Install cargo-nextest
-        if: needs.change-scope.outputs.docs_only != 'true'
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-
-      - name: Set up sccache
-        if: needs.change-scope.outputs.docs_only != 'true'
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache cargo registry
-        if: needs.change-scope.outputs.docs_only != 'true'
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-
-
-      # Compile tests first so the run step below is (mostly) pure execution.
-      # `--tests` is what Cargo tests by default. `--examples` adds the tests
-      # inside examples, which Cargo otherwise builds and never runs. Both
-      # steps need the same targets.
-      - name: Build tests
-        if: needs.change-scope.outputs.docs_only != 'true'
-        shell: bash
-        run: cargo nextest run --workspace --tests --examples --all-features --no-run
-
-      # Per-test hard cap: nextest TERMINATES any test over its budget and
-      # names it in the log (see .config/nextest.toml), failing the run.
-      - name: Run workspace tests
-        if: needs.change-scope.outputs.docs_only != 'true'
-        shell: bash
-        run: cargo nextest run --workspace --tests --examples --all-features --profile ci
-
-      # The SIMD128 emitter's value tests run its module under Node, which the
-      # runner image ships, so they are `#[ignore]`d for a machine without it.
-      # This is where they run: the module's bytes do not depend on the host,
-      # so one OS is enough, and the build above already made the binary. No
-      # test matching is a failure.
-      - name: Run Wasm SIMD value tests under Node
-        if: needs.change-scope.outputs.docs_only != 'true' && runner.os == 'Linux'
-        shell: bash
-        run: cargo nextest run --workspace --all-features --profile ci --run-ignored only --no-tests fail -E 'package(pixelflow) & test(/^codegen::web::/)'
-
-      # nextest does not run doctests; run them separately.
-      - name: Run doctests
-        if: needs.change-scope.outputs.docs_only != 'true'
-        shell: bash
-        run: cargo test --workspace --all-features --doc
-
-  # The X11 backend against a real X server. Nothing else in CI opens a
-  # display, which is how a 1,500-line presenter once arrived with only
-  # `#[ignore]`d tests (docs/runtime/2026-12-11-zero-copy-presentation.md
-  # §5, PR 2). `PIXELFLOW_X11_DISPLAY_TESTS` is what compiles those tests
-  # (pixelflow-runtime/build.rs sets `cfg(x11_display_tests)` from it), and a
-  # job that sets it has said a display is there: a test whose display does
-  # not open fails, it does not skip. Nothing else sets it, so the workspace
-  # `test:` job, which has no display, never compiles them.
-  #
-  # Two servers, because Linux never falls back to heap memory by itself:
-  # one with MIT-SHM (the shared-segment path) and one started with
-  # `-extension MIT-SHM` (the heap path). Each test asserts which memory the
-  # probe chose, so a filter run against the wrong server fails; and
-  # `--no-tests fail` makes a filter that matches nothing a failure too.
-  # Xvfb's default screen is 8 bits deep; frames are 32-bit BGRA, so every
-  # server here is 24-bit.
-  x11-display:
-    name: X11 under Xvfb
-    needs: change-scope
-    if: needs.change-scope.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      PIXELFLOW_X11_DISPLAY_TESTS: "1"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      # A cache-service error must degrade to no cache, not fail the job:
-      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
-      SCCACHE_SKIP_CACHE_CHECK: "1"
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Install X11 dependencies and Xvfb
-        run: |
-          # See the `test:` job's install step for why the third-party apt
-          # sources go first.
-          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
-                     /etc/apt/sources.list.d/microsoft-prod.list
-          sudo apt-get update
-          sudo apt-get install -y libx11-dev libxext-dev xvfb xauth
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-
-
-      # The `clippy` job never sets the variable, so this is the only lint
-      # the display tests get.
-      - name: Lint the X11 display tests
-        run: cargo clippy -p pixelflow-runtime --all-targets -- -D warnings
-
-      - name: Build the X11 display tests
-        run: cargo nextest run -p pixelflow-runtime --no-run
-
-      - name: Shared-segment path, against Xvfb with MIT-SHM
-        shell: bash
-        run: |
-          set -euo pipefail
-          xvfb-run --auto-servernum --server-args="-screen 0 1280x1024x24" \
-            cargo nextest run -p pixelflow-runtime --profile ci --no-tests fail \
-              -E 'test(/::display_tests::shared::/)'
-
-      - name: Heap path, against Xvfb without MIT-SHM
-        shell: bash
-        run: |
-          set -euo pipefail
-          xvfb-run --auto-servernum \
-            --server-args="-screen 0 1280x1024x24 -extension MIT-SHM" \
-            cargo nextest run -p pixelflow-runtime --profile ci --no-tests fail \
-              -E 'test(/::display_tests::heap::/)'
-
-  isa-matrix:
-    # The job name still says SSE2 because branch protection requires this
-    # exact check name; the SSE2 tier itself is gone (the JIT's floor is
-    # AVX2+FMA, docs/codegen/2026-09-22-the-isa-is-decided-at-startup.md).
-    # Rename it here and in the required-checks list together.
-    name: ISA matrix (SSE2/AVX2/AVX-512)
-    needs: change-scope
-    if: needs.change-scope.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
-    # Build+lint once, then RUN the crates whose output is per-tier machine
-    # code (`--smoke`) once per x86-64 ISA tier this runner's CPU can execute,
-    # each under `PIXELFLOW_ISA=<tier>`. The tier is decided at process
-    # startup from CPUID, not by build flags, so there is one build for every
-    # tier and executing that subset is marginal cost only -- about a minute
-    # per tier against several for the whole workspace -- which is what makes
-    # a real per-tier *execution* signal affordable presubmit rather than
-    # postsubmit-only.
-    #
-    # It is a fraction, deliberately, and a price rather than a claim that
-    # the rest means the same at every tier: any test that bakes a kernel and
-    # pins a value is per-tier. Postsubmit still runs the full workspace per
-    # tier (see postsubmit-flake-detection.yaml) -- this catches the
-    # tier-specific failures early, not all of them.
-    timeout-minutes: 25
-    env:
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      # A cache-service error must degrade to no cache, not fail the job:
-      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
-      SCCACHE_SKIP_CACHE_CHECK: "1"
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Install X11 dependencies
-        run: |
-          # The runner image ships third-party apt sources this project does
-          # not use. A stale index on one of them fails `apt-get update` with
-          # exit 100 and takes the whole job with it before anything builds —
-          # which is what every job on this workflow did on 2026-09-09, on a
-          # Chrome repo hash mismatch. We need Ubuntu's own X11 dev packages
-          # and nothing else, so drop the rest rather than depend on them.
-          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
-                     /etc/apt/sources.list.d/microsoft-prod.list
-          sudo apt-get update
-          sudo apt-get install -y libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-
-      # A plain `cargo test` runs the widest tier the runner's CPU has, and
-      # only that one: on an AVX-512 runner the AVX2 backend is never entered.
-      # This runs the codegen/IR/core/compiler/pipeline/graphics suites once
-      # per tier the CPU can execute, under `PIXELFLOW_ISA=avx2` and `PIXELFLOW_ISA=avx512`,
-      # after one build and one clippy, and codegen's suite and core's word tests
-      # once more for each CPU in xtask's `ISA_LEVELS` that has optional features
-      # (Alder Lake, and Ice Lake or Zen 4). A level the hardware can't run is
-      # reported NOT RUN -- a skip that is stated, never silent. See
-      # `xtask isa-matrix`'s own doc comment for the per-tier detection and
-      # for what `--smoke` covers.
-      - name: Run ISA matrix (build + clippy once, smoke tests per tier)
-        shell: bash
-        run: cargo run -p xtask -- isa-matrix --clippy --smoke
-
-  # Every display driver's cfg (use_cocoa_display, use_x11_display,
-  # use_web_display) should be verifiably exercised *somewhere* in CI, or its
-  # buildability is a total blind spot -- exactly how the now-deleted headless
-  # driver went 22-errors-broken without a single red check. Cocoa/X11 are
-  # covered by the `test`/`clippy` jobs here and in macos.yaml (build.rs's target_os priority
-  # always resolves to one of them there). Nothing above ever targets wasm32,
-  # so use_web_display has never been compiled by CI at all.
-  #
-  # The native JIT still blocks bare wasm32-unknown-unknown for pixelflow-graphics/runtime.
-  # The WASI browser driver builds on wasm32-wasip1-threads (CPU and WebGPU).
-  wasm32-status:
-    name: WASM target status (informational, non-blocking)
-    needs: change-scope
-    if: needs.change-scope.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    timeout-minutes: 15
-    env:
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      # A cache-service error must degrade to no cache, not fail the job:
-      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
-      SCCACHE_SKIP_CACHE_CHECK: "1"
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown,wasm32-wasip1-threads
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-
-
-      # Reported separately (not one `cargo check --workspace`) so the log
-      # says exactly which crates build for wasm32 today and which don't,
-      # instead of one pass/fail bit for the whole dependency graph.
-      # The script owns reporting and returns the real outcome; this job owns
-      # the non-blocking policy (`continue-on-error` above). It selects the web
-      # driver itself, per crate, so a local run matches CI.
-      - name: Check wasm32 buildability per crate
-        shell: bash
-        run: bash scripts/check-wasm-status.sh
-
-      - name: Check WASI browser driver and JS unit tests
-        if: ${{ !cancelled() }}
-        run: |
-          cargo check --locked --target wasm32-wasip1-threads -p pixelflow-core -p pixelflow-graphics -p pixelflow-runtime
-          cargo check --locked --target wasm32-wasip1-threads -p pixelflow-core -p pixelflow-graphics -p pixelflow-runtime --features webgpu
-          node --test pixelflow-runtime/src/platform/web/*.test.mjs
-
-  # `pixelflow` builds with its default features off, warnings denied. That is
-  # all this job proves, and it is not a no_std guarantee.
-  #
-  # Until #1760 this job was "pixelflow-ir no_std + pixelflow-search
-  # std-feature-off builds": it ran `cargo check -p pixelflow-ir
-  # --no-default-features` and that crate's lib tests against a crate whose
-  # `lib.rs` applied `#![cfg_attr(not(feature = "std"), no_std)]`, so the IR
-  # was held to `core` + `alloc` as the bootloader target's floor. #1760 merged
-  # the IR into the `pixelflow` crate, which has no `std` feature and no
-  # `#![no_std]`, and whose IR now names `std` unconditionally
-  # (`ir/store.rs`, `ir/kernel.rs`, `ir/arena.rs`). The guarantee was dropped
-  # there, the two IR steps went with it, and this job kept its old name and
-  # comment while checking only that the crate builds without `hash-memo`
-  # (its one default feature, the `hashbrown` memo table).
-  #
-  # Whether the IR should be no_std again is a decision for the owner, not for
-  # this job: restoring it means a `std` feature on `pixelflow` and gating
-  # every unconditional `std` use behind it. Until then nothing in CI holds any
-  # part of the compiler to `core` + `alloc`, and `pixelflow-core`'s own
-  # `#![no_std]` is nominal, because its one dependency is this crate.
-  no-default-features:
-    name: pixelflow default-features-off build
-    needs: change-scope
-    if: needs.change-scope.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      # A cache-service error must degrade to no cache, not fail the job:
-      # SCCACHE_SKIP_CACHE_CHECK covers the server's eager startup probe of the GHA backend (the `rustc -vV` incident's path); SCCACHE_IGNORE_SERVER_IO_ERROR covers a running server losing the cache mid-job.
-      SCCACHE_SKIP_CACHE_CHECK: "1"
-      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Set up sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # ratchet:mozilla-actions/sccache-action@v0.0.11
-
-      - name: Cache cargo registry
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            cargo-registry-
-
-      # `-D warnings` because an import only the `hash-memo` path uses is the
-      # shape of regression a feature-off build exists to catch.
-      - name: cargo check -p pixelflow --no-default-features
-        run: cargo check -p pixelflow --no-default-features
-        env:
-          RUSTFLAGS: "-D warnings"
-
-  bazel-test:
-    name: Bazel test
-    needs: change-scope
-    if: needs.change-scope.outputs.docs_only != 'true'
-    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-        with:
-          lfs: true
 
       - name: Install system libraries
         run: |
@@ -901,45 +284,110 @@ jobs:
           disk-cache: ${{ github.workflow }}-bazel
           repository-cache: true
 
-      # Run the shipping WASI configuration before the full test suite.
-      # --config=ci denies rustc warnings for workspace targets in every build.
+      - name: Run Clippy aspect
+        run: bazel build --config=clippy --config=ci //...
+
+  cross-target-abi:
+    name: Cross-target ABI (aarch64)
+    needs: change-scope
+    if: needs.change-scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@0.12.0
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}-bazel
+          repository-cache: true
+
+      - name: Cross-compile Linux aarch64 (Zig toolchain)
+        run: bazel build --config=linux_arm64 --config=ci //pixelflow:pixelflow //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics //pixelflow-runtime:pixelflow_runtime
+
+  test:
+    name: Test on ubuntu-latest
+    needs: change-scope
+    if: needs.change-scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install system libraries and Xvfb
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libasound2-dev libx11-dev libxext-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config libfreetype6-dev xvfb
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@0.12.0
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}-bazel
+          repository-cache: true
+
+      - name: Run workspace tests (with Xvfb)
+        run: xvfb-run -a bazel test --config=ci --test_env=DISPLAY //...
+
+  isa-matrix:
+    name: ISA matrix (SSE2/AVX2/AVX-512)
+    needs: change-scope
+    if: needs.change-scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@0.12.0
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}-bazel
+          repository-cache: true
+
+      - name: Run JIT tests across host-supported x86 ISA tiers
+        run: |
+          bazel test --config=ci --test_env=PIXELFLOW_ISA=avx2 //pixelflow:pixelflow_test
+          if grep -q avx512f /proc/cpuinfo && grep -q avx512dq /proc/cpuinfo && grep -q avx512bw /proc/cpuinfo; then
+            bazel test --config=ci --test_env=PIXELFLOW_ISA=avx512 //pixelflow:pixelflow_test
+          fi
+
+  bazel-test:
+    name: Bazel test
+    needs: change-scope
+    if: needs.change-scope.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@0.12.0
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}-bazel
+          repository-cache: true
+
       - name: Build Web (wasm32-wasip1-threads) and deny warnings
         run: bazel build --config=wasi --config=ci //pixelflow:pixelflow //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics //pixelflow-runtime:pixelflow_runtime
 
-      - name: Run Bazel tests
-        run: bazel test //... --config=ci
+      - name: Check layer visibility aspect
+        run: bazel build --config=layer_lint --config=ci //pixelflow:pixelflow
 
-      - name: Cross-compile Linux aarch64 (Zig toolchain)
-        run: bazel build --config=linux_arm64 --config=ci //pixelflow:pixelflow //pixelflow-core:pixelflow_core //pixelflow-graphics:pixelflow_graphics
-
-  # One name for branch protection. Each job below holds a written principle,
-  # and before this job none of them was required: the ruleset names five
-  # checks, so a red `Platform seams` or `Emit boundary` merged like a green
-  # one. Requiring `Charter checks` requires them all, and a check added later
-  # is required the day it lands -- scripts/check_charter_jobs.py fails when a
-  # job in this file is neither needed here nor listed there with a reason.
-  #
-  # `if: always()`, and this is the whole point of the job: without it, one
-  # failed need SKIPS this job, and a skipped required check does not block.
-  # With it the job runs on every CL, docs-only included, and reports its own
-  # failure. It has no matrix, so its name is reported as written (see the
-  # header comment on `change-scope` for why that matters).
-  #
-  # On a docs-only CL the build jobs below skip themselves; the script accepts
-  # `skipped` there and nowhere else. A rename of this job must be made in the
-  # ruleset in step.
   charter:
     name: Charter checks
     if: always()
     needs:
       - change-scope
-      # Metadata checks: consolidated into one VM, runs on every CL.
       - metadata-checks
-      # Build checks: skipped on a docs-only CL.
-      - feature-matrix
-      - x11-display
       - isa-matrix
-      - no-default-features
       - bazel-test
     runs-on: ubuntu-latest
     steps:

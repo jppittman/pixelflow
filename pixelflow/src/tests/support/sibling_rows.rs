@@ -108,14 +108,22 @@ pub fn two_sibling_folds() -> (ExprArena, ExprId) {
     let eighth = a.push_const(0.125);
     let sy = a.push_binary(OpKind::Mul, y, eighth);
     let scaled = a.push_binary(OpKind::Mul, shifted, sy);
-    let first = a.push_monoid_fold((Monoid::SUM, binder()), [Bound::Lit(0), Bound::Lit(6)], scaled);
+    let first = a.push_monoid_fold(
+        (Monoid::SUM, binder()),
+        [Bound::Lit(0), Bound::Lit(6)],
+        scaled,
+    );
 
     let step = a.push_const(0.75);
     let si = a.push_binary(OpKind::Mul, i, step);
     let behind = a.push_binary(OpKind::Sub, x, si);
     let floor = a.push_const(-2.0);
     let bounded = a.push_binary(OpKind::Max, behind, floor);
-    let second = a.push_monoid_fold((Monoid::MIN, binder()), [Bound::Lit(0), Bound::Lit(4)], bounded);
+    let second = a.push_monoid_fold(
+        (Monoid::MIN, binder()),
+        [Bound::Lit(0), Bound::Lit(4)],
+        bounded,
+    );
 
     let root = a.push_binary(OpKind::Add, first, second);
     (a, root)
@@ -140,7 +148,11 @@ pub fn parked_roots(terms: u64) -> (ExprArena, ExprId) {
         })
         .collect();
     let body = sum_tree(&mut a, &cells);
-    let root = a.push_monoid_fold((Monoid::SUM, binder()), [Bound::Lit(0), Bound::Lit(3)], body);
+    let root = a.push_monoid_fold(
+        (Monoid::SUM, binder()),
+        [Bound::Lit(0), Bound::Lit(3)],
+        body,
+    );
     (a, root)
 }
 
@@ -176,7 +188,11 @@ pub fn guarded_if_in_fold() -> (ExprArena, ExprId) {
     let cold = a.push_unary(OpKind::Sqrt, lifted);
 
     let body = a.push_ternary(OpKind::If, mask, hot, cold);
-    let root = a.push_monoid_fold((Monoid::SUM, binder()), [Bound::Lit(0), Bound::Lit(4)], body);
+    let root = a.push_monoid_fold(
+        (Monoid::SUM, binder()),
+        [Bound::Lit(0), Bound::Lit(4)],
+        body,
+    );
     (a, root)
 }
 

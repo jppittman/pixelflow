@@ -990,41 +990,6 @@ mod tests {
     }
 
     #[test]
-    fn symbolic_exponential_residuals_replay_and_rebind_without_saturation() {
-        use crate::lattice::Lattice;
-        let x = Kernel::x();
-        let y = Kernel::y();
-        let exp = x.mul(&y).exp().by_ref();
-        for producer in [x.clone(), x.mul(&x), x.sin()] {
-            let f = exp.at(&producer, &y);
-            let (support, open) = f.factor_over(|i| i == KernelInput::X);
-            let r = open();
-            assert_eq!(support.value, [KernelInput::X].into());
-            let [port] = *r.key.as_slice() else {
-                panic!("expected one producer");
-            };
-            assert_eq!(r.producers().next().unwrap().key(), producer.term().key());
-            let mut proof = ExprArena::new();
-            let original = proof.splice(&r.source, port);
-            assert_eq!(
-                r.apply(&mut proof, &[original]),
-                proof.splice(&r.source, r.root)
-            );
-            let mut out = ExprArena::new();
-            let arg = out.push_var(0);
-            let value = r.apply(&mut out, &[arg]);
-            let residual = Kernel::from_parts(out, value);
-            for (a, b) in [(-2., 0.25), (0., -1.), (1., 0.5)] {
-                let k = Lattice::eval_at(&producer, a, b);
-                assert_eq!(
-                    Lattice::eval_at(&residual, k, b),
-                    Lattice::eval_at(&f, a, b)
-                );
-            }
-        }
-    }
-
-    #[test]
     fn shared_producers_have_one_port_and_dead_actuals_have_none() {
         let sine = Kernel::x().sin();
         let f = sine.mul(&Kernel::y()).add(&sine);

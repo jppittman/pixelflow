@@ -44,186 +44,24 @@ wasm-encoder = { version = "0.240", default-features = false }
 object = { version = "0.37", default-features = false, features = ["write_core", "elf", "macho"] }
 syn = { version = "2", features = ["full", "extra-traits", "parsing"] }
 quote = "1"
-proc-macro2 = "1"
+# `span-locations` is for `//bazel/rust_layer:rust_layer_tool`, which edits
+# source text at spans; `@crates` resolves features from these manifests.
+proc-macro2 = { version = "1", features = ["span-locations"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", default-features = false }
 
 [dev-dependencies]
+# Keep clap in Bazel's @crates resolution under skip_cargo_lockfile_overwrite = True
+# so //pixelflow:pipeline builds alongside Cargo.
+clap = { version = "4.5", features = ["derive"] }
 pixelflow = { path = ".", features = ["provenance-journal"] }
 
 [build-dependencies]
 cc = { version = "1", optional = true }
 
 [[bin]]
-name = "bench_jit_compile_cost"
-path = "src/bin/bench_jit_compile_cost.rs"
+name = "pipeline"
+path = "src/bin/pipeline.rs"
 required-features = ["pipeline"]
 bench = false
-
-[[bin]]
-name = "bench_jit_corpus"
-path = "src/bin/bench_jit_corpus.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "bench_jit_profile"
-path = "src/bin/bench_jit_profile.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "corpus_gaps"
-path = "src/bin/corpus_gaps.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "counterfactual_credit"
-path = "src/bin/counterfactual_credit.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "egraph_profile"
-path = "src/bin/egraph_profile.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "eval_control_guides"
-path = "src/bin/eval_control_guides.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "gen_r2g_trajectories"
-path = "src/bin/gen_r2g_trajectories.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "gen_strict_labels"
-path = "src/bin/gen_strict_labels.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "guide_coverage_table"
-path = "src/bin/guide_coverage_table.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "guide_headroom"
-path = "src/bin/guide_headroom.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "guide_scope_saturation_delta"
-path = "src/bin/guide_scope_saturation_delta.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "measure_latency_prior"
-path = "src/bin/measure_latency_prior.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "phase3_at_budget_eval"
-path = "src/bin/phase3_at_budget_eval.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "phase3_bilinear_eval"
-path = "src/bin/phase3_bilinear_eval.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "phase3_bisect_eval"
-path = "src/bin/phase3_bisect_eval.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "phase3_round2_new_rules"
-path = "src/bin/phase3_round2_new_rules.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "phase3_round2_unguided_curves"
-path = "src/bin/phase3_round2_unguided_curves.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "phase3_unguided_baseline"
-path = "src/bin/phase3_unguided_baseline.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "r2g_spread_vs_budget"
-path = "src/bin/r2g_spread_vs_budget.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "skew_test_bilinear_guide"
-path = "src/bin/skew_test_bilinear_guide.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "skew_test_linear_guide"
-path = "src/bin/skew_test_linear_guide.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "strict_label_output_class_recount"
-path = "src/bin/strict_label_output_class_recount.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "tightened_labeler_rank"
-path = "src/bin/tightened_labeler_rank.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "train_guide"
-path = "src/bin/train_guide.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "train_guide_bilinear"
-path = "src/bin/train_guide_bilinear.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "train_guide_r2g"
-path = "src/bin/train_guide_r2g.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[bin]]
-name = "validate_corpus"
-path = "src/bin/validate_corpus.rs"
-required-features = ["pipeline"]
-bench = false
-
-[[test]]
-name = "resize_is_a_reschedule"
-path = "tests/resize_is_a_reschedule.rs"
-required-features = ["pipeline"]

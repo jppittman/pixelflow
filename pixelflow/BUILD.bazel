@@ -1,6 +1,6 @@
 load("@rules_cc//cc:objc_library.bzl", "objc_library")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
-load("//bazel/rust_layer:defs.bzl", "rust_layer", "rust_layer_facade")
+load("//bazel/rust_layer:defs.bzl", "rust_layer", "rust_layer_facade", "rust_layer_facade_test")
 load("//bazel/rust_layer:transition.bzl", "platform_build")
 
 objc_library(
@@ -14,17 +14,28 @@ objc_library(
     target_compatible_with = ["@platforms//os:macos"],
 )
 
+IR_FEATURES = [
+    "hash-memo",
+    "schedule-model",
+]
+
+FRONTEND_FEATURES = [
+    "hash-memo",
+    "schedule-model",
+] + select({
+    "@platforms//os:wasi": [],
+    "//conditions:default": ["dag-policy"],
+})
+
 rust_layer(
     name = "pixelflow_ir",
     srcs = glob(["src/ir/**/*.rs"]),
-    crate_features = [
-        "hash-memo",
-        "schedule-model",
-    ],
+    crate_features = IR_FEATURES,
     edition = "2024",
     mod_name = "ir",
     mod_root = "src/ir/mod.rs",
     promote_srcs = [
+        "src/ir/kernel.rs",
         "src/ir/store.rs",
         "src/ir/variance.rs",
         "src/ir/variance/finite.rs",
@@ -109,13 +120,7 @@ rust_layer(
 rust_layer(
     name = "pixelflow_frontend",
     srcs = glob(["src/frontend/**/*.rs"]),
-    crate_features = [
-        "hash-memo",
-        "schedule-model",
-    ] + select({
-        "@platforms//os:wasi": [],
-        "//conditions:default": ["dag-policy"],
-    }),
+    crate_features = FRONTEND_FEATURES,
     edition = "2024",
     layer_deps = {
         "ir": "pixelflow_ir",
@@ -224,6 +229,7 @@ rust_library(
     edition = "2024",
     deps = [
         "//actor-scheduler:actor_scheduler",
+        "@crates//:clap",
         "@crates//:hashbrown",
         "@crates//:libc",
         "@crates//:libm",
@@ -240,8 +246,8 @@ rust_library(
 )
 
 rust_binary(
-    name = "measure_latency_prior",
-    srcs = ["src/bin/measure_latency_prior.rs"],
+    name = "pipeline",
+    srcs = ["src/bin/pipeline.rs"],
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [":pixelflow_pipeline"],
@@ -259,6 +265,94 @@ rust_binary(
     edition = "2024",
     visibility = ["//visibility:public"],
     deps = [":pixelflow"],
+)
+
+rust_test(
+    name = "pixelflow_ir_test",
+    crate = ":pixelflow_ir",
+    # A `rust_test` does not inherit its crate's features.
+    crate_features = IR_FEATURES,
+    edition = "2024",
+    tags = ["unit"],
+    visibility = ["//visibility:public"],
+)
+
+rust_test(
+    name = "pixelflow_frontend_test",
+    crate = ":pixelflow_frontend",
+    # A `rust_test` does not inherit its crate's features.
+    crate_features = FRONTEND_FEATURES,
+    edition = "2024",
+    tags = ["unit"],
+    visibility = ["//visibility:public"],
+)
+
+rust_layer_facade_test(
+    name = "pixelflow_lattice_test",
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = [
+            "src/bin/**",
+            "src/pipeline/**",
+            "src/tests/**",
+            "src/ir/**",
+            "src/search/**",
+            "src/codegen/**",
+            "src/frontend/**",
+        ],
+    ),
+    compile_data = [
+        "Cargo.toml",
+        "src/corpus_split.toml",
+    ],
+    crate_features = [
+        "hash-memo",
+        "schedule-model",
+    ] + select({
+        "@platforms//os:macos": ["dag-policy", "metal"],
+        "@platforms//os:wasi": [],
+        "//conditions:default": ["dag-policy"],
+    }),
+    crate_name = "pixelflow",
+    edition = "2024",
+    extra_reexports = [
+        "#[doc(hidden)] pub use pixelflow_codegen::__static_tiers;",
+        "#[cfg(unix)] #[doc(hidden)] pub use pixelflow_codegen::__static_text;",
+        "#[doc(hidden)] pub use pixelflow_ir::pipeline;",
+        "#[doc(hidden)] pub use pixelflow_search::arena_pat;",
+    ],
+    layer_deps = {
+        "codegen": "pixelflow_codegen",
+        "frontend": "pixelflow_frontend",
+        "ir": "pixelflow_ir",
+        "search": "pixelflow_search",
+    },
+    lib_root = "src/lib.rs",
+    strip_mods = ["tests"],
+    tags = ["unit"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":pixelflow_codegen",
+        ":pixelflow_frontend",
+        ":pixelflow_ir",
+        ":pixelflow_search",
+        "//actor-scheduler:actor_scheduler",
+        "@crates//:hashbrown",
+        "@crates//:libc",
+        "@crates//:libm",
+        "@crates//:object",
+        "@crates//:once_cell",
+        "@crates//:proc-macro2",
+        "@crates//:quote",
+        "@crates//:rustc-hash",
+        "@crates//:serde",
+        "@crates//:serde_json",
+        "@crates//:syn",
+        "@crates//:wasm-encoder",
+    ] + select({
+        "@platforms//os:macos": [":pf_metal"],
+        "//conditions:default": [],
+    }),
 )
 
 rust_test(
@@ -330,7 +424,6 @@ rust_test(
     visibility = ["//visibility:public"],
     deps = [":pixelflow"],
 )
-
 platform_build(
     name = "pixelflow_wasi",
     platform = "//:wasi_threads",
@@ -343,18 +436,4 @@ platform_build(
     platform = "//:linux_aarch64",
     tags = ["manual"],
     target = ":pixelflow",
-)
-
-rust_test(
-    name = "resize_is_a_reschedule",
-    srcs = ["tests/resize_is_a_reschedule.rs"],
-    compile_data = [
-        "Cargo.toml",
-        "src/corpus_split.toml",
-        "src/search/egraph/graph/clock.rules",
-        "src/search/egraph/graph/clock.weights",
-    ],
-    edition = "2024",
-    visibility = ["//visibility:public"],
-    deps = [":pixelflow_pipeline"],
 )

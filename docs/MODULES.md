@@ -146,5 +146,6 @@ When adding a workspace member or a `mod.rs`, write its `intent.md` beside the m
 - [Frontend](../pixelflow/src/frontend/intent.md)
 
 - [Pipeline](../pixelflow/src/pipeline/intent.md)
+- [Pipeline tools](../pixelflow/src/pipeline/tools/intent.md)
 
 - [Internal compiler tests](../pixelflow/src/tests/intent.md)

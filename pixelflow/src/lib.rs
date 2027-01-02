@@ -4,52 +4,39 @@
 //! to this crate. Downstream crates compose [`Kernel`] values, compile them
 //! into [`Manifold`]s, and evaluate them over [`Lattice`]s.
 
-#![cfg_attr(
-    not(feature = "pipeline"),
-    expect(
-        dead_code,
-        unused_imports,
-        reason = "compiler internals consumed by the opt-in pipeline feature and internal tests"
-    )
+#![expect(
+    dead_code,
+    unused_imports,
+    reason = "unreached internals, listed in docs/results/2027-01-01-pipeline-visibility-audit.md"
 )]
 
 extern crate alloc;
 
-#[cfg(not(feature = "pipeline"))]
 pub(crate) mod codegen;
-#[cfg(feature = "pipeline")]
-#[doc(hidden)]
-pub mod codegen;
 
 pub(crate) mod fastmath;
 
 pub(crate) mod frontend;
 
-#[cfg(not(feature = "pipeline"))]
 pub(crate) mod ir;
-#[cfg(feature = "pipeline")]
-#[doc(hidden)]
-pub mod ir;
 
 pub mod lattice;
 
 #[cfg(feature = "pipeline")]
-#[doc(hidden)]
-pub mod pipeline;
+pub(crate) mod pipeline;
 
-#[cfg(not(feature = "pipeline"))]
 pub(crate) mod search;
-#[cfg(feature = "pipeline")]
-#[doc(hidden)]
-pub mod search;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use fastmath::FastMathGuard;
-pub use ir::arena::UniformDecl;
+pub use ir::arena::{BindingStage, UniformDecl};
 pub use ir::contraction::{self, Algebra, inner_product};
-pub use ir::{BitMatrix, Bits, Cost, Int, Kernel, Monoid, Uniform};
+pub use ir::{
+    BitMatrix, Bits, Cost, Int, Kernel, Monoid, ScheduleBound, ScheduleParam, ScheduleRange,
+    Uniform,
+};
 
 pub use lattice::BilinearSampler;
 pub use lattice::exports::*;
@@ -59,7 +46,8 @@ pub use lattice::{
     RecordKernel, RecordTable,
 };
 
-/// Internal plumbing for `pixelflow-compiler`, `pixelflow-svg`, `pixelflow-graphics`, and `pfc`.
+/// Internal plumbing for `pixelflow-compiler`, `pixelflow-svg`, `pixelflow-graphics`, `pfc`
+/// and the `pipeline` binary.
 /// Not part of the public API.
 #[doc(hidden)]
 pub mod __private {
@@ -68,6 +56,10 @@ pub mod __private {
     pub use crate::codegen::linker;
     pub use crate::lattice::manifold::producer_shapes;
     pub use crate::lattice::materialize::producer;
+    #[cfg(feature = "profiling")]
+    pub use crate::pipeline::alloc_probe::CountingAlloc;
+    #[cfg(feature = "pipeline")]
+    pub use crate::pipeline::tools::run as run_pipeline_tool;
     pub mod frontend {
         pub use crate::frontend::{
             CompiledEntry, CompiledModule, EntryOutput, UniformKind, compile_pf_source,

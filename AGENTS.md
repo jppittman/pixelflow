@@ -611,7 +611,7 @@ handle.send(Message::Data(MyDataMsg))?;           // Lowest (backpressure)
 ## Cost Model and the Guide (offline, supervised)
 
 - The static latency prior (`CostModel::latency_prior()`) is the extraction cost model.
-  `pixelflow`'s `measure_latency_prior` binary (`--features pipeline`) and `jit_bench` (`BenchSession`,
+  `pixelflow`'s `measure_latency_prior` tool (`--features pipeline --bin pipeline`) and `jit_bench` (`BenchSession`,
   median-of-samples, sentinel drift normalization) are how the table is re-derived.
 - There is no corpus generator for the Guide's research bins. One needs an
   acceptance criterion that does not depend on a scalar interpreter.

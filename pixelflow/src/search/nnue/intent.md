@@ -20,7 +20,7 @@
 ## Contract
 - `pattern_match_arena` and `substitute_template_arena` operate on [IR arenas](../../../../pixelflow/src/ir/arena.rs).
   `RuleTemplates` and `ArenaRuleTemplates` retain the rule positions, including slots without templates.
-  `BwdGenConfig` and a seed configure `generate_arena` for the [corpus client](../../../../pixelflow/src/bin/corpus_gaps.rs).
+  `BwdGenConfig` and a seed configure `generate_arena` for the [corpus client](../../../../pixelflow/src/pipeline/tools/corpus_gaps.rs).
 - Models observe variance on the materialized expression. Graph-wide facts can differ from the chosen nodes.
   [Pipeline training](../../../../pixelflow/src/pipeline/training/intent.md) owns training workflows and artifacts.
 
