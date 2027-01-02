@@ -164,7 +164,7 @@ impl SelfHostedBitMatrixReachability {
             BitMatrix::from_words([m0, m1]).or_of_ands(&x_vec)
         });
         let or_kernel = state_param.at(&col, &row).or(&or_step).into_kernel();
-        let or_manifold = Manifold::compile_regions(&or_kernel, extent, []);
+        let or_manifold = Manifold::compile(&or_kernel, extent);
 
         // Labeled GF(2) XOR control (demonstrates path cancellation on diamonds):
         //   step_xor(x, r) = XOR_k (A_{r, src(k,r)} ·_XOR state(x, src(k,r)))
@@ -176,7 +176,7 @@ impl SelfHostedBitMatrixReachability {
             BitMatrix::from_words([m0, m1]).xor_of_ands(&x_vec)
         });
         let xor_control_kernel = xor_step.into_kernel();
-        let xor_control_manifold = Manifold::compile_regions(&xor_control_kernel, extent, []);
+        let xor_control_manifold = Manifold::compile(&xor_control_kernel, extent);
 
         let src_block_vals = WordValues::new(&vec![b_max; cap.max_block_in_deg * cap.max_blocks]);
         let mat_lo_vals = WordValues::new(&vec![0u32; cap.max_block_in_deg * cap.max_blocks]);
@@ -838,7 +838,7 @@ impl SelfHostedTropicalSlackEngine {
             .min(&best_in_chunk)
             .bits()
             .into_kernel();
-        let fwd_manifold = Manifold::compile_regions(&fwd_kernel, [lanes, fc_max], []);
+        let fwd_manifold = Manifold::compile(&fwd_kernel, [lanes, fc_max]);
 
         // 1b. Forward critical-path arrival chunk step (Min-Max-Plus semiring):
         //     `own +_sat umax(fwd[ch_0], ..., fwd[ch_{k-1}])`, using the exact
@@ -867,7 +867,7 @@ impl SelfHostedTropicalSlackEngine {
             .min(&best_cp_in_chunk)
             .bits()
             .into_kernel();
-        let fwd_cp_manifold = Manifold::compile_regions(&fwd_cp_kernel, [lanes, fc_max], []);
+        let fwd_cp_manifold = Manifold::compile(&fwd_cp_kernel, [lanes, fc_max]);
 
         // 2. Backward context chunk step (`O(C + E/8)` chunks of fixed width 8):
         let bwd_owner = bwd_chunk_owner_param
@@ -893,7 +893,7 @@ impl SelfHostedTropicalSlackEngine {
             .min(&best_from_parents)
             .bits()
             .into_kernel();
-        let bwd_manifold = Manifold::compile_regions(&bwd_kernel, [lanes, bc_max], []);
+        let bwd_manifold = Manifold::compile(&bwd_kernel, [lanes, bc_max]);
 
         // 3. Exact per-e-node completion cost (`Cost::sum_over` + `Cost::add`):
         let cls = node_class_param
@@ -912,8 +912,7 @@ impl SelfHostedTropicalSlackEngine {
             .add(&children_sum)
             .bits()
             .into_kernel();
-        let through_node_manifold =
-            Manifold::compile_regions(&through_node_kernel, [lanes, n_max], []);
+        let through_node_manifold = Manifold::compile(&through_node_kernel, [lanes, n_max]);
 
         // Pre-allocate reusable WordValues buffers with sentinel rows initialized.
         let fwd_chunk_node_vals =

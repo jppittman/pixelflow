@@ -100,9 +100,9 @@ Handle compilation and dispatch errors explicitly. See
 [the backend interface](src/lattice/backend/mod.rs).
 
 On WASI, `Manifold` uses the SIMD128 JIT with the same table directory,
-uniforms and sample origins as native. `compile_regions` prepares known
-shapes up front. Use `Lattice::from_buffer(range, out).collapse(&program)` to fill
-borrowed storage. Short rows use prepared prefixes when a singleton is resident.
+uniforms and sample origins as native. Fixed cacheline-aligned strips cover
+every collapse shape without dynamic recompilation. Use
+`Lattice::from_buffer(range, out).collapse(&program)` to fill borrowed storage.
 
 For packed output use [PixelFlow Graphics](../pixelflow-graphics/README.md).
 It handles channel order, composition and pixel storage. Both CPU and Metal

@@ -204,7 +204,7 @@ impl SelfHostedStructuralEngine {
             active_param.at(&col, &pc).and(&sel_param.at(&col, &pn))
         });
         let reach_expr = active_param.at(&col, &row).or(&reach_prop).into_kernel();
-        let reach_manifold = Manifold::compile_regions(&reach_expr, extent, []);
+        let reach_manifold = Manifold::compile(&reach_expr, extent);
 
         // 2. Acyclicity peeling step:
         //    `acyclic'(x, c) = acyclic(x, c) | (active(x, c) & OR_j (sel(x, cn_j) & AND_a acyclic(x, ch_{a, cn_j})))`
@@ -226,7 +226,7 @@ impl SelfHostedStructuralEngine {
             .at(&col, &row)
             .or(&active_param.at(&col, &row).and(&acyclic_prop))
             .into_kernel();
-        let acyclic_manifold = Manifold::compile_regions(&acyclic_expr, extent, []);
+        let acyclic_manifold = Manifold::compile(&acyclic_expr, extent);
 
         // 3. Exact Boolean derivatives:
         //    `enter = cur & !base & valid`
@@ -238,8 +238,8 @@ impl SelfHostedStructuralEngine {
 
         let enter_expr = cur.and(&base.xor(&all_ones)).and(&valid).into_kernel();
         let leave_expr = base.and(&cur.xor(&all_ones)).and(&valid).into_kernel();
-        let enter_manifold = Manifold::compile_regions(&enter_expr, extent, []);
-        let leave_manifold = Manifold::compile_regions(&leave_expr, extent, []);
+        let enter_manifold = Manifold::compile(&enter_expr, extent);
+        let leave_manifold = Manifold::compile(&leave_expr, extent);
 
         // Pre-allocate reusable WordValues buffers with sentinel rows initialized.
         let pclass_vals = WordValues::new(&vec![0u32; cap.max_in_deg * cap.max_classes]);
@@ -614,7 +614,7 @@ impl SelfHostedMoveScreener {
             g.mul(&ha.sub(&hc))
         });
 
-        let screen_manifold = Manifold::compile_regions(&dot_expr, [m_u32, 1], []);
+        let screen_manifold = Manifold::compile(&dot_expr, [m_u32, 1]);
 
         let total = max_moves * EMBED_DIM;
         Self {

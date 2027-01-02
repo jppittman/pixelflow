@@ -163,13 +163,11 @@ fn draw_across_resizes() {
         );
     }
 
-    // --- Part 2: Packed u32 resident-span rendering across resizes (PackedManifold path) ---
-    let px_x = Uniform::new(0.);
-    let px_y = Uniform::new(0.);
+    // --- Part 2: Packed u32 fixed-strip rendering across resizes (PackedManifold path) ---
     let view_w = Uniform::new(1.);
     let view_h = Uniform::new(1.);
-    let sx = Kernel::x().add(&px_x.kernel()).add(&Kernel::constant(0.5));
-    let sy = Kernel::y().add(&px_y.kernel()).add(&Kernel::constant(0.5));
+    let sx = Kernel::x().add(&Kernel::constant(0.5));
+    let sy = Kernel::y().add(&Kernel::constant(0.5));
     let packed = sx
         .div(&view_w.kernel())
         .mul(&Kernel::constant(255.))
@@ -180,33 +178,20 @@ fn draw_across_resizes() {
             .trunc_to_int()
             .shl(8))
         .into_kernel();
-    let spans = (0..64u32.ilog2()).map(|s| [1 << s, 1]);
-    let packed_program = Manifold::compile_regions(&packed, [64, 1], spans);
+    let packed_program = Manifold::compile(&packed, [64, 1]);
     let after_packed = compiler_requests();
     assert!(
         after_packed[4] > after_link[4],
-        "compiling packed resident spans must move the emission counter"
+        "compiling packed strip program must move the emission counter"
     );
 
     for (w, h) in [(129usize, 7usize), (64, 8), (13, 17), (191, 5), (1, 1)] {
         let mut block = packed_program.block();
         block.set(view_w, w as f32).unwrap();
         block.set(view_h, h as f32).unwrap();
+        let bound = packed_program.with_uniforms(&block);
         let mut frame = vec![0u32; w * h];
-        for (y_idx, row) in frame.chunks_exact_mut(w).enumerate() {
-            block.set(px_y, y_idx as f32).unwrap();
-            let mut x = 0;
-            let mut rem = row;
-            while !rem.is_empty() {
-                let count = (1usize << rem.len().ilog2()).min(32);
-                let (region, rest) = rem.split_at_mut(count);
-                block.set(px_x, x as f32).unwrap();
-                let bound = packed_program.with_uniforms(&block);
-                Lattice::from_buffer(IndexRange::new(0, 0, count, 1), region).collapse(&bound);
-                x += count;
-                rem = rest;
-            }
-        }
+        Lattice::from_buffer(IndexRange::new(0, 0, w, h), &mut frame).collapse(&bound);
         for (y_idx, row) in frame.chunks_exact(w).enumerate() {
             for (x_idx, &word) in row.iter().enumerate() {
                 let r = (((x_idx as f32 + 0.5) / w as f32) * 255.) as u32;

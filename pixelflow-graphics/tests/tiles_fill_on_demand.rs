@@ -161,8 +161,8 @@ impl Drawable {
             let y0 = i * rows;
             let band_rows = band.len() / w;
             self.frame.prepare_rows(y0, band_rows);
-            pixelflow_core::Lattice::from_buffer(IndexRange::new(0, 0, w, band_rows), band)
-                .collapse(&self.frame.manifold_at(y0));
+            pixelflow_core::Lattice::from_buffer(IndexRange::new(0, y0, w, band_rows), band)
+                .collapse(self.frame.manifold());
         }
         out
     }
@@ -311,8 +311,8 @@ fn a_ready_frame_allocates_nothing(font: &Font) {
             let y0 = i * 16;
             let band_rows = band.len() / w;
             drawable.frame.prepare_rows(y0, band_rows);
-            pixelflow_core::Lattice::from_buffer(IndexRange::new(0, 0, w, band_rows), band)
-                .collapse(&drawable.frame.manifold_at(y0));
+            pixelflow_core::Lattice::from_buffer(IndexRange::new(0, y0, w, band_rows), band)
+                .collapse(drawable.frame.manifold());
         }
     });
     assert_eq!(counted, 0);

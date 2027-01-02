@@ -75,10 +75,7 @@ impl Stages<Staged> {
     pub fn collapse(&mut self, args: &[DiscreteArgument]) -> Result<Evaluated, Error> {
         let external: Vec<_> = args
             .iter()
-            .map(|arg| {
-                let (decl, data) = arg.binding();
-                (decl, Input::Samples(data))
-            })
+            .map(|arg| (arg.param.declaration(), Input::Samples(&arg.samples)))
             .collect();
         let mut batch = Batch::default();
         self.layout
