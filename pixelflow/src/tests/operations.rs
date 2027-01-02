@@ -230,6 +230,7 @@ fn invalid_and_unbound_counts_are_distinct_from_zero() {
         of: "repeat",
         name: "n",
         admits: Admits::Whole(4),
+        stage: crate::ir::arena::BindingStage::Frame,
     });
     let field = sum(n, |i| i.sin());
     let symbolic = field.operations().symbolic(FoldSchedule::Inline).unwrap();

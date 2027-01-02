@@ -496,7 +496,11 @@ impl<'a> Walk<'a> {
             ExprData::Uniform(u) => {
                 let decl = *self.term.uniform_decl(*u);
                 let slot = self.uniform_slot(decl);
-                self.scratch.push(8);
+                let tag = match decl.id.stage() {
+                    crate::ir::arena::BindingStage::Schedule => 17,
+                    _ => 8,
+                };
+                self.scratch.push(tag);
                 self.scratch.extend_from_slice(&slot.to_le_bytes());
                 decl.id.admits().encode_canonical(&mut self.scratch);
             }

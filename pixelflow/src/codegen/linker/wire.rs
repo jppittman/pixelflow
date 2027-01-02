@@ -1,7 +1,7 @@
 //! `v1alpha4` Static-Link wire IR encoder and validated round-trip decoder.
 //!
 //! Encodes any closed [`Term`] into a versioned [`WireIr`] envelope over the
-//! canonical post-order node stream (`0..=16` tags, matching
+//! canonical post-order node stream (`0..=17` tags, matching
 //! [`crate::ir::key`]) and decodes it back into a fresh [`ExprArena`] with
 //! full structural, opcode, arity, buffer-table-bound, `Var`-bound, and
 //! fold-header validation.
@@ -15,7 +15,7 @@ use core::num::NonZeroU64;
 
 use crate::ir::KernelRef;
 use crate::ir::arena::{
-    BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId, UniformDecl, UniformId,
+    BindingStage, BufferDecl, BufferId, BufferIdentity, ExprArena, ExprId, UniformDecl, UniformId,
     UniformIdentity,
 };
 use crate::ir::expr::ExprData;
@@ -27,7 +27,7 @@ use crate::ir::term::Term;
 
 use crate::codegen::linker::v1alpha1::{
     ABI_MAGIC, ABI_VERSION, AbiVersion, BufferSchema, Contract, LinkerError, PortableKey,
-    UniformSchema, UniformSort, WireErrorKind,
+    UniformSchema, UniformSort, WireErrorKind, uniform_stage_from_u8,
 };
 
 /// Versioned Static-Link wire IR envelope around a canonical post-order node stream.
@@ -39,7 +39,7 @@ pub struct WireIr {
     pub buffers: Vec<BufferSchema>,
     /// Portable uniform schemas in dense slot order.
     pub uniforms: Vec<UniformSchema>,
-    /// Canonical post-order node stream (`0..=16` tags; `Ref`/`Apply` carry callee [`PortableKey`]s).
+    /// Canonical post-order node stream (`0..=17` tags; `Ref`/`Apply` carry callee [`PortableKey`]s).
     pub canonical_nodes: Vec<u8>,
 }
 
@@ -74,6 +74,7 @@ impl WireIr {
                 None => out.push(0),
             }
             u.admits.encode_canonical(&mut out);
+            out.push(u.stage.to_u8());
         }
         out.extend_from_slice(&(self.canonical_nodes.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.canonical_nodes);
@@ -144,10 +145,17 @@ impl WireIr {
                     reason: WireErrorKind::InvalidUniformAdmits,
                 });
             }
+            let stage_offset = cur.pos;
+            let stage_byte = cur.read_u8()?;
+            let stage = uniform_stage_from_u8(stage_byte).ok_or(LinkerError::InvalidWireIr {
+                offset: stage_offset,
+                reason: WireErrorKind::InvalidUniformStage(stage_byte),
+            })?;
             uniforms.push(UniformSchema {
                 sort,
                 default,
                 admits,
+                stage,
             });
         }
 
@@ -315,7 +323,12 @@ impl WireIr {
                     }
                     arena.push_buffer(slots.buffers[usize::from(slot)])
                 }
-                8 => {
+                8 | 17 => {
+                    let expected_stage = if tag == 17 {
+                        BindingStage::Schedule
+                    } else {
+                        BindingStage::Frame
+                    };
                     let slot = cur.read_u64()?;
                     let admits = read_admits(&mut cur, node_offset)?;
                     let idx = usize::try_from(slot).map_err(|_| LinkerError::InvalidWireIr {
@@ -326,6 +339,12 @@ impl WireIr {
                         offset: node_offset,
                         reason: WireErrorKind::InvalidUniformSlot(slot),
                     })?;
+                    if schema.stage != expected_stage {
+                        return Err(LinkerError::InvalidWireIr {
+                            offset: node_offset,
+                            reason: WireErrorKind::InvalidUniformStage(schema.stage.to_u8()),
+                        });
+                    }
                     if schema.admits.canonical_bits() != admits.canonical_bits() {
                         return Err(LinkerError::InvalidWireIr {
                             offset: node_offset,
@@ -477,8 +496,14 @@ where
                 reason: WireErrorKind::InvalidUniformAdmits,
             });
         }
+        if !matches!(schema.stage, BindingStage::Schedule | BindingStage::Frame) {
+            return Err(LinkerError::InvalidWireIr {
+                offset: 0,
+                reason: WireErrorKind::InvalidUniformStage(schema.stage.to_u8()),
+            });
+        }
         uniform_ids.push(arena.declare_uniform(UniformDecl {
-            id: UniformIdentity::mint_admitting(schema.admits),
+            id: UniformIdentity::mint_admitting_at_stage(schema.admits, schema.stage),
             default: schema.default,
         }));
     }
@@ -610,6 +635,12 @@ where
             return Err(LinkerError::InvalidWireIr {
                 offset: slot_offset,
                 reason: WireErrorKind::IncompatibleUniformDomain(slot),
+            });
+        }
+        if decl.id.stage() != schema.stage {
+            return Err(LinkerError::InvalidWireIr {
+                offset: slot_offset,
+                reason: WireErrorKind::IncompatibleUniformStage(slot),
             });
         }
         uniform_ids.push(UniformId(slot));
@@ -1135,10 +1166,10 @@ mod tests {
         }
 
         assert_eq!(
-            decode_err(alloc::vec![17]),
+            decode_err(alloc::vec![18]),
             LinkerError::InvalidWireIr {
                 offset: 0,
-                reason: WireErrorKind::UnknownTag(17),
+                reason: WireErrorKind::UnknownTag(18),
             }
         );
 
@@ -1422,16 +1453,19 @@ mod tests {
             of: "f",
             name: "a",
             admits: Admits::Count([0, 5]),
+            stage: crate::ir::arena::BindingStage::Frame,
         };
         static WHOLE_5: Parameter = Parameter {
             of: "f",
             name: "w",
             admits: Admits::Whole(5),
+            stage: crate::ir::arena::BindingStage::Frame,
         };
         static OPEN_HI: Parameter = Parameter {
             of: "f",
             name: "r",
             admits: Admits::Within([1.0, f32::INFINITY]),
+            stage: crate::ir::arena::BindingStage::Frame,
         };
 
         for (id, default) in [
@@ -1586,5 +1620,109 @@ mod tests {
         assert_eq!(k1.term().canonical().key, k2.term().canonical().key);
         assert_ne!(k1.term().canonical().key, k_within.term().canonical().key);
         assert_ne!(k1.term().canonical().key, k_wide.term().canonical().key);
+    }
+
+    #[test]
+    fn schedule_param_round_trips_through_wire_and_bound_term() {
+        use crate::ir::arena::Admits;
+        use crate::ir::{Kernel, Monoid, ScheduleParam, Uniform};
+
+        let count = ScheduleParam::new(4);
+        let gain = Uniform::new(2.0);
+        let k = Kernel::over_schedule(Monoid::SUM, count, |i| {
+            Kernel::x().add(i).mul(&gain.kernel())
+        });
+
+        let wire = encode_term(k.term());
+        assert_eq!(wire.uniforms.len(), 2);
+        assert!(
+            wire.uniforms
+                .iter()
+                .any(|u| u.stage == BindingStage::Schedule),
+            "ScheduleParam must persist BindingStage::Schedule in UniformSchema"
+        );
+        assert!(
+            wire.uniforms.iter().any(|u| u.stage == BindingStage::Frame),
+            "Uniform must persist BindingStage::Frame in UniformSchema"
+        );
+
+        let bytes = wire.to_bytes();
+        let parsed = WireIr::from_bytes(&bytes).expect("parse wire with schedule param");
+        assert_eq!(parsed, wire);
+
+        let (decoded_arena, decoded_root) =
+            decode_term(&parsed, no_refs).expect("decode schedule param wire");
+        let reencoded = encode_term(decoded_arena.term(decoded_root));
+        assert_eq!(reencoded, wire);
+
+        // Bound-term round-trip preserves Schedule stage and rejects Frame substitution.
+        let mut bound_bytes = Vec::new();
+        let mut src = ExprArena::new();
+        let s_slot = src.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint_schedule(),
+            default: Some(3.0),
+        });
+        let s_node = src.push_uniform(s_slot);
+        write_bound_term(&mut bound_bytes, &src, s_node);
+
+        let mut matching_caller = ExprArena::new();
+        matching_caller.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint_schedule(),
+            default: Some(3.0),
+        });
+        let mut cur = bound_bytes.as_slice();
+        let (bound_arena, bound_root) =
+            read_bound_term(&mut cur, matching_caller, no_refs).expect("matching schedule caller");
+        assert!(cur.is_empty());
+        assert_eq!(bound_arena.uniforms()[0].id.stage(), BindingStage::Schedule);
+        assert_eq!(
+            encode_term(bound_arena.term(bound_root)),
+            encode_term(src.term(s_node))
+        );
+
+        // A Frame-stage caller uniform with identical Admits must be rejected.
+        let mut frame_caller = ExprArena::new();
+        frame_caller.declare_uniform(UniformDecl {
+            id: UniformIdentity::mint_admitting(Admits::Count([
+                0,
+                crate::ir::fold::Fold::EXACT_BOUND as u32,
+            ])),
+            default: Some(3.0),
+        });
+        let mut cur = bound_bytes.as_slice();
+        assert!(matches!(
+            read_bound_term(&mut cur, frame_caller, no_refs),
+            Err(LinkerError::InvalidWireIr {
+                reason: WireErrorKind::IncompatibleUniformStage(0),
+                ..
+            })
+        ));
+
+        // Mismatched node tag (tag 17 with Frame schema) is rejected loudly.
+        let mut bad_tag = encode_term(src.term(s_node));
+        bad_tag.uniforms[0].stage = BindingStage::Frame;
+        assert!(matches!(
+            decode_term(&bad_tag, no_refs),
+            Err(LinkerError::InvalidWireIr {
+                offset: 0,
+                reason: WireErrorKind::InvalidUniformStage(2),
+            })
+        ));
+
+        // Invalid stage byte (Static=0, Evaluation=3, 99) in wire header is rejected.
+        let wire_one = encode_term(src.term(s_node));
+        for bad_stage in [0u8, 3, 99] {
+            let mut raw = wire_one.to_bytes();
+            // Layout: magic(4) + ver(4) + buf_count(4) + uni_count(4) + sort(1) + has_def(1) + def(4) + admits(9) = 31 -> stage at index 31
+            let stage_idx = 4 + 4 + 4 + 4 + 1 + 1 + 4 + 9;
+            raw[stage_idx] = bad_stage;
+            assert_eq!(
+                WireIr::from_bytes(&raw).unwrap_err(),
+                LinkerError::InvalidWireIr {
+                    offset: stage_idx,
+                    reason: WireErrorKind::InvalidUniformStage(bad_stage),
+                }
+            );
+        }
     }
 }

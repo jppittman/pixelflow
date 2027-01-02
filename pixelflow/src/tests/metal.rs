@@ -278,6 +278,7 @@ fn an_open_argument_is_refused_by_name_until_it_is_set() {
         of: "hero",
         name: "pose",
         admits: crate::ir::arena::Admits::Finite,
+        stage: crate::ir::arena::BindingStage::Frame,
     };
     let pose = Uniform::open(&POSE);
     let field = Kernel::x().add(&pose.kernel());
