@@ -1518,9 +1518,30 @@ mod tests {
 
     #[test]
     fn an_engine_that_is_behind_holds_the_terminal_back_and_misses_nothing() {
-        // Tiny enough that one batch of output overfills it.
-        let (engine_tx, mut engine) = spsc_channel(2);
-        let (pty_writer, mut writer) = spsc_channel(128);
+        use std::sync::mpsc;
+
+        // Drain only after the terminal really encountered backpressure. Sleeping
+        // between drains makes the test depend on a thousand OS timer wakeups.
+        struct SlowEngine {
+            tx: SpscSender<EngineMessage>,
+            blocked: mpsc::Sender<()>,
+        }
+
+        impl PortTarget<EngineMessage> for SlowEngine {
+            fn try_deliver(&self, msg: EngineMessage) -> Result<(), TrySendError<EngineMessage>> {
+                let result = self.tx.try_send(msg);
+                if matches!(result, Err(TrySendError::Full(_))) {
+                    self.blocked.send(()).expect("the test engine is listening");
+                }
+                result
+            }
+        }
+
+        const CAPACITY: usize = 2;
+        let (tx, mut engine) = spsc_channel(CAPACITY);
+        let (blocked, stalls) = mpsc::channel();
+        let engine_tx = SlowEngine { tx, blocked };
+        let (pty_writer, writer) = mpsc::channel();
         let mut builder = mailbox();
         let events = builder.add_producer();
         let _running = TerminalAppParamsRegistered {
@@ -1541,16 +1562,24 @@ mod tests {
             .send(Message::Data(pty(b"\x1b[6n")))
             .expect("a report the shell waits for");
 
-        let mut probe = WriterProbe::default();
+        let deadline = Instant::now() + PATIENCE;
         let mut seen = EngineProbe::default();
-        wait_until("the terminal to answer the shell", || {
+        while seen.requests.len() + CAPACITY < TITLES {
+            stalls
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|err| {
+                    panic!("engine stalled after {} titles: {err}", seen.requests.len())
+                });
             drain_engine(&mut engine, &mut seen);
-            drain_writer(&mut writer, &mut probe);
-            !probe.data.is_empty()
-        });
-        drain_engine(&mut engine, &mut seen);
+        }
 
-        assert_eq!(probe.data, [b"\x1b[1;1R".to_vec()]);
+        // The last batch fits without another refusal. The shell reply follows it.
+        let reply = writer
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("the terminal to answer the shell");
+        assert!(matches!(reply, Message::Data(bytes) if bytes == b"\x1b[1;1R"));
+        assert!(matches!(writer.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        drain_engine(&mut engine, &mut seen);
         let titles = seen.requests.iter().map(|request| match request {
             AppManagement::SetTitle(title) => title.parse::<usize>().expect("a number"),
             other => panic!("only titles were asked for, not {other:?}"),
